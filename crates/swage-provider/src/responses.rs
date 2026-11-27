@@ -751,6 +751,7 @@ impl LlmProvider for ResponsesProvider {
                 output.refused,
             ),
             content: output.text,
+            provider_stop_reason: None,
             cost: None,
         })
     }
