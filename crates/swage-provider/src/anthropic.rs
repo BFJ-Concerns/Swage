@@ -14,7 +14,7 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent, StreamResponseMetadata};
+use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, recorded_endpoint};
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -1209,7 +1209,7 @@ impl LlmProvider for AnthropicProvider {
         serde_json::json!({
             "provider": "anthropic",
             "protocol": "messages",
-            "path": ANTHROPIC_MESSAGES_PATH,
+            "endpoint": recorded_endpoint(&self.config.base_url, ANTHROPIC_MESSAGES_PATH),
             "divergences": ANTHROPIC_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request_for_completion(request, stream),
@@ -2561,7 +2561,10 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "anthropic");
         assert_eq!(snapshot["protocol"], "messages");
-        assert_eq!(snapshot["path"], "/v1/messages?beta=true");
+        assert_eq!(
+            snapshot["endpoint"],
+            "https://api.anthropic.com/v1/messages?beta=true"
+        );
         assert_eq!(snapshot["stream"], true);
         assert!(snapshot["body"].get("metadata").is_none());
         assert_eq!(snapshot["body"]["system"], "Be careful");

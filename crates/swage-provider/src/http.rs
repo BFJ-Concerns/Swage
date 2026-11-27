@@ -24,6 +24,21 @@ pub struct StreamResponseMetadata {
     pub request_id: Option<String>,
 }
 
+/// Where a request to `path` under `base_url` goes, as a request record
+/// shows it: the base URL without any credentials, query or fragment it
+/// carries, then the path. A base URL that does not parse is left out
+/// rather than recorded as written, since nothing says what it holds.
+pub(crate) fn recorded_endpoint(base_url: &str, path: &str) -> String {
+    let Ok(mut base) = url::Url::parse(base_url) else {
+        return path.to_owned();
+    };
+    let _ = base.set_username("");
+    let _ = base.set_password(None);
+    base.set_query(None);
+    base.set_fragment(None);
+    format!("{}{path}", base.as_str().trim_end_matches('/'))
+}
+
 // ---------------------------------------------------------------------------
 // HttpClient
 // ---------------------------------------------------------------------------
@@ -278,6 +293,21 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+
+    #[test]
+    fn a_recorded_endpoint_keeps_the_destination_and_drops_what_the_base_url_carries() {
+        assert_eq!(
+            recorded_endpoint("https://proxy.example/v1/", "/chat/completions"),
+            "https://proxy.example/v1/chat/completions"
+        );
+        assert_eq!(
+            recorded_endpoint(
+                "https://user:hunter2@proxy.example/v1?key=hunter2#frag",
+                "/responses"
+            ),
+            "https://proxy.example/v1/responses"
+        );
+    }
 
     struct PendingByteStream {
         dropped: Arc<AtomicBool>,

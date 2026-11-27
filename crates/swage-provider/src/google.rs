@@ -16,6 +16,7 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::http::recorded_endpoint;
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 // ---------------------------------------------------------------------------
@@ -207,6 +208,16 @@ pub struct GoogleProvider {
     config: ProviderConfig,
 }
 
+/// The path under the base URL that a `generateContent` request for `model`
+/// goes to, streamed or whole.
+fn generate_content_path(model: &str, stream: bool) -> String {
+    if stream {
+        format!("/v1beta/models/{model}:streamGenerateContent?alt=sse")
+    } else {
+        format!("/v1beta/models/{model}:generateContent")
+    }
+}
+
 impl GoogleProvider {
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
@@ -219,14 +230,10 @@ impl GoogleProvider {
         stream: bool,
         body: &GenerateContentRequest,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let (endpoint, query) = if stream {
-            ("streamGenerateContent", "?alt=sse")
-        } else {
-            ("generateContent", "")
-        };
         let url = format!(
-            "{}/v1beta/models/{model}:{endpoint}{query}",
-            self.config.base_url
+            "{}{}",
+            self.config.base_url,
+            generate_content_path(model, stream)
         );
         let api_key = self.config.api_key.as_deref();
         let authenticated = api_key.is_some();
@@ -701,6 +708,13 @@ impl LlmProvider for GoogleProvider {
         serde_json::json!({
             "provider": "google",
             "protocol": "generate_content",
+            "endpoint": recorded_endpoint(
+                &self.config.base_url,
+                &generate_content_path(
+                    request.model.as_deref().unwrap_or(&self.config.model),
+                    stream,
+                ),
+            ),
             "stream": stream,
             "body": self.build_request(request),
         })
@@ -1113,6 +1127,10 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "google");
         assert_eq!(snapshot["protocol"], "generate_content");
+        assert_eq!(
+            snapshot["endpoint"],
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+        );
         assert_eq!(snapshot["stream"], true);
         assert_eq!(
             snapshot["body"]["systemInstruction"]["parts"][0]["text"],

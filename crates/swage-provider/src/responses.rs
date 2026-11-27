@@ -23,12 +23,14 @@ use swage_core::{
 
 use crate::openai::{model_effort_capability, openai_reasoning_effort};
 
-use crate::http::{HttpClient, SseEvent};
+use crate::http::{HttpClient, SseEvent, recorded_endpoint};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
 /// Enumerated divergences from the native GPT harness's Responses request,
 /// recorded in the provider snapshot so every capture comparison reads them
 /// beside the body. Each entry names its permitted category.
+const RESPONSES_PATH: &str = "/responses";
+
 const RESPONSES_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
     (
         "vendor_dynamic_context",
@@ -663,6 +665,7 @@ impl LlmProvider for ResponsesProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "responses",
+            "endpoint": recorded_endpoint(&self.config.base_url, RESPONSES_PATH),
             "stream": stream,
             "body": self.build_request(request, stream),
             "divergences": RESPONSES_REQUEST_DIVERGENCES,
@@ -676,7 +679,7 @@ impl LlmProvider for ResponsesProvider {
         let body = self.build_request(&request, false);
         let client = self.make_http_client();
 
-        let response: ResponsesResponse = client.post_json("/responses", &body).await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
@@ -711,7 +714,7 @@ impl LlmProvider for ResponsesProvider {
         let body = self.build_tool_request(&request, false);
         let client = self.make_http_client();
 
-        let response: ResponsesResponse = client.post_json("/responses", &body).await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
@@ -749,7 +752,7 @@ impl LlmProvider for ResponsesProvider {
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client
-                .post_stream("/responses", &body, HeaderMap::new())
+                .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
                 .await
             {
                 Ok(s) => s,
@@ -1037,6 +1040,7 @@ mod tests {
         let snapshot = provider.provider_request_snapshot(&empty_completion_request(), true);
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "responses");
+        assert_eq!(snapshot["endpoint"], "http://localhost/responses");
         assert_eq!(snapshot["stream"], true);
         let register = serde_json::to_string(&snapshot["divergences"]).unwrap();
         // The register pins each omission from the native shape and its

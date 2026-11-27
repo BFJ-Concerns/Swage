@@ -16,12 +16,14 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent};
+use crate::http::{HttpClient, SseEvent, recorded_endpoint};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
 /// Known native-harness mismatch retained while this provider deliberately
 /// remains on Chat Completions. Recording it does not make it an admitted
 /// harness-parity divergence: a Responses API implementation is still needed.
+const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
+
 const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
     "unresolved_product_defect",
     "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools",
@@ -819,6 +821,7 @@ impl LlmProvider for OpenAiProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "chat_completions",
+            "endpoint": recorded_endpoint(&self.config.base_url, CHAT_COMPLETIONS_PATH),
             "divergences": OPENAI_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request(request, stream),
@@ -833,7 +836,7 @@ impl LlmProvider for OpenAiProvider {
         let client = self.make_http_client();
 
         let response: ChatCompletionsResponse =
-            client.post_json("/chat/completions", &body).await?;
+            client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
@@ -862,7 +865,7 @@ impl LlmProvider for OpenAiProvider {
         let client = self.make_http_client();
 
         let response: ChatCompletionsResponse =
-            client.post_json("/chat/completions", &body).await?;
+            client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
@@ -900,7 +903,7 @@ impl LlmProvider for OpenAiProvider {
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client
-                .post_stream("/chat/completions", &body, HeaderMap::new())
+                .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
                 .await
             {
                 Ok(s) => s,
@@ -1382,6 +1385,7 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "chat_completions");
+        assert_eq!(snapshot["endpoint"], "http://localhost/chat/completions");
         assert_eq!(
             snapshot["divergences"],
             serde_json::json!([[
