@@ -85,6 +85,7 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- The turn context inspector shows what a turn actually ran: the model selected apart from the attempt that served it, the endpoint each request went to (its base URL stripped of credentials and query), a request prepared before its round labelled as not yet sent, the tool permissions and workspace root the turn ran with, an element's tool calls and results in its full text, and each succession summary's request and reply; a running turn's record refreshes until the turn ends. A summary the provider refuses or filters fails the succession pass as a cut one does, with the reason recorded, instead of standing in for the older history. An attempt whose settlement cannot be redacted keeps the request recorded when it left.
 - Session previews in the recent list, sidebar, conversation selector, delete controls and Operator deck show plain text without Markdown formatting or link destinations. Operator session summaries are limited to three lines.
 - The workflow-authoring skill states event-kind names as the gateway accepts them: segments are joined by `.`, `:` or `/` only, with `_` and `-` allowed inside a segment but never separating one.
 - Denying a tool approval identifies the user's denial in the tool card and the feedback sent to the model, distinct from an approval timeout.
