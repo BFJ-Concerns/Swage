@@ -235,6 +235,65 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     );
 }
 
+/// The request an attempt was recorded with when it left stays in the record
+/// when its settlement cannot be redacted: the failure is named beside it,
+/// and the redacted request already held is not replaced with nothing.
+#[tokio::test]
+async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it_left() {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = Uuid::new_v4();
+    let mut report = serde_json::json!({});
+    let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
+    let mut record = ProviderAttemptRecord {
+        id: "attempt-1".into(),
+        round: 2,
+        attempt: 1,
+        provider: "anthropic".into(),
+        model_id: "m".into(),
+        route_id: "direct".into(),
+        request: Some(request.clone()),
+        started_at_ms: 1,
+        ended_at_ms: None,
+        outcome: ProviderAttemptOutcome::Outstanding,
+        error: None,
+    };
+    apply_provider_snapshot_event(
+        &state,
+        &mut report,
+        AgentEvent::ProviderAttempt {
+            turn_id,
+            record: record.clone(),
+        },
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+
+    storage.fail_secret_reads();
+    record.ended_at_ms = Some(2);
+    record.outcome = ProviderAttemptOutcome::Succeeded;
+    apply_provider_snapshot_event(
+        &state,
+        &mut report,
+        AgentEvent::ProviderAttempt { turn_id, record },
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+
+    assert_eq!(
+        report["provider_visible"]["requests"][0]["request"],
+        request
+    );
+    assert_eq!(report["provider_attempts"][0]["request"], request);
+    assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
+    assert_eq!(
+        report["provider_visible"]["capture_errors"],
+        serde_json::json!([{ "round": 2, "kind": "secret_redaction_unavailable" }])
+    );
+}
+
 #[test]
 fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
     use swage_agent::fixtures::MessageRecorder;

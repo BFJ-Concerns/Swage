@@ -88,7 +88,9 @@ pub(crate) async fn apply_provider_snapshot_event(
                     Ok(request) => Some(request),
                     Err(_) => {
                         append_provider_visible_capture_error(report_json, record.round);
-                        None
+                        // A settlement carries the request its attempt left
+                        // with: what was redacted when it left still stands.
+                        recorded_attempt_request(report_json, &record.id)
                     }
                 };
                 let requests = provider_visible_array(report_json, "requests");
@@ -172,6 +174,19 @@ pub(crate) async fn apply_provider_snapshot_event(
         }
         _ => unreachable!("non-provider event returned above"),
     }
+}
+
+/// The redacted request already recorded for attempt `id`, if any.
+fn recorded_attempt_request(
+    report_json: &serde_json::Value,
+    id: &str,
+) -> Option<serde_json::Value> {
+    report_json["provider_attempts"]
+        .as_array()?
+        .iter()
+        .find(|attempt| attempt["id"] == id)
+        .map(|attempt| attempt["request"].clone())
+        .filter(|request| !request.is_null())
 }
 
 pub(super) async fn known_secret_values(
