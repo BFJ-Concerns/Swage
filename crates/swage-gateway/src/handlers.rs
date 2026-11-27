@@ -1586,10 +1586,18 @@ pub async fn get_turn_context(
             let report: swage_protocol::client::context::AssemblyReport =
                 serde_json::from_str(&report_json)
                     .map_err(|e| ApiError::from(GatewayError::ConfigError(e.to_string())))?;
-            Ok(
-                Json(swage_protocol::client::context::TurnContextResponse { turn_id, report })
-                    .into_response(),
-            )
+            let running = state
+                .storage
+                .get_turn(turn_id)
+                .await
+                .map_err(|e| ApiError::from(GatewayError::Storage(e)))?
+                .is_some_and(|turn| !turn.state.is_terminal());
+            Ok(Json(swage_protocol::client::context::TurnContextResponse {
+                turn_id,
+                report,
+                running,
+            })
+            .into_response())
         }
     }
 }
@@ -6001,6 +6009,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_turns_context_says_its_record_is_still_being_written() {
+        use swage_storage::model::{NewSession, NewTurn, TurnState};
+        use swage_storage::store::{ContextSnapshotStore, TurnStore};
+
+        let (router, storage) = make_router();
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(NewSession {
+                agent_id: "operator".into(),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        let thread = swage_storage::ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id: session.id,
+                agent_id: "operator".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "operator".into(),
+                state: TurnState::Processing,
+                user_input: Some("still going".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .store_snapshot(
+                turn.id,
+                &serde_json::to_string(&swage_protocol::client::context::AssemblyReport::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let context = |router: Router| async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/turns/{}/context", turn.id))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            body_json(response).await
+        };
+
+        assert_eq!(context(router.clone()).await["running"], true);
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        assert_eq!(context(router).await["running"], false);
+    }
+
+    #[tokio::test]
     async fn get_turn_context_returns_200_with_report() {
         use swage_storage::store::ContextSnapshotStore;
 
@@ -6033,6 +6103,10 @@ mod tests {
         let body = body_json(resp).await;
         assert_eq!(body["turn_id"].as_str().unwrap(), turn_id.to_string());
         assert_eq!(body["report"]["total_tokens"].as_i64().unwrap(), 1024);
+        assert_eq!(
+            body["running"], false,
+            "a turn with no live record has ended"
+        );
         assert_eq!(
             body["report"]["tool_scope"]["effective_root"],
             "/var/lib/swage/scratch/topics/example/sessions/example"

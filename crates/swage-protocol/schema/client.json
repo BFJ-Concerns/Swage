@@ -7849,6 +7849,10 @@
         "report": {
           "$ref": "#/$defs/AssemblyReport"
         },
+        "running": {
+          "description": "The turn has not yet ended, so its record is still being written:\nfurther provider attempts and their settlements may follow.",
+          "type": "boolean"
+        },
         "turn_id": {
           "format": "uuid",
           "type": "string"
@@ -7856,7 +7860,8 @@
       },
       "required": [
         "turn_id",
-        "report"
+        "report",
+        "running"
       ],
       "type": "object"
     },

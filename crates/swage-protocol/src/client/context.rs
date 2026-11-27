@@ -216,6 +216,9 @@ pub struct AssemblyError {
 pub struct TurnContextResponse {
     pub turn_id: Uuid,
     pub report: AssemblyReport,
+    /// The turn has not yet ended, so its record is still being written:
+    /// further provider attempts and their settlements may follow.
+    pub running: bool,
 }
 
 /// One actual stream attempt, including the initial request and any retries.

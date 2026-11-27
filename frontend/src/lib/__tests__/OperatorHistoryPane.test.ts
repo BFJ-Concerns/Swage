@@ -348,7 +348,7 @@ describe("OperatorHistoryPane", () => {
         assembly_name: "balanced",
       }],
     });
-    vi.mocked(fetchTurnContext).mockResolvedValue({
+    vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "balanced",
       elements: [{
         name: "provider request",
@@ -368,7 +368,7 @@ describe("OperatorHistoryPane", () => {
       effective_tool_permissions: undefined,
       provider_visible: { requests: [{ api_key: secretValue }] },
       duration: { secs: 0, nanos: 1 },
-    });
+    }, running: false });
 
     component = mount(OperatorHistoryPane, { target: document.body });
 

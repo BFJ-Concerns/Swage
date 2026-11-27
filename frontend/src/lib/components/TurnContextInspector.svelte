@@ -4,8 +4,9 @@
   with what compaction, warnings, declared omissions, and fallbacks.
 
   Read-only by design: the report is the audit record of what already
-  happened, fetched on open rather than streamed, so what renders is always
-  what was durably recorded.
+  happened, fetched rather than streamed, so what renders is always what was
+  durably recorded. While the turn is still running its record keeps
+  growing, so the inspector fetches it again until the turn ends.
 -->
 <script lang="ts">
   import type { StepFiller } from "../protocol/StepFiller";
@@ -44,27 +45,44 @@
 
   let { turnId, onClose }: Props = $props();
 
+  // How long a running turn's record is left before it is fetched again.
+  const RUNNING_REFRESH_MS = 2000;
+
   let report = $state<TurnContextReport | null>(null);
+  let running = $state(false);
   let loadState = $state<"loading" | "loaded" | "absent" | "error">("loading");
   let errorMessage = $state("");
 
   $effect(() => {
-    // Pin the request to the turn that started it: when the user selects
-    // another turn before this response lands, the stale result is dropped
-    // rather than rendered against the wrong turn.
+    // Pin the requests to the turn that started them: when the user selects
+    // another turn, or closes the inspector, before a response lands, the
+    // stale result is dropped rather than rendered against the wrong turn,
+    // and no further refresh is scheduled for it.
     const requestedTurnId = turnId;
+    let current = true;
+    let refresh: ReturnType<typeof setTimeout> | undefined;
     loadState = "loading";
-    fetchTurnContext(requestedTurnId)
-      .then((loaded) => {
-        if (requestedTurnId !== turnId) return;
-        report = loaded;
-        loadState = loaded === null ? "absent" : "loaded";
-      })
-      .catch((error: unknown) => {
-        if (requestedTurnId !== turnId) return;
-        errorMessage = error instanceof Error ? error.message : String(error);
-        loadState = "error";
-      });
+    running = false;
+    const load = () => {
+      fetchTurnContext(requestedTurnId)
+        .then((loaded) => {
+          if (!current) return;
+          report = loaded?.report ?? null;
+          running = loaded?.running ?? false;
+          loadState = loaded === null ? "absent" : "loaded";
+          if (running) refresh = setTimeout(load, RUNNING_REFRESH_MS);
+        })
+        .catch((error: unknown) => {
+          if (!current) return;
+          errorMessage = error instanceof Error ? error.message : String(error);
+          loadState = "error";
+        });
+    };
+    load();
+    return () => {
+      current = false;
+      clearTimeout(refresh);
+    };
   });
 
   function object(value: unknown): Record<string, unknown> {
@@ -99,7 +117,28 @@
     }
   }
 
+  // A tool-permission approval entry is a tool name, or the tool with its
+  // timeout settings.
+  function approvalTool(entry: unknown): string {
+    return typeof entry === "string" ? entry : String(object(entry).tool ?? "");
+  }
+
+  function names(value: unknown): string {
+    const entries = list(value).map(approvalTool).filter((name) => name !== "");
+    return entries.length > 0 ? entries.join(", ") : "None";
+  }
+
   const visible = $derived(object(report?.provider_visible));
+  const toolPermissions = $derived(
+    report?.effective_tool_permissions == null ? null : object(report.effective_tool_permissions),
+  );
+  const toolRoot = $derived(object(report?.tool_scope).effective_root);
+  const attempts = $derived(report?.provider_attempts ?? []);
+  // The attempt that answered the turn's latest round: the model that
+  // served it, which after failover is not the model selected.
+  const servingAttempt = $derived(
+    attempts.findLast((attempt) => attempt.outcome === "succeeded") ?? null,
+  );
   const model = $derived(object(visible.effective_model));
   const effort = $derived(object(visible.effort));
   const requests = $derived(list(visible.requests).map(object));
@@ -158,8 +197,14 @@
     {#if Object.keys(model).length > 0 || Object.keys(effort).length > 0 || report.budget != null || report.budget_remaining != null}
       <section aria-label="Effective request">
         <h3>Effective request</h3>
-        {#if model.model_id}<p>Model: {String(model.model_id)}</p>{/if}
-        {#if model.provider_id}<p>Provider: {String(model.provider_id)}</p>{/if}
+        {#if model.model_id}<p>Selected model: {String(model.model_id)}</p>{/if}
+        {#if model.provider_id}<p>Selected provider: {String(model.provider_id)}</p>{/if}
+        {#if servingAttempt}
+          <p>Served by: {servingAttempt.provider} · {servingAttempt.model_id} · route {servingAttempt.route_id}</p>
+          {#if object(servingAttempt.request).endpoint}<p>Endpoint: {String(object(servingAttempt.request).endpoint)}</p>{/if}
+        {:else if attempts.length > 0}
+          <p>Served by: {running ? "no attempt has answered yet" : "no attempt succeeded"}</p>
+        {/if}
         {#if effort.requested}<p>Effort: {String(effort.requested)} → {String(effort.clamped_to ?? effort.requested)}{effort.clamped_to ? " (clamped)" : ""}</p>{/if}
         {#if Object.keys(effort).length > 0}<p>Sent effort: {sentEffort(effort.control)}</p>{/if}
         {#if effort.note}<p>{String(effort.note)}</p>{/if}
@@ -172,13 +217,17 @@
       <section aria-label="Provider requests">
         <h3>Provider requests</h3>
         {#each fullRequests as request}
+          {@const sent = request.attempt_id != null}
+          <!-- A request with no attempt is the one prepared before the round
+               began; the provider has not been sent it. -->
           {#if request.request != null}
             <details>
-              <summary>Full request · round {String(request.round)}</summary>
+              <summary>{sent ? "Sent request" : "Prepared request, not yet sent"} · round {String(request.round)}</summary>
+              {#if object(request.request).endpoint}<p>Endpoint: {String(object(request.request).endpoint)}</p>{/if}
               <pre>{JSON.stringify(blind(request.request), null, 2)}</pre>
             </details>
           {:else}
-            <p>Full request unavailable · round {String(request.round)}</p>
+            <p>{sent ? "Sent request" : "Prepared request"} unavailable · round {String(request.round)}</p>
           {/if}
           {#if list(object(request.request).divergences).length > 0}
             <section aria-label="Request divergences">
@@ -201,6 +250,7 @@
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
               {#if attempt.request}
+                {#if object(attempt.request).endpoint}<div>Endpoint: {String(object(attempt.request).endpoint)}</div>{/if}
                 <details>
                   <summary>Attempt request</summary>
                   <pre>{JSON.stringify(blind(attempt.request), null, 2)}</pre>
@@ -209,6 +259,18 @@
             </li>
           {/each}
         </ol>
+      </section>
+    {/if}
+
+    {#if toolPermissions || toolRoot}
+      <section aria-label="Tool settings">
+        <h3>Tool settings</h3>
+        {#if toolPermissions}
+          <p>Allowed: {names(toolPermissions.allow)}</p>
+          <p>Denied: {names(toolPermissions.deny)}</p>
+          <p>Need approval: {names(toolPermissions.require_approval)}</p>
+        {/if}
+        {#if toolRoot}<p>Workspace root: {String(toolRoot)}</p>{/if}
       </section>
     {/if}
 
@@ -296,6 +358,28 @@
                 ? ` (requested ${record.requested_strategy})`
                 : ""}: {record.tokens_before} → {record.tokens_after} tokens
               ({record.messages_removed} messages removed)
+              {#if record.calls.length > 0}
+                <ol class="calls">
+                  {#each record.calls as call}
+                    <li>
+                      {call.stage} · {call.model} · {call.input_tokens} in, {call.output_tokens} out
+                      {#if call.failure_reason}<div class="error">{call.failure_reason}</div>{/if}
+                      {#if call.request != null}
+                        <details>
+                          <summary>{call.stage} request</summary>
+                          <pre>{JSON.stringify(call.request, null, 2)}</pre>
+                        </details>
+                      {/if}
+                      {#if call.response != null}
+                        <details>
+                          <summary>{call.stage} reply</summary>
+                          <pre>{call.response}</pre>
+                        </details>
+                      {/if}
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
             </li>
           {/each}
         </ul>
