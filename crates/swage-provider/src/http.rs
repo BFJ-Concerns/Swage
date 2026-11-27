@@ -25,27 +25,20 @@ pub struct StreamResponseMetadata {
 }
 
 /// Where a request to `path` under `base_url` goes, as a request record
-/// shows it: the base URL as written, joined to the path as the client joins
-/// them, without any credentials, query or fragment it carries. A base URL
-/// that does not parse is left out rather than recorded as written, since
-/// nothing says what it holds.
+/// shows it: the URL the client requests, which joins the base URL and the
+/// path as written and reads the result as a URL, without any credentials
+/// it carries or the fragment, which is never sent. A query is part of the
+/// destination and stays; registered secret values in it are masked with
+/// the rest of the request record. A URL that does not parse is left out
+/// rather than recorded as written, since nothing says what it holds.
 pub(crate) fn recorded_endpoint(base_url: &str, path: &str) -> String {
-    if url::Url::parse(base_url).is_err() {
+    let Ok(mut url) = url::Url::parse(&format!("{base_url}{path}")) else {
         return path.to_owned();
-    }
-    let base = base_url.split(['?', '#']).next().unwrap_or_default();
-    let base = match base.split_once("://") {
-        Some((scheme, rest)) => {
-            let authority_end = rest.find('/').unwrap_or(rest.len());
-            let (authority, tail) = rest.split_at(authority_end);
-            let host = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host);
-            format!("{scheme}://{host}{tail}")
-        }
-        None => base.to_owned(),
     };
-    format!("{base}{path}")
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    url.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -304,9 +297,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_recorded_endpoint_keeps_the_destination_and_drops_what_the_base_url_carries() {
-        // Joined as the client joins them, so the record names the path the
-        // provider is actually sent, a doubled slash included.
+    fn a_recorded_endpoint_is_the_url_requested_without_its_credentials() {
+        // Joined as the client joins them, so the record names the URL the
+        // provider is actually sent: a doubled slash, or a path that lands
+        // inside a base URL's query, included.
         assert_eq!(
             recorded_endpoint("https://proxy.example/v1/", "/chat/completions"),
             "https://proxy.example/v1//chat/completions"
@@ -317,9 +311,13 @@ mod tests {
         );
         assert_eq!(
             recorded_endpoint(
-                "https://user:hunter2@proxy.example/v1?key=hunter2#frag",
-                "/responses"
+                "http://127.0.0.1:19341/v1?deployment=red",
+                "/chat/completions"
             ),
+            "http://127.0.0.1:19341/v1?deployment=red/chat/completions"
+        );
+        assert_eq!(
+            recorded_endpoint("https://user:hunter2@proxy.example/v1", "/responses"),
             "https://proxy.example/v1/responses"
         );
     }
