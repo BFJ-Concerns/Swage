@@ -3854,7 +3854,7 @@
           "type": "string"
         },
         "request": {
-          "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed."
+          "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
         },
         "round": {
           "format": "uint",
@@ -7170,6 +7170,16 @@
         },
         "report": {
           "description": "What a reader reported. A synthesis's output is in\n`CompactionRecord.diagnosis.synthesis`; summaries are carried in the\nsuccessor's conversation context.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "description": "A summary call's request as the summariser sent it:\n`{ messages: [{ role, content }], model, max_tokens, temperature }`,\nmasked of every registered secret value."
+        },
+        "response": {
+          "description": "The text a summary call's reply carried, as it came back — a refusal's\nwords or a cut reply included — masked of every registered secret\nvalue.",
           "type": [
             "string",
             "null"

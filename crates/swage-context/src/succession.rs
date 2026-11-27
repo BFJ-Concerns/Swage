@@ -85,6 +85,10 @@ pub enum SuccessionError {
     EmptySummary,
     #[error("the summary reached its output limit and was cut short")]
     SummaryCut,
+    #[error("the summarising provider refused to write the summary")]
+    SummaryRefused,
+    #[error("the summarising provider's content filter stopped the summary")]
+    SummaryFiltered,
     #[error("the diagnosis could not be written: {0}")]
     Diagnosis(String),
     #[error("the summariser's instruction could not be selected: {0}")]
@@ -253,6 +257,7 @@ async fn complete_summary(
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<String, SuccessionError> {
     let model = request.model.clone();
+    let recorded_request = summary_request_record(&request);
     let response = provider.complete(request).await;
     let mut call = recorded_call(
         provider,
@@ -260,24 +265,61 @@ async fn complete_summary(
         model.as_deref(),
         &response,
     );
-    if let Ok(response) = &response {
-        if response.finish_reason == swage_core::FinishReason::Length {
-            call.failure_reason = Some(SuccessionError::SummaryCut.to_string());
-        } else if response.content.trim().is_empty() {
-            call.failure_reason = Some(SuccessionError::EmptySummary.to_string());
-        }
+    call.request = Some(recorded_request);
+    let unusable = response.as_ref().ok().and_then(|response| {
+        call.response = Some(response.content.clone());
+        unusable_summary(&response.finish_reason, &response.content)
+    });
+    if let Some(unusable) = &unusable {
+        call.failure_reason = Some(unusable.to_string());
     }
     calls.push(call);
     let response = response?;
-    // Notes cut at the output limit stop mid-account, and nothing in them
-    // says so: they are not handed on as though they were whole.
-    if response.finish_reason == swage_core::FinishReason::Length {
-        return Err(SuccessionError::SummaryCut);
+    match unusable {
+        Some(unusable) => Err(unusable),
+        None => Ok(response.content),
     }
-    if response.content.trim().is_empty() {
-        return Err(SuccessionError::EmptySummary);
+}
+
+/// Why a summary reply cannot stand in for the history it summarises, when
+/// it cannot. Notes cut at the output limit stop mid-account, and nothing in
+/// them says so; a refusal's or a filter's words read as notes and say
+/// nothing of the conversation; an empty reply carries nothing. None of them
+/// is handed on as though it were whole notes.
+pub fn unusable_summary(
+    finish_reason: &swage_core::FinishReason,
+    content: &str,
+) -> Option<SuccessionError> {
+    match finish_reason {
+        swage_core::FinishReason::Length => Some(SuccessionError::SummaryCut),
+        swage_core::FinishReason::Refusal => Some(SuccessionError::SummaryRefused),
+        swage_core::FinishReason::ContentFilter => Some(SuccessionError::SummaryFiltered),
+        _ if content.trim().is_empty() => Some(SuccessionError::EmptySummary),
+        _ => None,
     }
-    Ok(response.content)
+}
+
+/// A summary request as a summariser sends it and the record keeps it:
+/// `{ messages: [{ role, content }], model, max_tokens, temperature }`.
+pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value {
+    serde_json::json!({
+        "messages": request
+            .messages
+            .iter()
+            .map(|message| serde_json::json!({
+                "role": match message.role() {
+                    Role::System => "system",
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::Tool => "tool",
+                },
+                "content": message.text_content(),
+            }))
+            .collect::<Vec<_>>(),
+        "model": request.model,
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+    })
 }
 
 /// Record a completion's destination, usage and provider failure. The caller
@@ -298,6 +340,8 @@ pub fn recorded_call(
             cost: response.cost,
             report: None,
             failure_reason: None,
+            request: None,
+            response: None,
         },
         Err(error) => SuccessionCall {
             stage,
@@ -307,6 +351,8 @@ pub fn recorded_call(
             cost: None,
             report: None,
             failure_reason: Some(error.to_string()),
+            request: None,
+            response: None,
         },
     }
 }
@@ -537,6 +583,7 @@ mod tests {
         summary: &'static str,
         requests: Mutex<Vec<CompletionRequest>>,
         fail: bool,
+        finish_reason: FinishReason,
     }
 
     impl RecordingProvider {
@@ -545,6 +592,7 @@ mod tests {
                 summary,
                 requests: Mutex::new(Vec::new()),
                 fail: false,
+                finish_reason: FinishReason::Stop,
             }
         }
 
@@ -553,6 +601,7 @@ mod tests {
                 summary: "",
                 requests: Mutex::new(Vec::new()),
                 fail: true,
+                finish_reason: FinishReason::Stop,
             }
         }
 
@@ -584,7 +633,7 @@ mod tests {
                 content: self.summary.to_string(),
                 input_tokens: 1,
                 output_tokens: 1,
-                finish_reason: FinishReason::Stop,
+                finish_reason: self.finish_reason.clone(),
                 cost: None,
             })
         }
@@ -780,6 +829,53 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("summariser down"))
         );
+    }
+
+    /// A summary the provider refused or filtered fails the pass as a cut one
+    /// does, and the record keeps the request and the words that came back.
+    #[tokio::test]
+    async fn a_refused_or_filtered_summary_is_a_failure_with_its_words_recorded() {
+        for (finish_reason, expected) in [
+            (FinishReason::Refusal, SuccessionError::SummaryRefused),
+            (
+                FinishReason::ContentFilter,
+                SuccessionError::SummaryFiltered,
+            ),
+        ] {
+            let provider = RecordingProvider {
+                finish_reason,
+                ..RecordingProvider::answering("I can't help with that.")
+            };
+            let history = history(4);
+            let mut calls = Vec::new();
+            let error = succeed(
+                SuccessionRequest {
+                    carried: &[],
+                    history: &history,
+                    focus: None,
+                    model: None,
+                    retain_at_most: None,
+                },
+                SUMMARY_INSTRUCTIONS,
+                &provider,
+                &CharTokeniser,
+                &mut calls,
+            )
+            .await
+            .expect_err("a refusal's words are not notes on the conversation");
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(
+                calls[0].failure_reason.as_deref(),
+                Some(expected.to_string().as_str())
+            );
+            assert_eq!(
+                calls[0].response.as_deref(),
+                Some("I can't help with that.")
+            );
+            let request = calls[0].request.as_ref().expect("the request is recorded");
+            assert_eq!(request["messages"][0]["role"], "system");
+            assert_eq!(request["messages"][0]["content"], SUMMARY_INSTRUCTIONS);
+        }
     }
 
     #[tokio::test]

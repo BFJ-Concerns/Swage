@@ -18,4 +18,16 @@ report?: string | null,
 /**
  * Why the call failed, when it did.
  */
-failure_reason?: string | null, };
+failure_reason?: string | null,
+/**
+ * A summary call's request as the summariser sent it:
+ * `{ messages: [{ role, content }], model, max_tokens, temperature }`,
+ * masked of every registered secret value.
+ */
+request?: unknown,
+/**
+ * The text a summary call's reply carried, as it came back — a refusal's
+ * words or a cut reply included — masked of every registered secret
+ * value.
+ */
+response?: string | null, };

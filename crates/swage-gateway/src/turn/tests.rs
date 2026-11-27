@@ -797,6 +797,24 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             (*state.secret_manager).clone(),
         ));
     seed_history(&storage, session_id, 90).await;
+    // A registered value the summarised history holds is masked in the
+    // summary's recorded request as everywhere else in the report.
+    let secret = "history message 1";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Summary record test secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("summary-record-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
     process_turn(
         &state,
@@ -844,6 +862,20 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             .any(|record| { record["actual_strategy"] == "succession" }),
         "token threshold should cause succession: {report}"
     );
+    // The summary's own request and what came back are recorded against
+    // the turn the succession served.
+    let summary_call = report["compaction_applied"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .flat_map(|record| record["calls"].as_array().cloned().unwrap_or_default())
+        .find(|call| call["stage"] == "summary")
+        .expect("the summary call is recorded");
+    let request = summary_call["request"].to_string();
+    assert!(request.contains("history message 0"), "{request}");
+    assert!(request.contains("[REDACTED_SECRET]"), "{request}");
+    assert!(summary_call["response"].is_string(), "{summary_call}");
+    assert!(!report_json.contains(secret), "{report_json}");
 }
 
 #[tokio::test]

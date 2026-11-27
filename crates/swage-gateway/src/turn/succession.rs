@@ -1959,6 +1959,8 @@ mod tests {
             cost: Some(0.25),
             report: report.map(str::to_owned),
             failure_reason: None,
+            request: None,
+            response: None,
         };
         let reader = call(SuccessionStage::Reader, "reader-model", Some(reply));
         assert_eq!(

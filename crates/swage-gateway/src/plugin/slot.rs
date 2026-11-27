@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
-use swage_context::succession::SuccessionError;
+use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
 use swage_core::{ChatMessage, CompletionRequest, Role};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
@@ -155,7 +155,9 @@ struct CompletionRecorder {
 
 struct RecordedSummaryCall {
     call: SuccessionCall,
-    cut: bool,
+    /// The reply was cut, refused or filtered: whatever the plugin writes
+    /// from it is not whole notes, so the pass fails with this.
+    fails_pass: Option<SuccessionError>,
 }
 
 #[async_trait]
@@ -170,19 +172,14 @@ impl PluginHost for CompletionRecorder {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| self.model.clone());
+        let recorded_request = request.clone();
         let completion = self.inner.complete(request);
         let reply = match self.attribution {
             Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, completion).await,
             None => completion.await,
         };
-        let recorded = match &reply {
-            Ok(reply) => {
-                let cut = reply.get("finish_reason").and_then(Value::as_str) == Some("length");
-                RecordedSummaryCall {
-                    call: summary_call(reply, cut),
-                    cut,
-                }
-            }
+        let mut recorded = match &reply {
+            Ok(reply) => summary_call(reply),
             Err(error) => RecordedSummaryCall {
                 call: SuccessionCall {
                     stage: SuccessionStage::Summary,
@@ -192,10 +189,13 @@ impl PluginHost for CompletionRecorder {
                     cost: None,
                     report: None,
                     failure_reason: Some(error.message.clone()),
+                    request: None,
+                    response: None,
                 },
-                cut: false,
+                fails_pass: None,
             },
         };
+        recorded.call.request = Some(recorded_request);
         self.completions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -212,9 +212,11 @@ impl PluginHost for CompletionRecorder {
     }
 }
 
-/// A completion a summariser made, as the succession record's call: one
-/// cut at its output limit is the pass's failure, as the kernel's is.
-fn summary_call(reply: &Value, cut: bool) -> SuccessionCall {
+/// A completion a summariser made, as the succession record's call. A reply
+/// cut at its output limit, refused or filtered fails the pass, as the
+/// kernel's does; an empty one is recorded as such, and the summary the
+/// plugin writes is judged on its own.
+fn summary_call(reply: &Value) -> RecordedSummaryCall {
     let tokens = |key: &str| {
         reply
             .get(key)
@@ -222,28 +224,30 @@ fn summary_call(reply: &Value, cut: bool) -> SuccessionCall {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0)
     };
-    SuccessionCall {
-        stage: SuccessionStage::Summary,
-        model: reply
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        input_tokens: tokens("input_tokens"),
-        output_tokens: tokens("output_tokens"),
-        cost: reply.get("cost").and_then(Value::as_f64),
-        report: None,
-        failure_reason: if cut {
-            Some(SuccessionError::SummaryCut.to_string())
-        } else if reply
-            .get("content")
-            .and_then(Value::as_str)
-            .is_none_or(|content| content.trim().is_empty())
-        {
-            Some(SuccessionError::EmptySummary.to_string())
-        } else {
-            None
+    let content = reply.get("content").and_then(Value::as_str);
+    let finish_reason = reply
+        .get("finish_reason")
+        .cloned()
+        .and_then(|reason| serde_json::from_value(reason).ok())
+        .unwrap_or(swage_core::FinishReason::Unknown);
+    let unusable = succession::unusable_summary(&finish_reason, content.unwrap_or_default());
+    RecordedSummaryCall {
+        call: SuccessionCall {
+            stage: SuccessionStage::Summary,
+            model: reply
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            input_tokens: tokens("input_tokens"),
+            output_tokens: tokens("output_tokens"),
+            cost: reply.get("cost").and_then(Value::as_f64),
+            report: None,
+            failure_reason: unusable.as_ref().map(ToString::to_string),
+            request: None,
+            response: content.map(str::to_owned),
         },
+        fails_pass: unusable.filter(|unusable| !matches!(unusable, SuccessionError::EmptySummary)),
     }
 }
 
@@ -370,23 +374,15 @@ impl PluginSlot {
     /// The succession slot: the summariser's request — the completion the
     /// provider would get, as `{ messages, model, max_tokens, temperature }`
     /// — goes to the plugin, which answers `{ summary }`. Each completion
-    /// the plugin asks for is appended to `calls`, and a summary written
-    /// while one was cut at its output limit is refused as cut.
+    /// the plugin asks for is appended to `calls` with its request and the
+    /// text that came back, and a summary written while one was cut at its
+    /// output limit, refused or filtered fails the pass with that reason.
     pub async fn summarise(
         &self,
         completion: CompletionRequest,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
-        let input = json!({
-            "messages": completion
-                .messages
-                .iter()
-                .map(|message| json!({ "role": role_name(message.role()), "content": message.text_content() }))
-                .collect::<Vec<_>>(),
-            "model": completion.model,
-            "max_tokens": completion.max_tokens,
-            "temperature": completion.temperature,
-        });
+        let input = succession::summary_request_record(&completion);
         let recorder = Arc::new(CompletionRecorder {
             inner: Arc::clone(&self.host),
             completions: std::sync::Mutex::new(Vec::new()),
@@ -402,7 +398,7 @@ impl PluginSlot {
                 Arc::clone(&recorder) as Arc<dyn PluginHost>,
             )
             .await;
-        let mut cut = false;
+        let mut fails_pass = None;
         calls.extend(
             recorder
                 .completions
@@ -410,7 +406,9 @@ impl PluginSlot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .drain(..)
                 .map(|recorded| {
-                    cut |= recorded.cut;
+                    if fails_pass.is_none() {
+                        fails_pass = recorded.fails_pass;
+                    }
                     recorded.call
                 }),
         );
@@ -418,10 +416,10 @@ impl PluginSlot {
             self.note_failure("the succession slot", &error);
             SuccessionError::Summariser(format!("{}: {error}", self.plugin))
         })?;
-        // Notes cut at the output limit stop mid-account, and nothing in
-        // them says so: they are not handed on as though they were whole.
-        if cut {
-            return Err(SuccessionError::SummaryCut);
+        // Notes written from a reply cut, refused or filtered are not
+        // whole: they are not handed on as though they were.
+        if let Some(unusable) = fails_pass {
+            return Err(unusable);
         }
         output
             .get("summary")
@@ -689,15 +687,6 @@ fn message_text(messages: &[ChatMessage]) -> String {
 /// Whether `run` appears in `messages` as one unbroken stretch.
 fn contains_run(messages: &[Value], run: &[Value]) -> bool {
     run.is_empty() || messages.windows(run.len()).any(|window| window == run)
-}
-
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
 }
 
 /// A message of a plugin's composition: one of the conversation's own
@@ -1096,6 +1085,8 @@ mod tests {
         completions: Mutex<Vec<Value>>,
         /// The completion's reply ends at its output limit.
         cut: bool,
+        /// The completion's reply ends for this provider reason instead.
+        finish_reason: Option<&'static str>,
         blank: bool,
         unavailable: bool,
         attribution: Mutex<Option<CompletionAttribution>>,
@@ -1124,7 +1115,9 @@ mod tests {
                 "input_tokens": 3,
                 "output_tokens": 2,
                 "cost": 0.5,
-                "finish_reason": if self.cut { "length" } else { "stop" },
+                "finish_reason": self
+                    .finish_reason
+                    .unwrap_or(if self.cut { "length" } else { "stop" }),
             }))
         }
         fn log(&self, _: &str) {}
@@ -1295,6 +1288,14 @@ mod tests {
                 cost: Some(0.5),
                 report: None,
                 failure_reason: None,
+                request: Some(json!({
+                    "messages": [
+                        { "role": "system", "content": "Summarise." },
+                        { "role": "user", "content": "one" },
+                    ],
+                    "model": "m",
+                })),
+                response: Some("the gist".into()),
             }],
             "the plugin's completion is the pass's summary call"
         );
@@ -1313,7 +1314,7 @@ mod tests {
         );
         let mut calls = Vec::new();
         let error = slot
-            .summarise(completion, &mut calls)
+            .summarise(completion.clone(), &mut calls)
             .await
             .expect_err("cut");
         assert!(matches!(error, SuccessionError::SummaryCut), "{error}");
@@ -1321,6 +1322,36 @@ mod tests {
             calls[0].failure_reason.as_deref(),
             Some(SuccessionError::SummaryCut.to_string().as_str())
         );
+
+        // A reply the provider refused or filtered is not notes: its words
+        // stay in the record as what came back, and the pass fails.
+        for (finish_reason, expected) in [
+            ("refusal", SuccessionError::SummaryRefused),
+            ("content_filter", SuccessionError::SummaryFiltered),
+        ] {
+            let host = Arc::new(SummarisingHost {
+                finish_reason: Some(finish_reason),
+                ..SummarisingHost::default()
+            });
+            let slot = super::PluginSlot::new(
+                "summariser".into(),
+                Arc::clone(&slot.runtime),
+                host,
+                context(),
+            );
+            let mut calls = Vec::new();
+            let error = slot
+                .summarise(completion.clone(), &mut calls)
+                .await
+                .expect_err("a withheld summary fails the pass");
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(
+                calls[0].failure_reason.as_deref(),
+                Some(expected.to_string().as_str())
+            );
+            assert_eq!(calls[0].response.as_deref(), Some("the gist"));
+            assert_eq!(calls[0].request.as_ref().unwrap()["model"], "m");
+        }
     }
 
     /// The shipped summariser forwards the step's request to the model

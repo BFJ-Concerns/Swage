@@ -399,7 +399,11 @@ pub(super) fn record_effective_model_snapshot(
     });
 }
 
-pub(crate) async fn redact_element_texts(
+/// Mask every registered secret value in the texts an assembly report
+/// carries: each element's full text and each succession call's request and
+/// reply. When the secrets cannot be read, those texts are left out and a
+/// warning says so.
+pub(crate) async fn redact_report_texts(
     state: &AppState,
     report: &mut swage_protocol::client::context::AssemblyReport,
 ) {
@@ -420,13 +424,32 @@ pub(crate) async fn redact_element_texts(
             }
         }
     }
-    match known_secret_values(state).await {
-        Ok(secrets) => visit(&mut report.elements, Some(&secrets)),
-        Err(_) => {
-            visit(&mut report.elements, None);
-            report.warnings.push(
-                "Element text capture omitted because secret redaction was unavailable".into(),
-            );
+    let secrets = known_secret_values(state).await.ok();
+    visit(&mut report.elements, secrets.as_deref());
+    for call in report
+        .compaction_applied
+        .iter_mut()
+        .flat_map(|record| record.calls.iter_mut())
+    {
+        match &secrets {
+            Some(secrets) => {
+                if let Some(request) = &mut call.request {
+                    mask_json_strings(request, secrets);
+                }
+                if let Some(response) = &mut call.response {
+                    mask_text(response, secrets);
+                }
+            }
+            None => {
+                call.request = None;
+                call.response = None;
+            }
         }
+    }
+    if secrets.is_none() {
+        report.warnings.push(
+            "Element and succession text capture omitted because secret redaction was unavailable"
+                .into(),
+        );
     }
 }
