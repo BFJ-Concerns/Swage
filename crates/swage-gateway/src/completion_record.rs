@@ -88,6 +88,8 @@ struct CompletionAccount {
     reasoning: String,
     tool_calls: Vec<Value>,
     finish_reason: Option<FinishReason>,
+    /// The provider's own words on why it stopped, when it gave any.
+    provider_stop_reason: Option<String>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
     cost: Option<f64>,
@@ -115,6 +117,7 @@ impl CompletionAccount {
             reasoning: String::new(),
             tool_calls: Vec::new(),
             finish_reason: None,
+            provider_stop_reason: None,
             input_tokens: None,
             output_tokens: None,
             cost: None,
@@ -186,6 +189,7 @@ impl CompletionAccount {
     fn take_response(&mut self, response: &CompletionResponse) {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
+        self.provider_stop_reason = response.provider_stop_reason.clone();
         self.input_tokens = Some(response.input_tokens);
         self.output_tokens = Some(response.output_tokens);
         self.cost = response.cost;
@@ -214,6 +218,7 @@ impl CompletionAccount {
         let outcome = self.outcome();
         let id = Uuid::new_v4();
         let mut returned = json!({
+            "provider_stop_reason": self.provider_stop_reason,
             "content": self.content,
             "reasoning": self.reasoning,
             "tool_calls": self.tool_calls,

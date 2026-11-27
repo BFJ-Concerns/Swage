@@ -271,7 +271,13 @@ async fn complete_summary(
         unusable_summary(&response.finish_reason, &response.content)
     });
     if let Some(unusable) = &unusable {
-        call.failure_reason = Some(unusable.to_string());
+        call.failure_reason = Some(summary_failure_reason(
+            unusable,
+            response
+                .as_ref()
+                .ok()
+                .and_then(|response| response.provider_stop_reason.as_deref()),
+        ));
     }
     calls.push(call);
     let response = response?;
@@ -296,6 +302,18 @@ pub fn unusable_summary(
         swage_core::FinishReason::ContentFilter => Some(SuccessionError::SummaryFiltered),
         _ if content.trim().is_empty() => Some(SuccessionError::EmptySummary),
         _ => None,
+    }
+}
+
+/// Why a summary call failed, as the record keeps it: the pass's reason,
+/// then the provider's own words on why it stopped, when it gave any.
+pub fn summary_failure_reason(
+    unusable: &SuccessionError,
+    provider_stop_reason: Option<&str>,
+) -> String {
+    match provider_stop_reason {
+        Some(reason) => format!("{unusable}; the provider said: {reason}"),
+        None => unusable.to_string(),
     }
 }
 
@@ -584,6 +602,7 @@ mod tests {
         requests: Mutex<Vec<CompletionRequest>>,
         fail: bool,
         finish_reason: FinishReason,
+        stop_reason: Option<&'static str>,
     }
 
     impl RecordingProvider {
@@ -593,6 +612,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 fail: false,
                 finish_reason: FinishReason::Stop,
+                stop_reason: None,
             }
         }
 
@@ -602,6 +622,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 fail: true,
                 finish_reason: FinishReason::Stop,
+                stop_reason: None,
             }
         }
 
@@ -634,7 +655,7 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 1,
                 finish_reason: self.finish_reason.clone(),
-                provider_stop_reason: None,
+                provider_stop_reason: self.stop_reason.map(str::to_owned),
                 cost: None,
             })
         }
@@ -836,15 +857,26 @@ mod tests {
     /// does, and the record keeps the request and the words that came back.
     #[tokio::test]
     async fn a_refused_or_filtered_summary_is_a_failure_with_its_words_recorded() {
-        for (finish_reason, expected) in [
-            (FinishReason::Refusal, SuccessionError::SummaryRefused),
+        for (finish_reason, stop_reason, expected, recorded) in [
+            (
+                FinishReason::Refusal,
+                None,
+                SuccessionError::SummaryRefused,
+                SuccessionError::SummaryRefused.to_string(),
+            ),
             (
                 FinishReason::ContentFilter,
+                Some("Provider safety rule: summary blocked."),
                 SuccessionError::SummaryFiltered,
+                format!(
+                    "{}; the provider said: Provider safety rule: summary blocked.",
+                    SuccessionError::SummaryFiltered
+                ),
             ),
         ] {
             let provider = RecordingProvider {
                 finish_reason,
+                stop_reason,
                 ..RecordingProvider::answering("I can't help with that.")
             };
             let history = history(4);
@@ -865,10 +897,7 @@ mod tests {
             .await
             .expect_err("a refusal's words are not notes on the conversation");
             assert_eq!(error.to_string(), expected.to_string());
-            assert_eq!(
-                calls[0].failure_reason.as_deref(),
-                Some(expected.to_string().as_str())
-            );
+            assert_eq!(calls[0].failure_reason.as_deref(), Some(recorded.as_str()));
             assert_eq!(
                 calls[0].response.as_deref(),
                 Some("I can't help with that.")

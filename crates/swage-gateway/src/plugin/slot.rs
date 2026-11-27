@@ -134,14 +134,18 @@ async fn complete_on_provider(
     {
         tracing::warn!(plugin, %error, "plugin completion could not be recorded");
     }
-    Ok(json!({
+    let mut reply = json!({
         "content": response.content,
         "model": answered_by,
         "input_tokens": response.input_tokens,
         "output_tokens": response.output_tokens,
         "cost": response.cost,
         "finish_reason": response.finish_reason,
-    }))
+    });
+    if let Some(reason) = response.provider_stop_reason {
+        reply["provider_stop_reason"] = json!(reason);
+    }
+    Ok(reply)
 }
 
 /// A slot's host that keeps each completion it answers, for the step to
@@ -243,7 +247,12 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
             output_tokens: tokens("output_tokens"),
             cost: reply.get("cost").and_then(Value::as_f64),
             report: None,
-            failure_reason: unusable.as_ref().map(ToString::to_string),
+            failure_reason: unusable.as_ref().map(|unusable| {
+                succession::summary_failure_reason(
+                    unusable,
+                    reply.get("provider_stop_reason").and_then(Value::as_str),
+                )
+            }),
             request: None,
             response: content.map(str::to_owned),
         },
@@ -1087,6 +1096,8 @@ mod tests {
         cut: bool,
         /// The completion's reply ends for this provider reason instead.
         finish_reason: Option<&'static str>,
+        /// The provider's own words on why the reply stopped.
+        stop_reason: Option<&'static str>,
         blank: bool,
         unavailable: bool,
         attribution: Mutex<Option<CompletionAttribution>>,
@@ -1109,7 +1120,7 @@ mod tests {
                     message: "the provider rejected the request".into(),
                 });
             }
-            Ok(json!({
+            let mut reply = json!({
                 "content": if self.blank { " " } else { "the gist" },
                 "model": "m",
                 "input_tokens": 3,
@@ -1118,7 +1129,11 @@ mod tests {
                 "finish_reason": self
                     .finish_reason
                     .unwrap_or(if self.cut { "length" } else { "stop" }),
-            }))
+            });
+            if let Some(reason) = self.stop_reason {
+                reply["provider_stop_reason"] = json!(reason);
+            }
+            Ok(reply)
         }
         fn log(&self, _: &str) {}
     }
@@ -1325,12 +1340,26 @@ mod tests {
 
         // A reply the provider refused or filtered is not notes: its words
         // stay in the record as what came back, and the pass fails.
-        for (finish_reason, expected) in [
-            ("refusal", SuccessionError::SummaryRefused),
-            ("content_filter", SuccessionError::SummaryFiltered),
+        for (finish_reason, stop_reason, expected, recorded) in [
+            (
+                "refusal",
+                None,
+                SuccessionError::SummaryRefused,
+                SuccessionError::SummaryRefused.to_string(),
+            ),
+            (
+                "content_filter",
+                Some("Provider safety rule: summary blocked."),
+                SuccessionError::SummaryFiltered,
+                format!(
+                    "{}; the provider said: Provider safety rule: summary blocked.",
+                    SuccessionError::SummaryFiltered
+                ),
+            ),
         ] {
             let host = Arc::new(SummarisingHost {
                 finish_reason: Some(finish_reason),
+                stop_reason,
                 ..SummarisingHost::default()
             });
             let slot = super::PluginSlot::new(
@@ -1345,10 +1374,7 @@ mod tests {
                 .await
                 .expect_err("a withheld summary fails the pass");
             assert_eq!(error.to_string(), expected.to_string());
-            assert_eq!(
-                calls[0].failure_reason.as_deref(),
-                Some(expected.to_string().as_str())
-            );
+            assert_eq!(calls[0].failure_reason.as_deref(), Some(recorded.as_str()));
             assert_eq!(calls[0].response.as_deref(), Some("the gist"));
             assert_eq!(calls[0].request.as_ref().unwrap()["model"], "m");
         }
