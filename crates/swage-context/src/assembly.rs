@@ -15,7 +15,9 @@ use swage_core::ChatMessage;
 use crate::briefing::substitute_variables;
 use crate::compaction::TruncationCompactor;
 use crate::element::ContextElement;
-use crate::report::{AssemblyOutput, AssemblyReport, CompactionRecord, ElementReport};
+use crate::report::{
+    AssemblyOutput, AssemblyReport, CompactionRecord, ElementReport, element_full_text,
+};
 use crate::tokeniser::Tokeniser;
 
 /// Produce an assembled context from the provided elements.
@@ -131,13 +133,7 @@ fn default_assembly_inner(
             source,
             token_count,
             preview,
-            full_text: Some(
-                content
-                    .iter()
-                    .map(ChatMessage::text_content)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            ),
+            full_text: Some(element_full_text(&content)),
             priority: element.priority(),
             named_assembly: None,
         });
@@ -178,13 +174,7 @@ fn default_assembly_inner(
             // Update the element report token count to reflect post-compaction cost.
             if let Some(report) = element_reports.iter_mut().find(|r| r.name == "history") {
                 report.token_count = record.tokens_after;
-                report.full_text = Some(
-                    compacted
-                        .iter()
-                        .map(ChatMessage::text_content)
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                );
+                report.full_text = Some(element_full_text(&compacted));
             }
 
             // Splice the compacted messages back into the assembled list.

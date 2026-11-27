@@ -76,6 +76,18 @@ impl<'de> Deserialize<'de> for AssemblyOutput {
     }
 }
 
+/// An element's messages as its report's `full_text`: each message's text
+/// with any tool calls, tool results and reasoning it replays, rendered as
+/// the model context renders them, so the inspector shows what the element
+/// put in front of the model rather than only its prose.
+pub fn element_full_text(messages: &[ChatMessage]) -> String {
+    messages
+        .iter()
+        .map(swage_core::render_message_for_model_context)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
