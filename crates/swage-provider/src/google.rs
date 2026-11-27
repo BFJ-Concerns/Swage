@@ -181,6 +181,44 @@ struct Candidate {
     content: Option<GeminiContent>,
     #[serde(default)]
     finish_reason: Option<String>,
+    /// The provider's explanation of why generation stopped, when it gives one.
+    #[serde(default)]
+    finish_message: Option<String>,
+    #[serde(default)]
+    safety_ratings: Vec<SafetyRating>,
+}
+
+/// A safety rating on a candidate; `blocked` marks the categories that
+/// stopped it.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct SafetyRating {
+    category: String,
+    #[serde(default)]
+    blocked: bool,
+}
+
+impl Candidate {
+    /// The provider's own words on why this candidate stopped: its finish
+    /// message, then the safety categories that blocked it.
+    fn stop_reason(&self) -> Option<String> {
+        let blocked = self
+            .safety_ratings
+            .iter()
+            .filter(|rating| rating.blocked)
+            .map(|rating| rating.category.as_str())
+            .collect::<Vec<_>>();
+        let blocked = (!blocked.is_empty()).then(|| format!("blocked: {}", blocked.join(", ")));
+        let parts = self
+            .finish_message
+            .as_deref()
+            .filter(|message| !message.trim().is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .chain(blocked)
+            .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
 }
 
 /// Token usage metadata.
@@ -756,7 +794,10 @@ impl LlmProvider for GoogleProvider {
             input_tokens: usage.map_or(0, |u| u.prompt_token_count),
             output_tokens: usage.map_or(0, |u| u.candidates_token_count),
             finish_reason,
-            provider_stop_reason: None,
+            provider_stop_reason: gemini_response
+                .candidates
+                .first()
+                .and_then(Candidate::stop_reason),
             cost: None,
         })
     }
@@ -1516,6 +1557,32 @@ mod tests {
 
     // --- Response parsing ---
 
+    /// A blocked candidate's finish message and blocking categories are the
+    /// provider's own account of why it stopped.
+    #[test]
+    fn a_blocked_candidate_carries_the_providers_stop_reason() {
+        let response: GenerateContentResponse = serde_json::from_str(
+            r#"{"candidates":[{"finishReason":"SAFETY",
+                "finishMessage":"Provider safety rule: summary blocked.",
+                "safetyRatings":[
+                    {"category":"HARM_CATEGORY_DANGEROUS_CONTENT","probability":"HIGH","blocked":true},
+                    {"category":"HARM_CATEGORY_HARASSMENT","probability":"NEGLIGIBLE"}]}]}"#,
+        )
+        .unwrap();
+        let candidate = &response.candidates[0];
+        assert_eq!(
+            candidate.stop_reason().as_deref(),
+            Some("Provider safety rule: summary blocked. blocked: HARM_CATEGORY_DANGEROUS_CONTENT")
+        );
+        let (content, _, finish) = GoogleProvider::parse_response(&response).unwrap();
+        assert_eq!(content, "");
+        assert_eq!(finish, FinishReason::ContentFilter);
+
+        let plain: GenerateContentResponse =
+            serde_json::from_str(r#"{"candidates":[{"finishReason":"STOP"}]}"#).unwrap();
+        assert_eq!(plain.candidates[0].stop_reason(), None);
+    }
+
     #[test]
     fn parse_response_extracts_text() {
         let response = GenerateContentResponse {
@@ -1531,6 +1598,8 @@ mod tests {
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
+                finish_message: None,
+                safety_ratings: Vec::new(),
             }],
             usage_metadata: Some(UsageMetadata {
                 prompt_token_count: 10,
@@ -1561,6 +1630,8 @@ mod tests {
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
+                finish_message: None,
+                safety_ratings: Vec::new(),
             }],
             usage_metadata: None,
         };
