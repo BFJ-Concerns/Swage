@@ -25,18 +25,27 @@ pub struct StreamResponseMetadata {
 }
 
 /// Where a request to `path` under `base_url` goes, as a request record
-/// shows it: the base URL without any credentials, query or fragment it
-/// carries, then the path. A base URL that does not parse is left out
-/// rather than recorded as written, since nothing says what it holds.
+/// shows it: the base URL as written, joined to the path as the client joins
+/// them, without any credentials, query or fragment it carries. A base URL
+/// that does not parse is left out rather than recorded as written, since
+/// nothing says what it holds.
 pub(crate) fn recorded_endpoint(base_url: &str, path: &str) -> String {
-    let Ok(mut base) = url::Url::parse(base_url) else {
+    if url::Url::parse(base_url).is_err() {
         return path.to_owned();
+    }
+    let base = base_url.split(['?', '#']).next().unwrap_or_default();
+    let base = match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            let (authority, tail) = rest.split_at(authority_end);
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            format!("{scheme}://{host}{tail}")
+        }
+        None => base.to_owned(),
     };
-    let _ = base.set_username("");
-    let _ = base.set_password(None);
-    base.set_query(None);
-    base.set_fragment(None);
-    format!("{}{path}", base.as_str().trim_end_matches('/'))
+    format!("{base}{path}")
 }
 
 // ---------------------------------------------------------------------------
@@ -296,9 +305,15 @@ mod tests {
 
     #[test]
     fn a_recorded_endpoint_keeps_the_destination_and_drops_what_the_base_url_carries() {
+        // Joined as the client joins them, so the record names the path the
+        // provider is actually sent, a doubled slash included.
         assert_eq!(
             recorded_endpoint("https://proxy.example/v1/", "/chat/completions"),
-            "https://proxy.example/v1/chat/completions"
+            "https://proxy.example/v1//chat/completions"
+        );
+        assert_eq!(
+            recorded_endpoint("https://proxy.example", "/v1/messages?beta=true"),
+            "https://proxy.example/v1/messages?beta=true"
         );
         assert_eq!(
             recorded_endpoint(
