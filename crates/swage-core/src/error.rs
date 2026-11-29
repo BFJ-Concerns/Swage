@@ -295,6 +295,9 @@ pub enum ToolError {
     /// Execution returned an error without declaring whether work completed.
     #[error("{source}")]
     ExecutionUncertain { source: Box<ToolError> },
+    /// The tool refused the call before it did any of the work: nothing ran.
+    #[error("{source}")]
+    BeforeExecution { source: Box<ToolError> },
     #[error("{source}")]
     AfterExecution { source: Box<ToolError> },
     /// Tool not found in registry (permanent).
@@ -416,9 +419,26 @@ impl ToolError {
             Self::RequiresApproval { .. }
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
+            | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
             _ => Self::ExecutionUncertain {
+                source: Box::new(self),
+            },
+        }
+    }
+
+    /// Declare that the tool refused the call before doing any of its work,
+    /// so the call is recorded and reported as not run.
+    pub fn before_execution(self) -> Self {
+        match self {
+            Self::RequiresApproval { .. }
+            | Self::RequiresLocationApproval { .. }
+            | Self::RequiresDelegation { .. }
+            | Self::BeforeExecution { .. }
+            | Self::AfterExecution { .. }
+            | Self::ExecutionUncertain { .. } => self,
+            _ => Self::BeforeExecution {
                 source: Box::new(self),
             },
         }
@@ -471,7 +491,10 @@ impl ToolError {
     /// Returns true if the error represents a transient failure that may
     /// succeed on retry.
     pub fn is_retriable(&self) -> bool {
-        if let Self::AfterExecution { source } | Self::ExecutionUncertain { source } = self {
+        if let Self::AfterExecution { source }
+        | Self::ExecutionUncertain { source }
+        | Self::BeforeExecution { source } = self
+        {
             return source.is_retriable();
         }
         // Approval and delegation variants are control flow, not transient failures.

@@ -65,18 +65,24 @@ impl Tool for ToolResultReadTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| ToolError::InvalidParameters {
-                name: self.name().to_owned(),
-                message: "reference must be a non-empty string".to_owned(),
+            .ok_or_else(|| {
+                ToolError::InvalidParameters {
+                    name: self.name().to_owned(),
+                    message: "reference must be a non-empty string".to_owned(),
+                }
+                .before_execution()
             })?;
         let offset_bytes = match params.get("offset_bytes") {
             None | Some(Value::Null) => 0,
             Some(value) => value
                 .as_u64()
                 .and_then(|offset| usize::try_from(offset).ok())
-                .ok_or_else(|| ToolError::InvalidParameters {
-                    name: self.name().to_owned(),
-                    message: "offset_bytes must be a non-negative integer".to_owned(),
+                .ok_or_else(|| {
+                    ToolError::InvalidParameters {
+                        name: self.name().to_owned(),
+                        message: "offset_bytes must be a non-negative integer".to_owned(),
+                    }
+                    .before_execution()
                 })?,
         };
         let call = stored_tool_call_in_current_thread(ctx, self.name(), reference).await?;
@@ -205,18 +211,21 @@ pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> 
 
 /// Resolve a stored tool-call reference (`tool_call:<turn>:<call>:result`)
 /// to the call it names, provided the call's turn belongs to the current
-/// turn's thread. A malformed reference is invalid. A reference to a missing
-/// call or to another thread is reported as unavailable.
+/// turn's thread. A malformed reference is refused before anything is read.
+/// A reference to a missing call or to another thread is reported as
+/// unavailable.
 pub(crate) async fn stored_tool_call_in_current_thread(
     ctx: &dyn ToolContext,
     tool_name: &str,
     reference: &str,
 ) -> Result<swage_storage::ToolCallRecord, ToolError> {
-    let parsed =
-        parse_tool_result_reference(reference).ok_or_else(|| ToolError::InvalidParameters {
+    let parsed = parse_tool_result_reference(reference).ok_or_else(|| {
+        ToolError::InvalidParameters {
             name: tool_name.to_owned(),
             message: "reference must be a compact tool-result reference".to_owned(),
-        })?;
+        }
+        .before_execution()
+    })?;
     let current_turn_id = ctx.turn_id().ok_or_else(|| ToolError::ExecutionFailed {
         name: tool_name.to_owned(),
         message: format!("{tool_name} requires a turn ID"),
@@ -260,6 +269,7 @@ fn unavailable_reference(name: &str) -> ToolError {
         name: name.to_owned(),
         message: "Reference is not available in this conversation".to_owned(),
     }
+    .before_execution()
 }
 
 fn storage_error(name: &str) -> impl FnOnce(swage_core::StorageError) -> ToolError + '_ {
@@ -584,6 +594,24 @@ mod tests {
                 .contains("Reference is not available in this conversation")
         );
         assert_ne!(current_turn_id, other_turn.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_reference_is_refused_before_anything_is_read() {
+        let (storage, session_id, current_turn_id, _) = test_turns().await;
+        let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
+
+        let error = ToolResultReadTool {
+            max_output_bytes: 1_000,
+        }
+        .execute(json!({ "reference": "not-a-reference" }), &ctx)
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
