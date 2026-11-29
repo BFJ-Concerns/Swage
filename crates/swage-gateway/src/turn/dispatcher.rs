@@ -1098,13 +1098,30 @@ pub(super) fn grant_remembered_locations(
     if locations.is_empty() {
         return;
     }
+    use swage_protocol::client::question::LocationAccess;
+    // A location answered for reading and, then or since, for writing —
+    // itself or a directory holding it — is granted once, writable: a
+    // read-only mount of it would cover the writable one.
+    let written: Vec<&PathBuf> = locations
+        .iter()
+        .filter(|(_, access)| *access == LocationAccess::Write)
+        .map(|(path, _)| path)
+        .collect();
+    let mut granted: Vec<(PathBuf, LocationAccess)> = Vec::new();
+    for (path, access) in &locations {
+        let covered_by_a_write = *access == LocationAccess::Read
+            && written.iter().any(|written| path.starts_with(written));
+        if !covered_by_a_write && !granted.iter().any(|(kept, _)| kept == path) {
+            granted.push((path.clone(), *access));
+        }
+    }
     let policy = workspace_policy.get_or_insert_with(TrustedWorkspacePolicy::default);
-    for (path, access) in locations {
+    for (path, access) in granted {
         policy.attachments.push(TrustedWorkspacePath {
             path,
             is_trusted: true,
             can_read: true,
-            can_write: access == swage_protocol::client::question::LocationAccess::Write,
+            can_write: access == LocationAccess::Write,
         });
     }
 }
@@ -2768,7 +2785,7 @@ mod tests {
         let data_root = home.join(".swage");
         let reference = dir.path().join("reference");
         let output = dir.path().join("output");
-        for path in [&workspace, &data_root, &reference, &output] {
+        for path in [&workspace, &data_root, &reference, &output.join("drafts")] {
             std::fs::create_dir_all(path).unwrap();
         }
         let place = QuestionPlace {
@@ -2788,7 +2805,9 @@ mod tests {
             [
                 allowed(&reference, LocationAccess::Read),
                 allowed(&data_root, LocationAccess::Read),
+                allowed(&output, LocationAccess::Read),
                 allowed(&output, LocationAccess::Write),
+                allowed(&output.join("drafts"), LocationAccess::Read),
             ],
             &place,
         );
@@ -2817,10 +2836,20 @@ mod tests {
             );
             assert!(!policy.write_paths.contains(&read), "{read:?}: {policy:?}");
         }
+        // Answered for reading and for writing, it is writable, and no
+        // read-only mount of it or inside it covers that.
         assert!(
             policy.write_paths.contains(&sandbox_path(&output)),
             "{:?}",
             policy.write_paths
+        );
+        assert!(
+            !policy
+                .read_only_paths
+                .iter()
+                .any(|path| path.starts_with(sandbox_path(&output))),
+            "{:?}",
+            policy.read_only_paths
         );
 
         // A placed worker takes none of them.
