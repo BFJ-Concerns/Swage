@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -104,6 +106,38 @@ async fn chat_completions_keeps_usage_after_the_finish_choice() {
             },
         ]),
         "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_delivers_a_tool_call_with_empty_arguments() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"file_list","arguments":""}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        chunks.contains(&StreamChunk::ToolUse {
+            call_id: "call_1".into(),
+            name: "file_list".into(),
+            arguments: json!({}),
+        }),
+        "{chunks:?}"
+    );
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        })
     );
 }
 

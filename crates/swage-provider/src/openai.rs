@@ -832,6 +832,8 @@ impl ToolCallAccumulator {
 }
 
 fn parse_tool_call(call_id: String, name: String, json: &str) -> Result<ToolCall, ProviderError> {
+    // Some Chat Completions endpoints send an empty string for a call with no arguments.
+    let json = if json.is_empty() { "{}" } else { json };
     let arguments = serde_json::from_str(json).map_err(|error| {
         ProviderError::InvalidResponse(format!("invalid Chat Completions tool arguments: {error}"))
     })?;
