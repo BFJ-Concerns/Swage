@@ -329,6 +329,17 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// Whether a request handed to this provider can leave the gateway. A
+    /// stand-in that answers every request with the reason it cannot send —
+    /// a credential it refuses to send in plaintext, a model no adapter
+    /// serves — sends nothing, and its attempts are recorded as not sent.
+    /// Every decorating or forwarding impl delegates explicitly — a default
+    /// method is invisible to a wrapper.
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        let _ = request;
+        true
+    }
+
     /// Count the tokens `request` occupies under this provider's own
     /// tokenizer, generating nothing.
     ///
@@ -411,6 +422,10 @@ impl LlmProvider for UnsupportedLlmProvider {
         self.model_id.as_deref().unwrap_or("unavailable")
     }
 
+    fn sends_requests(&self, _request: &CompletionRequest) -> bool {
+        false
+    }
+
     async fn complete(
         &self,
         _request: CompletionRequest,
@@ -477,6 +492,10 @@ impl LlmProvider for Arc<dyn LlmProvider> {
         stream: bool,
     ) -> Option<ProviderAttemptDestination> {
         (**self).provider_request_destination(request, stream)
+    }
+
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        (**self).sends_requests(request)
     }
 
     async fn count_tokens(

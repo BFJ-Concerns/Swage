@@ -401,6 +401,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         let mut assembly_report = output.report;
         super::redact_report_texts(&self.state, &mut assembly_report).await;
         assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
+        assembly_report.tool_scope = Some(serde_json::json!({
+            "effective_root": self.tool_root.path,
+        }));
         let mut report = serde_json::to_value(&assembly_report).unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
@@ -1249,9 +1252,12 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         if let Some(placement) = placement.as_ref() {
-            target_agent_config = target_agent_config
-                .with_workspace(placement.path.clone(), vec![placement.path.clone()]);
             tool_root = ResolvedToolRoot::worker_placement(placement.path.clone());
+            target_agent_config = target_agent_config.with_tool_root(
+                &tool_root.path,
+                vec![tool_root.path.clone()],
+                tool_root.source,
+            );
         }
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved.communication.context_transfer.clone();

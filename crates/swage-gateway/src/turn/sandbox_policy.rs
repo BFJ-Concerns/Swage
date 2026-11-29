@@ -653,8 +653,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let agent_config =
-            AgentConfig::new("gateway").with_workspace(&folder, vec![folder.clone()]);
+        // The session's own scratch folder, which needs no grant.
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            &folder,
+            vec![folder.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let credentials = crate::git_credential::CredentialServer::start(
             state.storage.clone(),
             Some(session.id),

@@ -674,7 +674,20 @@ pub(crate) fn build_sandbox_config(
     let active_grant = workspace_policy
         .and_then(|policy| policy.active_workspace.as_ref())
         .filter(|grant| sandbox_path(&grant.path) == working_directory);
-    let active_can_write = active_grant.is_none_or(|grant| grant.can_write);
+    let managed_scratch =
+        agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch);
+    let active_can_write = match active_grant {
+        Some(grant) => grant.can_write,
+        None if managed_scratch => true,
+        None => {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: format!(
+                    "no current workspace grant for the turn's working directory {}",
+                    working_directory.display()
+                ),
+            });
+        }
+    };
     granted.push(working_directory.clone());
     if active_can_write {
         builder = builder.write_path(&working_directory);
@@ -2021,8 +2034,11 @@ mod tests {
             ));
             *state.runtime_tool_dispatcher.write().unwrap() =
                 Arc::new(ToolDispatcher::allow_all(vec![tool]));
-            let agent_config = AgentConfig::new("gateway")
-                .with_workspace(&workspace, vec![workspace.clone()]);
+            let agent_config = AgentConfig::new("gateway").with_tool_root(
+                &workspace,
+                vec![workspace.clone()],
+                crate::turn::ToolRootSource::ManagedScratch,
+            );
             let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
             let turn_id = Uuid::new_v4();
             let build = build_gateway_dispatcher(
@@ -2273,8 +2289,11 @@ mod tests {
     async fn unavailable_bubblewrap_selects_and_records_opted_in_fallback_sandbox() {
         let (state, session_id) = make_state_with_session(Vec::new()).await;
         let workspace = tempfile::tempdir().unwrap();
-        let agent_config = AgentConfig::new("gateway")
-            .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            workspace.path(),
+            vec![workspace.path().to_path_buf()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.allow_degraded_execution = true;
 
@@ -2467,8 +2486,11 @@ mod tests {
             data_root: home.join(".swage"),
             environment,
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -2535,8 +2557,11 @@ mod tests {
             data_root: home.join(".swage"),
             environment: [("TMPDIR", workspace.join("tmp"))].into(),
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -2662,8 +2687,11 @@ mod tests {
             ]
             .into(),
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -2816,8 +2844,11 @@ mod tests {
             data_root: sandbox_path(&data_root),
             environment: LocationEnvironment::default(),
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let mut workspace_policy = None;
         grant_remembered_locations(&mut workspace_policy, &answers, None);
         let policy = build_sandbox_config(

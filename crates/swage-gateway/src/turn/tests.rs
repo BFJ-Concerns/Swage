@@ -12873,6 +12873,10 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         }),
         "the upstream bound must keep shell out even though both immediate sender and child grant it"
     );
+    assert!(
+        child_snapshot["tool_scope"]["effective_root"].is_string(),
+        "a delegated turn's diagnostics must record the root passed to its tools"
+    );
     assert_eq!(
         child_snapshot["provider_visible"]["requests"][0]["request"]["provider"],
         serde_json::json!("capturing-multi-round"),
@@ -16474,6 +16478,54 @@ async fn unknown_forced_context_assembly_rejects_call_scoped_override() {
 }
 
 #[tokio::test]
+async fn the_delivered_material_frame_draw_follows_the_turns_own_configuration() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(7);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.experimentation.enabled = false;
+
+    crate::experimentation::select_delivered_material_frame(
+        &state,
+        &config.experimentation,
+        session_id,
+        None,
+    )
+    .await
+    .expect("the authored frame serves");
+
+    let audit = state
+        .storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    assert!(audit.iter().any(|event| {
+        event.entity_id == crate::experimentation::LOCATION_DELIVERED_MATERIAL_FRAME
+            && event.metadata["reason"] == serde_json::json!("disabled")
+    }));
+}
+
+#[tokio::test]
+async fn a_session_that_drew_no_frame_reads_back_under_the_authored_frame_and_draws_none() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(8);
+
+    let frame = crate::experimentation::served_delivered_material_frame(&state, session_id).await;
+
+    assert_eq!(frame, swage_core::DeliveredMaterialFrame::authored());
+    assert!(
+        state
+            .storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "reading the served frame must not draw one"
+    );
+}
+
+#[tokio::test]
 async fn session_variant_registered_context_assembly_alternative_can_be_selected_and_is_audited() {
     let storage = Arc::new(MockStorage::new());
     let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
@@ -18330,7 +18382,11 @@ async fn delegation_rejects_missing_sender_turn_lineage() {
 
 #[test]
 fn sandbox_config_carries_the_session_shell_timeout_and_waits_for_its_reply() {
-    let agent = AgentConfig::new("agent").with_workspace(std::env::current_dir().unwrap(), vec![]);
+    let agent = AgentConfig::new("agent").with_tool_root(
+        std::env::current_dir().unwrap(),
+        vec![],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     for seconds in [1, 75] {
         let mut config = swage_config::ResolvedConfig::default();
         config.tools.shell_timeout_secs = seconds;
@@ -18471,7 +18527,11 @@ fn a_linked_worktree_writes_its_gitdir_and_the_repository_it_belongs_to() {
         "the common dir must be listed: {outside:?}"
     );
 
-    let agent_config = AgentConfig::new("worker").with_workspace(&worktree, vec![worktree.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &worktree,
+        vec![worktree.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let roots = PolicyRoots {
         home: temp_dir.path().join("home"),
         data_root: temp_dir.path().join("data-root"),
@@ -18514,8 +18574,11 @@ fn git_metadata_under_a_masked_path_is_left_masked() {
             format!("gitdir: {}\n", pointed_at.display()),
         )
         .unwrap();
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -18561,7 +18624,11 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         environment: Default::default(),
     };
 
-    let at_ssh = AgentConfig::new("worker").with_workspace(&ssh, vec![ssh.clone()]);
+    let at_ssh = AgentConfig::new("worker").with_tool_root(
+        &ssh,
+        vec![ssh.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &at_ssh,
         None,
@@ -18580,7 +18647,11 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         policy.write_paths
     );
 
-    let at_root = AgentConfig::new("worker").with_workspace(&data_root, vec![data_root.clone()]);
+    let at_root = AgentConfig::new("worker").with_tool_root(
+        &data_root,
+        vec![data_root.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &at_root,
         None,
@@ -18591,7 +18662,11 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
     assert!(policy.masked_paths.contains(&sandbox_path(&data_root)));
     assert!(policy.write_paths.contains(&sandbox_path(&data_root)));
 
-    let above = AgentConfig::new("worker").with_workspace(&home, vec![home.clone()]);
+    let above = AgentConfig::new("worker").with_tool_root(
+        &home,
+        vec![home.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &above,
         None,
@@ -18731,8 +18806,11 @@ fn a_git_pointer_at_a_directory_that_is_not_git_metadata_grants_nothing() {
     )
     .unwrap();
     assert!(git_metadata_outside(&sandbox_path(&workspace)).is_empty());
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -18826,8 +18904,11 @@ fn the_policy_masks_private_home_paths_and_the_data_root_and_opens_the_shared_ca
     let workspace = home.join("project");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let roots = PolicyRoots {
         home: home.clone(),
         data_root: data_root.clone(),
@@ -18870,7 +18951,11 @@ fn the_policy_masks_private_home_paths_and_the_data_root_and_opens_the_shared_ca
     // secrets and other sessions beside it stay hidden.
     let inside = data_root.join("scratch").join("session-1");
     std::fs::create_dir_all(&inside).unwrap();
-    let granted = AgentConfig::new("worker").with_workspace(&inside, vec![inside.clone()]);
+    let granted = AgentConfig::new("worker").with_tool_root(
+        &inside,
+        vec![inside.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let sandbox_config = build_sandbox_config(
         &granted,
         None,
@@ -18933,8 +19018,11 @@ fn cargo_home_elsewhere_is_the_cache_granted_and_its_tokens_are_masked() {
         data_root: home.join(".swage"),
         environment: [("CARGO_HOME", cargo_home.clone())].into(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -18986,8 +19074,11 @@ fn registry_credentials_are_masked_even_inside_a_writable_cache() {
         data_root: home.join(".swage"),
         environment: Default::default(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19025,8 +19116,11 @@ fn the_ssh_files_that_hold_no_key_reopen_read_only_and_the_keys_stay_masked() {
         data_root: home.join(".swage"),
         environment: Default::default(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19069,8 +19163,11 @@ fn the_shipped_skills_are_readable_beneath_the_masked_data_root() {
         data_root: sandbox_path(&data_root),
         environment: Default::default(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19101,8 +19198,11 @@ fn the_sandbox_shares_the_host_network_unless_the_setting_confines_it() {
         data_root: workspace.path().join("data-root"),
         environment: Default::default(),
     };
-    let agent_config = AgentConfig::new("worker")
-        .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        workspace.path(),
+        vec![workspace.path().to_path_buf()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     for (network, shared) in [
         (swage_config::SandboxNetwork::Open, true),
         (swage_config::SandboxNetwork::None, false),
@@ -20561,6 +20661,11 @@ async fn assembly_report_persisted_as_context_snapshot() {
         parsed["tool_scope"]["effective_root"],
         serde_json::json!(expected),
         "turn diagnostics must record the root passed to tools"
+    );
+    assert_eq!(
+        parsed["effective_tool_permissions"],
+        crate::turn::effective_tool_permissions_record(&state.active_config()),
+        "an ordinary turn's diagnostics must record what its tools may do"
     );
     let provider_request = &parsed["provider_visible"]["requests"][0];
     assert_eq!(provider_request["round"], serde_json::json!(1));

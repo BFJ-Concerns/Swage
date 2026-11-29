@@ -1,3 +1,5 @@
+pub(crate) use swage_agent::config::ToolRootSource;
+
 use super::{
     AgentConfig, AppState, GatewayError, Path, PathBuf, TrustedWorkspacePolicy, Uuid,
     load_trusted_workspace_policy,
@@ -297,10 +299,11 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_id: String,
     config: &swage_config::ResolvedConfig,
     output_schema_override: Option<serde_json::Value>,
-    workspace_root: &Path,
+    tool_root: &ResolvedToolRoot,
     allowed_paths: Vec<PathBuf>,
 ) -> AgentConfig {
-    let mut agent_config = AgentConfig::new(agent_id).with_workspace(workspace_root, allowed_paths);
+    let mut agent_config =
+        AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
     agent_config.max_identical_tool_failures = config.tools.max_identical_failures;
@@ -351,7 +354,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         agent_id,
         config,
         output_schema_override,
-        &tool_root.path,
+        &tool_root,
         allowed_paths,
     );
     agent_config.tool_output_directory = Some(managed_scratch_workspace(
@@ -371,13 +374,6 @@ pub(super) fn managed_scratch_workspace(
         .scratch_dir(config_root)
         .join("sessions")
         .join(session_id.to_string())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolRootSource {
-    WorkerPlacement,
-    AttachedWorkspace,
-    ManagedScratch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

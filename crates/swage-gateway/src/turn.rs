@@ -313,23 +313,21 @@ pub(super) async fn process_turn_with_composition_and_focus(
         return Err(GatewayError::ConfigError(error.to_string()));
     }
 
-    let authored_closing_request = (
+    let closing_requests = [(
         "authored",
         swage_agent::closing_account::CLOSING_ACCOUNT_REQUEST,
-    );
-    let closing_requests = [authored_closing_request];
-    let closing_request_choice = match crate::experimentation::select_session_variant(
+    )];
+    let closing_account_request = match crate::experimentation::select_session_value(
         state,
         &config.experimentation,
         crate::experimentation::LOCATION_CLOSING_ACCOUNT_REQUEST,
-        &closing_requests.map(|(name, _)| name),
-        authored_closing_request.0,
+        &closing_requests,
         session_id,
         Some(prepared_turn_id),
     )
     .await
     {
-        Ok(decision) => decision.variant,
+        Ok(request) => request,
         Err(error) => {
             record_terminal_state_and_release(
                 state,
@@ -341,12 +339,9 @@ pub(super) async fn process_turn_with_composition_and_focus(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
-    let closing_account_request = closing_requests
-        .into_iter()
-        .find_map(|(name, text)| (name == closing_request_choice).then_some(text))
-        .unwrap_or(authored_closing_request.1);
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
+        &config.experimentation,
         session_id,
         Some(prepared_turn_id),
     )
@@ -635,7 +630,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         session.agent_id.clone(),
         &config,
         output_schema_override,
-        &tool_root.path,
+        &tool_root,
         allowed_paths,
     );
     let output_directory = managed_scratch_workspace(&state.config_root, &scope, session.id);
@@ -924,6 +919,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     assembly_report.tool_scope = Some(serde_json::json!({
         "effective_root": tool_root.path,
     }));
+    assembly_report.effective_tool_permissions = Some(effective_tool_permissions_record(&config));
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.

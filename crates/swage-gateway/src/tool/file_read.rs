@@ -90,6 +90,8 @@ impl Tool for FileReadTool {
 
         let max_bytes = self.max_output_bytes;
         tokio::task::spawn_blocking(move || {
+            // A file that cannot be opened is refused before anything of it
+            // is read.
             let file = std::fs::File::open(&resolved.path).map_err(|error| {
                 ToolError::ExecutionFailed {
                     name: "file_read".into(),
@@ -101,6 +103,7 @@ impl Tool for FileReadTool {
                         _ => format!("Failed to read {path_str}: {error}"),
                     },
                 }
+                .before_execution()
             })?;
             let len = file
                 .metadata()
@@ -167,10 +170,13 @@ fn read_window(
     let sample = match read_text_sample(&mut source).map_err(|e| failure(e.to_string()))? {
         Some(sample) => sample,
         None => {
+            // Refusing binary content is a refusal of the call, not a read
+            // that went wrong: nothing of the file is returned.
             return Err(failure(format!(
                 "File appears to be binary ({}). Cannot display binary content",
                 binary_size_description((total_bytes > 0).then_some(total_bytes))
-            )));
+            ))
+            .before_execution());
         }
     };
     let known_total = if total_bytes == 0 && !sample.is_empty() {
@@ -329,6 +335,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("binary"), "got: {err}");
+        assert_eq!(
+            err.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused(),
+            "a binary file is refused before anything of it is returned"
+        );
         let rendered = swage_agent::agent::format_tool_error_for_model(&err);
         assert!(
             rendered.contains("Cannot display binary content.")

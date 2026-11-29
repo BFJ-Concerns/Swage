@@ -267,6 +267,10 @@ impl LlmProvider for ArcProvider {
         self.0.provider_request_destination(request, stream)
     }
 
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        self.0.sends_requests(request)
+    }
+
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
         self.0.effort_capability(model)
     }
