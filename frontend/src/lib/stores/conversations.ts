@@ -178,24 +178,32 @@ export function createConversationStore(): ConversationStore {
   }
 
   // Give a settled request that the live view never saw recorded its
-  // recorded row's identity, keeping everything else the view settled.
+  // recorded row's identity, keeping everything else the view settled. The
+  // row must be one this view has not shown — neither its id nor its turn
+  // on any message here — and a turn that ended with no reply, so a send
+  // that never reached the gateway cannot take an earlier request's turn.
   async function adoptRecordedRequest(conversationId: string, settled: MessageView): Promise<void> {
     const threadId = get(activeThreadIdStore);
     const recorded = threadId !== null
       ? (await api.getThread(threadId)).messages
       : (await api.getConversation(conversationId)).messages;
-    const row = recorded.findLast((message) =>
-      message.role === "user" && message.turn_id !== undefined && message.turn_id !== null &&
-      message.content === settled.content);
     const current = get(activeConversationStore);
-    if (!row || current?.id !== conversationId) return;
-    const index = current.messages.findLastIndex((message) =>
-      message === settled ||
-      (message.role === "user" && message.turn_id === undefined && message.content === settled.content));
+    if (current?.id !== conversationId || get(activeThreadIdStore) !== threadId) return;
+    const index = current.messages.indexOf(settled);
     if (index < 0) return;
+    const shownIds = new Set(current.messages.map((message) => message.id).filter(Boolean));
+    const shownTurns = new Set(current.messages.map((message) => message.turn_id).filter(Boolean));
+    const repliedTurns = new Set(recorded
+      .filter((message) => message.role === "assistant")
+      .map((message) => message.turn_id));
+    const row = recorded.findLast((message) =>
+      message.role === "user" && message.content === settled.content &&
+      !!message.turn_id && !shownTurns.has(message.turn_id) &&
+      !(message.id && shownIds.has(message.id)) && !repliedTurns.has(message.turn_id));
+    if (!row) return;
     const messages = [...current.messages];
     messages[index] = {
-      ...messages[index],
+      ...settled,
       ...(row.id === undefined ? {} : { id: row.id }),
       turn_id: row.turn_id,
       ...(row.thread_id === undefined ? {} : { thread_id: row.thread_id }),

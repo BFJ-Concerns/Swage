@@ -1015,4 +1015,48 @@ describe("settleUnansweredRequest", () => {
     await vi.waitFor(() => expect(store.activeConversation?.messages.at(-1)?.turn_id).toBe("turn-1"));
     expect(store.activeConversation?.messages.at(-1)).toMatchObject({ id: "msg-1", turn_state: "failed", failure_message: "config error" });
   });
+
+  it("leaves a send that never reached the gateway without an earlier request's turn", async () => {
+    const store = createConversationStore();
+    const earlier = [
+      { id: "msg-1", role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "turn-1", turn_state: "completed" },
+      { id: "msg-2", role: "assistant", origin: "assistant", content: "Hi", timestamp: "2026-11-29T22:00:01Z", turn_id: "turn-1", turn_state: "completed" },
+    ] as import("../types").MessageView[];
+    vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("conv-1"), messages: earlier });
+    await store.selectConversation("conv-1");
+    store.appendOptimisticUserMessage({ content: "Hello", timestamp: "2026-11-29T22:01:00Z" }, "conv-1");
+    vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("conv-1"), messages: earlier });
+
+    store.settleUnansweredRequest!({ turn_state: "failed", tool_calls: [], failure_message: "Not connected" }, "conv-1");
+
+    await vi.waitFor(() => expect(api.getConversation).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(store.activeConversation?.messages.at(-1)).toMatchObject({ content: "Hello", turn_state: "failed" });
+    expect(store.activeConversation?.messages.at(-1)?.turn_id).toBeUndefined();
+  });
+
+  it("installs nothing when the person moves to another thread while the record is read", async () => {
+    const store = createConversationStore();
+    vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
+    await store.selectConversation("conv-1");
+    store.appendOptimisticUserMessage({ content: "Hello", timestamp: "2026-11-29T22:00:00Z" }, "conv-1");
+    let release: () => void = () => {};
+    vi.mocked(api.getConversation).mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({
+        ...makeDetail("conv-1"),
+        messages: [{ id: "msg-1", role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "turn-1", turn_state: "failed" }],
+      });
+    }));
+    const branchRequest = { role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:02Z", turn_state: "failed" } as import("../types").MessageView;
+    vi.mocked(api.getThread).mockResolvedValueOnce({ messages: [branchRequest] } as unknown as Awaited<ReturnType<typeof api.getThread>>);
+
+    store.settleUnansweredRequest!({ turn_state: "failed", tool_calls: [] }, "conv-1");
+    await store.selectThread!("thread-2");
+    release();
+
+    await vi.waitFor(() => expect(api.getConversation).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.activeConversation?.messages).toHaveLength(1);
+    expect(store.activeConversation?.messages[0]?.turn_id).toBeUndefined();
+  });
 });
