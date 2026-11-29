@@ -366,14 +366,14 @@ mod tests {
     fn a_dropped_tool_call_takes_its_result_with_it() {
         let compactor = TruncationCompactor::new();
         let t = tokeniser();
-        let call = swage_core::ToolCall {
+        let file_list = swage_core::ToolCall {
             call_id: "c1".into(),
             name: "file_list".into(),
             arguments: serde_json::json!({}),
         };
         let msgs = vec![
             make(Role::User, "List the files."),
-            ChatMessage::assistant_tool_calls("Let me look.", vec![call]),
+            ChatMessage::assistant_tool_calls("Let me look.", vec![file_list]),
             ChatMessage::tool_result("c1", "a.txt b.txt c.txt ".repeat(50)),
             make(Role::Assistant, "There are three files."),
             make(Role::User, "Read the first."),
