@@ -87,6 +87,9 @@
   const refusals = $derived(settings ? fieldRefusals(settings) : {});
   const pendingRequest = $derived(settings && saved ? JSON.stringify(saveRequest(settings, saved)) : "");
   const editsPending = $derived(pendingRequest !== "" && pendingRequest !== savedRequest);
+  // A refused field is sent as last saved, so the request alone can match
+  // what was saved while the field shows an edit that has not been.
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     if (!editsPending && !isPersisting) return;
@@ -404,7 +407,7 @@
 
 {#snippet saveStatus()}
 <span class="autosave-state" class:saving={isPersisting}>
-            {isPersisting ? "Saving…" : saveFailed ? "Save failed" : editsPending ? "Changes not saved" : "Saved"}
+            {isPersisting ? "Saving…" : saveFailed ? "Save failed" : editsPending || refusedEditsShown ? "Changes not saved" : "Saved"}
           </span>
 {/snippet}
 

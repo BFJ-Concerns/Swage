@@ -1325,6 +1325,7 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     expect(document.querySelector('[role="alert"]')?.textContent)
       .toContain("Preset warm holds no parameter, so it stays as last saved: give it one, or delete it.");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
 
     maxTokens.value = "512";
     maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1332,6 +1333,7 @@ describe("SettingsPage", () => {
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.generation_presets.warm).toEqual({ max_tokens: 512, temperature: null, stop_sequences: [] });
     expect(document.body.textContent).not.toContain("holds no parameter");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 
   it("saves the delegation depth from the automation control", async () => {
