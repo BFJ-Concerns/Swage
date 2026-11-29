@@ -1643,34 +1643,21 @@ pub(crate) async fn build_gateway_dispatcher(
     })
 }
 
-/// Record in the audit trail that a build's tools run without a sandbox:
-/// `execution_sandbox_disabled` where the configuration switched it off,
-/// `execution_isolation_degraded` with its reason where a sandbox meant to
-/// run could not. A sandboxed build records nothing here.
-pub(crate) async fn record_unsandboxed_execution(
+/// Record in the audit trail that a build's tools run without the sandbox
+/// they were meant to have: `execution_isolation_degraded` with its reason.
+/// A sandboxed build records nothing here, and neither does one whose
+/// sandbox the configuration switched off: that relaxation is recorded once,
+/// where the person made it, and each turn's own boundary reads
+/// `sandbox_disabled`.
+pub(crate) async fn record_degraded_execution(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
 ) -> Result<(), swage_core::GatewayError> {
-    let (id_prefix, event_kind, summary, metadata) = match isolation {
-        ExecutionIsolation::Isolated => return Ok(()),
-        ExecutionIsolation::SandboxDisabled => (
-            "sandbox-disabled",
-            "execution_sandbox_disabled",
-            "Execution ran with the sandbox switched off by configuration",
-            serde_json::json!({ "execution_context": execution_context }),
-        ),
-        ExecutionIsolation::Degraded { reason } => (
-            "sandbox-degradation",
-            "execution_isolation_degraded",
-            "Execution isolation was degraded",
-            serde_json::json!({
-                "execution_context": execution_context,
-                "reason": reason,
-            }),
-        ),
+    let ExecutionIsolation::Degraded { reason } = isolation else {
+        return Ok(());
     };
     let (entity_kind, entity_id) = turn_id.map_or_else(
         || {
@@ -1684,13 +1671,16 @@ pub(crate) async fn record_unsandboxed_execution(
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
-            id: format!("{id_prefix}-{}", Uuid::new_v4()),
+            id: format!("sandbox-degradation-{}", Uuid::new_v4()),
             session_id,
             entity_kind: entity_kind.into(),
             entity_id,
-            event_kind: event_kind.into(),
-            summary: summary.into(),
-            metadata,
+            event_kind: "execution_isolation_degraded".into(),
+            summary: "Execution isolation was degraded".into(),
+            metadata: serde_json::json!({
+                "execution_context": execution_context,
+                "reason": reason,
+            }),
         })
         .await?;
     Ok(())
@@ -1811,7 +1801,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     // delegated child, the sender's — so no turn row is stamped here: a turn's
     // own boundary is written where its dispatcher settles for it
     // (dispatcher_settlement.rs), never from a build made on its behalf.
-    record_unsandboxed_execution(
+    record_degraded_execution(
         state,
         &build.isolation,
         execution_context,
@@ -1825,7 +1815,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::tests::{MockStorage, make_state_with_session, make_state_with_storage};
+    use crate::turn::tests::{MockStorage, make_state_with_session};
 
     // Environment changes are confined to a subprocess, away from other tests.
     fn run_dispatcher_environment_case(name: &str, no_home: bool) -> bool {
@@ -2223,7 +2213,7 @@ mod tests {
     async fn degraded_execution_is_recorded_in_the_unified_audit_trail() {
         let (state, session_id) = make_state_with_session(Vec::new()).await;
         let turn_id = Uuid::new_v4();
-        record_unsandboxed_execution(
+        record_degraded_execution(
             &state,
             &ExecutionIsolation::Degraded {
                 reason: "fallback_sandbox_without_namespace_isolation".into(),
@@ -2342,7 +2332,7 @@ mod tests {
         assert!(reason.contains("; unmasked: "), "{reason}");
 
         let turn_id = Uuid::new_v4();
-        record_unsandboxed_execution(
+        record_degraded_execution(
             &state,
             &build.isolation,
             "scheduled turn",
@@ -2358,43 +2348,6 @@ mod tests {
                     .as_str()
                     .is_some_and(|reason| reason.starts_with("bubblewrap_unavailable"))
         }));
-    }
-
-    #[tokio::test]
-    async fn unattended_degraded_dispatcher_fails_closed_when_audit_write_fails() {
-        let storage = Arc::new(MockStorage::new());
-        let (state, session_id) = make_state_with_storage(Vec::new(), storage.clone()).await;
-        storage.fail_audit_writes();
-
-        let mut config = swage_config::ResolvedConfig::default();
-        config.sandbox.enabled = false;
-        config.sandbox.allow_degraded_execution = true;
-        let workspace = tempfile::tempdir().unwrap();
-        let agent_config = AgentConfig::new("gateway")
-            .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
-        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
-
-        let result = build_gateway_dispatcher_for_unattended_execution(
-            &state,
-            GatewayDispatcherRequest {
-                config: &config,
-                agent_config: &agent_config,
-                session_metadata: None,
-                topic_id: None,
-                active_workspace_attachment_id: None,
-                ws_tx,
-                session_id: Some(session_id),
-                turn_id: Some(Uuid::new_v4()),
-                call_hook: None,
-            },
-            "scheduled turn",
-        )
-        .await;
-        let Err(error) = result else {
-            panic!("degraded execution must not receive a dispatcher without its audit record");
-        };
-
-        assert!(error.to_string().contains("injected audit write failure"));
     }
 
     #[tokio::test]
@@ -2433,8 +2386,8 @@ mod tests {
                 .iter()
                 .map(|event| event.event_kind.as_str())
                 .collect::<Vec<_>>(),
-            ["execution_sandbox_disabled"],
-            "a sandbox switched off on purpose is recorded as that and never as degraded"
+            Vec::<&str>::new(),
+            "a sandbox switched off on purpose is recorded where it was switched off, never per build and never as degraded"
         );
     }
 
