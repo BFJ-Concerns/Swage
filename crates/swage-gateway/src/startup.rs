@@ -818,16 +818,17 @@ fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) 
 }
 
 /// The tools that act on a workspace — shell and files — with the
-/// configured limits. The gateway's own dispatcher starts from them, and a
-/// device process runs exactly this set over its dialled connection.
-pub fn workspace_tools(config: &swage_config::ResolvedConfig) -> Vec<Arc<dyn crate::tool::Tool>> {
+/// configured limits. The gateway's own dispatcher starts from them, its
+/// commands in the constructed environment; a device process runs exactly
+/// this set over its dialled connection, its commands in the environment of
+/// the machine the person started it on.
+pub fn workspace_tools(
+    config: &swage_config::ResolvedConfig,
+    shell_environment: crate::tool::shell::ShellEnvironment,
+) -> Vec<Arc<dyn crate::tool::Tool>> {
     use crate::tool::{
-        file_edit::FileEditTool,
-        file_list::FileListTool,
-        file_read::FileReadTool,
-        file_search::FileSearchTool,
-        file_write::FileWriteTool,
-        shell::{ShellEnvironment, ShellTool},
+        file_edit::FileEditTool, file_list::FileListTool, file_read::FileReadTool,
+        file_search::FileSearchTool, file_write::FileWriteTool, shell::ShellTool,
     };
     use std::time::Duration;
 
@@ -836,7 +837,7 @@ pub fn workspace_tools(config: &swage_config::ResolvedConfig) -> Vec<Arc<dyn cra
         Arc::new(ShellTool {
             timeout: Duration::from_secs(config.tools.shell_timeout_secs),
             max_output_bytes: max_output,
-            environment: ShellEnvironment::Constructed,
+            environment: shell_environment,
         }),
         Arc::new(FileReadTool {
             max_output_bytes: max_output,
@@ -896,7 +897,8 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 
     let max_output = config.tools.max_output_bytes;
 
-    let mut base_tools: Vec<Arc<dyn Tool>> = workspace_tools(config);
+    let mut base_tools: Vec<Arc<dyn Tool>> =
+        workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool {
             provider_config: config.tools.search.clone(),

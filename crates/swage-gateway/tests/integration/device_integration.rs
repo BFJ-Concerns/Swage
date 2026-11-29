@@ -907,7 +907,10 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
         addr,
         "native-file-device",
         "native-test-token",
-        swage_gateway::startup::workspace_tools(&swage_config::ResolvedConfig::default()),
+        swage_gateway::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            swage_gateway::tool::shell::ShellEnvironment::Inherited,
+        ),
         workspace.path(),
     );
     wait_for_device_state(addr, "native-file-device", "connected").await;

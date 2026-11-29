@@ -36,11 +36,13 @@ pub struct ShellTool {
 #[derive(Debug, Clone)]
 pub enum ShellEnvironment {
     /// The process's own: inside a sandbox child, whose environment is
-    /// already the constructed one the host gave it.
+    /// already the constructed one the host gave it, and in a device
+    /// process, which runs on the person's own machine and holds none of the
+    /// gateway's secrets.
     Inherited,
     /// The constructed environment (`swage_sandbox::constructed_environment`),
-    /// wherever the tool runs in the gateway or a device process, whose own
-    /// environment holds what no command is given.
+    /// wherever the tool runs in the gateway, whose own environment holds
+    /// what no command is given.
     Constructed,
 }
 
