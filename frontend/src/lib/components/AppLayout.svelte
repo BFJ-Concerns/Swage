@@ -32,7 +32,7 @@
   import { fetchWorkflowRun } from "../api/workflow-runs";
   import { conversationPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
-  import type { Route } from "../router";
+  import type { Route, SettingsTab } from "../router";
   import type { DesktopRuntimeInfo } from "../runtime";
   import type { ThemeMode } from "../theme";
   import type { ConnectionStore } from "../stores/connection";
@@ -214,6 +214,13 @@
     };
   });
   const settingsTab = $derived(route?.settingsTab ?? null);
+  // Every install settings page, in the order the navigation lists them.
+  const SETTINGS_PAGES: readonly (readonly [SettingsTab, string])[] = [
+    ["providers", "Providers"], ["generation", "Generation"], ["agents", "Agents"], ["commands", "Commands"],
+    ["skills", "Skills"], ["security", "Security"], ["automation", "Automation"], ["voice", "Voice"],
+    ["channels", "Channels"], ["memory", "Memory"], ["plugins", "Plugins"], ["turn-graph", "Turn graph"],
+    ["devices", "Devices"], ["recovery", "Recovery"], ["display", "Display"], ["account", "Account"],
+  ];
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
   const settingsMode = $derived(settingsTab !== null || settingsTopicSlug !== null);
@@ -319,17 +326,9 @@
     <header class="settings-chrome">
       <h2>Settings</h2>
       <nav aria-label="Settings sections">
-        <button class:active={settingsTab === "providers"} onclick={() => onNavigate?.("/settings/providers")}>Providers</button>
-        <button class:active={settingsTab === "agents"} onclick={() => onNavigate?.("/settings/agents")}>Agents</button>
-        <button class:active={settingsTab === "commands"} onclick={() => onNavigate?.("/settings/commands")}>Commands</button>
-        <button class:active={settingsTab === "skills"} onclick={() => onNavigate?.("/settings/skills")}>Skills</button>
-        <button class:active={settingsTab === "security"} onclick={() => onNavigate?.("/settings/security")}>Security</button>
-        <button class:active={settingsTab === "automation"} onclick={() => onNavigate?.("/settings/automation")}>Automation</button>
-        <button class:active={settingsTab === "voice"} onclick={() => onNavigate?.("/settings/voice")}>Voice</button>
-        <button class:active={settingsTab === "channels"} onclick={() => onNavigate?.("/settings/channels")}>Channels</button>
-        <button class:active={settingsTab === "memory"} onclick={() => onNavigate?.("/settings/memory")}>Memory</button>
-        <button class:active={settingsTab === "plugins"} onclick={() => onNavigate?.("/settings/plugins")}>Plugins</button>
-        <button class:active={settingsTab === "turn-graph"} onclick={() => onNavigate?.("/settings/turn-graph")}>Turn graph</button>
+        {#each SETTINGS_PAGES as [page, label] (page)}
+          <button class:active={settingsTab === page} onclick={() => onNavigate?.(`/settings/${page}`)}>{label}</button>
+        {/each}
         {#each topicStore?.topics ?? [] as topic (topic.id)}
           <button
             class="topic-tab"
@@ -468,6 +467,9 @@
   .settings-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
   .settings-chrome { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .75rem; border-bottom: 1px solid var(--ink); }
   .settings-chrome h2 { margin: 0; font-size: 1rem; }
+  /* However many topics there are, the navigation scrolls within a third of
+     the window and the page body keeps the rest. */
+  .settings-chrome nav { max-height: 33vh; overflow-y: auto; }
   .settings-chrome .topic-tab { border-left: 1px dotted var(--rule-soft); padding-left: .5rem; }
   .settings-chrome .topic-tab ~ .topic-tab { border-left: none; padding-left: 0; }
   button.active { font-weight: bold; }
