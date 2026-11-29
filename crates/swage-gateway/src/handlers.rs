@@ -1574,6 +1574,15 @@ pub async fn get_turn_context(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // The turn's state is read before its record, so a record read as ended
+    // was read after the turn ended: never an earlier record paired with a
+    // later state.
+    let running = state
+        .storage
+        .get_turn(turn_id)
+        .await
+        .map_err(|e| ApiError::from(GatewayError::Storage(e)))?
+        .is_some_and(|turn| !turn.state.is_terminal());
     let snapshot = state
         .storage
         .get_snapshot(turn_id)
@@ -1586,12 +1595,6 @@ pub async fn get_turn_context(
             let report: swage_protocol::client::context::AssemblyReport =
                 serde_json::from_str(&report_json)
                     .map_err(|e| ApiError::from(GatewayError::ConfigError(e.to_string())))?;
-            let running = state
-                .storage
-                .get_turn(turn_id)
-                .await
-                .map_err(|e| ApiError::from(GatewayError::Storage(e)))?
-                .is_some_and(|turn| !turn.state.is_terminal());
             Ok(Json(swage_protocol::client::context::TurnContextResponse {
                 turn_id,
                 report,

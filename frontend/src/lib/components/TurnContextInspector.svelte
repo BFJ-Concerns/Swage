@@ -63,6 +63,9 @@
     let refresh: ReturnType<typeof setTimeout> | undefined;
     loadState = "loading";
     running = false;
+    // A turn's ending and the last of its record are written separately,
+    // so once a turn seen running has ended its record is fetched once more.
+    let sawRunning = false;
     const load = () => {
       fetchTurnContext(requestedTurnId)
         .then((loaded) => {
@@ -70,7 +73,8 @@
           report = loaded?.report ?? null;
           running = loaded?.running ?? false;
           loadState = loaded === null ? "absent" : "loaded";
-          if (running) refresh = setTimeout(load, RUNNING_REFRESH_MS);
+          if (running || sawRunning) refresh = setTimeout(load, RUNNING_REFRESH_MS);
+          sawRunning = running;
         })
         .catch((error: unknown) => {
           if (!current) return;

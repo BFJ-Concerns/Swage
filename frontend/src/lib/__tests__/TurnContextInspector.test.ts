@@ -388,15 +388,17 @@ it("opens a succession summary's request and reply, with why it failed", async (
   expect(calls).toContain("Provider said: Provider policy: summaries withheld.");
 });
 
-it("fetches a running turn's record again until the turn ends", async () => {
+it("fetches a running turn's record again until the turn ends, and once after", async () => {
   vi.useFakeTimers();
   try {
     const report = recordedRequest();
     const later = { ...report, provider_attempts: [...report.provider_attempts,
       { id: "second-attempt", round: 1, attempt: 2, started_at_ms: 3000, ended_at_ms: 4000, outcome: "succeeded" as const, error: null, provider: "openai", model_id: "serving-model", route_id: "direct" }] };
+    const settled = { ...later, provider_attempts: later.provider_attempts.map((attempt) => ({ ...attempt, error: attempt.error ?? "settled" })) };
     vi.mocked(fetchTurnContext)
       .mockResolvedValueOnce({ report, running: true })
-      .mockResolvedValueOnce({ report: later, running: false });
+      .mockResolvedValueOnce({ report: later, running: false })
+      .mockResolvedValueOnce({ report: settled, running: false });
     component = mount(TurnContextInspector, { target: document.body, props: { turnId: "running", onClose: () => {} } });
     await vi.advanceTimersByTimeAsync(0);
     expect(document.querySelectorAll('[aria-label="Provider attempts"] li')).toHaveLength(1);
@@ -404,8 +406,12 @@ it("fetches a running turn's record again until the turn ends", async () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(document.querySelectorAll('[aria-label="Provider attempts"] li')).toHaveLength(2);
 
+    // The record written after the turn ended is fetched once more.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.querySelector('[aria-label="Provider attempts"]')?.textContent).toContain("settled");
+
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(fetchTurnContext).toHaveBeenCalledTimes(2);
+    expect(fetchTurnContext).toHaveBeenCalledTimes(3);
   } finally {
     vi.useRealTimers();
   }
