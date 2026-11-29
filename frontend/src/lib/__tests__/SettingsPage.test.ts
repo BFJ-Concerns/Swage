@@ -748,6 +748,31 @@ describe("SettingsPage", () => {
     expect(editor.value).toBe("{");
   });
 
+  it("sends an edit typed during a slow save once that save lands", async () => {
+    let release!: () => void;
+    const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async (payload) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return save(payload);
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
+    delay.value = "8";
+    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    delay.value = "9";
+    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await flushUi();
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].sessions?.archive_after_days).toBe(9);
+    expect(document.querySelector(".autosave-state")?.textContent).toContain("Saved");
+  });
+
   it("offers Retry after a failed save and sends the same edits again", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Network unreachable"));

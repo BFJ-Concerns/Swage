@@ -92,8 +92,10 @@
   }
 
   // Closing Settings sends what is still waiting for the autosave timer.
+  let closed = false;
   onDestroy(() => {
     if (editsPending && !isPersisting && !saveFailed) void persist();
+    closed = true;
   });
 
   let status = $state("");
@@ -261,6 +263,9 @@
       return false;
     } finally {
       isPersisting = false;
+      // An edit typed while this save ran found it busy; send it now. A
+      // page already closed sends nothing more.
+      if (!closed && !saveFailed && settings && saved && JSON.stringify(saveRequest(settings, saved)) !== savedRequest) void persist();
     }
   }
 
