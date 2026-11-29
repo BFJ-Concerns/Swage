@@ -14,7 +14,7 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -31,8 +31,8 @@
   import VoiceSettingsPanel from "./settings/VoiceSettingsPanel.svelte";
   import type { GenerationPresetConfig, SettingsPayload, SettingsResponse, Topic } from "../types";
 
-  // Agents, providers, generation, automation, and recovery have working
-  // backends. The remaining partial pages are identified below.
+  // Every page works except devices and account, each an informational page
+  // marked where it is rendered below.
   type SettingsTabId =
     | "providers"
     | "agents"
@@ -135,9 +135,9 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  function wholeNumberAtLeastOne(value: number | null | undefined): boolean {
+  function wholeNumberAtLeastOne(value: number | null | undefined, max = Number.MAX_SAFE_INTEGER): boolean {
     const number = nullableNumber(value);
-    return number != null && Number.isInteger(number) && number >= 1;
+    return number != null && Number.isInteger(number) && number >= 1 && number <= max;
   }
 
   // The values the page refuses to send, each with what it says beside its
@@ -145,10 +145,11 @@
   // a save of anything else.
   function fieldRefusals(current: SettingsResponse): Partial<Record<RefusedField, string>> {
     const found: Partial<Record<RefusedField, string>> = {};
-    const archive = nullableNumber(current.sessions.archive_after_days);
-    if (archive == null || archive < 1) found.archive_after_days = "Archive delay must be at least 1 day.";
+    if (!wholeNumberAtLeastOne(current.sessions.archive_after_days, MAX_ARCHIVE_AFTER_DAYS)) found.archive_after_days = `Archive delay must be a whole number of days from 1 to ${MAX_ARCHIVE_AFTER_DAYS}.`;
     if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
-    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes)) found.curator_idle_minutes = "Memory curation idle minutes must be a whole number of at least 1.";
+    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes, MAX_CURATOR_IDLE_MINUTES)) found.curator_idle_minutes = `Memory curation idle minutes must be a whole number from 1 to ${MAX_CURATOR_IDLE_MINUTES}.`;
+    const emptyPresets = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetIsEmpty(preset)).map(([id]) => id);
+    if (emptyPresets.length > 0) found.generation_presets = `${emptyPresets.length === 1 ? "Preset" : "Presets"} ${emptyPresets.join(", ")} ${emptyPresets.length === 1 ? "holds" : "hold"} no parameter, so ${emptyPresets.length === 1 ? "it stays" : "they stay"} as last saved: give ${emptyPresets.length === 1 ? "it" : "each"} one, or delete ${emptyPresets.length === 1 ? "it" : "them"}.`;
     const search = current.tool_runtime.search;
     if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
     return found;
@@ -546,7 +547,7 @@
           bind:error
         />
       {:else if tab === "generation"}
-        <GenerationSettingsPanel bind:settings />
+        <GenerationSettingsPanel bind:settings refusal={refusals.generation_presets} />
       {:else if tab === "automation"}
         <ScheduleAutomationPanel {topicId} {topics} sessionId={null} />
         <section aria-label="Automation settings">

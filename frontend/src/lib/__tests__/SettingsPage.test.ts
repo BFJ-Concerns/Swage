@@ -1276,7 +1276,7 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("Saved automatically");
   });
 
-  it.each(["0", "1.5", ""])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
+  it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
@@ -1285,10 +1285,12 @@ describe("SettingsPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("Memory curation idle minutes must be a whole number of at least 1.");
+    expect(document.body.textContent).toContain("Memory curation idle minutes must be a whole number from 1 to 10080.");
   });
 
-  it("sends values above the field maximums as typed, for the gateway to refuse", async () => {
+  // A value the gateway refuses would fail every save, this tab's and any
+  // other's, so the page keeps it beside its field and sends what was saved.
+  it("keeps values above the field maximums out of a save of another field", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
@@ -1297,10 +1299,39 @@ describe("SettingsPage", () => {
     const delay = document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!;
     delay.value = "5000";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
+    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
+    judge.value = "haiku";
+    judge.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
-    expect(payload.memory?.curator_idle_minutes).toBe(20000);
-    expect(payload.sessions?.archive_after_days).toBe(5000);
+    expect(payload.judge).toEqual({ model: "haiku" });
+    expect(payload.memory?.curator_idle_minutes).toBe(10);
+    expect(payload.sessions?.archive_after_days).toBe(7);
+    expect(delay.closest(".field")?.querySelector('[role="alert"]')?.textContent)
+      .toContain("Archive delay must be a whole number of days from 1 to 3650.");
+  });
+
+  it("says a preset cleared of its one parameter is not saved, and saves it once it holds one", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = { warm: { max_tokens: null, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation", topicId: null } });
+    await flushUi();
+    const [maxTokens, temperature] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'));
+    temperature.value = "";
+    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent)
+      .toContain("Preset warm holds no parameter, so it stays as last saved: give it one, or delete it.");
+
+    maxTokens.value = "512";
+    maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm).toEqual({ max_tokens: 512, temperature: null, stop_sequences: [] });
+    expect(document.body.textContent).not.toContain("holds no parameter");
   });
 
   it("saves the delegation depth from the automation control", async () => {
@@ -1358,7 +1389,7 @@ describe("SettingsPage", () => {
     expect(payload.sessions).toEqual({ archive_after_days: 14, max_delegation_depth: 4 });
   });
 
-  it("explains the archive delay minimum before editing", async () => {
+  it("explains the archive delay range before editing", async () => {
     component = mount(SettingsPage, {
       target: document.body,
       props: { tab: "automation", topicId: null },
@@ -1369,10 +1400,10 @@ describe("SettingsPage", () => {
       'input[aria-label="Archive sessions after days"]',
     )!;
     const hint = document.getElementById(delay.getAttribute("aria-describedby") ?? "");
-    expect(hint?.textContent ?? "").toContain("Minimum: 1 day");
+    expect(hint?.textContent ?? "").toContain("From 1 to 3650 days");
   });
 
-  it.each([0, -1])("refuses archive delay %s without changing the saved value", async (days) => {
+  it.each([0, -1, 2.5, 4000])("refuses archive delay %s without changing the saved value", async (days) => {
     // Only the save API can change this persisted snapshot; mounting or
     // reloading reads it without replacing it with the working draft.
     let persisted = structuredClone(emptySettings());
@@ -1401,7 +1432,7 @@ describe("SettingsPage", () => {
     expect(delay.value).toBe(String(days));
     expect(delay.getAttribute("aria-invalid")).toBe("true");
     expect(delay.closest(".field")?.querySelector('[role="alert"]')?.textContent)
-      .toContain("Archive delay must be at least 1 day");
+      .toContain("Archive delay must be a whole number of days from 1 to 3650.");
     expect(document.body.textContent).not.toContain("Saved automatically");
     expect(persisted.sessions.archive_after_days).toBe(7);
 
