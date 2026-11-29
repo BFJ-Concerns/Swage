@@ -26,7 +26,11 @@
 //!   current session value or `undefined` when the name is absent.
 //! - `add(element_or_messages)` — appends an element's messages (pass an
 //!   entry from `elements`) or a raw `[{ role, text }]` array to the output,
-//!   in call order.
+//!   in call order. A message taken from `elements` — in an element or on
+//!   its own — reaches the context whole, with the tool calls, tool results
+//!   and images it carries beyond the role and text the script sees. A
+//!   message the script writes is text in the `system`, `user` or
+//!   `assistant` role.
 //! - `omit(name, reason)` — declares that the composition deliberately leaves
 //!   the named element out, and why.
 //!
@@ -423,7 +427,12 @@ const HOST_PRELUDE: &str = r#"
             const message = output[index];
             json += (index === 0 ? '' : ',')
                 + '{"role":' + quote(message.role)
-                + ',"text":' + quote(message.text) + '}';
+                + ',"text":' + quote(message.text)
+                + ',"origin":' + (message.origin === null
+                    ? 'null'
+                    : '[' + numberToString(message.origin[0])
+                        + ',' + numberToString(message.origin[1]) + ']')
+                + '}';
         }
         json += '],"added":[';
         for (let index = 0; index < added.length; index += 1) {
@@ -458,6 +467,9 @@ const HOST_PRELUDE: &str = r#"
     // of the element it actually came from.
     const suppliedElements = globalThis.elements;
     const elementIndices = new WeakMap();
+    // Each supplied message maps to where it came from, so a message the
+    // script passes on keeps everything the projection leaves out of it.
+    const messageOrigins = new WeakMap();
     for (let index = 0; index < suppliedElements.length; index += 1) {
         const element = suppliedElements[index];
         weakSet(elementIndices, element, index);
@@ -489,6 +501,7 @@ const HOST_PRELUDE: &str = r#"
         delete element.rendersSessionValues;
         for (let m = 0; m < element.messages.length; m += 1) {
             freeze(element.messages[m]);
+            weakSet(messageOrigins, element.messages[m], [index, m]);
         }
         freeze(element.messages);
         freeze(element);
@@ -516,7 +529,12 @@ const HOST_PRELUDE: &str = r#"
                     || typeof message.text !== "string") {
                     throw new Error("each message needs a string role and text");
                 }
-                push(output, { role: message.role, text: message.text });
+                const origin = weakGet(messageOrigins, message);
+                push(output, {
+                    role: message.role,
+                    text: message.text,
+                    origin: origin === undefined ? null : origin,
+                });
             }
             const index = weakGet(elementIndices, value);
             push(added, {
@@ -570,18 +588,22 @@ fn run_script(
     )
     .map_err(|error| error.to_string())?;
 
+    // Taken once: the projection the script reads and the messages a
+    // supplied message resolves back to are the same.
+    let contents: Vec<Vec<ChatMessage>> =
+        elements.iter().map(|element| element.content()).collect();
     let elements_json = serde_json::to_string(
         &elements
             .iter()
-            .map(|element| {
+            .zip(&contents)
+            .map(|(element, content)| {
                 serde_json::json!({
                     "name": element.name(),
                     "priority": element.priority(),
                     "source": element.source(),
                     "tokenCount": element.token_count(tokeniser),
                     "rendersSessionValues": element.renders_session_values(),
-                    "messages": element
-                        .content()
+                    "messages": content
                         .iter()
                         .map(|message| {
                             serde_json::json!({
@@ -621,7 +643,7 @@ fn run_script(
 
     let messages = output
         .into_iter()
-        .map(|message| Ok(ChatMessage::new(parse_role(&message.role)?, &message.text)))
+        .map(|message| composed_message(message, &contents))
         .collect::<Result<Vec<_>, String>>()?;
 
     // The host wrote these records, but they still cross a JSON boundary,
@@ -671,6 +693,40 @@ struct ScriptOutcome {
 struct RawMessage {
     role: String,
     text: String,
+    /// The element and position of the supplied message the script passed
+    /// on, when it passed one on rather than writing its own.
+    origin: Option<(usize, usize)>,
+}
+
+/// The message the context carries for one entry of the script's output.
+///
+/// A supplied message the script passed on is the element's own message,
+/// whole: its tool calls, tool results and images cross into the context
+/// although the script saw only its role and text. A message the script
+/// wrote is text in the role it named, and a tool result cannot be written
+/// that way, since it answers a tool call by its id.
+fn composed_message(
+    message: RawMessage,
+    contents: &[Vec<ChatMessage>],
+) -> Result<ChatMessage, String> {
+    match message.origin {
+        Some((element, position)) => contents
+            .get(element)
+            .and_then(|content| content.get(position))
+            .cloned()
+            .ok_or_else(|| {
+                "assembly bookkeeping attributed a message to an element outside the turn"
+                    .to_owned()
+            }),
+        None => match parse_role(&message.role)? {
+            Role::Tool => Err(
+                "a message the assembly writes cannot take the 'tool' role; pass on the \
+                 element's own messages to carry a tool round"
+                    .to_owned(),
+            ),
+            role => Ok(ChatMessage::new(role, &message.text)),
+        },
+    }
 }
 
 fn role_name(role: Role) -> &'static str {
@@ -936,6 +992,77 @@ mod tests {
     fn script_errors_surface_with_their_message() {
         let error = run("throw new Error('deliberate');").unwrap_err();
         assert!(error.contains("deliberate"));
+    }
+
+    /// A history holding an image and a tool round, as a conversation that
+    /// attached a picture and used a tool stores it.
+    fn history_with_tool_round_and_image() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::new_parts(
+                Role::User,
+                vec![
+                    swage_core::ContentPart::Text {
+                        text: "what is in this picture?".into(),
+                    },
+                    swage_core::ContentPart::ImageUrl {
+                        url: "data:image/png;base64,AAAA".into(),
+                    },
+                ],
+            ),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![swage_core::ToolCall {
+                    call_id: "call-1".into(),
+                    name: "file_list".into(),
+                    arguments: serde_json::json!({ "path": "." }),
+                }],
+            ),
+            ChatMessage::tool_result("call-1", "(empty directory: .)"),
+            ChatMessage::new(Role::Assistant, "nothing there"),
+        ]
+    }
+
+    /// Messages a script passes on from `elements` — the whole element, or
+    /// its messages picked out one by one — reach the context as the
+    /// element holds them, tool calls, tool results and images included.
+    #[test]
+    fn supplied_messages_reach_the_context_whole() {
+        let history = history_with_tool_round_and_image();
+        for source in [
+            "add(elements[0]);",
+            "add(elements[0].messages.slice(0, 2)); add(elements[0].messages.slice(2)); \
+             omit('history', 'passed on message by message');",
+        ] {
+            let elements: Vec<Box<dyn ContextElement>> =
+                vec![Box::new(HistoryElement::new(history.clone()))];
+            let output = assemble_source(source, &elements);
+            assert!(
+                output.report.errors.is_empty(),
+                "{:?}",
+                output.report.errors
+            );
+            assert_eq!(
+                serde_json::to_value(&output.messages).expect("messages serialise"),
+                serde_json::to_value(&history).expect("messages serialise"),
+                "{source}"
+            );
+        }
+    }
+
+    /// A tool result answers a tool call by its id, which a script-written
+    /// message cannot carry: one in the `tool` role fails the assembly and
+    /// the default serves, rather than stopping the turn.
+    #[test]
+    fn a_written_tool_message_falls_back_to_the_default_assembly() {
+        let output = assemble_source(
+            "add(elements[0]); add([{ role: 'tool', text: 'a note' }]);",
+            &baseline_bearing_elements(),
+        );
+        assert_eq!(output.report.assembly_name, "default");
+        let [error] = output.report.errors.as_slice() else {
+            panic!("expected one assembly error: {:?}", output.report.errors);
+        };
+        assert!(error.message.contains("'tool' role"), "{error:?}");
     }
 
     #[test]
