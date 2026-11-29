@@ -3,3 +3,180 @@
 //! An interrupted run, and a parked one whose wake is due, is launched
 //! again from its recorded source and arguments. The wake loop resumes
 //! every run that is owed one, at startup and on a tick.
+
+use axum::extract::State;
+use swage_protocol::client::error::ErrorCode;
+use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunEnding};
+use swage_storage::WorkflowRunRecord;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::ending::{account_for_run_end, record_terminal_account};
+use super::engine_supervision::launch_existing_run;
+use super::internal;
+
+use crate::error::{ApiError, Json, Path};
+use crate::state::AppState;
+
+pub async fn resume_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let run = state
+        .storage
+        .get_workflow_run(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    if run.state != "interrupted" {
+        return Err(ApiError::conflict(
+            "only interrupted workflow runs can resume".into(),
+        ));
+    }
+    Ok(Json(resume_workflow_run_record(state, run).await?))
+}
+
+/// Relaunch an interrupted or due-parked run by journal replay: resolve its
+/// recorded source and grant, transition it to running, and launch.
+pub(super) async fn resume_workflow_run_record(
+    state: AppState,
+    run: WorkflowRunRecord,
+) -> Result<WorkflowRun, ApiError> {
+    let source = match (&run.source, run.script_version_id) {
+        (Some(source), _) => source.clone(),
+        (None, Some(version_id)) => {
+            state
+                .storage
+                .get_workflow_script_version(version_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal("workflow script version is missing"))?
+                .source
+        }
+        (None, None) => return Err(internal("workflow run has no source")),
+    };
+    let grant = if let Some(version_id) = run.script_version_id {
+        let version = state
+            .storage
+            .get_workflow_script_version(version_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal("workflow script version is missing"))?;
+        state
+            .storage
+            .get_workflow_script(version.script_id)
+            .await
+            .map_err(internal)?
+            .and_then(|script| script.effective_delivery_grant())
+    } else {
+        None
+    };
+    // The transition is a compare-and-swap on the state this caller read:
+    // losing it means someone else moved the run first — a concurrent
+    // cancellation, or another wake pass — and relaunching would resurrect
+    // a run its owner already settled.
+    let claimed = state
+        .storage
+        .try_transition_workflow_run_state(run.id, &run.state, "running")
+        .await
+        .map_err(internal)?;
+    if !claimed {
+        return Err(ApiError::conflict(format!(
+            "workflow run {} is no longer {}; not resuming",
+            run.id, run.state
+        )));
+    }
+    let running = state
+        .storage
+        .get_workflow_run(run.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", run.id))?;
+    launch_existing_run(state, running, source, grant).await
+}
+
+const WORKFLOW_WAKE_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The runs a boot or wake pass owes a relaunch right now: every
+/// interrupted run, and every parked run whose wake time has arrived.
+async fn resumable_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
+    let mut due = Vec::new();
+    match state.storage.list_interrupted_workflow_runs().await {
+        Ok(runs) => due.extend(runs),
+        Err(error) => tracing::warn!(%error, "could not list interrupted workflow runs"),
+    }
+    match state
+        .storage
+        .list_due_parked_workflow_runs(chrono::Utc::now())
+        .await
+    {
+        Ok(runs) => due.extend(runs),
+        Err(error) => tracing::warn!(%error, "could not list due parked workflow runs"),
+    }
+    due
+}
+
+/// One boot/wake pass: relaunch everything `resumable_workflow_runs` owes.
+/// Returns how many runs were relaunched.
+pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
+    let mut resumed = 0;
+    for run in resumable_workflow_runs(state).await {
+        let run_id = run.id;
+        let was = run.state.clone();
+        match resume_workflow_run_record(state.clone(), run).await {
+            Ok(_) => {
+                resumed += 1;
+                tracing::info!(%run_id, from_state = %was, "resumed workflow run");
+            }
+            Err(error) => {
+                tracing::warn!(%run_id, error = %error, "failed to resume workflow run");
+                // A run this pass cannot relaunch has ended by gateway death:
+                // nothing will run its script again, so it accounts for
+                // itself here rather than reading as silence. A lost race is
+                // not an ending — another owner holds the run and will
+                // account for it. Resume policy is untouched either way: the
+                // run's own state is left exactly as it was found.
+                if error.code() != ErrorCode::Conflict {
+                    let ending = WorkflowRunEnding::InterruptedWithoutResume {
+                        reason: error.message().to_string(),
+                    };
+                    if let Some(account) =
+                        account_for_run_end(state.storage.as_ref(), run_id, ending).await
+                        && let Err(error) = record_terminal_account(
+                            state.storage.as_ref(),
+                            &state.worktree_host,
+                            run_id,
+                            account,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account");
+                    }
+                }
+            }
+        }
+    }
+    resumed
+}
+
+/// Durable waits need no held-open process: this loop is what wakes parked
+/// runs when they are due (and re-checks for interrupted strays). One pass
+/// runs immediately at spawn — the boot resume — then every tick until
+/// cancelled.
+pub(crate) fn spawn_workflow_wake_loop(
+    state: AppState,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            resume_owed_workflow_runs(&state).await;
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(WORKFLOW_WAKE_TICK) => {}
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

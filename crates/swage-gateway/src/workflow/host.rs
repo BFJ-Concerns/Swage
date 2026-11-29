@@ -5,3 +5,469 @@
 //! the sender its reply returns on. Admission decides whether a command is
 //! sent, deferred while a park is being attempted, or refused once the run
 //! has parked.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use serde_json::Value;
+use swage_workflow::{
+    AgentCallRequest, AgentCallResult, AwaitEventRequest, EffectPayload, EffectReceipt,
+    EventDelivery, GateRequest, HeldWorkerOpen, HoldRequest, ResolvedWorkerPlacement, RunEventPost,
+    WorkflowCallRequest, WorkflowHost, WorkflowHostError,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(super) enum HostCommand {
+    Record {
+        kind: String,
+        message: String,
+    },
+    Agent {
+        request: AgentCallRequest,
+        resolved_working_directory: Option<ResolvedWorkerPlacement>,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<AgentCallResult, WorkflowHostError>>,
+    },
+    DispatchAgent {
+        request: AgentCallRequest,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<AgentCallResult, WorkflowHostError>>,
+    },
+    ProvisionWorker {
+        cwd: Option<String>,
+        isolation: swage_protocol::client::workflow::WorkerIsolation,
+        reply: oneshot::Sender<Result<Option<ResolvedWorkerPlacement>, String>>,
+    },
+    ResolveWorkerDirectory {
+        cwd: String,
+        reply: oneshot::Sender<Result<Option<ResolvedWorkerPlacement>, String>>,
+    },
+    ListWorkerPlacements {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    CapturedSources {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Deliver {
+        payload: EffectPayload,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<EffectReceipt, String>>,
+    },
+    Workflow {
+        request: WorkflowCallRequest,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Timer {
+        ms: u64,
+        timer_id: u64,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    AbandonTimer {
+        timer_id: u64,
+    },
+    ConfirmTimer {
+        timer_id: u64,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PostEvent {
+        event: RunEventPost,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    AwaitEvent {
+        request: AwaitEventRequest,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Gate {
+        request: GateRequest,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Hold {
+        request: HoldRequest,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    DeliverEvents {
+        selection: EventDelivery,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    BudgetSnapshot {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    OpenHeldWorker {
+        open: HeldWorkerOpen,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    CloseHeldWorker {
+        worker_id: Uuid,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    HeldWorkerStaleness {
+        worker_id: Uuid,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+}
+
+pub(super) struct ChannelWorkflowHost {
+    pub(super) tx: mpsc::UnboundedSender<HostCommand>,
+    pub(super) admission: Arc<StdMutex<HostCommandAdmission>>,
+    pub(super) spent_tokens: Arc<AtomicU64>,
+    pub(super) max_total_tokens: Option<u64>,
+}
+
+pub(super) struct HostCommandAdmission {
+    pub(super) state: HostCommandAdmissionState,
+    pub(super) deferred: Vec<HostCommand>,
+}
+
+#[derive(Default)]
+pub(super) enum HostCommandAdmissionState {
+    #[default]
+    Open,
+    Parking,
+    Parked,
+}
+
+impl Default for HostCommandAdmission {
+    fn default() -> Self {
+        Self {
+            state: HostCommandAdmissionState::Open,
+            deferred: Vec::new(),
+        }
+    }
+}
+
+impl HostCommand {
+    pub(super) fn reject_parked(self) {
+        let message = "WorkflowCancelledError: workflow run parked";
+        match self {
+            Self::Agent { reply, .. } | Self::DispatchAgent { reply, .. } => {
+                let _ = reply.send(Err(WorkflowHostError::Message(message.into())));
+            }
+            Self::ProvisionWorker { reply, .. } | Self::ResolveWorkerDirectory { reply, .. } => {
+                let _ = reply.send(Err(message.into()));
+            }
+            Self::ListWorkerPlacements { reply }
+            | Self::CapturedSources { reply }
+            | Self::Workflow { reply, .. }
+            | Self::Timer { reply, .. }
+            | Self::PostEvent { reply, .. }
+            | Self::AwaitEvent { reply, .. }
+            | Self::Gate { reply, .. }
+            | Self::Hold { reply, .. }
+            | Self::DeliverEvents { reply, .. }
+            | Self::BudgetSnapshot { reply }
+            | Self::OpenHeldWorker { reply, .. }
+            | Self::CloseHeldWorker { reply, .. }
+            | Self::HeldWorkerStaleness { reply, .. } => {
+                let _ = reply.send(Err(message.into()));
+            }
+            Self::Deliver { reply, .. } => {
+                let _ = reply.send(Err(message.into()));
+            }
+            Self::ConfirmTimer { reply, .. } => {
+                let _ = reply.send(Err(message.into()));
+            }
+            Self::Record { .. } | Self::AbandonTimer { .. } => {}
+        }
+    }
+}
+
+impl ChannelWorkflowHost {
+    pub(super) fn send(&self, command: HostCommand) -> Result<(), String> {
+        let mut admission = self.admission.lock().expect("host command admission");
+        match admission.state {
+            HostCommandAdmissionState::Open => self
+                .tx
+                .send(command)
+                .map_err(|_| "workflow host stopped".to_string()),
+            HostCommandAdmissionState::Parking => {
+                admission.deferred.push(command);
+                Ok(())
+            }
+            HostCommandAdmissionState::Parked => {
+                command.reject_parked();
+                Ok(())
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkflowHost for ChannelWorkflowHost {
+    fn record(&self, kind: &str, message: String) {
+        let _ = self.send(HostCommand::Record {
+            kind: kind.into(),
+            message,
+        });
+    }
+
+    fn budget_spent(&self) -> u64 {
+        self.spent_tokens.load(Ordering::SeqCst)
+    }
+
+    fn budget_remaining(&self) -> Option<u64> {
+        self.max_total_tokens
+            .map(|limit| limit.saturating_sub(self.budget_spent()))
+    }
+
+    async fn run_agent_call(
+        &self,
+        request: AgentCallRequest,
+        resolved_working_directory: Option<ResolvedWorkerPlacement>,
+        cancellation: CancellationToken,
+    ) -> Result<AgentCallResult, WorkflowHostError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::Agent {
+            request,
+            resolved_working_directory,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped agent reply".to_string())?
+    }
+
+    async fn dispatch_agent_call(
+        &self,
+        request: AgentCallRequest,
+        cancellation: CancellationToken,
+    ) -> Result<AgentCallResult, WorkflowHostError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::DispatchAgent {
+            request,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped agent reply".to_string())?
+    }
+
+    async fn resolve_worker_placement(
+        &self,
+        request: &AgentCallRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<Option<ResolvedWorkerPlacement>, String> {
+        let Some(isolation) = request.isolation else {
+            let Some(cwd) = request.cwd.as_deref() else {
+                return Ok(None);
+            };
+            let (reply, receive) = oneshot::channel();
+            self.send(HostCommand::ResolveWorkerDirectory {
+                cwd: cwd.to_string(),
+                reply,
+            })?;
+            return receive
+                .await
+                .map_err(|_| "workflow host dropped placement reply".to_string())?;
+        };
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::ProvisionWorker {
+            cwd: request.cwd.clone(),
+            isolation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped placement reply".to_string())?
+    }
+
+    async fn list_worker_placements(
+        &self,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::ListWorkerPlacements { reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped placement-list reply".to_string())?
+    }
+
+    async fn captured_sources(&self, _cancellation: CancellationToken) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::CapturedSources { reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped captured-sources reply".to_string())?
+    }
+
+    async fn deliver(
+        &self,
+        payload: EffectPayload,
+        cancellation: CancellationToken,
+    ) -> Result<EffectReceipt, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::Deliver {
+            payload,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped delivery reply".to_string())?
+    }
+
+    async fn run_workflow_call(
+        &self,
+        request: WorkflowCallRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::Workflow {
+            request,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped workflow reply".to_string())?
+    }
+
+    async fn timer(
+        &self,
+        ms: u64,
+        timer_id: u64,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::Timer {
+            ms,
+            timer_id,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped timer reply".to_string())?
+    }
+
+    fn abandon_timer(&self, timer_id: u64) {
+        let _ = self.send(HostCommand::AbandonTimer { timer_id });
+    }
+
+    async fn confirm_timer(&self, timer_id: u64) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::ConfirmTimer { timer_id, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped timer confirmation".to_string())?
+    }
+
+    async fn post_run_event(
+        &self,
+        event: RunEventPost,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::PostEvent { event, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped event reply".to_string())?
+    }
+
+    async fn await_run_event(
+        &self,
+        request: AwaitEventRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::AwaitEvent { request, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped awaited-event reply".to_string())?
+    }
+
+    async fn raise_hold(
+        &self,
+        request: HoldRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::Hold {
+            request,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped hold reply".to_string())?
+    }
+
+    async fn evaluate_wake_gate(
+        &self,
+        request: GateRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::Gate {
+            request,
+            cancellation,
+            reply,
+        })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped gate reply".to_string())?
+    }
+
+    async fn deliver_run_events(
+        &self,
+        selection: EventDelivery,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::DeliverEvents { selection, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped delivery reply".to_string())?
+    }
+
+    async fn budget_snapshot(&self, _cancellation: CancellationToken) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::BudgetSnapshot { reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped budget reply".to_string())?
+    }
+
+    async fn open_held_worker(
+        &self,
+        open: HeldWorkerOpen,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::OpenHeldWorker { open, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped worker reply".to_string())?
+    }
+
+    async fn close_held_worker(
+        &self,
+        worker_id: Uuid,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::CloseHeldWorker { worker_id, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped worker reply".to_string())?
+    }
+
+    async fn held_worker_staleness(
+        &self,
+        worker_id: Uuid,
+        _cancellation: CancellationToken,
+    ) -> Result<Value, String> {
+        let (reply, receive) = oneshot::channel();
+        self.send(HostCommand::HeldWorkerStaleness { worker_id, reply })?;
+        receive
+            .await
+            .map_err(|_| "workflow host dropped worker reply".to_string())?
+    }
+}

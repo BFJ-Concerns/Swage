@@ -4,3 +4,245 @@
 //! source, bounded by what the dispatching session may dispatch, and, where
 //! the call waits, the settled run or the run still running once the wait
 //! ends.
+
+use serde_json::Value;
+use swage_protocol::client::workflow::WorkflowBudget;
+use uuid::Uuid;
+
+use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_name};
+use super::run_projection::run_wire;
+use super::start::start_run;
+use super::worker_placement::store_worker_placement;
+
+use crate::state::AppState;
+use crate::turn::reauthorise_session_worker_placement;
+
+#[async_trait::async_trait]
+pub trait WorkflowLauncher: Send + Sync {
+    async fn start_by_name(
+        &self,
+        session_id: Uuid,
+        name: &str,
+        args: Value,
+        budget: Option<WorkflowBudget>,
+        wait: bool,
+    ) -> Result<Value, String>;
+
+    async fn start_inline(
+        &self,
+        session_id: Uuid,
+        source: &str,
+        args: Value,
+        budget: Option<WorkflowBudget>,
+        wait: bool,
+    ) -> Result<Value, String>;
+}
+
+pub struct GatewayWorkflowLauncher {
+    state: AppState,
+    /// How long a call that waits holds for its run to settle.
+    wait_limit: std::time::Duration,
+}
+
+impl GatewayWorkflowLauncher {
+    pub fn new(state: AppState) -> Self {
+        Self {
+            state,
+            wait_limit: std::time::Duration::from_secs(600),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wait_limit(mut self, wait_limit: std::time::Duration) -> Self {
+        self.wait_limit = wait_limit;
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkflowLauncher for GatewayWorkflowLauncher {
+    async fn start_by_name(
+        &self,
+        session_id: Uuid,
+        name: &str,
+        args: Value,
+        budget: Option<WorkflowBudget>,
+        wait: bool,
+    ) -> Result<Value, String> {
+        let session = self
+            .state
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("session {session_id} was not found"))?;
+        let skills =
+            crate::websocket::discover_available_for_session(&self.state, session_id).await?;
+        let script = resolve_workflow_by_name(&self.state, session.topic_id, name, &skills)
+            .await?
+            .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
+        self.start_for_session(
+            session,
+            script.script_version_id,
+            script.inline_identity(),
+            script.source,
+            script.delivery_grant,
+            script.carrying_skill,
+            script.argument_schema,
+            script.task,
+            args,
+            budget,
+            wait,
+        )
+        .await
+    }
+
+    async fn start_inline(
+        &self,
+        session_id: Uuid,
+        source: &str,
+        args: Value,
+        budget: Option<WorkflowBudget>,
+        wait: bool,
+    ) -> Result<Value, String> {
+        let session = self
+            .state
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("session {session_id} was not found"))?;
+        let task = swage_workflow::script_meta(source)
+            .map_err(|error| format!("inline workflow has invalid metadata: {error}"))?
+            .task;
+        self.start_for_session(
+            session,
+            None,
+            None,
+            source.to_owned(),
+            None,
+            None,
+            None,
+            task,
+            args,
+            budget,
+            wait,
+        )
+        .await
+    }
+}
+
+impl GatewayWorkflowLauncher {
+    async fn start_for_session(
+        &self,
+        session: swage_storage::Session,
+        script_version_id: Option<Uuid>,
+        inline_identity: Option<InlineWorkflowIdentity>,
+        source: String,
+        delivery_grant: Option<Value>,
+        carrying_skill: Option<String>,
+        argument_schema: Option<Value>,
+        task: Option<String>,
+        args: Value,
+        budget: Option<WorkflowBudget>,
+        wait: bool,
+    ) -> Result<Value, String> {
+        let mut dispatch_bound_agent_ids =
+            crate::turn::dispatch_bound_agent_ids(session.metadata.as_ref())
+                .map_err(|error| error.to_string())?;
+        dispatch_bound_agent_ids.push(session.agent_id.clone());
+        let mut dispatch_bound_task_definition_ids =
+            crate::turn::dispatch_bound_task_definition_ids(session.metadata.as_ref())
+                .map_err(|error| error.to_string())?;
+        if let Some(task_definition_id) = session
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("task_definition"))
+            .and_then(Value::as_str)
+        {
+            dispatch_bound_task_definition_ids.push(task_definition_id.to_string());
+        }
+        let workflow_call_tools = crate::turn::workflow_call_tools(session.metadata.as_ref())
+            .map_err(|error| error.to_string())?;
+        let inherited_worker_placement =
+            reauthorise_session_worker_placement(&self.state, &session)
+                .await
+                .map_err(|error| error.to_string())?
+                .map(store_worker_placement);
+        let run = start_run(
+            self.state.clone(),
+            session.topic_id,
+            Some(session.id),
+            script_version_id,
+            inline_identity,
+            source,
+            argument_schema,
+            task,
+            args,
+            budget.unwrap_or_default(),
+            delivery_grant,
+            carrying_skill,
+            // The run inherits every bound on the dispatching session, then
+            // adds that session's own agent. Each worker turn re-resolves the
+            // entire lineage before intersecting grants.
+            dispatch_bound_agent_ids,
+            dispatch_bound_task_definition_ids,
+            workflow_call_tools,
+            inherited_worker_placement,
+        )
+        .await
+        .map_err(|error| error.message().to_owned())?;
+        if wait {
+            // A run still going when the wait ends is returned below as it
+            // stands, `running`, with its id and page: the run goes on, and the
+            // caller reads it later instead of starting the work again.
+            let settled = tokio::time::timeout(self.wait_limit, async {
+                loop {
+                    let record = self
+                        .state
+                        .storage
+                        .get_workflow_run(run.id)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "workflow run disappeared".to_string())?;
+                    if record.state != "running" {
+                        return Ok::<_, String>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+            if let Ok(settled) = settled {
+                settled?;
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let record = self
+            .state
+            .storage
+            .get_workflow_run(run.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "workflow run disappeared".to_string())?;
+        let status_as_of = chrono::Utc::now();
+        let run = run_wire(record).map_err(|error| error.message().to_owned())?;
+        let workers_dispatched = run.terminal_account.as_ref().map(|account| {
+            let workers = &account.workers;
+            (workers.done.len()
+                + workers.failed.len()
+                + workers.cut_short.len()
+                + workers.unsettled.len()) as u32
+        });
+        serde_json::to_value(swage_protocol::client::workflow::WorkflowRunStartResult {
+            view_url: format!("/workflow-runs/{}", run.id),
+            run,
+            workers_dispatched,
+            status_as_of,
+        })
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests;

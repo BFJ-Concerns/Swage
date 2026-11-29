@@ -3,3 +3,225 @@
 //! The child is a run of its own, found again by its parent and position
 //! when the parent replays, so it is resumed and never started twice; its
 //! return value is the parent's journalled result.
+
+use serde_json::Value;
+use swage_storage::NewWorkflowRun;
+use swage_workflow::{WorkflowCallRequest, engine_version};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::engine_supervision::launch_existing_run;
+use super::resolution::{EffectiveWorkflow, discover_skills_for_topic, resolve_workflow_by_name};
+use super::start::source_hash;
+
+use crate::state::AppState;
+
+/// Runs a parent's `workflow()` call as a real child run and journals its
+/// final output. Recovery is by parentage, not re-execution: a child the
+/// parent already started is found via (parent_run_id, parent_seq) and its
+/// recorded outcome is used — resumed if interrupted, never duplicated.
+pub(super) async fn complete_workflow_call_entry(
+    state: &AppState,
+    parent_run_id: Uuid,
+    topic_id: Uuid,
+    entry_id: Uuid,
+    parent_seq: u64,
+    request: WorkflowCallRequest,
+    cancellation: CancellationToken,
+    resolved_script: Option<EffectiveWorkflow>,
+) -> Result<Value, String> {
+    let parent = state
+        .storage
+        .get_workflow_run(parent_run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let existing_child = state
+        .storage
+        .find_child_workflow_run(parent_run_id, parent_seq)
+        .await
+        .map_err(|error| error.to_string())?;
+    let child = match existing_child {
+        Some(child) => match child.state.as_str() {
+            "completed" => child,
+            "interrupted" => {
+                // Resume with the child's own recorded version, not the
+                // script's current head: the record's script_version_id and
+                // source_hash identify what ran, and a script update between
+                // crash and resume must not swap the source underneath them.
+                let (source, grant) = match child.script_version_id {
+                    Some(recorded_version_id) => {
+                        let version = state
+                            .storage
+                            .get_workflow_script_version(recorded_version_id)
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .ok_or_else(|| {
+                                "child workflow script version is missing".to_string()
+                            })?;
+                        let script = state
+                            .storage
+                            .get_workflow_script(version.script_id)
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .ok_or_else(|| "child workflow script is missing".to_string())?;
+                        (version.source, script.effective_delivery_grant())
+                    }
+                    None => (
+                        child.source.clone().ok_or_else(|| {
+                            "child workflow run has no recorded source".to_string()
+                        })?,
+                        None,
+                    ),
+                };
+                state
+                    .storage
+                    .update_workflow_run_state(child.id, "running", None, None, None)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let running = state
+                    .storage
+                    .get_workflow_run(child.id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "child workflow run disappeared".to_string())?;
+                launch_existing_run(state.clone(), running, source, grant)
+                    .await
+                    .map_err(|error| error.message().to_owned())?;
+                child
+            }
+            _ => child,
+        },
+        None => {
+            let script = match resolved_script {
+                Some(script) => script,
+                None => resolve_composed_workflow(state, parent_run_id, topic_id, &request).await?,
+            };
+            let inline_identity = script.inline_identity();
+            let parent_budget = parent
+                .as_ref()
+                .map(|parent| parent.budget.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let record = state
+                .storage
+                .create_workflow_run(NewWorkflowRun {
+                    topic_id,
+                    parent_run_id: Some(parent_run_id),
+                    parent_seq: Some(parent_seq),
+                    dispatching_session_id: None,
+                    script_version_id: script.script_version_id,
+                    inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
+                    inline_workflow_name: inline_identity
+                        .as_ref()
+                        .map(|identity| identity.name.clone()),
+                    inline_workflow_version: inline_identity.map(|identity| identity.version),
+                    carrying_skill: script.carrying_skill.clone(),
+                    task: script.task.clone(),
+                    source: script
+                        .script_version_id
+                        .is_none()
+                        .then(|| script.source.clone()),
+                    source_hash: source_hash(&script.source),
+                    args: request.args.clone(),
+                    // The child inherits the parent's limits rather than
+                    // running unbounded. Coarse — each child gets the full
+                    // allowance again rather than drawing down a shared
+                    // pool — but confinement flows down, which is what the
+                    // budget contract promises.
+                    budget: parent_budget,
+                    engine_version: engine_version(),
+                    // Confinement flows down here too: the child's workers
+                    // stay bounded by whatever context dispatched the parent.
+                    dispatch_bound_agent_ids: parent
+                        .as_ref()
+                        .map(|parent| parent.dispatch_bound_agent_ids.clone())
+                        .unwrap_or_default(),
+                    dispatch_bound_task_definition_ids: parent
+                        .as_ref()
+                        .map(|parent| parent.dispatch_bound_task_definition_ids.clone())
+                        .unwrap_or_default(),
+                    workflow_call_tools: parent
+                        .as_ref()
+                        .and_then(|parent| parent.workflow_call_tools.clone()),
+                    inherited_worker_placement: parent
+                        .and_then(|parent| parent.inherited_worker_placement),
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            launch_existing_run(
+                state.clone(),
+                record.clone(),
+                script.source.clone(),
+                script.delivery_grant.clone(),
+            )
+            .await
+            .map_err(|error| error.message().to_owned())?;
+            record
+        }
+    };
+    let record = loop {
+        let record = state
+            .storage
+            .get_workflow_run(child.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "child workflow run disappeared".to_string())?;
+        if record.state != "running" {
+            break record;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            () = cancellation.cancelled() => {
+                if let Some(token) = state.active_workflow_runs.lock().await.get(&child.id) {
+                    token.cancel();
+                }
+                return Err("WorkflowCancelledError: parent run cancelled".into());
+            }
+        }
+    };
+    match record.state.as_str() {
+        "completed" => {
+            let output = record.final_output.unwrap_or(Value::Null);
+            state
+                .complete_workflow_journal_entry(entry_id, output.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(output)
+        }
+        other => Err(format!(
+            "WorkflowCompositionError: child workflow run {} {}: {}",
+            record.id,
+            other,
+            record.error_message.unwrap_or_default()
+        )),
+    }
+}
+
+pub(super) async fn resolve_composed_workflow(
+    state: &AppState,
+    parent_run_id: Uuid,
+    topic_id: Uuid,
+    request: &WorkflowCallRequest,
+) -> Result<EffectiveWorkflow, String> {
+    let parent = state
+        .storage
+        .get_workflow_run(parent_run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let agent_id = parent
+        .as_ref()
+        .and_then(|run| run.dispatch_bound_agent_ids.last())
+        .map(String::as_str);
+    let skills = discover_skills_for_topic(state, topic_id, agent_id).await?;
+    let script = resolve_workflow_by_name(state, topic_id, &request.name, &skills)
+        .await?
+        .ok_or_else(|| {
+            format!(
+                "WorkflowReferenceError: workflow script {:?} was not found",
+                request.name
+            )
+        })?;
+    Ok(script)
+}
+
+#[cfg(test)]
+mod tests;

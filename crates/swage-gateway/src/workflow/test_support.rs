@@ -3,31 +3,637 @@
 //! A fixture that only one module's tests use lives in that module's
 //! `tests.rs`; it moves here when a second module's tests need it.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, AtomicU64},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
-    StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowRun, WorkflowRunDetailResponse,
+    AnswerWorkflowRunHoldRequest, StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowRun,
+    WorkflowRunDetailResponse, WorkflowRunTerminalAccount,
 };
 use swage_storage::{
-    NewWorkflowJournalIntent, NewWorkflowRun, ProviderRoundStore, SessionStore, SqliteStorage,
-    Storage, ThreadStore, TopicStore, TurnStore, WorkflowRunRecord, WorkflowStore,
+    NewWorkflowJournalIntent, NewWorkflowRun, NewWorkspaceAttachment, ProviderRoundStore,
+    SessionStore, SqliteStorage, Storage, ThreadStore, TopicStore, TurnState, TurnStore,
+    WorkflowJournalRecord, WorkflowRunRecord, WorkflowStore, WorkspaceAttachmentStore,
 };
 use swage_workflow::{
-    AgentCallRequest, AgentCallResult, ResolvedWorkerPlacement, WorkflowHostError,
+    AgentCallRequest, AgentCallResult, ResolvedWorkerPlacement, RunEventPost, WorkflowHostError,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::agent_call::BARE_WORKFLOW_AGENT_ID;
+use super::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands};
+use super::hold::answer_run_hold;
+use super::host::HostCommand;
 use super::journal::{open_agent_call_attempt, resolve_agent_call_attempt};
-use super::{
-    BARE_WORKFLOW_AGENT_ID, HostCommand, PARK_TIMER_THRESHOLD_MS, run_host_commands, source_hash,
-};
+use super::resolution::CARRIED_WORKFLOW_ID_DOMAIN;
+use super::run_event::RunEventSource;
+use super::start::{source_hash, start_inline_run};
+
+use crate::error::{Json, Path};
 use crate::state::AppState;
+
+/// Create a committed local repository for worktree and placement tests.
+pub(super) fn seed_git_repo(repo: &std::path::Path) {
+    std::fs::create_dir(repo).expect("create repository");
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.invalid"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("configure repository")
+                .success()
+        );
+    }
+    std::fs::write(repo.join("seed"), "seed").expect("write seed");
+    for args in [&["add", "seed"][..], &["commit", "-m", "seed"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("commit seed")
+                .success()
+        );
+    }
+}
+
+/// The research sweep as the shipped research skill carries it.
+pub(super) fn research_sweep_source() -> &'static str {
+    crate::shipped_skills::workflow_files("research")
+        .find(|file| file.path.ends_with("/research-sweep.js"))
+        .expect("embedded research sweep")
+        .contents
+}
+
+/// The carried workflow's per-topic identity, as listing assigns it.
+pub(super) fn research_sweep_id(topic_id: Uuid) -> Uuid {
+    crate::synthetic_id::synthetic_id(
+        CARRIED_WORKFLOW_ID_DOMAIN,
+        topic_id,
+        "shipped:research/research-sweep",
+    )
+}
+
+pub(super) fn workflow_test_state() -> (AppState, Arc<SqliteStorage>) {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    (state, storage)
+}
+
+pub(super) async fn grant_workspace(
+    storage: &SqliteStorage,
+    topic_id: Uuid,
+    path: &std::path::Path,
+) -> Uuid {
+    storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id,
+            label: "test workspace".into(),
+            path: path.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant test workspace")
+        .id
+}
+
+#[derive(Default)]
+pub(super) struct PlacementWritingProvider {
+    pub(super) calls: std::sync::Mutex<std::collections::HashMap<&'static str, u32>>,
+}
+
+#[async_trait::async_trait]
+impl swage_provider::LlmProvider for PlacementWritingProvider {
+    fn model_id(&self) -> &str {
+        "placement-writer"
+    }
+    async fn complete(
+        &self,
+        _: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        unimplemented!()
+    }
+    async fn complete_with_tools(
+        &self,
+        _: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unimplemented!()
+    }
+    fn stream(
+        &self,
+        request: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        let text = request
+            .messages
+            .iter()
+            .map(swage_core::ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.contains("leave worktree unchanged") {
+            return Box::pin(futures::stream::iter(scripted_text_output("unchanged")));
+        }
+        let file = if text.contains("retained marker") {
+            "retained-marker"
+        } else if text.contains("first-marker") {
+            "first-marker"
+        } else {
+            "second-marker"
+        };
+        let mut calls = self.calls.lock().expect("placement calls");
+        let count = calls.entry(file).or_default();
+        *count += 1;
+        if *count > 1 {
+            return Box::pin(futures::stream::iter(scripted_text_output("written")));
+        }
+        Box::pin(futures::stream::iter(vec![
+            swage_core::StreamChunk::ToolUse {
+                call_id: format!("write-{file}"),
+                name: "placement_write".into(),
+                arguments: serde_json::json!({"file": file}),
+            },
+            swage_core::StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PlacementWriteTool {
+    pub(super) writes: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+}
+
+#[async_trait::async_trait]
+impl crate::tool::Tool for PlacementWriteTool {
+    fn name(&self) -> &str {
+        "placement_write"
+    }
+    fn description(&self) -> &str {
+        "Write a marker in the worker's working directory"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({"type":"object","properties":{"file":{"type":"string"}},"required":["file"]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        let file =
+            arguments["file"]
+                .as_str()
+                .ok_or_else(|| swage_core::ToolError::InvalidParameters {
+                    name: self.name().into(),
+                    message: "file is required".into(),
+                })?;
+        std::fs::write(ctx.working_directory().join(file), file).map_err(|error| {
+            swage_core::ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: error.to_string(),
+            }
+        })?;
+        self.writes
+            .lock()
+            .expect("placement writes")
+            .push((file.to_string(), ctx.working_directory().to_path_buf()));
+        Ok(serde_json::json!({"written": file}))
+    }
+}
+
+/// Serves scripted gate verdicts through `complete` and counts calls, so
+/// tests can assert a replayed gate never re-consults the model.
+pub(super) struct ScriptedGateProvider {
+    pub(super) replies: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+    pub(super) calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl swage_provider::LlmProvider for ScriptedGateProvider {
+    fn model_id(&self) -> &str {
+        "gate-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let content = self
+            .replies
+            .lock()
+            .expect("replies")
+            .pop_front()
+            .expect("scripted gate reply");
+        Ok(swage_core::CompletionResponse {
+            content: content.into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: swage_core::FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unimplemented!("gate evaluations use complete")
+    }
+
+    fn stream(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        unimplemented!("gate evaluations use complete")
+    }
+}
+
+pub(super) async fn event_gate_fixture<P: swage_provider::LlmProvider + 'static>(
+    provider: Arc<P>,
+) -> (
+    Arc<SqliteStorage>,
+    AppState,
+    swage_storage::WorkflowRunRecord,
+) {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source_hash: source_hash("return null"),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        provider,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    (storage, state, run)
+}
+
+pub(super) fn workflow_thread_exists(run_id: Uuid) -> bool {
+    let expected: String = format!("workflow-{run_id}").chars().take(15).collect();
+    std::fs::read_dir("/proc/self/task")
+        .expect("read process tasks")
+        .filter_map(Result::ok)
+        .any(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|name| name.trim() == expected)
+        })
+}
+
+pub(super) const HOLD_SCRIPT: &str = r#"
+    const decision = await hold({
+        content: "Ship the release?",
+        verdicts: ["ship", "hold"],
+    });
+    return { verdict: decision.verdict, by: decision.answered_by.agent_id };
+"#;
+
+/// A run parked on a decision, with its engine torn down and the
+/// decision waiting in the answering queue.
+pub(super) async fn parked_on_a_hold(
+    state: &AppState,
+    topic_id: Uuid,
+    storage: &Arc<SqliteStorage>,
+) -> (WorkflowRun, Uuid) {
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: HOLD_SCRIPT.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start held run");
+    wait_for_run_state(storage, started.id, "parked").await;
+    wait_for_active_workflow_run_release(state, started.id).await;
+    let hold_id = wait_for_open_hold(storage, started.id).await;
+    (started, hold_id)
+}
+
+pub(super) async fn workflow_thread_exit(run_id: Uuid) {
+    while workflow_thread_exists(run_id) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+pub(super) async fn active_workflow_run_release(state: &AppState, run_id: Uuid) {
+    while state
+        .active_workflow_runs
+        .lock()
+        .await
+        .contains_key(&run_id)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+pub(super) async fn wait_for_workflow_thread_exit(run_id: Uuid) {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        workflow_thread_exit(run_id),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("workflow thread for run {run_id} remained alive"));
+}
+
+pub(super) async fn wait_for_active_workflow_run_release(state: &AppState, run_id: Uuid) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        active_workflow_run_release(state, run_id),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("active workflow registration for run {run_id} remained installed"));
+}
+
+pub(super) fn spawn_event_loop(
+    state: AppState,
+    run_id: Uuid,
+    topic_id: Uuid,
+    replay: Vec<WorkflowJournalRecord>,
+) -> (
+    mpsc::UnboundedSender<HostCommand>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, host) = queued_event_loop(state, run_id, topic_id, replay);
+    (tx, tokio::spawn(host))
+}
+
+pub(super) fn queued_event_loop(
+    state: AppState,
+    run_id: Uuid,
+    topic_id: Uuid,
+    replay: Vec<WorkflowJournalRecord>,
+) -> (
+    mpsc::UnboundedSender<HostCommand>,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let host = run_host_commands(
+        state,
+        run_id,
+        topic_id,
+        vec![],
+        vec![],
+        None,
+        None,
+        WorkflowBudget {
+            max_agent_calls: None,
+            per_route: Default::default(),
+            max_total_tokens: None,
+            reserved_closing_tokens: None,
+            max_concurrent_agent_calls: None,
+        },
+        replay,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+        CancellationToken::new(),
+        PARK_TIMER_THRESHOLD_MS,
+        rx,
+    );
+    (tx, host)
+}
+
+pub(super) async fn send_post_event(
+    tx: &mpsc::UnboundedSender<HostCommand>,
+    kind: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let (reply, receive) = oneshot::channel();
+    tx.send(HostCommand::PostEvent {
+        event: RunEventPost {
+            kind: kind.into(),
+            payload,
+        },
+        reply,
+    })
+    .expect("post event");
+    receive.await.expect("post reply")
+}
+
+pub(super) async fn wait_for_open_hold(storage: &Arc<SqliteStorage>, run_id: Uuid) -> Uuid {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let holds = storage
+                .list_workflow_run_holds(run_id)
+                .await
+                .expect("list holds");
+            if let Some(hold) = holds.first() {
+                return hold.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hold is opened")
+}
+
+pub(super) async fn answer_open_hold(state: &AppState, hold_id: Uuid) {
+    Box::pin(answer_run_hold(
+        state,
+        AnswerWorkflowRunHoldRequest {
+            hold_id,
+            verdict: "ship".into(),
+        },
+        None,
+        RunEventSource {
+            surface: "operator",
+            agent_id: None,
+            session_id: None,
+            turn_id: None,
+        },
+    ))
+    .await
+    .expect("answer the open hold");
+}
+
+pub(super) fn fallback_test_config() -> swage_config::ResolvedConfig {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "primary-route".into(),
+        swage_config::ProviderEndpointConfig {
+            worker_staleness_threshold_ms: Some(111),
+            ..Default::default()
+        },
+    );
+    config.providers.entries.insert(
+        "fallback-route".into(),
+        swage_config::ProviderEndpointConfig {
+            worker_staleness_threshold_ms: Some(222),
+            ..Default::default()
+        },
+    );
+    config.models.default = "pinned".into();
+    config.models.entries.insert(
+        "pinned".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "primary-route".into(),
+            model_id: "pinned-wire".into(),
+            ..Default::default()
+        },
+    );
+    config.models.entries.insert(
+        "fallback".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "fallback-route".into(),
+            model_id: "fallback-wire".into(),
+            ..Default::default()
+        },
+    );
+    config
+}
+
+pub(super) async fn fallback_test_state(
+    outputs: Vec<Vec<swage_core::StreamChunk>>,
+) -> (
+    AppState,
+    Arc<SqliteStorage>,
+    Arc<ScriptedRecordingProvider>,
+    Uuid,
+) {
+    fallback_test_state_with_tools(outputs, vec![]).await
+}
+
+pub(super) async fn fallback_test_state_with_tools(
+    outputs: Vec<Vec<swage_core::StreamChunk>>,
+    tools: Vec<Arc<dyn crate::tool::Tool>>,
+) -> (
+    AppState,
+    Arc<SqliteStorage>,
+    Arc<ScriptedRecordingProvider>,
+    Uuid,
+) {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = fallback_test_config();
+    config.tools.permissions.allow = tools.iter().map(|tool| tool.name().to_string()).collect();
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(outputs.into()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(tools),
+        None,
+    );
+    (state, storage, provider, topic.id)
+}
+
+pub(super) async fn wait_for_provider_requests(
+    provider: &ScriptedRecordingProvider,
+    expected: usize,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if provider.requests.lock().expect("requests").len() >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider request");
+}
+
+pub(super) async fn wait_for_worker_turn_cancelled(storage: &SqliteStorage) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sessions = storage
+                .list_sessions_by_agent_id(BARE_WORKFLOW_AGENT_ID)
+                .await
+                .expect("worker sessions");
+            for session in sessions {
+                for thread in storage
+                    .list_by_session(session.id)
+                    .await
+                    .expect("worker threads")
+                {
+                    for turn in storage
+                        .list_turns_by_thread(thread.id)
+                        .await
+                        .expect("worker turns")
+                    {
+                        match turn.state {
+                            TurnState::Cancelled => return,
+                            TurnState::Interrupted | TurnState::Completed | TurnState::Failed => {
+                                panic!("cancelled worker turn ended {:?}", turn.state)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker turn becomes cancelled");
+}
+
+pub(super) async fn terminal_account_of(
+    storage: &SqliteStorage,
+    run_id: Uuid,
+) -> WorkflowRunTerminalAccount {
+    let record = storage
+        .get_workflow_run(run_id)
+        .await
+        .expect("run")
+        .expect("present");
+    let account = record
+        .terminal_account
+        .unwrap_or_else(|| panic!("run {run_id} recorded no terminal account"));
+    serde_json::from_value(account).expect("terminal account matches the recorded contract")
+}
+
+pub(super) fn scripted_state(
+    storage: &Arc<SqliteStorage>,
+    outputs: Vec<Vec<swage_core::StreamChunk>>,
+) -> (AppState, Arc<ScriptedRecordingProvider>) {
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::from(outputs)),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        Arc::clone(storage) as Arc<dyn Storage>,
+        Arc::clone(storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    (state, provider)
+}
 
 /// A run and a started journal entry for a worker call, as the host
 /// would have created them before dispatching one.

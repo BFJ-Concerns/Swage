@@ -1,3 +1,162 @@
 //! The HTTP surface for a topic's saved workflow scripts: creating,
 //! listing, reading and updating them, and the wire form of a script.
 //! Listing shows every effective workflow; a carried one is read-only.
+
+use axum::extract::State;
+use serde_json::Value;
+use swage_protocol::client::workflow::{
+    CreateWorkflowScriptRequest, UpdateWorkflowScriptRequest, WorkflowArgumentContract,
+    WorkflowScript, WorkflowScriptListResponse,
+};
+use uuid::Uuid;
+
+use super::internal;
+use super::resolution::{
+    EffectiveWorkflow, discover_skills_for_topic, list_effective_workflows, resolve_workflow_by_id,
+};
+
+use crate::error::{ApiError, Json, Path};
+use crate::state::AppState;
+
+fn effective_script_wire(workflow: EffectiveWorkflow) -> WorkflowScript {
+    WorkflowScript {
+        id: workflow.id,
+        topic_id: workflow.topic_id,
+        name: workflow.name,
+        description: workflow.description,
+        head_version: workflow.head_version,
+        carrying_skill: workflow.carrying_skill,
+        has_delivery_grant: workflow.delivery_grant.is_some(),
+        has_captured_sources_grant: workflow.captured_sources_grant,
+        argument_contract: argument_contract(workflow.argument_schema),
+        created_at: workflow.created_at,
+        updated_at: workflow.updated_at,
+    }
+}
+
+fn argument_contract(schema: Option<Value>) -> WorkflowArgumentContract {
+    match schema {
+        Some(schema) => WorkflowArgumentContract::Declared { schema },
+        None => WorkflowArgumentContract::Unconstrained,
+    }
+}
+
+pub async fn create_script(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+    Json(request): Json<CreateWorkflowScriptRequest>,
+) -> Result<Json<WorkflowScript>, ApiError> {
+    state
+        .topic_store
+        .get(topic_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
+    let change = crate::service::create_workflow_script(
+        &state,
+        crate::service::WorkflowScriptDraft {
+            topic_id,
+            name: request.name,
+            description: request.description,
+            source: request.source,
+            delivery_grant: request.delivery_grant,
+            captured_sources_grant: request.captured_sources_grant.unwrap_or_default(),
+            authoring_session_id: None,
+        },
+        OPERATOR_SURFACE,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    get_script(State(state), Path(change.script_id)).await
+}
+
+pub async fn list_scripts(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+) -> Result<Json<WorkflowScriptListResponse>, ApiError> {
+    state
+        .topic_store
+        .get(topic_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
+    let skills = discover_skills_for_topic(&state, topic_id, None)
+        .await
+        .map_err(internal)?;
+    let scripts = list_effective_workflows(&state, topic_id, &skills)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(effective_script_wire)
+        .collect();
+    Ok(Json(WorkflowScriptListResponse { scripts }))
+}
+
+pub(crate) async fn list_scripts_for_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<WorkflowScriptListResponse, String> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("session {session_id} was not found"))?;
+    let skills = crate::websocket::discover_available_for_session(state, session_id).await?;
+    let scripts = list_effective_workflows(state, session.topic_id, &skills)
+        .await?
+        .into_iter()
+        .map(effective_script_wire)
+        .collect();
+    Ok(WorkflowScriptListResponse { scripts })
+}
+
+pub async fn get_script(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowScript>, ApiError> {
+    let workflow = resolve_workflow_by_id(&state, id, None)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow script", id))?;
+    Ok(Json(effective_script_wire(workflow)))
+}
+
+pub async fn update_script(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<UpdateWorkflowScriptRequest>,
+) -> Result<Json<WorkflowScript>, ApiError> {
+    let workflow = resolve_workflow_by_id(&state, id, None)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow script", id))?;
+    if workflow.immutable {
+        return Err(ApiError::conflict(
+            "carried and built-in workflow scripts are immutable; create a same-named workflow in the topic to customise it".into(),
+        ));
+    }
+    crate::service::update_workflow_script(
+        &state,
+        id,
+        crate::service::WorkflowScriptEdit {
+            description: request.description,
+            source: request.source,
+            delivery_grant: request.delivery_grant,
+            captured_sources_grant: request.captured_sources_grant,
+            authoring_session_id: None,
+        },
+        OPERATOR_SURFACE,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    get_script(State(state), Path(id)).await
+}
+
+/// The surface name an operator's own change is recorded under.
+const OPERATOR_SURFACE: &str = "operator_http";
+
+#[cfg(test)]
+mod tests;

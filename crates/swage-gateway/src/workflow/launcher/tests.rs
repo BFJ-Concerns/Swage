@@ -1,0 +1,353 @@
+use std::sync::Arc;
+
+use axum::extract::State;
+use serde_json::Value;
+use swage_storage::{
+    NewSession, NewWorkflowScript, SessionStore, SqliteStorage, Storage, TaskDefinitionStore,
+    TopicStore, WorkflowStore,
+};
+use uuid::Uuid;
+
+use super::{GatewayWorkflowLauncher, WorkflowLauncher};
+
+use crate::error::Path;
+use crate::state::AppState;
+use crate::test_support::NamedTool;
+use crate::workflow::cancellation::cancel_run;
+use crate::workflow::test_support::{
+    ScriptedRecordingProvider, research_sweep_id, research_sweep_source, scripted_state,
+    scripted_text_output, wait_for_terminal, workflow_test_state,
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_tool_name_resolution_reaches_a_shipped_carried_workflow() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let session = storage
+        .create_session(NewSession {
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .expect("session");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(session.id);
+
+    let started = GatewayWorkflowLauncher::new(state.clone())
+        .start_by_name(session.id, "research-sweep", Value::Null, None, false)
+        .await
+        .expect("shipped name resolution");
+    let run_id: Uuid = serde_json::from_value(started["id"].clone()).expect("run id");
+    wait_for_terminal(&state, run_id).await;
+    let run = storage
+        .get_workflow_run(run_id)
+        .await
+        .expect("run query")
+        .expect("run");
+    assert_eq!(run.script_id, Some(research_sweep_id(topic.id)));
+    assert_eq!(run.script_name.as_deref(), Some("research-sweep"));
+    assert_eq!(run.script_version, Some(1));
+    assert_eq!(run.carrying_skill.as_deref(), Some("research"));
+    assert_eq!(run.source.as_deref(), Some(research_sweep_source()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_ends_before_its_run_returns_the_run_still_running() {
+    let _guard = crate::test_support::SwageHomeGuard::new();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::turn::tests::PendingProvider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    let result = GatewayWorkflowLauncher::new(state.clone())
+        .with_wait_limit(std::time::Duration::from_millis(500))
+        .start_inline(
+            session.id,
+            "return await agent('work that outlasts the wait');",
+            Value::Null,
+            None,
+            true,
+        )
+        .await
+        .expect("a wait that ends is not a failed call");
+
+    let run_id: Uuid = serde_json::from_value(result["id"].clone()).expect("run id");
+    assert_eq!(result["state"], "running");
+    assert_eq!(result["view_url"], format!("/workflow-runs/{run_id}"));
+    let run = storage
+        .get_workflow_run(run_id)
+        .await
+        .expect("run query")
+        .expect("run");
+    assert_eq!(run.state, "running", "the run goes on after the wait ends");
+    cancel_run(State(state.clone()), Path(run_id))
+        .await
+        .expect("stop the run");
+    wait_for_terminal(&state, run_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_launches_carry_task_bounds_and_fail_closed_when_the_task_disappears() {
+    let _guard = crate::test_support::SwageHomeGuard::new();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "restricted".into(),
+            instructions: "Remain within the restricted task.".into(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow": [], "deny": [], "bundles": {}, "require_approval": []
+            })),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("store task definition");
+    let source = "return await agent('bounded workflow work');";
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "bounded-workflow".into(),
+            description: String::new(),
+            source: source.into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("store workflow");
+    let session = storage
+        .create_session(NewSession {
+            metadata: Some(serde_json::json!({"task_definition": "restricted"})),
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .expect("session");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(session.id);
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::from([scripted_text_output(
+            "bounded work completed",
+        )])),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let config = swage_config::ResolvedConfig {
+        tools: swage_config::ToolConfig {
+            permissions: swage_config::ToolPermissionConfig {
+                allow: vec!["shell".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(NamedTool::new("shell")) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+
+    let started = GatewayWorkflowLauncher::new(state.clone())
+        .start_by_name(session.id, "bounded-workflow", Value::Null, None, false)
+        .await
+        .expect("start task-bounded workflow");
+    let run_id: Uuid = serde_json::from_value(started["id"].clone()).expect("run id");
+    wait_for_terminal(&state, run_id).await;
+    let run = storage
+        .get_workflow_run(run_id)
+        .await
+        .expect("run query")
+        .expect("run");
+    assert_eq!(run.dispatch_bound_task_definition_ids, vec!["restricted"]);
+    assert_eq!(run.state, "completed");
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let worker_session_id = journal[0].result.as_ref().unwrap()["session_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .expect("worker session id");
+    let worker_session = storage
+        .get_session(worker_session_id)
+        .await
+        .expect("worker session query")
+        .expect("worker session");
+    assert_eq!(
+        crate::turn::dispatch_bound_task_definition_ids(worker_session.metadata.as_ref())
+            .expect("worker task bounds"),
+        vec!["restricted"]
+    );
+    assert!(
+        provider.requests.lock().expect("requests")[0]
+            .tool_definitions
+            .is_empty(),
+        "the caller's task overlay must remove shell from the workflow worker"
+    );
+
+    assert!(
+        storage
+            .delete_task_definition("restricted")
+            .await
+            .expect("delete task definition")
+    );
+    let started = GatewayWorkflowLauncher::new(state.clone())
+        .start_by_name(session.id, "bounded-workflow", Value::Null, None, false)
+        .await
+        .expect("start workflow with stale task bound");
+    let stale_run_id: Uuid = serde_json::from_value(started["id"].clone()).expect("stale run id");
+    wait_for_terminal(&state, stale_run_id).await;
+    let stale_run = storage
+        .get_workflow_run(stale_run_id)
+        .await
+        .expect("stale run query")
+        .expect("stale run");
+    assert_eq!(stale_run.state, "failed");
+    assert!(
+        stale_run
+            .error_message
+            .as_deref()
+            .is_some_and(|error| error.contains("no task definition 'restricted' exists"))
+    );
+    assert_eq!(
+        provider.requests.lock().expect("requests").len(),
+        1,
+        "a missing inherited task bound must fail before provider dispatch"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_launches_preserve_call_scoped_tools_through_nested_runs() {
+    let _guard = crate::test_support::SwageHomeGuard::new();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "inner-bounded".into(),
+            description: String::new(),
+            source: "return await agent('nested bounded work');".into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("store inner workflow");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "outer-bounded".into(),
+            description: String::new(),
+            source: "return await workflow('inner-bounded', {});".into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("store outer workflow");
+    let session = storage
+        .create_session(NewSession {
+            metadata: Some(serde_json::json!({
+                crate::turn::WORKFLOW_CALL_TOOLS_METADATA_KEY: ["workflow_run"]
+            })),
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .expect("call-scoped worker session");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(session.id);
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::from([scripted_text_output(
+            "nested bounded work completed",
+        )])),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let config = swage_config::ResolvedConfig {
+        tools: swage_config::ToolConfig {
+            permissions: swage_config::ToolPermissionConfig {
+                allow: vec!["workflow_run".into(), "shell".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(crate::tool::workflow_run::WorkflowRunTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(NamedTool::new("shell")) as Arc<dyn crate::tool::Tool>,
+        ]),
+        None,
+    );
+
+    let started = GatewayWorkflowLauncher::new(state.clone())
+        .start_by_name(session.id, "outer-bounded", Value::Null, None, false)
+        .await
+        .expect("launch workflow from call-scoped worker");
+    let parent_id: Uuid = serde_json::from_value(started["id"].clone()).expect("run id");
+    wait_for_terminal(&state, parent_id).await;
+
+    let runs = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .expect("workflow runs");
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| {
+        run.workflow_call_tools.as_deref() == Some(["workflow_run".to_string()].as_slice())
+    }));
+    let request = provider
+        .requests
+        .lock()
+        .expect("requests")
+        .first()
+        .cloned()
+        .expect("nested worker request");
+    let advertised_tools = request
+        .tool_definitions
+        .iter()
+        .map(|definition| definition["name"].as_str().expect("tool name"))
+        .collect::<Vec<_>>();
+    assert_eq!(advertised_tools, vec!["workflow_run"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_accounts_start_with_wait_returns_the_settled_run() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, _) = scripted_state(&storage, vec![]);
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    let launcher = GatewayWorkflowLauncher::new(state);
+    for (source, expected) in [
+        ("return 42;", "completed"),
+        ("await agent('bad', {bogusOption: true});", "failed"),
+    ] {
+        let result = launcher
+            .start_inline(session.id, source, Value::Null, None, true)
+            .await
+            .expect("start");
+        assert_eq!(result["state"], expected);
+        if expected == "completed" {
+            assert_eq!(result["final_output"], 42);
+            assert_eq!(result["workers_dispatched"], 0);
+        }
+    }
+}

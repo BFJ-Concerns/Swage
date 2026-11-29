@@ -2,3 +2,230 @@
 //!
 //! The run record's wire form, the detail of one run with its journal,
 //! holds and metrics, and the list of a topic's runs.
+
+use axum::extract::{Query, State};
+use serde::Deserialize;
+use serde_json::Value;
+use swage_protocol::client::workflow::{
+    WorkflowBudget, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunHandover,
+    WorkflowRunHoldState, WorkflowRunInterruption, WorkflowRunListResponse, WorkflowRunState,
+    WorkflowRunTerminalAccount,
+};
+use swage_storage::WorkflowRunRecord;
+use uuid::Uuid;
+
+use super::hold::run_hold_projections;
+use super::internal;
+use super::journal::journal_with_live_workers;
+
+use crate::error::{ApiError, Json, Path};
+use crate::state::AppState;
+
+#[cfg(test)]
+use super::staged_pauses::workflow_test_hook;
+
+pub(super) fn run_state(state: &str) -> Result<WorkflowRunState, ApiError> {
+    match state {
+        "running" => Ok(WorkflowRunState::Running),
+        "completed" => Ok(WorkflowRunState::Completed),
+        "failed" => Ok(WorkflowRunState::Failed),
+        "cancelled" => Ok(WorkflowRunState::Cancelled),
+        "interrupted" => Ok(WorkflowRunState::Interrupted),
+        "parked" => Ok(WorkflowRunState::Parked),
+        other => Err(internal(format!("unknown workflow run state: {other}"))),
+    }
+}
+
+pub(super) fn budget_wire(value: &Value) -> WorkflowBudget {
+    serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+pub(super) fn run_wire(record: WorkflowRunRecord) -> Result<WorkflowRun, ApiError> {
+    let script_name = match (record.script_name, record.source.as_deref()) {
+        (Some(name), _) => Some(name),
+        (None, Some(source)) => swage_workflow::script_meta(source).map_err(internal)?.name,
+        (None, None) => None,
+    };
+    Ok(WorkflowRun {
+        dispatching_session_id: record.dispatching_session_id,
+        wake_at: record.wake_at,
+        id: record.id,
+        topic_id: record.topic_id,
+        script_id: record.script_id,
+        script_name,
+        script_version: record.script_version,
+        carrying_skill: record.carrying_skill,
+        task: record.task,
+        source: record.source,
+        source_hash: record.source_hash,
+        state: run_state(&record.state)?,
+        args: record.args,
+        budget: budget_wire(&record.budget),
+        final_output: record.final_output,
+        handover: record
+            .handover
+            .map(serde_json::from_value::<WorkflowRunHandover>)
+            .transpose()
+            .map_err(|error| {
+                internal(format!(
+                    "workflow run {} handover does not match the recorded contract: {error}",
+                    record.id
+                ))
+            })?,
+        terminal_account: record
+            .terminal_account
+            .map(serde_json::from_value::<WorkflowRunTerminalAccount>)
+            .transpose()
+            .map_err(|error| {
+                internal(format!(
+                    "workflow run {} terminal account does not match the recorded contract: {error}",
+                    record.id
+                ))
+            })?,
+        interruptions: record
+            .interruptions
+            .into_iter()
+            .map(serde_json::from_value::<WorkflowRunInterruption>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                internal(format!(
+                    "workflow run {} interruption record does not match the recorded contract: {error}",
+                    record.id
+                ))
+            })?,
+        error_message: record.error_message,
+        created_at: record.created_at,
+        completed_at: record.completed_at,
+    })
+}
+
+pub(crate) fn ending_notice(
+    run: WorkflowRunRecord,
+) -> Result<swage_protocol::client::workflow::WorkflowRunEndingNotice, ApiError> {
+    Ok(swage_protocol::client::workflow::WorkflowRunEndingNotice {
+        run_id: run.id,
+        script_name: run.script_name,
+        state: run_state(&run.state)?,
+        completed_at: run.completed_at,
+    })
+}
+
+pub async fn get_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowRunDetailResponse>, ApiError> {
+    let run = state
+        .storage
+        .get_workflow_run(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    let entries = state
+        .storage
+        .list_workflow_journal(id)
+        .await
+        .map_err(internal)?;
+    // Wake economics are derived, never stored: the journal and the event
+    // queue already hold the history, so the counters cannot drift from it.
+    let mut gate_evaluations = 0u32;
+    let mut gate_wakes = 0u32;
+    let mut gate_suppressions = 0u32;
+    for entry in &entries {
+        if entry.kind == "gate" && entry.status == "completed" {
+            gate_evaluations += 1;
+            match entry
+                .result
+                .as_ref()
+                .and_then(|result| result.get("wake"))
+                .and_then(Value::as_bool)
+            {
+                Some(true) => gate_wakes += 1,
+                Some(false) => gate_suppressions += 1,
+                None => {}
+            }
+        }
+    }
+    let events = state
+        .storage
+        .list_workflow_run_events(id)
+        .await
+        .map_err(internal)?;
+    let wake_metrics = swage_protocol::client::workflow::WorkflowWakeMetrics {
+        gate_evaluations,
+        gate_wakes,
+        gate_suppressions,
+        events_posted: events.len() as u32,
+        events_pending: events
+            .iter()
+            .filter(|event| event.delivered_at.is_none())
+            .count() as u32,
+    };
+    // The run detail is the read that carries the provider rounds, so a
+    // reader can tell an outstanding request from a tool loop. Every attempt
+    // the entry dispatched contributes its own rounds, ordered by attempt and
+    // then by round: a call interrupted and re-dispatched would otherwise
+    // surface only the attempt that finished, hiding the rounds the
+    // interrupted one actually made.
+    #[cfg(test)]
+    workflow_test_hook::pause_once(id).await;
+    let journal = journal_with_live_workers(&state, id, entries, true)
+        .await
+        .map_err(internal)?;
+    let holds = run_hold_projections(&state, id).await?;
+    // Hold economics are derived the same way the wake economics are: the
+    // hold rows and their rejections are the history, and a stored counter
+    // could only drift from them.
+    let hold_metrics = swage_protocol::client::workflow::WorkflowHoldMetrics {
+        holds_open: holds
+            .iter()
+            .filter(|hold| matches!(hold.state, WorkflowRunHoldState::Open))
+            .count() as u32,
+        holds_answered: holds
+            .iter()
+            .filter(|hold| matches!(hold.state, WorkflowRunHoldState::Answered))
+            .count() as u32,
+        answers_rejected: holds
+            .iter()
+            .map(|hold| hold.rejections.len())
+            .sum::<usize>() as u32,
+    };
+    let timer_wake_at = run.timer_wake_at;
+    Ok(Json(WorkflowRunDetailResponse {
+        run: run_wire(run)?,
+        timer_wake_at,
+        journal,
+        wake_metrics,
+        holds,
+        hold_metrics,
+    }))
+}
+
+#[derive(Default, Deserialize)]
+pub struct WorkflowRunListQuery {
+    task: Option<String>,
+}
+
+pub async fn list_runs(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+    Query(query): Query<WorkflowRunListQuery>,
+) -> Result<Json<WorkflowRunListResponse>, ApiError> {
+    let runs = state
+        .storage
+        .list_workflow_runs(topic_id)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter(|run| {
+            query
+                .task
+                .as_ref()
+                .is_none_or(|task| run.task.as_ref() == Some(task))
+        })
+        .map(run_wire)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(WorkflowRunListResponse { runs }))
+}
+
+#[cfg(test)]
+mod tests;

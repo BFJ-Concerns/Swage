@@ -12,7 +12,7 @@ Primary sources are `crates/swage-isolate/src/lib.rs` (the JS sandbox),
 `crates/swage-workflow/src/engine.rs` (the workflow API shim),
 `crates/swage-workflow/src/host_calls.rs` (host bindings),
 `crates/swage-workflow/src/host.rs` (the `WorkflowHost` trait) and
-`crates/swage-gateway/src/workflow.rs` (journalling, parking, budget,
+`crates/swage-gateway/src/workflow/` (journalling, parking, budget,
 handover, wake loop).
 
 ## Run lifecycle
@@ -133,9 +133,9 @@ selected at creation.
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
 accepts being served at, in the `effort` vocabulary. `session()` and `send()`
 do not take it. Before the call's worker exists, `refuse_below_effort_floor`
-(`crates/swage-gateway/src/workflow.rs`) resolves the call's effort against
-the model it would run on and fails the call with `EffortFloorError`, naming
-the shortfall, in three cases: the requested level clamps to one below the
+(`crates/swage-gateway/src/workflow/agent_call.rs`) resolves the call's effort
+against the model it would run on and fails the call with `EffortFloorError`,
+naming the shortfall, in three cases: the requested level clamps to one below the
 floor, the call sets no effort and its model's catalogue entry has no
 `default_effort`, or the model declares no effort control. The refusal is
 journalled with the call and no provider request is made. A call served by
@@ -779,7 +779,7 @@ from the moment the run reaches a terminal state.
 
 Primary source: `crates/swage-protocol/src/client/workflow.rs`
 (`WorkflowRunTerminalAccount` and its children);
-`crates/swage-gateway/src/workflow.rs` (`terminal_account_from_journal`,
+`crates/swage-gateway/src/workflow/ending.rs` (`terminal_account_from_journal`,
 `record_terminal_account`, `retained_placements`).
 
 ### Ending
