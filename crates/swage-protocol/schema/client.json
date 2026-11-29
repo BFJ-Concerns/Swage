@@ -3348,6 +3348,30 @@
       ],
       "type": "object"
     },
+    "PageTokenQuery": {
+      "description": "The query a WebSocket URL carries to present the page token:\n`…/ws?page_token=<token>`.",
+      "properties": {
+        "page_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_token"
+      ],
+      "type": "object"
+    },
+    "PageTokenResponse": {
+      "description": "The gateway's page token for this run, as `GET /api/page-token` answers.",
+      "properties": {
+        "page_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_token"
+      ],
+      "type": "object"
+    },
     "PairClientRequest": {
       "additionalProperties": false,
       "description": "Redeem a pairing code for the gateway's token. A few wrong codes in a row\nspend every outstanding code, and the person pairing issues a new one.",
@@ -11657,6 +11681,12 @@
     "orientation_find": {
       "$ref": "#/$defs/OrientationFindResponse"
     },
+    "page_token": {
+      "$ref": "#/$defs/PageTokenResponse"
+    },
+    "page_token_query": {
+      "$ref": "#/$defs/PageTokenQuery"
+    },
     "pair_client_request": {
       "$ref": "#/$defs/PairClientRequest"
     },
@@ -11946,6 +11976,8 @@
     "pairing_code",
     "pair_client_request",
     "pair_client_response",
+    "page_token",
+    "page_token_query",
     "save_security_settings",
     "model_discovery",
     "save_provider_settings",
