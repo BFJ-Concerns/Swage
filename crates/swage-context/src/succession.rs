@@ -22,7 +22,7 @@
 //! context, the runtime's compactor handles it as before, and the report
 //! records the attempt.
 
-use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role};
+use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role, UnusableSummary};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_provider::LlmProvider;
 
@@ -81,14 +81,8 @@ pub enum SuccessionError {
     /// The summariser that filled the slot failed; the message is its own.
     #[error("the summariser failed: {0}")]
     Summariser(String),
-    #[error("the summarising provider returned an empty summary")]
-    EmptySummary,
-    #[error("the summary reached its output limit and was cut short")]
-    SummaryCut,
-    #[error("the summarising provider refused to write the summary")]
-    SummaryRefused,
-    #[error("the summarising provider's content filter stopped the summary")]
-    SummaryFiltered,
+    #[error(transparent)]
+    Unusable(#[from] UnusableSummary),
     #[error("the diagnosis could not be written: {0}")]
     Diagnosis(String),
     #[error("the summariser's instruction could not be selected: {0}")]
@@ -269,7 +263,7 @@ async fn complete_summary(
     let unusable = response.as_ref().ok().and_then(|response| {
         call.response = Some(response.content.clone());
         call.provider_stop_reason = response.provider_stop_reason.clone();
-        unusable_summary(&response.finish_reason, &response.content)
+        UnusableSummary::of(&response.finish_reason, &response.content)
     });
     if let Some(unusable) = &unusable {
         call.failure_reason = Some(unusable.to_string());
@@ -277,26 +271,8 @@ async fn complete_summary(
     calls.push(call);
     let response = response?;
     match unusable {
-        Some(unusable) => Err(unusable),
+        Some(unusable) => Err(unusable.into()),
         None => Ok(response.content),
-    }
-}
-
-/// Why a summary reply cannot stand in for the history it summarises, when
-/// it cannot. Notes cut at the output limit stop mid-account, and nothing in
-/// them says so; a refusal's or a filter's words read as notes and say
-/// nothing of the conversation; an empty reply carries nothing. None of them
-/// is handed on as though it were whole notes.
-pub fn unusable_summary(
-    finish_reason: &swage_core::FinishReason,
-    content: &str,
-) -> Option<SuccessionError> {
-    match finish_reason {
-        swage_core::FinishReason::Length => Some(SuccessionError::SummaryCut),
-        swage_core::FinishReason::Refusal => Some(SuccessionError::SummaryRefused),
-        swage_core::FinishReason::ContentFilter => Some(SuccessionError::SummaryFiltered),
-        _ if content.trim().is_empty() => Some(SuccessionError::EmptySummary),
-        _ => None,
     }
 }
 
@@ -431,7 +407,7 @@ pub fn successor_after(
         return Err(SuccessionError::SplitUnavailable(summarised));
     }
     if summary.trim().is_empty() {
-        return Err(SuccessionError::EmptySummary);
+        return Err(SuccessionError::Unusable(UnusableSummary::Empty));
     }
     let newer = &request.history[summarised..];
     let tokens_before = tokeniser.count_messages(request.history);
@@ -846,14 +822,14 @@ mod tests {
             (
                 FinishReason::Refusal,
                 None,
-                SuccessionError::SummaryRefused,
-                SuccessionError::SummaryRefused.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Refused),
+                SuccessionError::Unusable(UnusableSummary::Refused).to_string(),
             ),
             (
                 FinishReason::ContentFilter,
                 Some("Provider safety rule: summary blocked."),
-                SuccessionError::SummaryFiltered,
-                SuccessionError::SummaryFiltered.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Filtered),
+                SuccessionError::Unusable(UnusableSummary::Filtered).to_string(),
             ),
         ] {
             let provider = RecordingProvider {
@@ -910,7 +886,10 @@ mod tests {
         )
         .await
         .expect_err("a blank summary would discard the older half for nothing");
-        assert!(matches!(error, SuccessionError::EmptySummary));
+        assert!(matches!(
+            error,
+            SuccessionError::Unusable(UnusableSummary::Empty)
+        ));
     }
 
     #[tokio::test]

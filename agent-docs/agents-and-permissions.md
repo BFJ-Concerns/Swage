@@ -764,7 +764,14 @@ with four globals:
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
   `elements`) or a raw `[{ role, text }]` array to the output, in call
-  order.
+  order. A message taken from `elements` — in its element or on its own —
+  reaches the context whole, with any tool calls, tool results and images it
+  carries beyond the role and text the script sees. A message the script
+  writes is text in the `system`, `user` or `assistant` role; one in the
+  `tool` role fails the assembly, and the default assembly serves the turn.
+  A composition that holds only part of a tool round — a result without
+  the call it answers, or a call without its result — fails the same way,
+  since providers refuse such a request: pass on a tool round whole.
 - `omit(name, reason)` — declares that the composition deliberately leaves
   the named element out. Any baseline element neither added nor declared
   through `omit` is restored with a warning.

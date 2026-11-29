@@ -278,6 +278,42 @@ impl ChatMessage {
             })
     }
 
+    /// The ids of the tool calls this message raises, in either stored
+    /// shape: an assistant message's calls, or the replayed parts of a tool
+    /// round.
+    pub fn raised_call_ids(&self) -> impl Iterator<Item = &str> {
+        let calls = self
+            .tool_calls
+            .iter()
+            .flatten()
+            .map(|call| call.call_id.as_str());
+        let replayed = self
+            .tool_replay
+            .iter()
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            });
+        calls.chain(replayed)
+    }
+
+    /// The ids of the tool calls whose results this message carries, in
+    /// either stored shape. A tool-role message with no call id answers none
+    /// it could be matched to.
+    pub fn answered_call_ids(&self) -> impl Iterator<Item = &str> {
+        let answered = self.tool_call_id.as_deref().into_iter();
+        let replayed = self
+            .tool_replay
+            .iter()
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            });
+        answered.chain(replayed)
+    }
+
     pub fn text_content(&self) -> String {
         self.content
             .iter()
@@ -288,6 +324,95 @@ impl ChatMessage {
             .collect::<Vec<_>>()
             .join("")
     }
+}
+
+/// A tool round a message list holds only half of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncompleteToolRound {
+    /// A message carries a tool result whose call no earlier message raises.
+    ResultWithoutCall {
+        /// The position of the message carrying the result.
+        position: usize,
+        /// The id of the call it answers, where it names one.
+        call_id: Option<String>,
+    },
+    /// A message raises a tool call whose result no later message carries.
+    CallWithoutResult {
+        /// The position of the message raising the call.
+        position: usize,
+        /// The id of the call.
+        call_id: String,
+    },
+}
+
+impl std::fmt::Display for IncompleteToolRound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ResultWithoutCall {
+                position,
+                call_id: Some(call_id),
+            } => write!(
+                f,
+                "message {position} is the result of tool call '{call_id}', which no earlier message raises"
+            ),
+            Self::ResultWithoutCall {
+                position,
+                call_id: None,
+            } => write!(f, "message {position} is a tool result that names no call"),
+            Self::CallWithoutResult { position, call_id } => write!(
+                f,
+                "message {position} raises tool call '{call_id}', whose result no later message carries"
+            ),
+        }
+    }
+}
+
+/// The first half-held tool round in `messages`: a tool result whose call no
+/// earlier message raises, or a tool call whose result no later message
+/// carries, whichever comes first.
+///
+/// Providers refuse a request holding either, so a context that would hold
+/// one is not sent.
+pub fn incomplete_tool_round(messages: &[ChatMessage]) -> Option<IncompleteToolRound> {
+    let mut raised = std::collections::HashSet::new();
+    let mut answered_later: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (position, message) in messages.iter().enumerate() {
+        for call_id in message.answered_call_ids() {
+            answered_later.insert(call_id, position);
+        }
+    }
+    for (position, message) in messages.iter().enumerate() {
+        for call_id in message.raised_call_ids() {
+            raised.insert(call_id);
+            if answered_later
+                .get(call_id)
+                .is_none_or(|&answered| answered < position)
+            {
+                return Some(IncompleteToolRound::CallWithoutResult {
+                    position,
+                    call_id: call_id.to_owned(),
+                });
+            }
+        }
+        if !message.carries_tool_result() {
+            continue;
+        }
+        let mut answered = message.answered_call_ids().peekable();
+        if answered.peek().is_none() {
+            return Some(IncompleteToolRound::ResultWithoutCall {
+                position,
+                call_id: None,
+            });
+        }
+        if let Some(call_id) = answered.find(|call_id| !raised.contains(*call_id)) {
+            return Some(IncompleteToolRound::ResultWithoutCall {
+                position,
+                call_id: Some(call_id.to_owned()),
+            });
+        }
+    }
+    None
 }
 
 impl PartialEq for ChatMessage {
@@ -355,6 +480,56 @@ pub fn sanitize_tool_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(call_id: &str) -> crate::tool::ToolCall {
+        crate::tool::ToolCall {
+            call_id: call_id.into(),
+            name: "file_list".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn a_tool_result_after_its_call_is_answered() {
+        let messages = vec![
+            ChatMessage::new(Role::User, "list the files"),
+            ChatMessage::assistant_tool_calls("", vec![call("c1"), call("c2")]),
+            ChatMessage::tool_result("c1", "a.txt"),
+            ChatMessage::tool_result("c2", "b.txt"),
+        ];
+        assert_eq!(incomplete_tool_round(&messages), None);
+    }
+
+    #[test]
+    fn a_tool_call_whose_result_was_cut_is_found() {
+        let messages = vec![
+            ChatMessage::new(Role::User, "list the files"),
+            ChatMessage::assistant_tool_calls("", vec![call("c1"), call("c2")]),
+            ChatMessage::tool_result("c1", "a.txt"),
+        ];
+        assert_eq!(
+            incomplete_tool_round(&messages),
+            Some(IncompleteToolRound::CallWithoutResult {
+                position: 1,
+                call_id: "c2".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_tool_result_whose_call_was_cut_is_found() {
+        let messages = vec![
+            ChatMessage::tool_result("c1", "a.txt"),
+            ChatMessage::new(Role::Assistant, "done"),
+        ];
+        assert_eq!(
+            incomplete_tool_round(&messages),
+            Some(IncompleteToolRound::ResultWithoutCall {
+                position: 0,
+                call_id: Some("c1".to_owned()),
+            })
+        );
+    }
 
     // -- Construction ----------------------------------------------------------
 
