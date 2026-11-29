@@ -16,6 +16,7 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::http::recorded_endpoint;
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 // ---------------------------------------------------------------------------
@@ -171,6 +172,42 @@ struct GenerateContentResponse {
     candidates: Vec<Candidate>,
     #[serde(default)]
     usage_metadata: Option<UsageMetadata>,
+    /// Present when Google blocked the prompt itself, in which case there
+    /// are no candidates.
+    #[serde(default)]
+    prompt_feedback: Option<PromptFeedback>,
+}
+
+/// Google's account of a prompt it would not answer.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct PromptFeedback {
+    #[serde(default)]
+    block_reason: Option<String>,
+    #[serde(default)]
+    block_reason_message: Option<String>,
+}
+
+impl GenerateContentResponse {
+    /// Why the prompt was blocked, in Google's words, when it was.
+    fn prompt_block(&self) -> Option<String> {
+        let feedback = self.prompt_feedback.as_ref()?;
+        let reason = feedback.block_reason.as_deref()?;
+        Some(match feedback.block_reason_message.as_deref() {
+            Some(message) if !message.trim().is_empty() => {
+                format!("prompt blocked ({reason}): {message}")
+            }
+            _ => format!("prompt blocked ({reason})"),
+        })
+    }
+
+    /// The provider's own words on why the reply stopped: the prompt's
+    /// block, or the first candidate's finish message and blocking
+    /// categories.
+    fn stop_reason(&self) -> Option<String> {
+        self.prompt_block()
+            .or_else(|| self.candidates.first().and_then(Candidate::stop_reason))
+    }
 }
 
 /// A single candidate response.
@@ -180,6 +217,44 @@ struct Candidate {
     content: Option<GeminiContent>,
     #[serde(default)]
     finish_reason: Option<String>,
+    /// The provider's explanation of why generation stopped, when it gives one.
+    #[serde(default)]
+    finish_message: Option<String>,
+    #[serde(default)]
+    safety_ratings: Vec<SafetyRating>,
+}
+
+/// A safety rating on a candidate; `blocked` marks the categories that
+/// stopped it.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct SafetyRating {
+    category: String,
+    #[serde(default)]
+    blocked: bool,
+}
+
+impl Candidate {
+    /// The provider's own words on why this candidate stopped: its finish
+    /// message, then the safety categories that blocked it.
+    fn stop_reason(&self) -> Option<String> {
+        let blocked = self
+            .safety_ratings
+            .iter()
+            .filter(|rating| rating.blocked)
+            .map(|rating| rating.category.as_str())
+            .collect::<Vec<_>>();
+        let blocked = (!blocked.is_empty()).then(|| format!("blocked: {}", blocked.join(", ")));
+        let parts = self
+            .finish_message
+            .as_deref()
+            .filter(|message| !message.trim().is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .chain(blocked)
+            .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
 }
 
 /// Token usage metadata.
@@ -207,6 +282,16 @@ pub struct GoogleProvider {
     config: ProviderConfig,
 }
 
+/// The path under the base URL that a `generateContent` request for `model`
+/// goes to, streamed or whole.
+fn generate_content_path(model: &str, stream: bool) -> String {
+    if stream {
+        format!("/v1beta/models/{model}:streamGenerateContent?alt=sse")
+    } else {
+        format!("/v1beta/models/{model}:generateContent")
+    }
+}
+
 impl GoogleProvider {
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
@@ -219,14 +304,10 @@ impl GoogleProvider {
         stream: bool,
         body: &GenerateContentRequest,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let (endpoint, query) = if stream {
-            ("streamGenerateContent", "?alt=sse")
-        } else {
-            ("generateContent", "")
-        };
         let url = format!(
-            "{}/v1beta/models/{model}:{endpoint}{query}",
-            self.config.base_url
+            "{}{}",
+            self.config.base_url,
+            generate_content_path(model, stream)
         );
         let api_key = self.config.api_key.as_deref();
         let authenticated = api_key.is_some();
@@ -585,6 +666,11 @@ impl GoogleProvider {
     fn parse_response(
         response: &GenerateContentResponse,
     ) -> Result<(String, Vec<ToolCall>, FinishReason), ProviderError> {
+        // A prompt Google blocked has no candidates: it is filtered, not
+        // malformed.
+        if response.candidates.is_empty() && response.prompt_block().is_some() {
+            return Ok((String::new(), Vec::new(), FinishReason::ContentFilter));
+        }
         let candidate = response.candidates.first().ok_or_else(|| {
             ProviderError::InvalidResponse("no candidates in response".to_string())
         })?;
@@ -701,6 +787,13 @@ impl LlmProvider for GoogleProvider {
         serde_json::json!({
             "provider": "google",
             "protocol": "generate_content",
+            "endpoint": recorded_endpoint(
+                &self.config.base_url,
+                &generate_content_path(
+                    request.model.as_deref().unwrap_or(&self.config.model),
+                    stream,
+                ),
+            ),
             "stream": stream,
             "body": self.build_request(request),
         })
@@ -742,6 +835,7 @@ impl LlmProvider for GoogleProvider {
             input_tokens: usage.map_or(0, |u| u.prompt_token_count),
             output_tokens: usage.map_or(0, |u| u.candidates_token_count),
             finish_reason,
+            provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
         })
     }
@@ -1113,6 +1207,10 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "google");
         assert_eq!(snapshot["protocol"], "generate_content");
+        assert_eq!(
+            snapshot["endpoint"],
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+        );
         assert_eq!(snapshot["stream"], true);
         assert_eq!(
             snapshot["body"]["systemInstruction"]["parts"][0]["text"],
@@ -1497,6 +1595,51 @@ mod tests {
 
     // --- Response parsing ---
 
+    /// A blocked candidate's finish message and blocking categories are the
+    /// provider's own account of why it stopped.
+    #[test]
+    fn a_blocked_candidate_carries_the_providers_stop_reason() {
+        let response: GenerateContentResponse = serde_json::from_str(
+            r#"{"candidates":[{"finishReason":"SAFETY",
+                "finishMessage":"Provider safety rule: summary blocked.",
+                "safetyRatings":[
+                    {"category":"HARM_CATEGORY_DANGEROUS_CONTENT","probability":"HIGH","blocked":true},
+                    {"category":"HARM_CATEGORY_HARASSMENT","probability":"NEGLIGIBLE"}]}]}"#,
+        )
+        .unwrap();
+        let candidate = &response.candidates[0];
+        assert_eq!(
+            candidate.stop_reason().as_deref(),
+            Some("Provider safety rule: summary blocked. blocked: HARM_CATEGORY_DANGEROUS_CONTENT")
+        );
+        let (content, _, finish) = GoogleProvider::parse_response(&response).unwrap();
+        assert_eq!(content, "");
+        assert_eq!(finish, FinishReason::ContentFilter);
+
+        let plain: GenerateContentResponse =
+            serde_json::from_str(r#"{"candidates":[{"finishReason":"STOP"}]}"#).unwrap();
+        assert_eq!(plain.candidates[0].stop_reason(), None);
+    }
+
+    /// A prompt Google blocks has no candidates; it is filtered, with the
+    /// block reason and message as the provider's stop reason.
+    #[test]
+    fn a_blocked_prompt_is_filtered_with_its_block_reason() {
+        let response: GenerateContentResponse = serde_json::from_str(
+            r#"{"promptFeedback":{"blockReason":"SAFETY",
+                "blockReasonMessage":"Review prompt blocked by provider safety policy"}}"#,
+        )
+        .unwrap();
+        let (content, calls, finish) = GoogleProvider::parse_response(&response).unwrap();
+        assert_eq!(content, "");
+        assert!(calls.is_empty());
+        assert_eq!(finish, FinishReason::ContentFilter);
+        assert_eq!(
+            response.stop_reason().as_deref(),
+            Some("prompt blocked (SAFETY): Review prompt blocked by provider safety policy")
+        );
+    }
+
     #[test]
     fn parse_response_extracts_text() {
         let response = GenerateContentResponse {
@@ -1512,11 +1655,14 @@ mod tests {
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
+                finish_message: None,
+                safety_ratings: Vec::new(),
             }],
             usage_metadata: Some(UsageMetadata {
                 prompt_token_count: 10,
                 candidates_token_count: 5,
             }),
+            prompt_feedback: None,
         };
         let (content, tool_calls, finish) = GoogleProvider::parse_response(&response).unwrap();
         assert_eq!(content, "Hello!");
@@ -1542,8 +1688,11 @@ mod tests {
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
+                finish_message: None,
+                safety_ratings: Vec::new(),
             }],
             usage_metadata: None,
+            prompt_feedback: None,
         };
         let (content, tool_calls, finish) = GoogleProvider::parse_response(&response).unwrap();
         assert!(content.is_empty());
@@ -1558,6 +1707,7 @@ mod tests {
         let response = GenerateContentResponse {
             candidates: vec![],
             usage_metadata: None,
+            prompt_feedback: None,
         };
         assert!(GoogleProvider::parse_response(&response).is_err());
     }

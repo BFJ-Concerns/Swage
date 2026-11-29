@@ -16,12 +16,14 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent};
+use crate::http::{HttpClient, SseEvent, recorded_endpoint};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
 /// Known native-harness mismatch retained while this provider deliberately
 /// remains on Chat Completions. Recording it does not make it an admitted
 /// harness-parity divergence: a Responses API implementation is still needed.
+const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
+
 const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
     "unresolved_product_defect",
     "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools",
@@ -211,6 +213,9 @@ struct Choice {
 #[derive(Deserialize, Debug)]
 struct ResponseMessage {
     content: Option<String>,
+    /// The model's words when it declines; present in place of content.
+    #[serde(default)]
+    refusal: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<OpenAiToolCall>>,
 }
@@ -246,6 +251,9 @@ struct StreamingChoice {
 struct Delta {
     #[serde(default)]
     content: Option<String>,
+    /// A refusal's words, streamed in place of content.
+    #[serde(default)]
+    refusal: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
     #[serde(default)]
@@ -571,6 +579,19 @@ impl OpenAiProvider {
         })
     }
 
+    /// A whole response's text and why it ended. A message carrying a
+    /// `refusal` is the model declining: its words are the text and the
+    /// response is a refusal, whatever finish reason accompanies it.
+    fn message_outcome(choice: &Choice) -> (String, FinishReason) {
+        match choice.message.refusal.as_deref() {
+            Some(refusal) if !refusal.is_empty() => (refusal.to_owned(), FinishReason::Refusal),
+            _ => (
+                choice.message.content.clone().unwrap_or_default(),
+                Self::parse_finish_reason(choice.finish_reason.as_deref()),
+            ),
+        }
+    }
+
     /// Parse the OpenAI finish_reason string into our FinishReason enum.
     fn parse_finish_reason(reason: Option<&str>) -> FinishReason {
         match reason {
@@ -607,14 +628,17 @@ impl OpenAiProvider {
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
     ) -> Option<StreamChunk> {
-        Self::parse_stream_event_chunks(event, tool_acc)
+        Self::parse_stream_event_chunks(event, tool_acc, &mut false)
             .into_iter()
             .next()
     }
 
+    /// `refused` carries across a stream's events: once a refusal's words
+    /// have arrived, the stream ends as a refusal whatever its finish reason.
     fn parse_stream_event_chunks(
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
+        refused: &mut bool,
     ) -> Vec<StreamChunk> {
         let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
             Ok(chunk) => chunk,
@@ -644,8 +668,22 @@ impl OpenAiProvider {
             }
 
             // Check for finish_reason — emit accumulated tool calls and Done.
+            let refusal = choice
+                .delta
+                .refusal
+                .as_deref()
+                .filter(|refusal| !refusal.is_empty())
+                .map(|refusal| StreamChunk::Delta {
+                    content: refusal.to_owned(),
+                });
+            *refused |= refusal.is_some();
+
             if let Some(ref reason) = choice.finish_reason {
-                let finish = Self::parse_finish_reason(Some(reason));
+                let finish = if *refused {
+                    FinishReason::Refusal
+                } else {
+                    Self::parse_finish_reason(Some(reason))
+                };
 
                 // The terminal choice may still carry text; emit it, then any
                 // accumulated tool calls, before Done.
@@ -660,6 +698,7 @@ impl OpenAiProvider {
                         content: content.clone(),
                     });
                 }
+                chunks.extend(refusal);
                 chunks.extend(
                     tool_acc
                         .take()
@@ -692,6 +731,7 @@ impl OpenAiProvider {
                     content: content.clone(),
                 });
             }
+            chunks.extend(refusal);
 
             if !chunks.is_empty() {
                 return chunks;
@@ -819,6 +859,7 @@ impl LlmProvider for OpenAiProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "chat_completions",
+            "endpoint": recorded_endpoint(&self.config.base_url, CHAT_COMPLETIONS_PATH),
             "divergences": OPENAI_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request(request, stream),
@@ -833,7 +874,7 @@ impl LlmProvider for OpenAiProvider {
         let client = self.make_http_client();
 
         let response: ChatCompletionsResponse =
-            client.post_json("/chat/completions", &body).await?;
+            client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
@@ -845,11 +886,13 @@ impl LlmProvider for OpenAiProvider {
             completion_tokens: 0,
         });
 
+        let (content, finish_reason) = Self::message_outcome(&choice);
         Ok(CompletionResponse {
-            content: choice.message.content.unwrap_or_default(),
+            content,
             input_tokens: usage.prompt_tokens,
             output_tokens: usage.completion_tokens,
-            finish_reason: Self::parse_finish_reason(choice.finish_reason.as_deref()),
+            finish_reason,
+            provider_stop_reason: None,
             cost: None,
         })
     }
@@ -862,7 +905,7 @@ impl LlmProvider for OpenAiProvider {
         let client = self.make_http_client();
 
         let response: ChatCompletionsResponse =
-            client.post_json("/chat/completions", &body).await?;
+            client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
@@ -881,11 +924,12 @@ impl LlmProvider for OpenAiProvider {
             .map(Self::parse_tool_calls)
             .unwrap_or_default();
 
+        let (content, finish_reason) = Self::message_outcome(&choice);
         Ok(ToolCompletionResponse {
-            content: choice.message.content.unwrap_or_default(),
+            content,
             input_tokens: usage.prompt_tokens,
             output_tokens: usage.completion_tokens,
-            finish_reason: Self::parse_finish_reason(choice.finish_reason.as_deref()),
+            finish_reason,
             cost: None,
             tool_calls,
         })
@@ -900,7 +944,7 @@ impl LlmProvider for OpenAiProvider {
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client
-                .post_stream("/chat/completions", &body, HeaderMap::new())
+                .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
                 .await
             {
                 Ok(s) => s,
@@ -914,6 +958,7 @@ impl LlmProvider for OpenAiProvider {
 
             tokio::pin!(sse_stream);
             let mut tool_acc = ToolCallAccumulator::new();
+            let mut refused = false;
             let mut output = ModelOutputWitness::default();
 
             'events: while let Some(result) = sse_stream.next().await {
@@ -928,7 +973,9 @@ impl LlmProvider for OpenAiProvider {
                 };
 
                 // Emit accumulated tool calls before Done.
-                for chunk in OpenAiProvider::parse_stream_event_chunks(&event, &mut tool_acc) {
+                for chunk in
+                    OpenAiProvider::parse_stream_event_chunks(&event, &mut tool_acc, &mut refused)
+                {
                     let is_done = matches!(chunk, StreamChunk::Done { .. });
 
                     // If we hit Done and there are remaining tool calls, emit them first.
@@ -1382,6 +1429,7 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "chat_completions");
+        assert_eq!(snapshot["endpoint"], "http://localhost/chat/completions");
         assert_eq!(
             snapshot["divergences"],
             serde_json::json!([[
@@ -1784,11 +1832,52 @@ mod tests {
             data: r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#.into(),
         };
         let mut acc = ToolCallAccumulator::new();
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc, &mut false);
         assert!(
             matches!(
                 chunks.as_slice(),
                 [StreamChunk::Delta { content }, StreamChunk::Done { .. }] if content == "done"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    /// A message carrying `refusal` is a refusal with the refusal's words,
+    /// whole or streamed, though the finish reason says `stop`.
+    #[test]
+    fn a_refusal_is_a_refusal_carrying_its_words() {
+        let response: ChatCompletionsResponse = serde_json::from_str(
+            r#"{"id":"r","model":"m","choices":[{"message":{"content":null,"refusal":"Provider policy: no."},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        let (content, finish) = OpenAiProvider::message_outcome(&response.choices[0]);
+        assert_eq!(content, "Provider policy: no.");
+        assert_eq!(finish, FinishReason::Refusal);
+
+        let mut acc = ToolCallAccumulator::new();
+        let mut refused = false;
+        let words = SseEvent {
+            event_type: None,
+            data:
+                r#"{"choices":[{"delta":{"refusal":"Provider policy: no."},"finish_reason":null}]}"#
+                    .into(),
+        };
+        let chunks = OpenAiProvider::parse_stream_event_chunks(&words, &mut acc, &mut refused);
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::Delta { content }] if content == "Provider policy: no."),
+            "{chunks:?}"
+        );
+        let end = SseEvent {
+            event_type: None,
+            data: r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.into(),
+        };
+        let chunks = OpenAiProvider::parse_stream_event_chunks(&end, &mut acc, &mut refused);
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Refusal)
+                }]
             ),
             "{chunks:?}"
         );
@@ -1831,7 +1920,7 @@ mod tests {
             data: r#"{"choices":[{"delta":{"reasoning":"private","content":"visible"},"finish_reason":null}]}"#.into(),
         };
         let mut acc = ToolCallAccumulator::new();
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc, &mut false);
         assert!(matches!(
             chunks.as_slice(),
             [
@@ -1867,13 +1956,13 @@ mod tests {
             event_type: None,
             data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"first","arguments":"{\"a\":"}},{"index":1,"id":"call-b","function":{"name":"second","arguments":"{\"b\":"}}]},"finish_reason":null}]}"#.into(),
         };
-        assert!(OpenAiProvider::parse_stream_event_chunks(&calls, &mut acc).is_empty());
+        assert!(OpenAiProvider::parse_stream_event_chunks(&calls, &mut acc, &mut false).is_empty());
 
         let completed = SseEvent {
             event_type: None,
             data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}},{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}"#.into(),
         };
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&completed, &mut acc);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(&completed, &mut acc, &mut false);
 
         assert!(
             matches!(
@@ -1925,7 +2014,7 @@ mod tests {
             data: r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#.into(),
         };
         let mut acc = ToolCallAccumulator::new();
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc, &mut false);
 
         assert!(matches!(
             chunks.as_slice(),

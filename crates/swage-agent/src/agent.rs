@@ -1658,6 +1658,7 @@ mod compaction_caller_tests {
                 input_tokens: 1,
                 output_tokens: 1,
                 finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
                 cost: None,
             })
         }

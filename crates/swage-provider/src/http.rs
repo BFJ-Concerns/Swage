@@ -24,6 +24,23 @@ pub struct StreamResponseMetadata {
     pub request_id: Option<String>,
 }
 
+/// Where a request to `path` under `base_url` goes, as a request record
+/// shows it: the URL the client requests, which joins the base URL and the
+/// path as written and reads the result as a URL, without any credentials
+/// it carries or the fragment, which is never sent. A query is part of the
+/// destination and stays; registered secret values in it are masked with
+/// the rest of the request record. A URL that does not parse is left out
+/// rather than recorded as written, since nothing says what it holds.
+pub(crate) fn recorded_endpoint(base_url: &str, path: &str) -> String {
+    let Ok(mut url) = url::Url::parse(&format!("{base_url}{path}")) else {
+        return path.to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    url.into()
+}
+
 // ---------------------------------------------------------------------------
 // HttpClient
 // ---------------------------------------------------------------------------
@@ -278,6 +295,32 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+
+    #[test]
+    fn a_recorded_endpoint_is_the_url_requested_without_its_credentials() {
+        // Joined as the client joins them, so the record names the URL the
+        // provider is actually sent: a doubled slash, or a path that lands
+        // inside a base URL's query, included.
+        assert_eq!(
+            recorded_endpoint("https://proxy.example/v1/", "/chat/completions"),
+            "https://proxy.example/v1//chat/completions"
+        );
+        assert_eq!(
+            recorded_endpoint("https://proxy.example", "/v1/messages?beta=true"),
+            "https://proxy.example/v1/messages?beta=true"
+        );
+        assert_eq!(
+            recorded_endpoint(
+                "http://127.0.0.1:19341/v1?deployment=red",
+                "/chat/completions"
+            ),
+            "http://127.0.0.1:19341/v1?deployment=red/chat/completions"
+        );
+        assert_eq!(
+            recorded_endpoint("https://user:hunter2@proxy.example/v1", "/responses"),
+            "https://proxy.example/v1/responses"
+        );
+    }
 
     struct PendingByteStream {
         dropped: Arc<AtomicBool>,

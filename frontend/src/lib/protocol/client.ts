@@ -32,6 +32,7 @@ import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
+import type { PageTokenResponse } from "./PageTokenResponse";
 import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
 import type { PairingCodeResponse } from "./PairingCodeResponse";
@@ -423,6 +424,11 @@ export async function issuePairingCode(): Promise<PairingCodeResponse> {
 /** Redeem a pairing code for the gateway's token, set as the browser's cookie; a few wrong codes spend every outstanding code. */
 export async function pairClient(body: PairClientRequest): Promise<PairClientResponse> {
   return request<PairClientResponse>("POST", `/api/pair`, body);
+}
+
+/** The page token the gateway's own page presents on each WebSocket it opens; made anew each time the gateway starts. */
+export async function getPageToken(): Promise<PageTokenResponse> {
+  return request<PageTokenResponse>("GET", `/api/page-token`);
 }
 
 /** Read the install's security checks: effective, overrides and relaxations. */

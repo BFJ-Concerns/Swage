@@ -497,6 +497,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/access", get(handlers::access_status))
         .route("/api/pair/codes", post(handlers::issue_pairing_code))
         .route("/api/pair", post(handlers::pair_client))
+        // What the gateway's own page reads before it opens a WebSocket and
+        // presents on it (crate::page_token).
+        .route(
+            swage_protocol::client::routes::PAGE_TOKEN_PATH,
+            get(crate::page_token::get_page_token),
+        )
         // Security checks per scope: the install here, a topic under
         // /api/topics/{id}/settings/security.
         .route(

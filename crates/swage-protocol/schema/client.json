@@ -3348,6 +3348,30 @@
       ],
       "type": "object"
     },
+    "PageTokenQuery": {
+      "description": "The query a WebSocket URL carries to present the page token:\n`…/ws?page_token=<token>`.",
+      "properties": {
+        "page_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_token"
+      ],
+      "type": "object"
+    },
+    "PageTokenResponse": {
+      "description": "The gateway's page token for this run, as `GET /api/page-token` answers.",
+      "properties": {
+        "page_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_token"
+      ],
+      "type": "object"
+    },
     "PairClientRequest": {
       "additionalProperties": false,
       "description": "Redeem a pairing code for the gateway's token. A few wrong codes in a row\nspend every outstanding code, and the person pairing issues a new one.",
@@ -3861,7 +3885,7 @@
           "type": "string"
         },
         "request": {
-          "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed."
+          "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
         },
         "round": {
           "format": "uint",
@@ -7185,8 +7209,25 @@
           "minimum": 0,
           "type": "integer"
         },
+        "provider_stop_reason": {
+          "description": "The provider's own words on why a summary call's reply stopped, when\nit gave any (a filter's explanation, a blocked prompt's reason),\nmasked of every registered secret value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "report": {
           "description": "What a reader reported. A synthesis's output is in\n`CompactionRecord.diagnosis.synthesis`; summaries are carried in the\nsuccessor's conversation context.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "description": "A summary call's request as the summariser sent it:\n`{ messages: [{ role, content }], model, max_tokens, temperature }`,\nmasked of every registered secret value."
+        },
+        "response": {
+          "description": "The text a summary call's reply carried, as it came back — a refusal's\nwords or a cut reply included — masked of every registered secret\nvalue.",
           "type": [
             "string",
             "null"
@@ -7857,6 +7898,10 @@
         "report": {
           "$ref": "#/$defs/AssemblyReport"
         },
+        "running": {
+          "description": "The turn has not yet ended, so its record is still being written:\nfurther provider attempts and their settlements may follow.",
+          "type": "boolean"
+        },
         "turn_id": {
           "format": "uuid",
           "type": "string"
@@ -7864,7 +7909,8 @@
       },
       "required": [
         "turn_id",
-        "report"
+        "report",
+        "running"
       ],
       "type": "object"
     },
@@ -11643,6 +11689,12 @@
     "orientation_find": {
       "$ref": "#/$defs/OrientationFindResponse"
     },
+    "page_token": {
+      "$ref": "#/$defs/PageTokenResponse"
+    },
+    "page_token_query": {
+      "$ref": "#/$defs/PageTokenQuery"
+    },
     "pair_client_request": {
       "$ref": "#/$defs/PairClientRequest"
     },
@@ -11932,6 +11984,8 @@
     "pairing_code",
     "pair_client_request",
     "pair_client_response",
+    "page_token",
+    "page_token_query",
     "save_security_settings",
     "model_discovery",
     "save_provider_settings",
