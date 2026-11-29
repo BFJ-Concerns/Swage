@@ -3921,6 +3921,7 @@ impl Agent {
                     &target_agent_id,
                     current_context,
                     Some(self.provider.as_ref()),
+                    self.config.model_id.as_deref(),
                 )
                 .await;
                 let transferred_context = if transferred.messages.is_empty() {

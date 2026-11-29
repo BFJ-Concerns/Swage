@@ -90,7 +90,9 @@ pub fn evaluate_transfer(
 /// Async variant of [`evaluate_transfer`] that supports summary mode.
 ///
 /// When mode is `Summary`, uses the LLM provider to compact the sender's
-/// context into a summary, asked to keep to the configured budget. If summary
+/// context into a summary, asked to keep to the configured budget. The
+/// summary is written on `model`, the model the sender's turn runs on; with
+/// none, the provider's own default writes it. If summary
 /// generation fails, the delegate receives an explicit diagnostic message
 /// instead of silently losing inherited context.
 pub async fn evaluate_transfer_async(
@@ -99,6 +101,7 @@ pub async fn evaluate_transfer_async(
     summary_budget: Option<u32>,
     sender_context: &[ChatMessage],
     provider: Option<&dyn LlmProvider>,
+    model: Option<&str>,
 ) -> TransferredContext {
     match mode {
         // None and Explicit don't need async — delegate to the sync version.
@@ -129,7 +132,7 @@ pub async fn evaluate_transfer_async(
                         transcript_for_model_context(sender_context)
                     ),
                 )],
-                model: None,
+                model: model.map(str::to_owned),
                 // The instruction's word limit bounds the summary. An output
                 // limit of the same size would cut a summary that ran over
                 // it mid-sentence, and the cut text would be handed on as
@@ -253,6 +256,7 @@ pub async fn transfer_context_async(
     target_agent_id: &str,
     sender_context: &[ChatMessage],
     provider: Option<&dyn LlmProvider>,
+    model: Option<&str>,
 ) -> TransferredContext {
     let (mode, allowed_fields, summary_budget) = resolve_policy(config, target_agent_id);
     evaluate_transfer_async(
@@ -261,6 +265,7 @@ pub async fn transfer_context_async(
         summary_budget,
         sender_context,
         provider,
+        model,
     )
     .await
 }
@@ -415,6 +420,7 @@ mod tests {
             Some(512),
             &sample_context(),
             Some(&provider),
+            None,
         )
         .await;
 
@@ -442,6 +448,7 @@ mod tests {
             Some(512),
             &sample_context(),
             None,
+            None,
         )
         .await;
         assert_eq!(result.messages.len(), 1);
@@ -462,6 +469,7 @@ mod tests {
             Some(512),
             &sample_context(),
             Some(&provider),
+            None,
         )
         .await;
         assert_eq!(result.messages.len(), 1);
@@ -488,6 +496,7 @@ mod tests {
             None,
             &sample_context(),
             Some(&provider),
+            None,
         )
         .await;
         assert_eq!(result.messages.len(), 1);
@@ -524,6 +533,7 @@ mod tests {
                 None,
                 &sample_context(),
                 Some(&provider),
+                None,
             )
             .await;
             assert_eq!(result.messages.len(), 1);
@@ -549,6 +559,7 @@ mod tests {
             Some(512),
             &[],
             Some(&provider),
+            None,
         )
         .await;
         assert!(result.messages.is_empty());
@@ -582,6 +593,7 @@ mod tests {
             Some(512),
             &sender_context,
             Some(&provider),
+            None,
         )
         .await;
 
@@ -612,6 +624,7 @@ mod tests {
                 budget,
                 &sample_context(),
                 Some(&provider),
+                None,
             )
             .await;
             let requests = captured.lock().unwrap();
@@ -628,6 +641,29 @@ mod tests {
         }
     }
 
+    /// The summary is written on the model the sender's turn runs on, not
+    /// on whatever the provider would choose by default.
+    #[tokio::test]
+    async fn mode_summary_async_writes_on_the_senders_model() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider = MockSummaryProvider {
+            summary: "summary".into(),
+            finish_reason: FinishReason::Stop,
+            captured: Some(Arc::clone(&captured)),
+        };
+        evaluate_transfer_async(
+            &ContextTransferMode::Summary,
+            &[],
+            None,
+            &sample_context(),
+            Some(&provider),
+            Some("turn-model"),
+        )
+        .await;
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests[0].model.as_deref(), Some("turn-model"));
+    }
+
     #[tokio::test]
     async fn mode_none_async_delegates_to_sync() {
         let result = evaluate_transfer_async(
@@ -635,6 +671,7 @@ mod tests {
             &[],
             None,
             &sample_context(),
+            None,
             None,
         )
         .await;
@@ -648,6 +685,7 @@ mod tests {
             &[ContextTransferField::User],
             None,
             &sample_context(),
+            None,
             None,
         )
         .await;
