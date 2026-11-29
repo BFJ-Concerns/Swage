@@ -310,6 +310,19 @@
     return !message.turn_id || messages.findLast((other) => other.turn_id === message.turn_id) === message;
   }
 
+  const RUNNING_TURN_STATES = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
+
+  // A turn's record opens from its reply; a turn that ended without one
+  // opens from its last message, so the turns that failed before any reply
+  // can still be looked into.
+  function opensTurnRecord(message: (typeof messages)[number]): boolean {
+    if (!message.turn_id) return false;
+    if (message.role === "assistant") return true;
+    if (!message.turn_state || RUNNING_TURN_STATES.has(message.turn_state)) return false;
+    return isLastTurnMessage(message)
+      && !messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
+  }
+
   function endedWithoutReply(message: (typeof messages)[number]): boolean {
     if (message.turn_state !== "failed" && message.turn_state !== "interrupted" && message.turn_state !== "cancelled") return false;
     if (!isPersonsMessage(message) || !isLastTurnMessage(message)) return false;
@@ -522,7 +535,7 @@
         {#if shouldShowModel(message.role) && message.model}
           <div class="message-model">{message.model}</div>
         {/if}
-        {#if message.role === "assistant" && message.turn_id}
+        {#if message.turn_id && opensTurnRecord(message)}
           <!-- Inspectability affordance: every agent turn's assembled
                context is one click away, per the platform's
                reconstructable-afterwards claim. -->

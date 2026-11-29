@@ -400,6 +400,25 @@ describe("turn context inspector trigger", () => {
     expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith("Inspect the files.\n\nInclude their sizes.");
   });
 
+  it("opens the record of a turn that failed before any reply from the person's message", async () => {
+    vi.mocked(fetchTurnContext).mockResolvedValueOnce(null);
+    const request: MessageView = { role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "refused-at-admission", turn_state: "failed", failure_message: "config error: agent config.toml: line 1" };
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([request]), streamingStore: makeStreamingStore() } });
+    flushSync();
+    const contextLinks = document.querySelectorAll<HTMLButtonElement>("button.context-link");
+    expect(contextLinks).toHaveLength(1);
+    contextLinks[0].click();
+    await vi.waitFor(() => expect(fetchTurnContext).toHaveBeenCalledWith("refused-at-admission"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No context report was recorded for this turn."));
+  });
+
+  it("offers no record on a person's message whose turn is still running", () => {
+    const request: MessageView = { role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "running", turn_state: "processing" };
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([request]), streamingStore: makeStreamingStore() } });
+    flushSync();
+    expect(document.querySelectorAll("button.context-link")).toHaveLength(0);
+  });
+
   it("switches the shared inspector when two completed turns are opened in sequence", async () => {
     vi.mocked(fetchTurnContext).mockImplementation(async (turnId) => ({ report: {
       assembly_name: "balanced",

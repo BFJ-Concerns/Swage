@@ -211,6 +211,7 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.
 - A turn that fails before its agent runs — refused at admission because a configuration file cannot be read, or stopped by a draw, delivery or assembly failure — keeps the message it was asked and the cause it was shown, so the conversation reads the same after a reload and `GET /api/turns/{id}` carries the cause in `failure_message`. A memory curation pass whose topic configuration cannot be read fails its turn instead of leaving it pending, so the next pass runs once the file is mended.
 - A branch taken from a failed reply says why the turn failed, as the conversation it was taken from does.
 - The readers that diagnose a stalled conversation, and the synthesis of their reports, are no longer asked for up to 300 words under a 1,024-token output limit. They set no output limit of their own, so a model that spends output on reasoning has room to answer.
