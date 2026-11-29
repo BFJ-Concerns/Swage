@@ -76,4 +76,6 @@ pub use tool::{
     extract_tool_result_metadata, parse_tool_result_reference, tool_result_reference,
 };
 
-pub use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+pub use swage_protocol::client::context::{
+    ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+};

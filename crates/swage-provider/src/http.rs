@@ -3,7 +3,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
-use swage_core::ProviderError;
+use swage_core::{ProviderAttemptDestination, ProviderError};
 
 use crate::provider::spawn_stream_forwarder;
 
@@ -39,6 +39,23 @@ pub(crate) fn recorded_endpoint(base_url: &str, path: &str) -> String {
     let _ = url.set_password(None);
     url.set_fragment(None);
     url.into()
+}
+
+/// Where a request to `path` under `base_url` goes, as an adapter states it
+/// for an attempt's record: the URL the client requests, which joins the base
+/// URL and the path as written, without any credentials it carries or the
+/// fragment, which is never sent. A query is part of the destination and
+/// stays. An address that does not read as a URL has no destination to
+/// state, since nothing says what it holds.
+pub(crate) fn request_destination(
+    base_url: &str,
+    path: &str,
+) -> Option<ProviderAttemptDestination> {
+    let mut url = url::Url::parse(&format!("{base_url}{path}")).ok()?;
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    Some(ProviderAttemptDestination { url: url.into() })
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +337,26 @@ mod tests {
             recorded_endpoint("https://user:hunter2@proxy.example/v1", "/responses"),
             "https://proxy.example/v1/responses"
         );
+    }
+
+    #[test]
+    fn a_request_destination_is_the_url_requested_without_its_credentials() {
+        let url = |base_url, path| request_destination(base_url, path).map(|d| d.url);
+        // Joined as the client joins them: a path that lands inside a base
+        // URL's query is where the request goes, so it is what is stated.
+        assert_eq!(
+            url(
+                "http://127.0.0.1:19341/v1?deployment=red",
+                "/chat/completions"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:19341/v1?deployment=red/chat/completions")
+        );
+        assert_eq!(
+            url("https://user:hunter2@proxy.example/v1", "/responses#notes").as_deref(),
+            Some("https://proxy.example/v1/responses")
+        );
+        assert_eq!(url("proxy.example/v1", "/responses"), None);
     }
 
     struct PendingByteStream {
