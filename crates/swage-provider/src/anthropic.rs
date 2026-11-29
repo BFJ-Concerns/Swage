@@ -1298,12 +1298,32 @@ impl LlmProvider for AnthropicProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> serde_json::Value {
+        let body = self.build_request_for_completion(request, stream);
+        let mut divergences: Vec<(&str, String)> = ANTHROPIC_REQUEST_DIVERGENCES
+            .iter()
+            .map(|&(category, account)| (category, account.to_owned()))
+            .collect();
+        if let (Some(requested), None) = (request.temperature, body.temperature) {
+            let reason = if body
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.kind != "disabled")
+            {
+                "the API refuses a sampling temperature while thinking is on"
+            } else {
+                "the model is not one the API takes a sampling temperature for"
+            };
+            divergences.push((
+                "swage_supplied",
+                format!("temperature {requested} was asked for and is not sent: {reason}"),
+            ));
+        }
         serde_json::json!({
             "provider": "anthropic",
             "protocol": "messages",
-            "divergences": ANTHROPIC_REQUEST_DIVERGENCES,
+            "divergences": divergences,
             "stream": stream,
-            "body": self.build_request_for_completion(request, stream),
+            "body": body,
         })
     }
 
@@ -3089,6 +3109,35 @@ mod tests {
         let non_streaming = provider.build_request_for_completion(&request, false);
         assert_eq!(streaming.stream, Some(true));
         assert!(non_streaming.stream.is_none());
+    }
+
+    #[test]
+    fn request_record_names_a_temperature_the_model_is_not_sent() {
+        use swage_core::CompletionRequest;
+        let provider = AnthropicProvider::new("key", "claude-haiku-5-5");
+        let request = CompletionRequest {
+            effort: None,
+            messages: vec![],
+            model: None,
+            max_tokens: None,
+            temperature: Some(0.7),
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
+        };
+        let snapshot = provider.provider_request_snapshot(&request, true);
+        assert!(snapshot["body"].get("temperature").is_none());
+        assert!(
+            snapshot["divergences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry[1]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("temperature 0.7 was asked for and is not sent")),
+            "{snapshot}"
+        );
     }
 
     // --- build_request_for_tool_completion ---
