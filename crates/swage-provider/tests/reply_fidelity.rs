@@ -505,3 +505,31 @@ async fn anthropic_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
     server.join().unwrap();
     assert_cut_short_at_the_output_limit(&chunks);
 }
+
+#[tokio::test]
+async fn anthropic_counts_the_cached_prompt_among_the_input_tokens() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":27121,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":543,"cache_read_input_tokens":27121,"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        chunks.contains(&StreamChunk::Usage(TokenUsage {
+            input_tokens: 2 + 543 + 27121,
+            output_tokens: 9
+        })),
+        "{chunks:?}"
+    );
+}
