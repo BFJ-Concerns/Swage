@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
-    FinishReason, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    FinishReason, ProviderAttemptDestination, ProviderError, Role, StreamChunk, ToolCall,
+    ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
 use crate::openai::{model_effort_capability, openai_reasoning_effort};
 
-use crate::http::{HttpClient, SseEvent, recorded_endpoint};
+use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
 const RESPONSES_PATH: &str = "/responses";
@@ -713,11 +713,18 @@ impl LlmProvider for ResponsesProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "responses",
-            "endpoint": recorded_endpoint(&self.config.base_url, RESPONSES_PATH),
             "stream": stream,
             "body": self.build_request(request, stream),
             "divergences": RESPONSES_REQUEST_DIVERGENCES,
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        _: &CompletionRequest,
+        _: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        request_destination(&self.config.base_url, RESPONSES_PATH)
     }
 
     async fn complete(
@@ -1086,12 +1093,21 @@ mod tests {
     }
 
     #[test]
+    fn the_request_destination_is_the_responses_url() {
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        let destination = provider.provider_request_destination(&empty_completion_request(), true);
+        assert_eq!(
+            destination.map(|d| d.url).as_deref(),
+            Some("http://localhost/responses")
+        );
+    }
+
+    #[test]
     fn provider_request_snapshot_names_the_responses_protocol_and_register() {
         let provider = ResponsesProvider::from_config(local_provider_config());
         let snapshot = provider.provider_request_snapshot(&empty_completion_request(), true);
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "responses");
-        assert_eq!(snapshot["endpoint"], "http://localhost/responses");
         assert_eq!(snapshot["stream"], true);
         let register = serde_json::to_string(&snapshot["divergences"]).unwrap();
         // The register pins each omission from the native shape and its

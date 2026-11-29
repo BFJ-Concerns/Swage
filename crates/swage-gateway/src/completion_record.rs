@@ -29,8 +29,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, FinishReason, ProviderError,
-    StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, FinishReason,
+    ProviderAttemptDestination, ProviderError, StreamChunk, ToolCompletionRequest,
+    ToolCompletionResponse,
 };
 use swage_provider::LlmProvider;
 use swage_provider::attribution::{CompletionAttribution, current_attribution};
@@ -379,6 +380,14 @@ impl LlmProvider for RecordingProvider {
 
     fn provider_request_snapshot(&self, request: &CompletionRequest, stream: bool) -> Value {
         self.inner.provider_request_snapshot(request, stream)
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        self.inner.provider_request_destination(request, stream)
     }
 
     async fn count_tokens(

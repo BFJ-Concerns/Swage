@@ -364,6 +364,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider: "anthropic".into(),
         model_id: "m".into(),
         route_id: "direct".into(),
+        destination: None,
         request: Some(request.clone()),
         started_at_ms: 1,
         ended_at_ms: None,

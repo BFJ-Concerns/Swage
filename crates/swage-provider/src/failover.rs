@@ -11,8 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
+    ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
 };
 use tokio::time::Instant;
 
@@ -193,6 +193,16 @@ impl LlmProvider for FailoverProvider {
             },
             |&idx| self.providers[idx].provider_request_snapshot(request, stream),
         )
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        let order = self.compute_try_order(request.model.as_deref());
+        let &first = order.first()?;
+        self.providers[first].provider_request_destination(request, stream)
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
@@ -1675,6 +1685,16 @@ mod tests {
             serde_json::json!({"provider": self.0, "stream": stream})
         }
 
+        fn provider_request_destination(
+            &self,
+            _: &CompletionRequest,
+            _: bool,
+        ) -> Option<ProviderAttemptDestination> {
+            Some(ProviderAttemptDestination {
+                url: format!("https://{}.example/v1", self.0),
+            })
+        }
+
         fn effort_capability(&self, _: &str) -> Option<EffortCapability> {
             Some(EffortCapability::Levels {
                 levels: vec![swage_core::Effort::Low],
@@ -1767,6 +1787,33 @@ mod tests {
         assert_eq!(
             failover.provider_request_snapshot(&completion_req(), true),
             serde_json::json!({"provider": "secondary", "stream": true})
+        );
+    }
+
+    #[test]
+    fn provider_request_destination_is_that_of_the_provider_the_snapshot_describes() {
+        let failover = FailoverProvider::new(
+            vec![
+                Arc::new(CountingProbe("probe")),
+                Arc::new(CountingProbe("secondary")),
+            ],
+            FailoverConfig::default(),
+        );
+        let destination = |failover: &FailoverProvider| {
+            failover
+                .provider_request_destination(&completion_req(), true)
+                .map(|d| d.url)
+        };
+        assert_eq!(
+            destination(&failover).as_deref(),
+            Some("https://probe.example/v1")
+        );
+
+        failover.set_cooldown(0);
+
+        assert_eq!(
+            destination(&failover).as_deref(),
+            Some("https://secondary.example/v1")
         );
     }
 }
