@@ -1241,6 +1241,10 @@ fn reader_slices(
     Ok(slices)
 }
 
+/// A request to a diagnosis reader or the synthesis. It sets no output limit
+/// of its own: each instruction's word count bounds the reply, and the
+/// model's own limit applies, so a model that spends output on reasoning
+/// still has room to answer. A synthesis cut at that limit fails the pass.
 fn diagnosis_request(
     instructions: &str,
     material: String,
@@ -1253,7 +1257,7 @@ fn diagnosis_request(
             ChatMessage::new(Role::User, material),
         ],
         model: model.map(str::to_owned),
-        max_tokens: Some(1024),
+        max_tokens: None,
         temperature: Some(0.3),
         stop_sequences: None,
         metadata: None,
