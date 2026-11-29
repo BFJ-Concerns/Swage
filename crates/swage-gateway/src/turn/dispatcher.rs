@@ -1090,6 +1090,34 @@ pub(crate) fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
     masked
 }
 
+/// The locations the person has allowed for this session reach the turn's
+/// sandbox with the access they were allowed for, as an attached
+/// workspace's do: a command reads a location allowed for reading — one in
+/// a masked place included — and writes one allowed for writing. A placed
+/// worker's directory is its whole filesystem authority, so it takes none.
+fn grant_remembered_locations(
+    workspace_policy: &mut Option<TrustedWorkspacePolicy>,
+    answers: &crate::question::SessionAnswers,
+    session_metadata: Option<&serde_json::Value>,
+) {
+    if worker_placement_metadata_present(session_metadata) {
+        return;
+    }
+    let locations = answers.locations();
+    if locations.is_empty() {
+        return;
+    }
+    let policy = workspace_policy.get_or_insert_with(TrustedWorkspacePolicy::default);
+    for (path, access) in locations {
+        policy.attachments.push(TrustedWorkspacePath {
+            path,
+            is_trusted: true,
+            can_read: true,
+            can_write: access == swage_protocol::client::question::LocationAccess::Write,
+        });
+    }
+}
+
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
@@ -1388,6 +1416,7 @@ pub(crate) async fn build_gateway_dispatcher(
         apply_worker_placement_permission(policy, agent_config, session_metadata);
     }
     let remembered_answers = crate::question::SessionAnswers::load(state, session_id).await;
+    grant_remembered_locations(&mut workspace_policy, &remembered_answers, session_metadata);
     let startup_config = &state.config;
     let permissions = build_permission_config(config, startup_config, &remembered_answers);
 
@@ -2786,6 +2815,84 @@ mod tests {
             ssh_includes("Include \"/opt/my configs/a.conf\" 'b c' d\\ e ${HOME}/f # g\n"),
             vec!["/opt/my configs/a.conf", "b c", "d e", "${HOME}/f"]
         );
+    }
+
+    #[test]
+    fn a_command_reaches_the_locations_the_person_allowed_with_their_access() {
+        use swage_protocol::client::question::{
+            LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        let data_root = home.join(".swage");
+        let reference = dir.path().join("reference");
+        let output = dir.path().join("output");
+        for path in [&workspace, &data_root, &reference, &output] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let place = QuestionPlace {
+            session_id: Uuid::from_u128(1),
+            topic_id: None,
+        };
+        let allowed = |path: &Path, access| RememberedAnswer {
+            subject: QuestionSubject::Location {
+                path: path.to_string_lossy().into_owned(),
+                access,
+            },
+            remembered_for: RememberedFor::Session {
+                session_id: place.session_id,
+            },
+        };
+        let answers = crate::question::SessionAnswers::applying(
+            [
+                allowed(&reference, LocationAccess::Read),
+                allowed(&data_root, LocationAccess::Read),
+                allowed(&output, LocationAccess::Write),
+            ],
+            &place,
+        );
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: sandbox_path(&data_root),
+            environment: LocationEnvironment::default(),
+        };
+        let agent_config =
+            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let mut workspace_policy = None;
+        grant_remembered_locations(&mut workspace_policy, &answers, None);
+        let policy = build_sandbox_config(
+            &agent_config,
+            workspace_policy.as_ref(),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+
+        for read in [&reference, &data_root] {
+            let read = sandbox_path(read);
+            assert!(
+                policy.read_only_paths.contains(&read),
+                "{read:?}: {policy:?}"
+            );
+            assert!(!policy.write_paths.contains(&read), "{read:?}: {policy:?}");
+        }
+        assert!(
+            policy.write_paths.contains(&sandbox_path(&output)),
+            "{:?}",
+            policy.write_paths
+        );
+
+        // A placed worker takes none of them.
+        let mut placed = None;
+        grant_remembered_locations(
+            &mut placed,
+            &answers,
+            Some(
+                &serde_json::json!({ (crate::turn::configuration::WORKER_PLACEMENT_CWD_METADATA_KEY): workspace }),
+            ),
+        );
+        assert!(placed.is_none());
     }
 
     #[test]

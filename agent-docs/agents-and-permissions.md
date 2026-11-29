@@ -604,10 +604,14 @@ A remembered answer covers a later question only by the subject's own rule
 - a site answer covers that host;
 - the sandbox answer covers the sandbox question.
 
-A turn applies remembered answers in two places. When it is configured,
+A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they
 cover leaves `require_approval`, and a location allowed for writing joins
-the allowed paths. While it runs, `TurnApprovalScope` holds the same
+the allowed paths. When its sandbox is built, every remembered location
+joins the policy with the access it was allowed for
+(`grant_remembered_locations`): read-only for reading, writable for
+writing, reopening a masked place it names; a placed worker takes none.
+While it runs, `TurnApprovalScope` holds the same
 subjects plus any answer given with a remembered scope during the turn, and
 each gate asks it whether its own subject is covered. A location allowed
 for reading is therefore passed at the gate for a read and asked about again

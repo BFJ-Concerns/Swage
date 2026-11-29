@@ -606,7 +606,8 @@ A remembered answer covers what you were asked and nothing more. Allowing
 one tool says nothing about another tool, or about a location. Allowing a
 location for reading does not allow writing to it: the first write there
 asks again. Allowing it for writing allows reading as well. A location
-answer covers the directory you were asked about and everything inside it.
+answer covers the directory you were asked about and everything inside it,
+for commands the agent runs in the sandbox as well as for its file tools.
 
 A denial is never remembered. Every question, every answer, and every
 remembered answer is in the audit trail.
