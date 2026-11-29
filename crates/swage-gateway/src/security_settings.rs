@@ -146,13 +146,14 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
         .map_err(storage_error)?
         .into_iter()
         .next();
-    let prior = match &last {
-        Some(event) => {
+    let recorded = last
+        .as_ref()
+        .map(|event| {
             serde_json::from_value::<SecuritySettingsResponse>(event.metadata["new_state"].clone())
-                .map_err(snapshot_error)?
-        }
-        None => unconfigured_reading(state, &current).await?,
-    };
+                .map_err(snapshot_error)
+        })
+        .transpose()?;
+    let prior = prior_reading(state, &current, recorded).await?;
     // What a hand edit changes, as each scope's reading shows it. The
     // install's file takes effect when the gateway restarts and its active
     // configuration reloads, so the install is compared on the checks in
@@ -190,30 +191,57 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
     Ok(())
 }
 
-/// The reading a scope had before its file held anything: the shipped
-/// defaults for the install, the install's reading for a topic.
-async fn unconfigured_reading(
+/// The reading a hand edit is described from. For the install, its last
+/// record, or the shipped defaults before it has one. For a topic, the
+/// overrides of its last record (none before it has one) over the install as
+/// it reads now: what the install changed since is the install's own move,
+/// recorded there, and is not said again of the topic.
+async fn prior_reading(
     state: &AppState,
     current: &SecuritySettingsResponse,
+    recorded: Option<SecuritySettingsResponse>,
 ) -> Result<SecuritySettingsResponse, ApiError> {
-    let mut reading = match current.scope {
-        SettingsScope::Install => SecuritySettingsResponse {
+    let SettingsScope::Topic { .. } = current.scope else {
+        return Ok(recorded.unwrap_or_else(|| SecuritySettingsResponse {
             available_tools: current.available_tools.clone(),
             scope: SettingsScope::Install,
             effective: shipped_defaults(),
             overrides: SecurityOverrides::default(),
             relaxed: Vec::new(),
-        },
-        SettingsScope::Topic { .. } => {
-            ResolvedScope::resolve(state, &SettingsScope::Install)
-                .await?
-                .read(state)
-                .await?
-        }
+        }));
     };
-    reading.scope = current.scope.clone();
-    reading.overrides = SecurityOverrides::default();
-    Ok(reading)
+    let overrides = recorded
+        .map(|reading| reading.overrides)
+        .unwrap_or_default();
+    let install = ResolvedScope::resolve(state, &SettingsScope::Install).await?;
+    let install_reading = install.read(state).await?;
+    let base = &install_reading.effective;
+    let effective = EffectiveSecurityChecks {
+        sandbox_enabled: overrides.sandbox_enabled.unwrap_or(base.sandbox_enabled),
+        sandbox_network: overrides.sandbox_network.unwrap_or(base.sandbox_network),
+        require_approval: overrides
+            .require_approval
+            .clone()
+            .unwrap_or_else(|| base.require_approval.clone()),
+        // The access gate is the install's alone.
+        access_gate: base.access_gate,
+    };
+    let topic = ResolvedScope::resolve(state, &current.scope).await?;
+    let gated = gated_tools_for(state, &topic.location, &effective)?;
+    let relaxed = relaxations(
+        &effective,
+        &gated,
+        &current.scope,
+        &overrides,
+        &install_reading.overrides,
+    );
+    Ok(SecuritySettingsResponse {
+        available_tools: current.available_tools.clone(),
+        scope: current.scope.clone(),
+        effective,
+        overrides,
+        relaxed,
+    })
 }
 
 /// The tools a turn at `location` would ask about under `checks`' approval
@@ -1420,6 +1448,57 @@ mod tests {
                 "security settings saved for the install: sandbox relaxed",
                 "security settings saved for topic Orchard: approval prompts tightened",
                 "security settings found in the configuration file for topic Orchard: approval prompts relaxed",
+            ]
+        );
+    }
+
+    /// A topic's hand edit names only what the topic's file changed: the
+    /// install's relaxation since the topic's last record is the install's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_file_edit_names_only_the_topics_own_change() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Meadow".into(),
+                slug: "meadow".into(),
+            },
+        )
+        .await
+        .expect("topic");
+        save_security_settings(
+            &state,
+            SettingsScope::Topic { topic_id: topic.id },
+            serde_json::from_value(serde_json::json!({"require_approval": [
+                "shell", "file_edit", "file_write", "python_execute", "browser_navigate"
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .expect("topic save");
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"sandbox_enabled": false})).unwrap(),
+        )
+        .await
+        .expect("install save");
+        std::fs::write(
+            topic.location().data_dir(root.path()).join("config.toml"),
+            "[tools]\nrequire_approval = [\"shell\", \"file_edit\", \"file_write\", \"python_execute\"]\n",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            record_relaxations_set_in_files(&state, Some(topic.id))
+                .await
+                .expect("reconcile");
+        }
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for topic Meadow: approval prompts tightened",
+                "security settings saved for the install: sandbox relaxed",
+                "security settings found in the configuration file for topic Meadow: approval prompts relaxed",
             ]
         );
     }
