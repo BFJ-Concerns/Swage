@@ -1,4 +1,58 @@
-//! Durable workflow HTTP surface and detached engine supervision.
+//! Workflow runs on the gateway: the HTTP surface, the host a script's
+//! engine talks to, and the supervision of each detached engine.
+//!
+//! Each module under `workflow/` owns one part, with its tests beside it in
+//! `<module>/tests.rs`:
+//!
+//! - `resolution`: which workflow a name or id means, authored or carried
+//!   by a skill.
+//! - `scripts`: the HTTP surface for a topic's saved scripts.
+//! - `start`: creating a run, from HTTP or as a step of the turn.
+//! - `launcher`: a session's agent starting a run through its tool, and
+//!   waiting on it.
+//! - `engine_supervision`: one engine generation of a run, from launch to
+//!   its settled record.
+//! - `host`: the commands a script's engine sends the gateway, and the
+//!   channel that carries them.
+//! - `command_loop`: the loop that serves those commands in order,
+//!   replaying the journal first.
+//! - `parking`: when a waiting run may give up its engine.
+//! - `journal`: the journal's writes, its attempt records and its wire
+//!   form.
+//! - `budget`: token budgets, route admission and the terminal budget.
+//! - `agent_call`: one worker call, from its resolved options to its
+//!   settled entry.
+//! - `held_worker`: workers a script keeps open across calls.
+//! - `worker_placement`: the directory a worker runs in, and its authority
+//!   over it.
+//! - `captured_sources`: the run's read of the sources its workers
+//!   captured.
+//! - `hold`: decisions a run raises and waits on.
+//! - `run_event`: events posted to a run, awaited and delivered.
+//! - `wake_gate`: the model's verdict on whether pending events are worth a
+//!   wake.
+//! - `child_run`: a workflow a script composes as a child run.
+//! - `effect`: delivering a journalled effect once across a crash.
+//! - `ending`: how a run ended, and the terminal account of its workers.
+//! - `handover`: what a failed run leaves for whoever picks it up.
+//! - `run_projection`: a run as its readers see it, in detail and in
+//!   lists.
+//! - `cancellation`: cancelling a run, and the record of the request.
+//! - `resumption`: resuming an interrupted or parked run, and the wake
+//!   loop.
+//!
+//! A module imports what it needs from a sibling by name
+//! (`use super::journal::recorded_call`), never by glob. An item is private
+//! to its module unless a sibling uses it, when it is `pub(super)`, or the
+//! rest of the gateway does, when it keeps its wider visibility and is
+//! re-exported by name below: those re-exports are everything the gateway
+//! reaches here. `internal` is the one helper every module shares.
+//!
+//! A test sits with the module that owns what it asserts, whichever entry
+//! it drives the run through; `tests.rs` beside this file holds only
+//! journeys that run a whole shipped workflow. Fixtures that more than one
+//! module's tests use are in `test_support`, and a test stages an
+//! interleaving through `staged_pauses`.
 
 use std::collections::HashMap;
 use std::sync::{
@@ -17,8 +71,8 @@ use swage_protocol::client::workflow::{
     AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, CreateWorkflowScriptRequest,
     PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, StartInlineWorkflowRunRequest,
     StartWorkflowRunRequest, UpdateWorkflowScriptRequest, WorkflowAgentCallDispatch,
-    WorkflowAgentCallResolution, WorkflowArgumentContract, WorkflowAttemptCause, WorkflowBudget,
-    WorkflowCallUsage, WorkflowCutShortCause, WorkflowHandoverEvent, WorkflowHandoverEventDelivery,
+    WorkflowArgumentContract, WorkflowAttemptCause, WorkflowBudget, WorkflowCallUsage,
+    WorkflowCutShortCause, WorkflowHandoverEvent, WorkflowHandoverEventDelivery,
     WorkflowHandoverFailedCall, WorkflowHandoverFailedCallRef, WorkflowJournalEntryKind,
     WorkflowJournalResult, WorkflowPartialResult, WorkflowPartialResults, WorkflowRouteBudget,
     WorkflowRun, WorkflowRunDetailResponse, WorkflowRunEnding, WorkflowRunEvent,
@@ -44,11 +98,46 @@ use swage_workflow::{
 };
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 
+use journal::{
+    agent_call_attempt_turns, interrupt_outstanding_rounds, is_positional_journal_entry,
+    journal_result_from_storage, open_agent_call_attempt, provider_round_wire, recorded_call,
+    recorded_dispatch_attempts,
+};
 use parking::RunParking;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod agent_call;
+mod budget;
+mod cancellation;
+mod captured_sources;
+mod child_run;
+mod command_loop;
+mod effect;
+mod ending;
+mod engine_supervision;
+mod handover;
+mod held_worker;
+mod hold;
+mod host;
+mod journal;
+mod launcher;
 mod parking;
+mod resolution;
+mod resumption;
+mod run_event;
+mod run_projection;
+mod scripts;
+mod start;
+mod wake_gate;
+mod worker_placement;
+
+#[cfg(test)]
+mod staged_pauses;
+#[cfg(test)]
+mod test_support;
+
+pub(crate) use journal::{journal_with_live_workers, resolve_agent_call_attempt};
 
 use crate::{
     error::{ApiError, Json, Path},
@@ -458,623 +547,6 @@ async fn list_effective_workflows(
     Ok(workflows)
 }
 
-impl AppState {
-    async fn create_workflow_journal_intent(
-        &self,
-        intent: NewWorkflowJournalIntent,
-    ) -> Result<WorkflowJournalRecord, StorageError> {
-        let entry = self.storage.create_workflow_journal_intent(intent).await?;
-        if let Ok(wire) = journal_wire(entry.clone(), None) {
-            let _ = self.broadcast.send(ServerEvent::WorkflowEntryStarted {
-                event: swage_protocol::client::workflow::WorkflowEntryEvent {
-                    run_id: entry.run_id,
-                    entry: wire,
-                },
-            });
-        }
-        Ok(entry)
-    }
-
-    async fn complete_workflow_journal_entry(
-        &self,
-        id: Uuid,
-        result: Value,
-    ) -> Result<WorkflowJournalRecord, StorageError> {
-        let entry = self
-            .storage
-            .complete_workflow_journal_entry(id, result)
-            .await?;
-        self.broadcast_terminal_workflow_entry(&entry);
-        Ok(entry)
-    }
-
-    async fn create_failed_workflow_journal_entry(
-        &self,
-        intent: NewWorkflowJournalIntent,
-        error: &str,
-    ) -> Result<WorkflowJournalRecord, StorageError> {
-        let entry = self
-            .storage
-            .create_failed_workflow_journal_entry(intent, error)
-            .await?;
-        self.broadcast_terminal_workflow_entry(&entry);
-        Ok(entry)
-    }
-
-    async fn fail_workflow_journal_entry(
-        &self,
-        id: Uuid,
-        error: &str,
-    ) -> Result<WorkflowJournalRecord, StorageError> {
-        let entry = self.storage.fail_workflow_journal_entry(id, error).await?;
-        self.broadcast_terminal_workflow_entry(&entry);
-        Ok(entry)
-    }
-
-    fn broadcast_terminal_workflow_entry(&self, entry: &WorkflowJournalRecord) {
-        if let Ok(wire) = journal_wire(entry.clone(), None) {
-            let _ = self.broadcast.send(ServerEvent::WorkflowEntryCompleted {
-                event: swage_protocol::client::workflow::WorkflowEntryEvent {
-                    run_id: entry.run_id,
-                    entry: wire,
-                },
-            });
-        }
-    }
-}
-
-/// Open one attempt of an agent call on its journal entry before its turn
-/// starts: the cause the run dispatches it for, and when. The turn resolves
-/// it before any provider work (`resolve_agent_call_attempt`); an attempt
-/// the gateway dies between the two writes of stays in the record with its
-/// cause and no resolution.
-///
-/// Opening also settles what the attempts it supersedes left outstanding.
-/// Replay re-dispatches an unfinished call under a new turn; the attempts
-/// it follows can no longer receive a provider response, so their open
-/// rounds end as interrupted here, the moment that becomes true — not when
-/// the new turn resolves, which a dispatcher that cannot be built never
-/// reaches. Leaving them outstanding would say a request might still come
-/// back when nothing can answer it.
-pub(crate) async fn open_agent_call_attempt(
-    storage: &dyn Storage,
-    journal_entry_id: Uuid,
-    cause: WorkflowAttemptCause,
-) -> Result<(), swage_core::StorageError> {
-    let opened = WorkflowAgentCallResolution {
-        cause,
-        opened_at: chrono::Utc::now(),
-        model: None,
-        effort: None,
-        session_id: None,
-        thread_id: None,
-        turn_id: None,
-    };
-    let opened = serde_json::to_value(opened)
-        .map_err(|error| swage_core::StorageError::QueryFailed(error.to_string()))?;
-    let superseded = storage
-        .open_workflow_call_attempt(journal_entry_id, opened)
-        .await?;
-    let superseded: Vec<WorkflowAgentCallResolution> = superseded
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<_, _>>()
-        .map_err(|error| {
-            swage_core::StorageError::QueryFailed(format!(
-                "workflow journal entry {journal_entry_id} carries an attempt record outside \
-                 WorkflowAgentCallResolution: {error}"
-            ))
-        })?;
-    interrupt_outstanding_rounds(
-        storage,
-        superseded.into_iter().filter_map(|attempt| attempt.turn_id),
-    )
-    .await
-}
-
-/// Resolve the open attempt of an agent call with what its turn resolved.
-pub(crate) async fn resolve_agent_call_attempt(
-    storage: &dyn Storage,
-    journal_entry_id: Uuid,
-    resolution: Value,
-) -> Result<(), swage_core::StorageError> {
-    storage
-        .resolve_workflow_call_attempt(journal_entry_id, resolution)
-        .await
-}
-
-/// End every round still outstanding on these turns as interrupted.
-///
-/// A round the interruption catches ends at the moment nothing can answer it
-/// any more — the re-dispatch, or the run's own end. That moment is observed,
-/// so the round carries it as its end alongside the outcome naming what kind
-/// of end it was; a round left without one would read as a request that had
-/// never finished at all.
-async fn interrupt_outstanding_rounds(
-    storage: &dyn Storage,
-    turns: impl IntoIterator<Item = Uuid>,
-) -> Result<(), swage_core::StorageError> {
-    let interrupted = serde_json::to_value(
-        swage_protocol::client::workflow::WorkflowProviderRoundOutcome::Interrupted,
-    )
-    .map_err(|error| swage_core::StorageError::QueryFailed(error.to_string()))?;
-    for turn_id in turns {
-        storage
-            .interrupt_outstanding_provider_rounds(turn_id, interrupted.clone())
-            .await?;
-    }
-    Ok(())
-}
-
-/// Read the attempt column without confusing absent history with corrupt history.
-/// Absence leaves a caller's existing fallback available; a present column must
-/// contain complete attempt records, including when the caller needs only a flag.
-fn recorded_dispatch_attempts(
-    entry: &WorkflowJournalRecord,
-) -> Result<Option<Vec<WorkflowAgentCallResolution>>, String> {
-    entry
-        .dispatch_attempts
-        .as_ref()
-        .map(|attempts| {
-            serde_json::from_value(attempts.clone()).map_err(|error| {
-                format!(
-                    "workflow journal entry {} carries an attempt record outside \
-                 WorkflowAgentCallResolution: {error}",
-                    entry.id
-                )
-            })
-        })
-        .transpose()
-}
-
-/// Every turn an agent-call entry dispatched, oldest attempt first.
-///
-/// A call the run's end interrupted and replay re-dispatched ran more than
-/// one turn under the same entry. Reading only the settled result's turn
-/// would hide the interrupted attempt's provider rounds, so the attempt
-/// records are the source and the settled result only adds a turn they did
-/// not already name.
-fn agent_call_attempt_turns(entry: &WorkflowJournalRecord) -> Result<Vec<Option<Uuid>>, String> {
-    // One slot per attempt, in the record's order: an attempt opened and
-    // never resolved keeps its position with no turn, so the attempts after
-    // it number as the record numbers them.
-    let mut turns: Vec<Option<Uuid>> = Vec::new();
-    if let Some(attempts) = recorded_dispatch_attempts(entry)? {
-        turns.extend(attempts.into_iter().map(|attempt| attempt.turn_id));
-    }
-    let settled = entry
-        .result
-        .as_ref()
-        .and_then(|result| result.get("turn_id"))
-        .and_then(|value| serde_json::from_value::<Uuid>(value.clone()).ok());
-    if let Some(settled) = settled
-        && !turns.contains(&Some(settled))
-    {
-        turns.push(Some(settled));
-    }
-    Ok(turns)
-}
-
-/// Project one stored provider round onto the wire contract, rejecting an
-/// outcome blob that is no longer in it. `attempt` is which attempt of the
-/// call ran the round, counting from 1.
-fn provider_round_wire(
-    round: swage_storage::ProviderRoundRecord,
-    attempt: u32,
-) -> Result<swage_protocol::client::workflow::WorkflowProviderRound, String> {
-    Ok(swage_protocol::client::workflow::WorkflowProviderRound {
-        attempt,
-        round: round.round as u32,
-        started_at: round.started_at,
-        completed_at: round.completed_at,
-        outcome: serde_json::from_value(round.outcome).map_err(|error| {
-            format!(
-                "provider round {} carries an outcome outside \
-                 WorkflowProviderRoundOutcome: {error}",
-                round.id
-            )
-        })?,
-    })
-}
-
-/// Project a stored journal record onto the wire contract.
-///
-/// `provider_rounds` is the rounds this entry's turn ran where the caller
-/// loaded them, and `None` where this projection does not carry them (the
-/// live entry event). An out-of-contract stored payload is rejected here
-/// rather than passed through: the record and the contract it broke are both
-/// named, because a blob that no longer parses is a bug to fix, not a shape
-/// to tolerate.
-fn journal_wire(
-    entry: WorkflowJournalRecord,
-    provider_rounds: Option<Vec<swage_protocol::client::workflow::WorkflowProviderRound>>,
-) -> Result<swage_protocol::client::workflow::WorkflowJournalEntry, String> {
-    use swage_protocol::client::workflow::{
-        WorkflowAgentCallDetail, WorkflowAgentCallDispatch, WorkflowCallUsage,
-        WorkflowEffectDetail, WorkflowJournalEntry, WorkflowJournalEntryKind,
-        WorkflowJournalEntryStatus, WorkflowUsageUnavailableReason, WorkflowWorkerTermination,
-    };
-    let kind = match entry.kind.as_str() {
-        "agent_call" => WorkflowJournalEntryKind::AgentCall,
-        "worker_placement" => WorkflowJournalEntryKind::WorkerPlacement,
-        "effect" => WorkflowJournalEntryKind::Effect,
-        "log" => WorkflowJournalEntryKind::Log,
-        "phase" => WorkflowJournalEntryKind::Phase,
-        "workflow_call" => WorkflowJournalEntryKind::WorkflowCall,
-        "timer" => WorkflowJournalEntryKind::Timer,
-        "event" => WorkflowJournalEntryKind::Event,
-        "await_event" => WorkflowJournalEntryKind::AwaitEvent,
-        "gate" => WorkflowJournalEntryKind::Gate,
-        "hold" => WorkflowJournalEntryKind::Hold,
-        "budget" => WorkflowJournalEntryKind::Budget,
-        "terminal_budget" => WorkflowJournalEntryKind::TerminalBudget,
-        "captured_sources" => WorkflowJournalEntryKind::CapturedSources,
-        "wind_down" => WorkflowJournalEntryKind::WindDown,
-        "worker" => WorkflowJournalEntryKind::Worker,
-        other => return Err(format!("unknown workflow entry kind: {other}")),
-    };
-    // The termination record is the authority on how the entry ended; the
-    // stored status stays `failed` for a cut-short worker so replay keeps
-    // treating it as terminal.
-    let termination = match entry.termination.as_ref() {
-        Some(termination) => serde_json::from_value::<WorkflowWorkerTermination>(
-            termination.clone(),
-        )
-        .map_err(|error| {
-            format!(
-                "workflow journal entry {} carries a termination record outside \
-                         WorkflowWorkerTermination: {error}",
-                entry.id
-            )
-        })?,
-        None => match entry.status.as_str() {
-            "started" => WorkflowWorkerTermination::Outstanding,
-            "completed" => WorkflowWorkerTermination::Settled,
-            "failed" => WorkflowWorkerTermination::Failed {
-                message: entry.error_message.clone().unwrap_or_default(),
-            },
-            other => return Err(format!("unknown workflow entry status: {other}")),
-        },
-    };
-    let status = match (&termination, entry.status.as_str()) {
-        (WorkflowWorkerTermination::CutShort { .. }, _) => WorkflowJournalEntryStatus::CutShort,
-        (_, "started") => WorkflowJournalEntryStatus::Started,
-        (_, "completed") => WorkflowJournalEntryStatus::Completed,
-        (_, "failed") => WorkflowJournalEntryStatus::Failed,
-        (_, other) => return Err(format!("unknown workflow entry status: {other}")),
-    };
-    let attempts = if kind == WorkflowJournalEntryKind::AgentCall {
-        recorded_dispatch_attempts(&entry)?
-    } else {
-        None
-    };
-    let effect = entry
-        .idempotency_key
-        .map(|idempotency_key| WorkflowEffectDetail {
-            effect_kind: entry.effect_kind.unwrap_or_default(),
-            target_kind: entry.target_kind.unwrap_or_default(),
-            idempotency_key,
-        });
-    let stored_result = entry.result.as_ref();
-    let result = stored_result.and_then(|stored| {
-        journal_result_from_storage(kind, stored)
-            .map_err(|error| {
-                tracing::warn!(
-                    entry_id = %entry.id,
-                    entry_kind = %entry.kind,
-                    %error,
-                    "excluding invalid workflow journal result from client projection"
-                );
-            })
-            .ok()
-    });
-    let liveness = entry
-        .terminal_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("liveness"))
-        .cloned()
-        .map(serde_json::from_value::<swage_workflow::WorkerLiveness>)
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .map(workflow_worker_liveness_wire)
-        .transpose()?;
-    let agent_call = if entry.kind == "agent_call" {
-        let agent_result = result.as_ref().and_then(|result| match result {
-            WorkflowJournalResult::AgentCall {
-                session_id,
-                thread_id,
-                turn_id,
-                served_model,
-                usage,
-                ..
-            } => Some((session_id, thread_id, turn_id, served_model, usage)),
-            _ => None,
-        });
-        let usage = match stored_result.and_then(|result| result.get("usage")) {
-            Some(usage) => serde_json::from_value(usage.clone()).map_err(|error| {
-                format!(
-                    "workflow journal entry {} carries a usage record outside WorkflowCallUsage: {error}",
-                    entry.id
-                )
-            })?,
-            None => agent_result.map_or(
-                WorkflowCallUsage::Unavailable {
-                    reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
-                },
-                |(_, _, _, _, usage)| (*usage).clone(),
-            ),
-        };
-        let mut dispatch = entry
-            .dispatch
-            .as_ref()
-            .map(|dispatch| {
-                serde_json::from_value::<WorkflowAgentCallDispatch>(dispatch.clone()).map_err(
-                    |error| {
-                        format!(
-                            "workflow journal entry {} carries a dispatch record outside \
-                             WorkflowAgentCallDispatch: {error}",
-                            entry.id
-                        )
-                    },
-                )
-            })
-            .transpose()?;
-        if let (Some(dispatch), Some(attempts)) = (dispatch.as_mut(), attempts) {
-            dispatch.attempts = attempts;
-        }
-        // The last attempt is the one that ran to the entry's own ending;
-        // the earlier ones are the interrupted attempts it followed.
-        let resolved = dispatch
-            .as_ref()
-            .and_then(|dispatch| dispatch.attempts.last());
-        Some(WorkflowAgentCallDetail {
-            agent_definition_id: entry
-                .request
-                .get("agent")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            session_id: stored_result
-                .and_then(|result| result.get("session_id"))
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
-                .or(agent_result
-                    .and_then(|(session_id, _, _, _, _)| *session_id)
-                    .or(resolved.and_then(|resolution| resolution.session_id))),
-            thread_id: stored_result
-                .and_then(|result| result.get("thread_id"))
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
-                .or(agent_result
-                    .and_then(|(_, thread_id, _, _, _)| *thread_id)
-                    .or(resolved.and_then(|resolution| resolution.thread_id))),
-            turn_id: stored_result
-                .and_then(|result| result.get("turn_id"))
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
-                .or(agent_result
-                    .and_then(|(_, _, turn_id, _, _)| *turn_id)
-                    .or(resolved.and_then(|resolution| resolution.turn_id))),
-            liveness,
-            served_model: stored_result
-                .and_then(|result| result.get("served_model"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or(agent_result.and_then(|(_, _, _, served_model, _)| (*served_model).clone())),
-            worktree: result.as_ref().and_then(|result| match result {
-                WorkflowJournalResult::AgentCall { worktree, .. } => worktree.clone(),
-                _ => None,
-            }),
-            provider_route: result.as_ref().and_then(|result| match result {
-                WorkflowJournalResult::AgentCall { provider_route, .. } => provider_route.clone(),
-                _ => None,
-            }),
-            usage,
-            termination: termination.clone(),
-            dispatch,
-            provider_rounds,
-        })
-    } else {
-        None
-    };
-    let label = entry
-        .request
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    Ok(WorkflowJournalEntry {
-        id: entry.id,
-        seq: entry.seq,
-        completed_order: entry.completed_order,
-        kind,
-        status,
-        label,
-        request: entry.request,
-        result,
-        error_message: entry.error_message,
-        agent_call,
-        effect,
-        started_at: entry.started_at,
-        completed_at: entry.completed_at,
-    })
-}
-
-fn workflow_worker_liveness_wire(
-    liveness: swage_workflow::WorkerLiveness,
-) -> Result<swage_protocol::client::workflow::WorkflowWorkerLiveness, String> {
-    Ok(swage_protocol::client::workflow::WorkflowWorkerLiveness {
-        started_at: liveness
-            .started_at
-            .parse()
-            .map_err(|error| format!("invalid workflow worker start timestamp: {error}"))?,
-        first_evidence_at: liveness
-            .first_evidence_at
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .map_err(|error| format!("invalid workflow worker evidence timestamp: {error}"))?,
-    })
-}
-
-fn journal_result_from_storage(
-    kind: WorkflowJournalEntryKind,
-    stored: &Value,
-) -> Result<WorkflowJournalResult, String> {
-    let stored_tag = stored.get("kind").and_then(Value::as_str);
-    if kind != WorkflowJournalEntryKind::WorkflowCall
-        && let Some(tag) = stored_tag
-        && is_journal_result_tag(tag)
-        && !journal_result_tag_matches_kind(kind, tag)
-    {
-        return Err(format!(
-            "stored workflow journal result tag {tag:?} does not match entry kind {kind:?}"
-        ));
-    }
-
-    let tagged_object = |tag: &str| {
-        let mut object = stored
-            .as_object()
-            .cloned()
-            .ok_or_else(|| "workflow journal result is not an object".to_string())?;
-        object.insert("kind".into(), Value::String(tag.into()));
-        Ok::<_, String>(Value::Object(object))
-    };
-    let event_object = |tag: &str| {
-        let mut object = stored
-            .as_object()
-            .cloned()
-            .ok_or_else(|| "workflow journal result is not an object".to_string())?;
-        let event_kind = object
-            .remove("kind")
-            .ok_or_else(|| "workflow journal event result has no kind".to_string())?;
-        object.insert("event_kind".into(), event_kind);
-        object.insert("kind".into(), Value::String(tag.into()));
-        Ok::<_, String>(Value::Object(object))
-    };
-
-    let tagged = match kind {
-        WorkflowJournalEntryKind::AgentCall => tagged_object("agent_call")?,
-        WorkflowJournalEntryKind::WorkerPlacement if stored.get("paths").is_some() => {
-            tagged_object("worker_placement_list")?
-        }
-        WorkflowJournalEntryKind::WorkerPlacement => tagged_object("worker_placement")?,
-        WorkflowJournalEntryKind::Worker if stored.get("creation").is_some() => {
-            tagged_object("worker_open")?
-        }
-        WorkflowJournalEntryKind::Worker if stored.get("closed_by").is_some() => {
-            tagged_object("worker_close")?
-        }
-        WorkflowJournalEntryKind::Worker => tagged_object("worker_staleness")?,
-        WorkflowJournalEntryKind::Effect => tagged_object("effect")?,
-        WorkflowJournalEntryKind::Log => serde_json::json!({"kind": "log"}),
-        WorkflowJournalEntryKind::Phase => serde_json::json!({"kind": "phase"}),
-        WorkflowJournalEntryKind::WorkflowCall => {
-            serde_json::json!({"kind": "workflow_call", "output": stored})
-        }
-        WorkflowJournalEntryKind::Timer => tagged_object("timer")?,
-        WorkflowJournalEntryKind::Event if stored.get("delivered").is_some() => {
-            tagged_object("event_delivery")?
-        }
-        WorkflowJournalEntryKind::Event => event_object("event")?,
-        WorkflowJournalEntryKind::AwaitEvent => event_object("await_event")?,
-        WorkflowJournalEntryKind::Gate => tagged_object("gate")?,
-        WorkflowJournalEntryKind::Budget => tagged_object("budget")?,
-        WorkflowJournalEntryKind::TerminalBudget => tagged_object("terminal_budget")?,
-        WorkflowJournalEntryKind::Hold => tagged_object("hold")?,
-        WorkflowJournalEntryKind::CapturedSources => tagged_object("captured_sources")?,
-        WorkflowJournalEntryKind::WindDown => tagged_object("wind_down")?,
-    };
-
-    serde_json::from_value(tagged)
-        .map_err(|error| format!("invalid workflow journal result: {error}"))
-}
-
-fn is_journal_result_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "agent_call"
-            | "worker_placement"
-            | "worker_placement_list"
-            | "worker_open"
-            | "worker_close"
-            | "worker_staleness"
-            | "effect"
-            | "log"
-            | "phase"
-            | "workflow_call"
-            | "timer"
-            | "event"
-            | "event_delivery"
-            | "await_event"
-            | "gate"
-            | "budget"
-            | "terminal_budget"
-            | "hold"
-            | "captured_sources"
-            | "wind_down"
-    )
-}
-
-fn journal_result_tag_matches_kind(kind: WorkflowJournalEntryKind, tag: &str) -> bool {
-    matches!(
-        (kind, tag),
-        (WorkflowJournalEntryKind::AgentCall, "agent_call")
-            | (
-                WorkflowJournalEntryKind::WorkerPlacement,
-                "worker_placement" | "worker_placement_list"
-            )
-            | (
-                WorkflowJournalEntryKind::Worker,
-                "worker_open" | "worker_close" | "worker_staleness"
-            )
-            | (WorkflowJournalEntryKind::Effect, "effect")
-            | (WorkflowJournalEntryKind::Log, "log")
-            | (WorkflowJournalEntryKind::Phase, "phase")
-            | (WorkflowJournalEntryKind::WorkflowCall, "workflow_call")
-            | (WorkflowJournalEntryKind::Timer, "timer")
-            | (WorkflowJournalEntryKind::Event, "event" | "event_delivery")
-            | (WorkflowJournalEntryKind::AwaitEvent, "await_event")
-            | (WorkflowJournalEntryKind::Gate, "gate")
-            | (WorkflowJournalEntryKind::Budget, "budget")
-            | (WorkflowJournalEntryKind::TerminalBudget, "terminal_budget")
-            | (WorkflowJournalEntryKind::Hold, "hold")
-            | (
-                WorkflowJournalEntryKind::CapturedSources,
-                "captured_sources"
-            )
-            | (WorkflowJournalEntryKind::WindDown, "wind_down")
-    )
-}
-
-#[cfg(test)]
-mod journal_result_contract_tests {
-    use super::*;
-
-    #[test]
-    fn journal_result_kind_mismatch_is_rejected_at_the_storage_to_wire_seam() {
-        let entry = WorkflowJournalRecord {
-            id: Uuid::new_v4(),
-            run_id: Uuid::new_v4(),
-            seq: 0,
-            completed_order: Some(0),
-            kind: "timer".into(),
-            status: "completed".into(),
-            args_hash: String::new(),
-            request: Value::Null,
-            result: Some(serde_json::json!({"kind": "log", "fired": true})),
-            terminal_metadata: None,
-            error_message: None,
-            dispatch: None,
-            dispatch_attempts: None,
-            termination: None,
-            effect_kind: None,
-            idempotency_key: None,
-            target_kind: None,
-            started_at: chrono::Utc::now(),
-            completed_at: Some(chrono::Utc::now()),
-        };
-
-        let projected = journal_wire(entry, None).expect("journal entry projects");
-        assert_eq!(projected.result, None);
-    }
-}
-
 #[derive(Clone, Default)]
 struct TokenBudgetState {
     spent: u64,
@@ -1251,10 +723,6 @@ fn terminal_budget_reading(accounting: &RouteTokenBudgetState, budget: &Workflow
 
 const TERMINAL_BUDGET_SEQUENCE: u64 = i64::MAX as u64;
 const TERMINAL_BUDGET_WRITE_ATTEMPTS: usize = 3;
-
-fn is_positional_journal_entry(entry: &WorkflowJournalRecord) -> bool {
-    entry.kind != "terminal_budget"
-}
 
 async fn complete_terminal_budget_entry(
     state: &AppState,
@@ -8222,23 +7690,6 @@ fn validate_workflow_arguments(schema: Option<&Value>, args: &Value) -> Result<(
     })
 }
 
-/// The journal row that governs a call at `seq`, if this call has one.
-///
-/// A rejected author error journals nothing and consumes no sequence number,
-/// so the row sitting at a call's slot may belong to a later command. Only a
-/// row of the call's own kind and arguments replays it; anything else means
-/// the call is fresh and must be validated again.
-fn recorded_call<'a>(
-    replay: &'a [WorkflowJournalRecord],
-    seq: u64,
-    kind: &str,
-    args_hash: &str,
-) -> Option<&'a WorkflowJournalRecord> {
-    replay
-        .get(seq as usize)
-        .filter(|entry| entry.kind == kind && entry.args_hash == args_hash)
-}
-
 fn validate_agent_call(request: &AgentCallRequest) -> Result<(), String> {
     let Some(schema) = request.schema.as_ref() else {
         return Ok(());
@@ -9356,42 +8807,6 @@ pub async fn start_saved_run(
     ))
 }
 
-async fn reconcile_workflow_worker_liveness(
-    state: &AppState,
-    run_id: Uuid,
-    entries: &mut [WorkflowJournalRecord],
-    live_workers: &std::collections::HashMap<Uuid, swage_workflow::WorkerLiveness>,
-) -> Result<(), StorageError> {
-    let lacks_live_or_durable_liveness = |entry: &WorkflowJournalRecord| {
-        entry.kind == "agent_call"
-            && entry.status == "started"
-            && entry
-                .terminal_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("liveness"))
-                .is_none()
-            && !live_workers.contains_key(&entry.id)
-    };
-    if !entries.iter().any(lacks_live_or_durable_liveness) {
-        return Ok(());
-    }
-
-    let refreshed = state.storage.list_workflow_journal(run_id).await?;
-    let refreshed = refreshed
-        .into_iter()
-        .map(|entry| (entry.id, entry))
-        .collect::<std::collections::HashMap<_, _>>();
-    for entry in entries
-        .iter_mut()
-        .filter(|entry| lacks_live_or_durable_liveness(entry))
-    {
-        if let Some(refreshed) = refreshed.get(&entry.id) {
-            *entry = refreshed.clone();
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn ending_notice(
     run: WorkflowRunRecord,
 ) -> Result<swage_protocol::client::workflow::WorkflowRunEndingNotice, ApiError> {
@@ -9401,72 +8816,6 @@ pub(crate) fn ending_notice(
         state: run_state(&run.state)?,
         completed_at: run.completed_at,
     })
-}
-
-pub(crate) async fn journal_with_rounds(
-    state: &AppState,
-    entries: Vec<WorkflowJournalRecord>,
-) -> Result<Vec<swage_protocol::client::workflow::WorkflowJournalEntry>, String> {
-    let mut journal = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let rounds = match entry.kind == "agent_call" {
-            true => {
-                // An entry with no attempt turns resolved nothing and so ran
-                // no rounds.
-                let turns = agent_call_attempt_turns(&entry).map_err(|error| error.to_string())?;
-                let mut rounds = Vec::new();
-                for (index, turn_id) in turns.into_iter().enumerate() {
-                    let attempt = index as u32 + 1;
-                    let Some(turn_id) = turn_id else {
-                        continue;
-                    };
-                    for round in state
-                        .storage
-                        .list_provider_rounds_by_turn(turn_id)
-                        .await
-                        .map_err(|error| error.to_string())?
-                    {
-                        rounds.push(
-                            provider_round_wire(round, attempt)
-                                .map_err(|error| error.to_string())?,
-                        );
-                    }
-                }
-                Some(rounds)
-            }
-            false => None,
-        };
-        journal.push(journal_wire(entry, rounds).map_err(|error| error.to_string())?);
-    }
-    Ok(journal)
-}
-
-pub(crate) async fn journal_with_live_workers(
-    state: &AppState,
-    run_id: Uuid,
-    mut entries: Vec<WorkflowJournalRecord>,
-    include_provider_rounds: bool,
-) -> Result<Vec<swage_protocol::client::workflow::WorkflowJournalEntry>, String> {
-    let live_workers = state.active_workflow_workers.lock().await.clone();
-    reconcile_workflow_worker_liveness(state, run_id, &mut entries, &live_workers)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut journal = if include_provider_rounds {
-        journal_with_rounds(state, entries).await?
-    } else {
-        entries
-            .into_iter()
-            .map(|entry| journal_wire(entry, None))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    for entry in &mut journal {
-        if let Some(liveness) = live_workers.get(&entry.id)
-            && let Some(agent_call) = entry.agent_call.as_mut()
-        {
-            agent_call.liveness = Some(workflow_worker_liveness_wire(liveness.clone())?);
-        }
-    }
-    Ok(journal)
 }
 
 pub async fn get_run(
