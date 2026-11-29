@@ -137,7 +137,7 @@ impl Tool for ToolResultReadTool {
         if replays_as_delivered_material(&call)
             && let Some(Value::String(output)) = object.get_mut("output")
         {
-            *output = session_frame(gateway_ctx, ctx).await?.wrap(output);
+            *output = session_frame(gateway_ctx, ctx).await.wrap(output);
         }
         object.insert("reference".to_string(), json!(reference));
         object.insert("tool".to_string(), json!(call.tool));
@@ -148,22 +148,17 @@ impl Tool for ToolResultReadTool {
     }
 }
 
-/// The delivered-material frame the session's turns serve. A context with no
-/// gateway state to record a draw in serves the authored frame, as a draw
-/// that cannot be recorded does.
+/// The delivered-material frame the session's turns serve, as they recorded
+/// it. A context with no gateway state serves the authored frame, as a
+/// session with no frame recorded does.
 async fn session_frame(
     gateway_ctx: &crate::tool_executor::GatewayToolContext,
     ctx: &dyn ToolContext,
-) -> Result<swage_core::DeliveredMaterialFrame, ToolError> {
+) -> swage_core::DeliveredMaterialFrame {
     let (Some(state), Ok(session_id)) = (gateway_ctx.app_state(), ctx.session_id().parse()) else {
-        return Ok(swage_core::DeliveredMaterialFrame::authored());
+        return swage_core::DeliveredMaterialFrame::authored();
     };
-    crate::experimentation::select_delivered_material_frame(state, session_id, ctx.turn_id())
-        .await
-        .map_err(|error| ToolError::ExecutionFailed {
-            name: TOOL_RESULT_READ_TOOL.to_owned(),
-            message: error.to_string(),
-        })
+    crate::experimentation::served_delivered_material_frame(state, session_id).await
 }
 
 /// Whether the call's stored replay marks its result as delivered material.

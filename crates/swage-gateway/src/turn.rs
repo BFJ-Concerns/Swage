@@ -311,23 +311,21 @@ pub(super) async fn process_turn_with_composition_and_focus(
         return Err(GatewayError::ConfigError(error.to_string()));
     }
 
-    let authored_closing_request = (
+    let closing_requests = [(
         "authored",
         swage_agent::closing_account::CLOSING_ACCOUNT_REQUEST,
-    );
-    let closing_requests = [authored_closing_request];
-    let closing_request_choice = match crate::experimentation::select_session_variant(
+    )];
+    let closing_account_request = match crate::experimentation::select_session_value(
         state,
         &config.experimentation,
         crate::experimentation::LOCATION_CLOSING_ACCOUNT_REQUEST,
-        &closing_requests.map(|(name, _)| name),
-        authored_closing_request.0,
+        &closing_requests,
         session_id,
         Some(prepared_turn_id),
     )
     .await
     {
-        Ok(decision) => decision.variant,
+        Ok(request) => request,
         Err(error) => {
             record_terminal_state_and_release(
                 state,
@@ -339,12 +337,9 @@ pub(super) async fn process_turn_with_composition_and_focus(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
-    let closing_account_request = closing_requests
-        .into_iter()
-        .find_map(|(name, text)| (name == closing_request_choice).then_some(text))
-        .unwrap_or(authored_closing_request.1);
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
+        &config.experimentation,
         session_id,
         Some(prepared_turn_id),
     )

@@ -16399,6 +16399,54 @@ async fn unknown_forced_context_assembly_rejects_call_scoped_override() {
 }
 
 #[tokio::test]
+async fn the_delivered_material_frame_draw_follows_the_turns_own_configuration() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(7);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.experimentation.enabled = false;
+
+    crate::experimentation::select_delivered_material_frame(
+        &state,
+        &config.experimentation,
+        session_id,
+        None,
+    )
+    .await
+    .expect("the authored frame serves");
+
+    let audit = state
+        .storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    assert!(audit.iter().any(|event| {
+        event.entity_id == crate::experimentation::LOCATION_DELIVERED_MATERIAL_FRAME
+            && event.metadata["reason"] == serde_json::json!("disabled")
+    }));
+}
+
+#[tokio::test]
+async fn a_session_that_drew_no_frame_reads_back_under_the_authored_frame_and_draws_none() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(8);
+
+    let frame = crate::experimentation::served_delivered_material_frame(&state, session_id).await;
+
+    assert_eq!(frame, swage_core::DeliveredMaterialFrame::authored());
+    assert!(
+        state
+            .storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "reading the served frame must not draw one"
+    );
+}
+
+#[tokio::test]
 async fn session_variant_registered_context_assembly_alternative_can_be_selected_and_is_audited() {
     let storage = Arc::new(MockStorage::new());
     let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
