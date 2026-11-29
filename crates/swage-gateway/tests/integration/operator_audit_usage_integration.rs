@@ -219,7 +219,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             hook_name: None,
             prompt: "approval needle".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -344,7 +344,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             hook_name: None,
             prompt: "approve me".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .await

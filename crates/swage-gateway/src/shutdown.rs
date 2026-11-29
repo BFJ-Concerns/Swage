@@ -708,8 +708,9 @@ pub async fn recover_expired_approvals(
     let now = chrono::Utc::now();
 
     for approval in pending {
-        if approval.timeout_at > now {
-            // Still within the timeout window — leave for re-emission on connect.
+        if approval.timeout_at.is_none_or(|deadline| deadline > now) {
+            // Still waiting, with no timer or within it — leave for
+            // re-emission on connect.
             continue;
         }
 
@@ -2867,7 +2868,7 @@ mod tests {
                 hook_name: None,
                 prompt: "Approve?".to_string(),
                 context: None,
-                timeout_at,
+                timeout_at: Some(timeout_at),
                 timeout_policy,
             })
             .await

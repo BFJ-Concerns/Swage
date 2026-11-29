@@ -2344,17 +2344,61 @@
       "HitlConfig": {
         "additionalProperties": false,
         "properties": {
+          "location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "site": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "timeout": {
+            "description": "Seconds a question waits before `timeout_policy` is applied; absent,\nit waits until answered.",
             "format": "uint64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "timeout_policy": {
             "$ref": "#/components/schemas/ApprovalTimeoutPolicy"
+          },
+          "tool_call": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One kind of question's timer, in place of the one above."
+          },
+          "unsandboxed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "timeout",
           "timeout_policy"
         ],
         "type": "object"
@@ -4182,6 +4226,31 @@
             "type": "object"
           }
         ]
+      },
+      "QuestionTimerConfig": {
+        "additionalProperties": false,
+        "description": "One kind of question's timer. A field left out is taken from the timer\nfor every kind.",
+        "properties": {
+          "timeout": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeout_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalTimeoutPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
       },
       "QueuedAttachmentResponse": {
         "properties": {
@@ -6461,7 +6530,7 @@
             "type": "object"
           },
           {
-            "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision` before `timeout_at` elapses.",
+            "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision`, before `timeout_at` where the\nquestion has a timer.",
             "properties": {
               "agent_id": {
                 "description": "Agent that raised the gate.",
@@ -6491,8 +6560,11 @@
                 "description": "What the person is asked to allow."
               },
               "timeout_at": {
-                "description": "ISO 8601 timestamp after which the approval is considered expired.",
-                "type": "string"
+                "description": "ISO 8601 timestamp at which the question's timer runs out; absent\nwhere it has none and waits until answered.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "timeout_policy": {
                 "description": "Policy applied on expiry: `\"reject\"` or `\"interrupt\"`.",
@@ -6526,7 +6598,6 @@
               "subject",
               "offered",
               "prompt",
-              "timeout_at",
               "timeout_policy"
             ],
             "type": "object"

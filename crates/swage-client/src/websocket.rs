@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(tool_arguments, Some(serde_json::json!({"command": "ls"})));
         assert_eq!(prompt, "Allow shell?");
         assert_eq!(context, Some(serde_json::json!({"cwd": "/tmp"})));
-        assert_eq!(timeout_at, "2026-01-01T00:00:00Z");
+        assert_eq!(timeout_at.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(timeout_policy, "reject");
     }
 

@@ -310,8 +310,10 @@ mod approval_tests {
                 None,
                 "Allow shell?".into(),
                 None,
-                std::time::Duration::from_millis(250),
-                swage_core::ApprovalTimeoutPolicy::Reject,
+                Some(swage_core::QuestionTimer {
+                    after: std::time::Duration::from_millis(250),
+                    policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                }),
                 &tx,
                 &cancel,
                 &mut scope,
@@ -370,8 +372,10 @@ mod approval_tests {
             None,
             "Allow shell?".into(),
             None,
-            std::time::Duration::from_millis(250),
-            swage_core::ApprovalTimeoutPolicy::Reject,
+            Some(swage_core::QuestionTimer {
+                after: std::time::Duration::from_millis(250),
+                policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            }),
             &tx,
             &cancel,
             &mut scope,
@@ -412,6 +416,82 @@ mod approval_tests {
                 crate::approval::ApprovalGateOutcome::Approved { .. }
             ),
             "a delivered accepted decision must beat the timer: {outcome:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_with_no_timer_waits_for_its_answer() {
+        let registered = Arc::new(Mutex::new(None));
+        let slot = registered.clone();
+        let (agent, execution) = approval_fixture(Arc::new(move |id, sender| {
+            *slot.lock().unwrap() = Some((id, sender));
+            crate::approval::ApprovalChannelRegistration::default()
+        }))
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut scope = TurnApprovalScope::default();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let gate = agent.handle_approval_gate(
+            &execution,
+            shell_question(),
+            Some("shell".into()),
+            None,
+            None,
+            "Allow shell?".into(),
+            None,
+            None,
+            &tx,
+            &cancel,
+            &mut scope,
+        );
+        tokio::pin!(gate);
+        let timeout_at = loop {
+            tokio::select! {
+                event = rx.recv() => if let Some(AgentEvent::ApprovalRequired { timeout_at, .. }) = event { break timeout_at; },
+                result = &mut gate => panic!("gate completed without a decision: {result:?}"),
+            }
+        };
+        assert_eq!(
+            timeout_at, None,
+            "a question with no timer names no deadline"
+        );
+        let (id, sender) = registered.lock().unwrap().take().unwrap();
+        assert_eq!(
+            agent
+                .storage
+                .get_approval(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .timeout_at,
+            None
+        );
+        // Longer than any timer these tests set: the question is still open.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), &mut gate)
+                .await
+                .is_err(),
+            "a question with no timer must not settle on its own"
+        );
+        agent
+            .storage
+            .update_approval_state(id, swage_storage::ApprovalState::Approved, None)
+            .await
+            .unwrap();
+        sender
+            .send(crate::approval::ApprovalDecision {
+                decision: crate::approval::ApprovalDecisionValue::Approved,
+                scope: crate::approval::AnswerScope::Once,
+                reason: None,
+            })
+            .unwrap();
+        let outcome = gate.await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                crate::approval::ApprovalGateOutcome::Approved { .. }
+            ),
+            "the answer given after the wait must be the one that settles it: {outcome:?}"
         );
     }
 
@@ -487,8 +567,10 @@ mod approval_tests {
             None,
             "Allow shell?".into(),
             None,
-            std::time::Duration::from_secs(60),
-            swage_core::ApprovalTimeoutPolicy::Reject,
+            Some(swage_core::QuestionTimer {
+                after: std::time::Duration::from_secs(60),
+                policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            }),
             &tx,
             &cancel,
             &mut scope,
@@ -558,8 +640,10 @@ mod approval_tests {
             None,
             "Allow shell?".into(),
             None,
-            std::time::Duration::from_secs(60),
-            swage_core::ApprovalTimeoutPolicy::Reject,
+            Some(swage_core::QuestionTimer {
+                after: std::time::Duration::from_secs(60),
+                policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            }),
             &tx,
             &cancel,
             &mut scope,
@@ -667,8 +751,10 @@ mod approval_tests {
                 None,
                 "Allow shell?".into(),
                 None,
-                std::time::Duration::from_secs(5),
-                swage_core::ApprovalTimeoutPolicy::Reject,
+                Some(swage_core::QuestionTimer {
+                    after: std::time::Duration::from_secs(5),
+                    policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                }),
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
@@ -724,8 +810,10 @@ mod approval_tests {
                 None,
                 "Allow shell?".into(),
                 None,
-                std::time::Duration::from_secs(5),
-                swage_core::ApprovalTimeoutPolicy::Reject,
+                Some(swage_core::QuestionTimer {
+                    after: std::time::Duration::from_secs(5),
+                    policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                }),
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
@@ -782,8 +870,10 @@ mod approval_tests {
                 None,
                 "Allow shell?".into(),
                 None,
-                std::time::Duration::from_secs(5),
-                swage_core::ApprovalTimeoutPolicy::Reject,
+                Some(swage_core::QuestionTimer {
+                    after: std::time::Duration::from_secs(5),
+                    policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                }),
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
@@ -850,8 +940,10 @@ mod approval_tests {
                 None,
                 "Allow file_write?".into(),
                 None,
-                std::time::Duration::from_secs(5),
-                swage_core::ApprovalTimeoutPolicy::Reject,
+                Some(swage_core::QuestionTimer {
+                    after: std::time::Duration::from_secs(5),
+                    policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                }),
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
@@ -2312,13 +2404,9 @@ impl Agent {
                                         .await?
                                     } else {
                                         // Hook-driven approval gate.
-                                        use crate::approval::{
-                                            ApprovalGateOutcome, DEFAULT_APPROVAL_TIMEOUT_SECS,
-                                        };
-                                        let gate_timeout =
-                                            timeout.unwrap_or(std::time::Duration::from_secs(
-                                                DEFAULT_APPROVAL_TIMEOUT_SECS,
-                                            ));
+                                        use crate::approval::ApprovalGateOutcome;
+                                        let timer =
+                                            self.question_timer(subject.kind(), timeout, None);
                                         match self
                                             .handle_approval_gate(
                                                 &execution,
@@ -2328,8 +2416,7 @@ impl Agent {
                                                 None,
                                                 prompt,
                                                 context,
-                                                gate_timeout,
-                                                swage_core::ApprovalTimeoutPolicy::default(),
+                                                timer,
                                                 &event_tx,
                                                 &cancel_token,
                                                 &mut approval_scope,
@@ -3383,11 +3470,11 @@ impl Agent {
         skip_tool_permission_gate: bool,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
-        use crate::approval::DEFAULT_APPROVAL_TIMEOUT_SECS;
-
-        let gate_timeout =
-            std::time::Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS));
-        let policy = timeout_policy.unwrap_or_default();
+        let timer = self.question_timer(
+            swage_protocol::client::question::QuestionKind::Location,
+            timeout_secs.map(std::time::Duration::from_secs),
+            timeout_policy,
+        );
         let prompt = format!("Approval required to {access} location: {path}");
         // The question is the location with the access the call asked for.
         // An answer the person has given passes this gate only where it
@@ -3458,8 +3545,7 @@ impl Agent {
                     &approved_ctx,
                     prompt,
                     subject,
-                    gate_timeout,
-                    policy,
+                    timer.clone(),
                     skip_tool_permission_gate,
                     dispatch_started_at,
                 )
@@ -3517,8 +3603,7 @@ impl Agent {
             &approved_ctx,
             prompt,
             subject,
-            gate_timeout,
-            policy,
+            timer,
             skip_tool_permission_gate,
             dispatch_started_at,
         )
@@ -3541,8 +3626,7 @@ impl Agent {
         approved_ctx: &AgentToolContext,
         prompt: String,
         subject: QuestionSubject,
-        gate_timeout: std::time::Duration,
-        policy: swage_core::ApprovalTimeoutPolicy,
+        timer: Option<swage_core::QuestionTimer>,
         skip_tool_permission_gate: bool,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
@@ -3557,8 +3641,7 @@ impl Agent {
                 None,
                 prompt,
                 None,
-                gate_timeout,
-                policy,
+                timer,
                 event_tx,
                 cancel_token,
                 approval_scope,
@@ -3808,11 +3891,12 @@ impl Agent {
                 // the one the dispatcher's gates saw — a hook may have
                 // rewritten the model's — so the approval, and the approved
                 // dispatch, are of that call rather than the raised one.
-                use crate::approval::{ApprovalGateOutcome, DEFAULT_APPROVAL_TIMEOUT_SECS};
-                let gate_timeout = std::time::Duration::from_secs(
-                    timeout_secs.unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS),
+                use crate::approval::ApprovalGateOutcome;
+                let timer = self.question_timer(
+                    swage_protocol::client::question::QuestionKind::ToolCall,
+                    timeout_secs.map(std::time::Duration::from_secs),
+                    timeout_policy,
                 );
-                let policy = timeout_policy.unwrap_or_default();
                 let prompt = format!("Approval required to execute tool: {gated_name}");
                 let gated_call = ToolCall {
                     name: gated_name.clone(),
@@ -3883,8 +3967,7 @@ impl Agent {
                         None,
                         prompt,
                         None,
-                        gate_timeout,
-                        policy,
+                        timer,
                         event_tx,
                         cancel_token,
                         &mut *approval_scope,
@@ -4230,6 +4313,25 @@ impl Agent {
         })
     }
 
+    /// The timer a question of `kind` runs under: the one its asker set
+    /// (a tool's own entry in `require_approval`, a hook's request), or else
+    /// the turn's timer for that kind. `None` waits until answered.
+    fn question_timer(
+        &self,
+        kind: swage_protocol::client::question::QuestionKind,
+        asker_timeout: Option<std::time::Duration>,
+        asker_policy: Option<swage_core::ApprovalTimeoutPolicy>,
+    ) -> Option<swage_core::QuestionTimer> {
+        let configured = self.config.question_timers.timer_for(kind);
+        let after = asker_timeout.or(configured.as_ref().map(|timer| timer.after))?;
+        Some(swage_core::QuestionTimer {
+            after,
+            policy: asker_policy
+                .or(configured.map(|timer| timer.policy))
+                .unwrap_or_else(|| self.config.question_timers.timeout_policy.clone()),
+        })
+    }
+
     /// Where this turn's questions are asked: its session, and its topic
     /// where the session runs under one.
     fn question_place(&self, execution: &TurnExecutionContext) -> QuestionPlace {
@@ -4258,19 +4360,25 @@ impl Agent {
         hook_name: Option<String>,
         prompt: String,
         context: Option<serde_json::Value>,
-        timeout: std::time::Duration,
-        timeout_policy: swage_core::ApprovalTimeoutPolicy,
+        timer: Option<swage_core::QuestionTimer>,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
-        use crate::approval::{ApprovalGateOutcome, DEFAULT_APPROVAL_TIMEOUT_SECS};
+        use crate::approval::ApprovalGateOutcome;
         use swage_storage::model::{ApprovalState, NewApprovalRequest};
 
-        let timeout_at = chrono::Utc::now()
-            + chrono::Duration::from_std(timeout).unwrap_or_else(|_| {
-                chrono::Duration::seconds(DEFAULT_APPROVAL_TIMEOUT_SECS as i64)
-            });
+        // A question with no timer waits until it is answered or the turn
+        // is stopped. A timer too long to end on a date is no timer.
+        let deadline = timer.as_ref().and_then(|timer| {
+            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
+        });
+        let timer = timer.filter(|_| deadline.is_some());
+        let timeout_at = deadline;
+        let timeout_policy = timer
+            .as_ref()
+            .map(|timer| timer.policy.clone())
+            .unwrap_or_default();
 
         let offered = subject.offered_scopes(&self.question_place(execution));
 
@@ -4333,7 +4441,7 @@ impl Agent {
             hook_name: hook_name.clone(),
             prompt: prompt.clone(),
             context: context.clone(),
-            timeout_at: timeout_at.to_rfc3339(),
+            timeout_at: timeout_at.map(|at| at.to_rfc3339()),
             timeout_policy: timeout_policy.clone(),
         });
 
@@ -4356,7 +4464,12 @@ impl Agent {
                     Err(_) => GateResult::Timeout,
                 }
             }
-            _ = tokio::time::sleep(timeout) => GateResult::Timeout,
+            _ = async {
+                match &timer {
+                    Some(timer) => tokio::time::sleep(timer.after).await,
+                    None => std::future::pending().await,
+                }
+            } => GateResult::Timeout,
         };
 
         // Expiry competes with the durable decision, not merely delivery on

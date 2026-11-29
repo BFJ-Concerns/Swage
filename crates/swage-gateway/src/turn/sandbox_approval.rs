@@ -54,13 +54,20 @@ pub(super) async fn request_sandbox_degradation_approval(
         context,
         cancel_token,
     } = request;
-    let timeout = std::time::Duration::from_secs(config.hitl.timeout);
-    let timeout_at = chrono::Utc::now()
-        + chrono::Duration::from_std(timeout)
-            .unwrap_or_else(|_| chrono::Duration::seconds(config.hitl.timeout as i64));
-    let timeout_policy = config.hitl.timeout_policy.clone();
-
     let subject = QuestionSubject::Unsandboxed;
+    // A question with no timer waits until it is answered or the turn is
+    // stopped. A timer too long to end on a date is no timer.
+    let timer = config.hitl.timer_for(subject.kind()).and_then(|timer| {
+        let deadline =
+            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
+        Some((timer, deadline))
+    });
+    let timeout_at = timer.as_ref().map(|(_, deadline)| *deadline);
+    let timeout_policy = timer
+        .as_ref()
+        .map(|(timer, _)| timer.policy.clone())
+        .unwrap_or_default();
+
     // The person has already chosen this for the session: the question is
     // not put again.
     if crate::question::SessionAnswers::load(state, Some(session_id))
@@ -108,7 +115,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         tool_arguments: None,
         prompt,
         context: Some(context),
-        timeout_at: timeout_at.to_rfc3339(),
+        timeout_at: timeout_at.map(|at| at.to_rfc3339()),
         timeout_policy: timeout_policy.to_string(),
     });
     crate::service::announce_session_updated(&state.broadcast, session_id);
@@ -124,7 +131,12 @@ pub(super) async fn request_sandbox_degradation_approval(
             Ok(decision) => ApprovalWait::Decision(decision),
             Err(_) => ApprovalWait::Timeout,
         },
-        _ = tokio::time::sleep(timeout) => ApprovalWait::Timeout,
+        _ = async {
+            match &timer {
+                Some((timer, _)) => tokio::time::sleep(timer.after).await,
+                None => std::future::pending().await,
+            }
+        } => ApprovalWait::Timeout,
         _ = cancel_token.cancelled() => ApprovalWait::Cancelled,
     };
 

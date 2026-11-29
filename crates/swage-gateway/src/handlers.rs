@@ -2344,7 +2344,7 @@ pub async fn list_approvals(
             offered: a.offered,
             tool_name: a.tool_name,
             prompt: a.prompt,
-            timeout_at: Some(a.timeout_at.to_rfc3339()),
+            timeout_at: a.timeout_at.map(|at| at.to_rfc3339()),
         })
         .collect();
 
@@ -2831,7 +2831,7 @@ mod tests {
                 hook_name: None,
                 prompt: "Allow shell?".to_string(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
             })
             .await

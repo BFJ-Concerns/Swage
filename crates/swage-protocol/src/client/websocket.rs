@@ -330,7 +330,8 @@ pub enum ServerEvent {
     ///
     /// Delivered when the agent's dispatch pipeline raises an approval gate.
     /// The client should present the approval UI and respond with a
-    /// `ClientEvent::ApprovalDecision` before `timeout_at` elapses.
+    /// `ClientEvent::ApprovalDecision`, before `timeout_at` where the
+    /// question has a timer.
     ApprovalRequired {
         /// Unique identifier for this approval request.
         approval_id: Uuid,
@@ -356,8 +357,11 @@ pub enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "Record<string, unknown>")]
         context: Option<serde_json::Value>,
-        /// ISO 8601 timestamp after which the approval is considered expired.
-        timeout_at: String,
+        /// ISO 8601 timestamp at which the question's timer runs out; absent
+        /// where it has none and waits until answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timeout_at: Option<String>,
         /// Policy applied on expiry: `"reject"` or `"interrupt"`.
         timeout_policy: String,
     },

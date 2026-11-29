@@ -28,7 +28,8 @@ export interface PendingApproval {
   offered: AnswerScope[];
   tool_name: string | null;
   prompt: string;
-  timeout_at: string;
+  /** When the question's timer runs out; null where it waits until answered. */
+  timeout_at: string | null;
   timeout_policy: string;
 }
 
@@ -627,7 +628,7 @@ export function createStreamingStore(
             offered: event.offered,
             tool_name: event.tool_name ?? null,
             prompt: event.prompt,
-            timeout_at: event.timeout_at,
+            timeout_at: event.timeout_at ?? null,
             timeout_policy: event.timeout_policy,
           });
           break;

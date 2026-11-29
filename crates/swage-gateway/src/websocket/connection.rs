@@ -165,7 +165,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
                     tool_arguments: approval.tool_arguments.clone(),
                     prompt: approval.prompt.clone(),
                     context: approval.context.clone(),
-                    timeout_at: approval.timeout_at.to_rfc3339(),
+                    timeout_at: approval.timeout_at.map(|at| at.to_rfc3339()),
                     timeout_policy: approval.timeout_policy.to_string(),
                 };
                 // Ignore send errors: if the forward task has already

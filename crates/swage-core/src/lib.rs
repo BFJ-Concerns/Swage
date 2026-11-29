@@ -51,8 +51,8 @@ pub use dispatch::{DispatchContextComposition, validate_context_assembly_name};
 pub use effort::{EffortControl, ResolvedEffort, resolve_effort};
 pub use error::{
     ApprovalTimeoutPolicy, DelegateCompletionMode, DelegationRequest, GatewayError, HookError,
-    PermissionDeniedReason, ProviderError, RuntimeError, SafetyError, SandboxError, SecretError,
-    StorageError, SwageError, ToolError,
+    PermissionDeniedReason, ProviderError, QuestionTimer, RuntimeError, SafetyError, SandboxError,
+    SecretError, StorageError, SwageError, ToolError,
 };
 pub use message::{ChatMessage, ContentPart, Role, ToolReplayPart};
 pub use message_rendering::{

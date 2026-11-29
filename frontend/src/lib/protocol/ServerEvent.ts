@@ -116,9 +116,10 @@ prompt: string,
  */
 context?: Record<string, unknown>,
 /**
- * ISO 8601 timestamp after which the approval is considered expired.
+ * ISO 8601 timestamp at which the question's timer runs out; absent
+ * where it has none and waits until answered.
  */
-timeout_at: string,
+timeout_at?: string,
 /**
  * Policy applied on expiry: `"reject"` or `"interrupt"`.
  */

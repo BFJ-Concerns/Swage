@@ -788,10 +788,21 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
         validate_tool_runtime_settings(tool_runtime)?;
     }
     if let Some(hitl) = &request.hitl
-        && hitl.timeout == 0
+        && std::iter::once(hitl.timeout)
+            .chain(
+                [
+                    &hitl.tool_call,
+                    &hitl.location,
+                    &hitl.site,
+                    &hitl.unsandboxed,
+                ]
+                .into_iter()
+                .map(|timer| timer.as_ref().and_then(|timer| timer.timeout)),
+            )
+            .any(|timeout| timeout == Some(0))
     {
         return Err(ApiError::validation(
-            "hitl timeout must be positive".to_string(),
+            "hitl timeout must be positive; leave it out for no timer".to_string(),
         ));
     }
     if let Some(context) = &request.context {
@@ -988,8 +999,12 @@ fn apply_runtime_settings_to_partial(
     }
     if let Some(hitl) = hitl {
         partial.hitl = Some(swage_config::merge::PartialHitlConfig {
-            timeout: Some(hitl.timeout),
+            timeout: hitl.timeout,
             timeout_policy: Some(hitl.timeout_policy),
+            tool_call: hitl.tool_call,
+            location: hitl.location,
+            site: hitl.site,
+            unsandboxed: hitl.unsandboxed,
         });
     }
     if let Some(context) = context {
@@ -3674,8 +3689,12 @@ mod tests {
             bundles: Default::default(),
         });
         request.hitl = Some(swage_protocol::client::settings::HitlConfig {
-            timeout: 0,
+            timeout: Some(0),
             timeout_policy: swage_protocol::client::settings::ApprovalTimeoutPolicy::Reject,
+            tool_call: None,
+            location: None,
+            site: None,
+            unsandboxed: None,
         });
         let error = validate_settings_request(&request).expect_err("zero HITL timeout is invalid");
         assert!(error.message().contains("hitl timeout"));
@@ -3734,8 +3753,9 @@ mod tests {
             RuntimeSectionUpdates {
                 tool_permissions: Some(permissions),
                 hitl: Some(swage_config::HitlConfig {
-                    timeout: 600,
+                    timeout: Some(600),
                     timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+                    ..Default::default()
                 }),
                 context: Some(swage_config::ContextConfig {
                     assembly: "compact".into(),

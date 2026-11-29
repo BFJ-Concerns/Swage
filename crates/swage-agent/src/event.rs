@@ -182,8 +182,9 @@ pub enum AgentEvent {
         prompt: String,
         /// Arbitrary metadata for the UI (e.g. environment, risk level).
         context: Option<serde_json::Value>,
-        /// ISO 8601 timestamp after which the request expires.
-        timeout_at: String,
+        /// ISO 8601 timestamp at which the question's timer runs out, or
+        /// `None` where it waits until answered.
+        timeout_at: Option<String>,
         /// What happens on expiry.
         timeout_policy: ApprovalTimeoutPolicy,
     },
@@ -446,7 +447,7 @@ mod tests {
             hook_name: None,
             prompt: "ok?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .unwrap();
@@ -674,7 +675,7 @@ mod tests {
             hook_name: None,
             prompt: "Allow destructive command?".to_string(),
             context: None,
-            timeout_at: "2026-03-24T12:00:00Z".to_string(),
+            timeout_at: Some("2026-03-24T12:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         };
         if let AgentEvent::ApprovalRequired {
@@ -707,7 +708,7 @@ mod tests {
             assert!(hook_name.is_none());
             assert_eq!(prompt, "Allow destructive command?");
             assert!(context.is_none());
-            assert_eq!(timeout_at, "2026-03-24T12:00:00Z");
+            assert_eq!(timeout_at.as_deref(), Some("2026-03-24T12:00:00Z"));
             assert_eq!(timeout_policy, ApprovalTimeoutPolicy::Reject);
         } else {
             panic!("unexpected variant");
@@ -730,7 +731,7 @@ mod tests {
             hook_name: Some("pre_deploy".to_string()),
             prompt: "Deploy to production?".to_string(),
             context: Some(serde_json::json!({"env": "prod"})),
-            timeout_at: "2026-03-24T13:00:00Z".to_string(),
+            timeout_at: Some("2026-03-24T13:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Interrupt,
         };
         if let AgentEvent::ApprovalRequired {
@@ -818,7 +819,7 @@ mod tests {
             hook_name: None,
             prompt: "ok?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         };
         let debug_str = format!("{required:?}");
@@ -858,7 +859,7 @@ mod tests {
             hook_name: None,
             prompt: "allow?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .unwrap();

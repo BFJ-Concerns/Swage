@@ -918,7 +918,7 @@ fn server_event_approval_required_serialises() {
         tool_arguments: Some(serde_json::json!({"command": "rm -rf /"})),
         prompt: "Allow shell execution?".to_string(),
         context: Some(serde_json::json!({"risk": "high"})),
-        timeout_at: "2026-01-01T00:00:00Z".to_string(),
+        timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
         timeout_policy: "reject".to_string(),
     };
     let json = serde_json::to_value(&event).unwrap();
@@ -951,7 +951,7 @@ fn server_event_approval_required_omits_optional_fields_when_none() {
         tool_arguments: None,
         prompt: "Proceed?".to_string(),
         context: None,
-        timeout_at: "2026-01-01T00:00:00Z".to_string(),
+        timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
         timeout_policy: "interrupt".to_string(),
     };
     let json = serde_json::to_value(&event).unwrap();
@@ -1137,7 +1137,7 @@ async fn approval_decision_already_decided_sends_error() {
             hook_name: None,
             prompt: "Allow shell?".to_string(),
             context: None,
-            timeout_at: chrono::Utc::now(),
+            timeout_at: Some(chrono::Utc::now()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -1199,7 +1199,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
             hook_name: None,
             prompt: "Write to /tmp?".to_string(),
             context: None,
-            timeout_at: chrono::Utc::now(),
+            timeout_at: Some(chrono::Utc::now()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -1253,7 +1253,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
             hook_name: None,
             prompt: "Deploy to prod?".to_string(),
             context: None,
-            timeout_at: chrono::Utc::now(),
+            timeout_at: Some(chrono::Utc::now()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await

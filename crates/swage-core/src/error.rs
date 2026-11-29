@@ -245,6 +245,14 @@ pub enum ApprovalTimeoutPolicy {
     Interrupt,
 }
 
+/// A question's timer: how long it waits for an answer, and what is done
+/// to the turn when it runs out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionTimer {
+    pub after: std::time::Duration,
+    pub policy: ApprovalTimeoutPolicy,
+}
+
 impl std::fmt::Display for ApprovalTimeoutPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

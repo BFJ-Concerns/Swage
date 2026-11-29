@@ -304,6 +304,7 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
     agent_config.max_identical_tool_failures = config.tools.max_identical_failures;
+    agent_config.question_timers = config.hitl.clone();
     if !config.default_model_id().is_empty() {
         agent_config.model_id = Some(config.default_model_id().to_string());
     }

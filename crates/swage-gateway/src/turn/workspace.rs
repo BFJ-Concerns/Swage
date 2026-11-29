@@ -442,11 +442,14 @@ pub(crate) fn expand_require_approval_entries(
         .iter()
         .flat_map(|entry| {
             let approval_entry = match entry {
+                // A tool's entry sets a timer for its calls only where it
+                // names one; otherwise its calls run under the timer for a
+                // tool's call (`hitl`), which the turn's gates apply.
                 swage_config::model::RequireApprovalEntry::Simple(tool_name) => {
                     ToolRequireApprovalEntry {
                         tool_name: tool_name.clone(),
-                        timeout_secs: Some(config.hitl.timeout),
-                        timeout_policy: Some(config.hitl.timeout_policy.clone()),
+                        timeout_secs: None,
+                        timeout_policy: None,
                     }
                 }
                 swage_config::model::RequireApprovalEntry::WithOptions {
@@ -455,12 +458,8 @@ pub(crate) fn expand_require_approval_entries(
                     timeout_policy,
                 } => ToolRequireApprovalEntry {
                     tool_name: tool.clone(),
-                    timeout_secs: Some(timeout.unwrap_or(config.hitl.timeout)),
-                    timeout_policy: Some(
-                        timeout_policy
-                            .clone()
-                            .unwrap_or_else(|| config.hitl.timeout_policy.clone()),
-                    ),
+                    timeout_secs: *timeout,
+                    timeout_policy: timeout_policy.clone(),
                 },
             };
 

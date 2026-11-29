@@ -21400,7 +21400,7 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = 7;
+    turn_config.hitl.timeout = Some(7);
     turn_config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let mut signals = state.broadcast.subscribe();
 
@@ -21657,7 +21657,7 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = 0;
+    turn_config.hitl.timeout = Some(0);
     turn_config.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -21729,7 +21729,7 @@ fn approval_required_routes_to_ws_tx() {
             hook_name: None,
             prompt: "Allow shell?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         },
         &tx,
@@ -21829,7 +21829,7 @@ fn approval_events_routed_to_ws_tx_not_broadcast() {
             hook_name: None,
             prompt: "Allow?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         },
         &tx_a, // only agent-a's channel
@@ -23891,7 +23891,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
             hook_name: None,
             prompt: "Allow writing?".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -24014,7 +24014,7 @@ async fn waiting_question(
             hook_name: None,
             prompt: "Allow?".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -24233,7 +24233,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
         .approvals
         .get_mut(&approval_id)
         .unwrap()
-        .timeout_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        .timeout_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
     let response_failed = if websocket {
         let (tx, mut rx) = mpsc::unbounded_channel();
         crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision", "approval_id":approval_id, "decision":"approved", "scope":"everywhere"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true)))).await;
@@ -24586,7 +24586,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 hook_name: None,
                 prompt: "Allow echo?".into(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
             })
             .await
@@ -24764,7 +24764,7 @@ async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, U
     )
     .await;
     let mut config = state.active_config();
-    config.hitl.timeout = 1;
+    config.hitl.timeout = Some(1);
     config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     config.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(

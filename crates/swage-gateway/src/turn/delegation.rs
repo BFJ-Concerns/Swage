@@ -2167,7 +2167,7 @@ mod settlement_tests {
                 hook_name: None,
                 prompt: "Allow?".into(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
             })
             .await

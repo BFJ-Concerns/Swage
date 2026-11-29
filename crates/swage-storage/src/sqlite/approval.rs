@@ -105,7 +105,7 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
     let prompt: String = row.get(8)?;
     let context_text: Option<String> = row.get(9)?;
     let state_str: String = row.get(10)?;
-    let timeout_at_str: String = row.get(11)?;
+    let timeout_at_str: Option<String> = row.get(11)?;
     let timeout_policy_str: String = row.get(12)?;
     let decision_reason: Option<String> = row.get(13)?;
     let created_at_str: String = row.get(14)?;
@@ -133,7 +133,7 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
         prompt,
         context,
         state: parse_str(&state_str, 10)?,
-        timeout_at: parse_dt(&timeout_at_str)?,
+        timeout_at: timeout_at_str.as_deref().map(parse_dt).transpose()?,
         timeout_policy: parse_str(&timeout_policy_str, 12)?,
         decision_reason,
         created_at: parse_dt(&created_at_str)?,
@@ -195,7 +195,7 @@ impl ApprovalStore for SqliteStorage {
             let subject_text = to_json_text(&approval.subject)?;
             let offered_text = to_json_text(&approval.offered)?;
             let state_str = ApprovalState::Pending.to_string();
-            let timeout_at_str = approval.timeout_at.to_rfc3339();
+            let timeout_at_str = approval.timeout_at.map(|at| at.to_rfc3339());
             let timeout_policy_str = approval.timeout_policy.to_string();
 
             // Serialise optional JSON fields to text.
@@ -564,7 +564,7 @@ mod tests {
             hook_name: None,
             prompt: "Approve shell command?".to_string(),
             context: None,
-            timeout_at: Utc::now() + chrono::Duration::seconds(60),
+            timeout_at: Some(Utc::now() + chrono::Duration::seconds(60)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         }
     }

@@ -366,7 +366,7 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     let mut config = ResolvedConfig::default();
     config.tools.permissions.require_approval =
         vec![RequireApprovalEntry::Simple(tool_name.to_string())];
-    config.hitl.timeout = timeout_secs;
+    config.hitl.timeout = Some(timeout_secs);
     config.hitl.timeout_policy = policy
         .parse::<ApprovalTimeoutPolicy>()
         .expect("invalid timeout policy");
@@ -1344,7 +1344,7 @@ async fn pending_approval_re_emitted_on_connect() {
                 hook_name: None,
                 prompt: "Allow write_file execution?".to_string(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::seconds(300),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
                 timeout_policy: ApprovalTimeoutPolicy::Reject,
             })
             .await
@@ -1446,7 +1446,7 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
                 hook_name: None,
                 prompt: "Allow?".to_string(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::seconds(300),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
                 timeout_policy: ApprovalTimeoutPolicy::Reject,
             })
             .await

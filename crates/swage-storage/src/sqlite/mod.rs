@@ -391,7 +391,7 @@ mod tests {
                 hook_name: None,
                 prompt: text.clone(),
                 context: Some(json.clone()),
-                timeout_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
             })
             .await

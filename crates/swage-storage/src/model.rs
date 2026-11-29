@@ -2007,8 +2007,9 @@ pub struct ApprovalRequest {
     /// Further detail the asker supplies for display with the question.
     pub context: Option<serde_json::Value>,
     pub state: ApprovalState,
-    /// Wall-clock time at which this request expires.
-    pub timeout_at: DateTime<Utc>,
+    /// When the question's timer runs out, or `None` where it has none and
+    /// waits until answered.
+    pub timeout_at: Option<DateTime<Utc>>,
     /// What happens when the timeout fires without a decision.
     pub timeout_policy: swage_core::ApprovalTimeoutPolicy,
     /// Free-text reason provided by the approver (or by the timeout handler).
@@ -2033,7 +2034,7 @@ pub struct NewApprovalRequest {
     pub hook_name: Option<String>,
     pub prompt: String,
     pub context: Option<serde_json::Value>,
-    pub timeout_at: DateTime<Utc>,
+    pub timeout_at: Option<DateTime<Utc>>,
     pub timeout_policy: swage_core::ApprovalTimeoutPolicy,
 }
 

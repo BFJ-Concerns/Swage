@@ -39,7 +39,9 @@ pub(crate) async fn claim_approval_waiter(
                 .as_ref()
                 .is_some_and(|sender| !sender.is_closed())
         });
-        if approval.timeout_at > chrono::Utc::now()
+        if approval
+            .timeout_at
+            .is_none_or(|deadline| deadline > chrono::Utc::now())
             && has_waiter
             && turn
                 .as_ref()

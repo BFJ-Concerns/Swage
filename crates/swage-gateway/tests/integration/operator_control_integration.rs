@@ -560,7 +560,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
             hook_name: None,
             prompt: "Allow deploy".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -699,7 +699,7 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
             hook_name: None,
             prompt: "Allow danger".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .await

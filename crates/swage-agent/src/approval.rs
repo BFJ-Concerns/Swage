@@ -170,9 +170,6 @@ pub(crate) fn with_user_approval_note(
     result
 }
 
-/// Default approval timeout when neither config nor hook specifies one.
-pub(crate) const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
-
 #[cfg(test)]
 mod tests {
     use super::*;

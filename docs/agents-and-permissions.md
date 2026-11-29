@@ -613,15 +613,28 @@ remembered answer is in the audit trail.
 
 ### Timeout behaviour
 
-Approval requests time out after **300 seconds** (five minutes) by default,
-governed by the `hitl.timeout` setting. The default timeout policy is
-**Reject**: a timed-out request is treated as a rejection, the agent receives
-feedback, and the turn continues. The alternative policy, **Interrupt**, marks
-the entire turn as interrupted — no further tool calls or completions are
-issued.
+A question has no timer by default: it waits until you answer it or stop
+the turn, however long you are away. To give questions a timer, set
+`hitl.timeout` in seconds, or set it under **Settings → Automation**. When a
+timer runs out its policy applies: **Reject**, the default, treats the
+question as refused, tells the agent, and lets the turn go on; **Interrupt**
+ends the turn — no further tool calls or completions are issued.
 
-Per-tool overrides use an object entry in `require_approval` instead of a
-plain string:
+Each kind of question can have a timer of its own, in a table named for the
+kind — `tool_call`, `location`, `site` or `unsandboxed`. A field the table
+leaves out is taken from `[hitl]`:
+
+```toml
+[hitl]
+timeout = 900
+
+[hitl.unsandboxed]
+timeout = 120
+timeout_policy = "interrupt"
+```
+
+A tool's own entry in `require_approval` can set a timer for its calls
+alone, with an object in place of a plain string:
 
 ```toml
 require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]

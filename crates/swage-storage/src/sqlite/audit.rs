@@ -238,7 +238,7 @@ mod tests {
                 hook_name: None,
                 prompt: "approve".into(),
                 context: None,
-                timeout_at: Utc::now(),
+                timeout_at: Some(Utc::now()),
                 timeout_policy: ApprovalTimeoutPolicy::Reject,
             })
             .await

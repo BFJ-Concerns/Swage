@@ -398,7 +398,7 @@ CREATE TABLE approval_requests (
     prompt          TEXT NOT NULL,
     context         TEXT,
     state           TEXT NOT NULL DEFAULT 'pending',
-    timeout_at      TEXT NOT NULL,
+    timeout_at      TEXT,
     timeout_policy  TEXT NOT NULL,
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
