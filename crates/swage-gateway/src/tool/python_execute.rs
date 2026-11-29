@@ -117,7 +117,8 @@ impl Tool for PythonExecuteTool {
             turn_id,
             parent_call_id.to_string(),
             serialise_tool_context(ctx),
-        );
+        )
+        .with_app_state(gateway_ctx.app_state().cloned());
 
         let mut lease = self
             .pool

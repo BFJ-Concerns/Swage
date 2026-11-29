@@ -91,6 +91,39 @@ pub(crate) async fn remember_answer(
     Ok(())
 }
 
+/// Whether a remembered answer already allows `asked` in `session_id`'s
+/// session, read from the store at the moment of asking — for a caller
+/// without the turn's own gate, such as a Python program's nested call.
+/// The general scope is never answered for, so its id as the topic matches
+/// nothing. A store that cannot be read allows nothing.
+pub(crate) async fn remembered_cover(
+    storage: &dyn swage_storage::Storage,
+    session_id: Uuid,
+    asked: &QuestionSubject,
+) -> bool {
+    let topic_id = match storage.get_session(session_id).await {
+        Ok(Some(session)) => Some(session.topic_id),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
+            return false;
+        }
+    };
+    let place = QuestionPlace {
+        session_id,
+        topic_id,
+    };
+    match storage.remembered_answers(place).await {
+        Ok(stored) => stored
+            .into_iter()
+            .any(|stored| stored.answer.covers(asked, &place)),
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "cannot read the session's remembered answers");
+            false
+        }
+    }
+}
+
 /// Every answer the install remembers, for the person to read and forget.
 pub(crate) async fn list_remembered_answers(
     axum::extract::State(state): axum::extract::State<AppState>,
