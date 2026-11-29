@@ -13,4 +13,13 @@ network: SandboxNetwork,
  * judge and fails closed without its yes. Read only when `network` is
  * `proxy`.
  */
-egress_hosts: Array<string>, };
+egress_hosts: Array<string>,
+/**
+ * Names of the gateway's environment variables a command started for
+ * an agent is also given, sandboxed or not. Every other variable of the
+ * gateway's own stays out of a command's environment, which carries
+ * only the development settings (path, home, locale, terminal, tool
+ * caches, git configuration), the proxy on the host's network, and
+ * these.
+ */
+environment_passthrough: Array<string>, };

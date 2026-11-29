@@ -168,52 +168,15 @@ pub fn policy_command(
     egress_socket: Option<&Path>,
 ) -> Result<Command, SandboxError> {
     let mut cmd = Command::new(bwrap_path);
-    // Only named development settings cross the process boundary. In
-    // particular, no inherited Git selector, command configuration, askpass
-    // or provider credential can become a second authority; what else a
-    // command needs the host names in the policy's environment.
-    cmd.env_clear();
-    for key in [
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "LANG",
-        "LANGUAGE",
-        "LC_ALL",
-        "LC_CTYPE",
-        "LC_MESSAGES",
-        "TERM",
-        "COLORTERM",
-        "TZ",
-        "TMPDIR",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "RUSTUP_TOOLCHAIN",
-        // Where the operator keeps Go's, uv's and npm's caches, which the
-        // policy opens where these name them.
-        "GOPATH",
-        "GOMODCACHE",
-        "GOCACHE",
-        "UV_CACHE_DIR",
-        "npm_config_cache",
-        "NPM_CONFIG_CACHE",
-        // Which system and global git configuration the operator uses.
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_NOSYSTEM",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
+    // Only the constructed environment crosses the process boundary
+    // (`crate::constructed_environment`). In particular, no inherited Git
+    // selector, command configuration, askpass or provider credential can
+    // become a second authority; what else a command needs the host names
+    // in the policy's environment.
+    crate::construct_environment(&mut cmd, crate::CommandPlacement::Sandboxed);
     // Git reads the operator's own system and global configuration, as it
     // would outside the sandbox: HOME, XDG_CONFIG_HOME and the GIT_CONFIG_*
-    // file selectors above locate it.
+    // file selectors the constructed environment carries locate it.
 
     // Isolate every namespace (PID, network, mount, user, IPC, UTS), the
     // network excepted where the policy shares the host's.

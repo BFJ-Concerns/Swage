@@ -516,6 +516,7 @@ async fn cancelling_a_device_shell_operation_stops_its_child_process() {
         vec![Arc::new(ShellTool {
             timeout: Duration::from_secs(10),
             max_output_bytes: 1024,
+            environment: swage_gateway::tool::shell::ShellEnvironment::Inherited,
         })],
         workspace.path(),
     );
@@ -906,7 +907,10 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
         addr,
         "native-file-device",
         "native-test-token",
-        swage_gateway::startup::workspace_tools(&swage_config::ResolvedConfig::default()),
+        swage_gateway::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            swage_gateway::tool::shell::ShellEnvironment::Inherited,
+        ),
         workspace.path(),
     );
     wait_for_device_state(addr, "native-file-device", "connected").await;

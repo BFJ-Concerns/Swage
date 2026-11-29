@@ -3361,6 +3361,30 @@
         ],
         "type": "object"
       },
+      "PageTokenQuery": {
+        "description": "The query a WebSocket URL carries to present the page token:\n`…/ws?page_token=<token>`.",
+        "properties": {
+          "page_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page_token"
+        ],
+        "type": "object"
+      },
+      "PageTokenResponse": {
+        "description": "The gateway's page token for this run, as `GET /api/page-token` answers.",
+        "properties": {
+          "page_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page_token"
+        ],
+        "type": "object"
+      },
       "PairClientRequest": {
         "additionalProperties": false,
         "description": "Redeem a pairing code for the gateway's token. A few wrong codes in a row\nspend every outstanding code, and the person pairing issues a new one.",
@@ -4578,6 +4602,13 @@
           "enabled": {
             "type": "boolean"
           },
+          "environment_passthrough": {
+            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "network": {
             "$ref": "#/components/schemas/SandboxNetwork",
             "description": "What a sandboxed command can reach on the network."
@@ -4587,7 +4618,8 @@
           "enabled",
           "allow_degraded_execution",
           "network",
-          "egress_hosts"
+          "egress_hosts",
+          "environment_passthrough"
         ],
         "type": "object"
       },
@@ -12050,6 +12082,28 @@
           }
         },
         "summary": "Issue a single-use channel link code."
+      }
+    },
+    "/api/page-token": {
+      "get": {
+        "operationId": "get_page_token",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageTokenResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The page token the gateway's own page presents on each WebSocket it opens; made anew each time the gateway starts."
       }
     },
     "/api/pair": {

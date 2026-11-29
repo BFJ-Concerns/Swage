@@ -3,7 +3,9 @@
 //! Provides platform-abstracted isolation using bubblewrap and Landlock on Linux,
 //! with a fallback mode for unsupported platforms. Tool calls are dispatched and
 //! LLM requests are proxied through the host via IPC — provider credentials stay on
-//! the host.
+//! the host. Every command started for an agent, sandboxed or not, is given
+//! the environment [`constructed_environment`] builds rather than the
+//! gateway's own, so no credential the gateway holds enters it.
 
 use std::path::PathBuf;
 
@@ -13,6 +15,7 @@ mod agent_loop;
 mod bubblewrap;
 mod config;
 pub mod egress;
+mod environment;
 mod fallback;
 pub mod ipc;
 mod landlock;
@@ -21,10 +24,6 @@ mod process;
 mod provider;
 mod sandbox;
 mod socket;
-
-/// Provider credentials stay on the host; children use the IPC provider.
-pub(crate) const CREDENTIAL_ENV_VARS: &[&str] =
-    &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"];
 
 pub(crate) const SANDBOX_AGENT_BINARY_ENV: &str = "SWAGE_SANDBOX_AGENT_BINARY";
 
@@ -68,12 +67,10 @@ pub fn governed_command(
     })?;
     let mut command = tokio::process::Command::new(host);
     command.arg(SANDBOX_EXEC_FLAG).arg(program).args(args);
-    // A clean environment: the rules, a path for the program's interpreter,
+    // The constructed environment, the policy's own variables, the rules,
     // and what the caller adds — never the gateway's own variables.
-    command.env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
-    }
+    construct_environment(&mut command, CommandPlacement::Sandboxed);
+    command.envs(&config.environment);
     command.env(SANDBOX_CONFIG_ENV, config_json);
     if let Some(root) = program.parent() {
         command.current_dir(root);
@@ -85,6 +82,10 @@ pub use bubblewrap::{build_bwrap_command_for, find_bwrap, policy_command};
 pub use config::{SandboxConfig, SandboxConfigError, SubstitutedFile};
 pub use egress::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
+};
+pub use environment::{
+    CommandPlacement, PROXY_VARIABLES, configure_environment_passthrough, construct_environment,
+    constructed_environment,
 };
 pub use fallback::FallbackSandbox;
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};

@@ -194,7 +194,13 @@ print(json.dumps({
 }))
 "#;
 
+    // The probe runs the configured interpreter, so it is given the
+    // constructed environment as the worker it vets will be.
     let output = Command::new(path)
+        .env_clear()
+        .envs(swage_sandbox::constructed_environment(
+            swage_sandbox::CommandPlacement::Host,
+        ))
         .arg("-S")
         .arg("-c")
         .arg(PROBE_CODE)
@@ -243,6 +249,37 @@ mod tests {
             resolved.is_ok(),
             "expected a Python runtime, got: {resolved:?}"
         );
+    }
+
+    /// The probe of a configured interpreter is given the constructed
+    /// environment: a variable of the gateway's own that nothing names does
+    /// not reach it.
+    #[test]
+    fn the_probe_runs_without_the_gateways_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let python = ResolvedPythonRuntime::resolve(&PythonExecuteToolConfig::default())
+            .expect("host Python")
+            .executable_path;
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("environment");
+        let wrapper = dir.path().join("python");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nenv > '{}'\nexec '{}' \"$@\"\n",
+                seen.display(),
+                python.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: the variable is this test's own, and nextest runs each
+        // test in a process of its own.
+        unsafe { std::env::set_var("SWAGE_TEST_UNNAMED_VARIABLE", "kept-out") };
+        probe_runtime(&wrapper).expect("probe");
+        let environment = std::fs::read_to_string(&seen).unwrap();
+        assert!(!environment.contains("kept-out"), "{environment}");
+        assert!(environment.contains("PATH="), "{environment}");
     }
 
     #[test]

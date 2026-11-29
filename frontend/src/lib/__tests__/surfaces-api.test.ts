@@ -35,17 +35,17 @@ describe("surface API generated transport", () => {
 
     expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/sessions/session-id/surfaces", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({ title: "Research" }),
     });
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/surfaces/surface-id/modules", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({ source: "# Notes" }),
     });
     expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/surfaces/surface-id/annotations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         module_id: "module-id",
         body: "Check this",

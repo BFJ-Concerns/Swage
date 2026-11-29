@@ -8,6 +8,7 @@
 // reading through the authoritative HTTP path.
 
 import { isKnownServerEventType } from "../types";
+import { gatewaySocketUrl } from "./gateway-socket";
 import type { ServerEvent } from "../types";
 
 export interface WorkSurfaceChannel {
@@ -39,12 +40,6 @@ export function createWorkSurfaceChannel(options?: WorkSurfaceChannelOptions) {
   let reconnectDelay = BACKOFF_BASE_MS;
   let hasConnected = false;
 
-  function resolveWsBase(): string {
-    if (options?.wsBaseUrl !== undefined) return options.wsBaseUrl;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${protocol}//${window.location.host}`;
-  }
-
   function scheduleReconnect(): void {
     if (closed || reconnectTimer !== null) return;
     reconnectTimer = setTimeout(() => {
@@ -54,10 +49,21 @@ export function createWorkSurfaceChannel(options?: WorkSurfaceChannelOptions) {
     reconnectDelay = Math.min(reconnectDelay * BACKOFF_FACTOR, BACKOFF_MAX_MS);
   }
 
+  // Each attempt reads the socket's address (with the page token) first; one
+  // that close() overtook while it read dials nothing.
   function connect(): void {
     if (closed) return;
+    gatewaySocketUrl("/api/work-surface/ws", options?.wsBaseUrl).then(
+      (url) => {
+        if (!closed) dial(url);
+      },
+      () => scheduleReconnect(),
+    );
+  }
+
+  function dial(url: string): void {
     try {
-      ws = new WebSocket(`${resolveWsBase()}/api/work-surface/ws`);
+      ws = new WebSocket(url);
     } catch {
       scheduleReconnect();
       return;

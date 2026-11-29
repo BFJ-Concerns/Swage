@@ -319,6 +319,39 @@ pub enum FinishReason {
     Unknown,
 }
 
+/// Why a reply asked to summarise a conversation cannot stand in for it.
+///
+/// A reply cut at its output limit stops mid-account, and nothing in it says
+/// so; a refusal's or a content filter's words read as a summary and say
+/// nothing of the conversation; an empty reply carries nothing. Each reason
+/// is a whole clause, so the same words serve a record and an agent told it
+/// has no summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UnusableSummary {
+    #[error("the summary reached its output limit and was cut short")]
+    Cut,
+    #[error("the summarising provider refused to write the summary")]
+    Refused,
+    #[error("the summarising provider's content filter stopped the summary")]
+    Filtered,
+    #[error("the summarising provider returned an empty summary")]
+    Empty,
+}
+
+impl UnusableSummary {
+    /// Judge a summary reply by how it ended and what it holds: `None` when
+    /// it can stand in for the conversation it summarises.
+    pub fn of(finish_reason: &FinishReason, content: &str) -> Option<Self> {
+        match finish_reason {
+            FinishReason::Length => Some(Self::Cut),
+            FinishReason::Refusal => Some(Self::Refused),
+            FinishReason::ContentFilter => Some(Self::Filtered),
+            _ if content.trim().is_empty() => Some(Self::Empty),
+            _ => None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

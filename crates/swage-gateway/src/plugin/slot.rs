@@ -20,7 +20,7 @@ use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
-use swage_core::{ChatMessage, CompletionRequest, Role};
+use swage_core::{ChatMessage, CompletionRequest, Role, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_protocol::client::turn_graph::{HookAttachment, HookMode, HookPoint, TurnGraph};
@@ -235,7 +235,7 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
         .cloned()
         .and_then(|reason| serde_json::from_value(reason).ok())
         .unwrap_or(swage_core::FinishReason::Unknown);
-    let unusable = succession::unusable_summary(&finish_reason, content.unwrap_or_default());
+    let unusable = UnusableSummary::of(&finish_reason, content.unwrap_or_default());
     RecordedSummaryCall {
         call: SuccessionCall {
             stage: SuccessionStage::Summary,
@@ -256,7 +256,9 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         },
-        fails_pass: unusable.filter(|unusable| !matches!(unusable, SuccessionError::EmptySummary)),
+        fails_pass: unusable
+            .filter(|unusable| *unusable != UnusableSummary::Empty)
+            .map(SuccessionError::from),
     }
 }
 
@@ -560,6 +562,12 @@ impl PluginSlot {
             .collect::<Result<Vec<_>, _>>()?;
         if messages.is_empty() {
             return Err(format!("{}: the slot composed no messages", self.plugin));
+        }
+        if let Some(incomplete) = swage_core::incomplete_tool_round(&messages) {
+            return Err(format!(
+                "{}: the composition would be refused by a provider: {incomplete}",
+                self.plugin
+            ));
         }
         let composed = message_values(&messages);
         // The report is built from what the host supplied and did: a
@@ -1325,10 +1333,17 @@ mod tests {
             .summarise(completion.clone(), &mut calls)
             .await
             .expect_err("cut");
-        assert!(matches!(error, SuccessionError::SummaryCut), "{error}");
+        assert!(
+            matches!(error, SuccessionError::Unusable(UnusableSummary::Cut)),
+            "{error}"
+        );
         assert_eq!(
             calls[0].failure_reason.as_deref(),
-            Some(SuccessionError::SummaryCut.to_string().as_str())
+            Some(
+                SuccessionError::Unusable(UnusableSummary::Cut)
+                    .to_string()
+                    .as_str()
+            )
         );
 
         // A reply the provider refused or filtered is not notes: its words
@@ -1337,14 +1352,14 @@ mod tests {
             (
                 "refusal",
                 None,
-                SuccessionError::SummaryRefused,
-                SuccessionError::SummaryRefused.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Refused),
+                SuccessionError::Unusable(UnusableSummary::Refused).to_string(),
             ),
             (
                 "content_filter",
                 Some("Provider safety rule: summary blocked."),
-                SuccessionError::SummaryFiltered,
-                SuccessionError::SummaryFiltered.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Filtered),
+                SuccessionError::Unusable(UnusableSummary::Filtered).to_string(),
             ),
         ] {
             let host = Arc::new(SummarisingHost {
@@ -1431,7 +1446,7 @@ mod tests {
                     blank: true,
                     ..Default::default()
                 },
-                SuccessionError::EmptySummary.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Empty).to_string(),
             ),
             (
                 SummarisingHost {
@@ -1499,18 +1514,30 @@ mod tests {
             ("missing", None, true),
             ("missing", Some(50), true),
         ] {
+            let mut history = vec![
+                ChatMessage::new(Role::User, "old conversation ".repeat(80)),
+                ChatMessage::new(Role::Assistant, "old answer ".repeat(80)),
+                ChatMessage::new(Role::User, "latest question"),
+            ];
+            if name == "default" {
+                history.push(ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![swage_core::ToolCall {
+                        call_id: "call-1".into(),
+                        name: "file_list".into(),
+                        arguments: json!({}),
+                    }],
+                ));
+                history.push(ChatMessage::tool_result("call-1", "tool answer"));
+            } else {
+                history.push(ChatMessage::new(
+                    Role::Assistant,
+                    "an ordinary history entry",
+                ));
+            }
+            history.push(ChatMessage::new(Role::Assistant, "latest answer"));
             let mut elements: Vec<Box<dyn ContextElement>> = vec![
-                Box::new(History(vec![
-                    ChatMessage::new(Role::User, "old conversation ".repeat(80)),
-                    ChatMessage::new(Role::Assistant, "old answer ".repeat(80)),
-                    ChatMessage::new(Role::User, "latest question"),
-                    if name == "default" {
-                        ChatMessage::tool_result("call-1", "tool answer")
-                    } else {
-                        ChatMessage::new(Role::Assistant, "an ordinary history entry")
-                    },
-                    ChatMessage::new(Role::Assistant, "latest answer"),
-                ])),
+                Box::new(History(history)),
                 Box::new(swage_context::prompts::PromptsElement::new(vec![
                     swage_config::prompt_rule::PromptRule {
                         priority: 100,
@@ -1820,6 +1847,14 @@ mod tests {
             Box::new(Element("prompts", "be brief")),
             Box::new(History(vec![
                 ChatMessage::new(Role::User, "hello"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![swage_core::ToolCall {
+                        call_id: "call-1".into(),
+                        name: "file_list".into(),
+                        arguments: json!({}),
+                    }],
+                ),
                 ChatMessage::tool_result("call-1", "the tool's answer"),
             ])),
         ];
@@ -1844,7 +1879,7 @@ mod tests {
                 kernel,
             )
             .expect("composes");
-        assert_eq!(output.messages.len(), 4);
+        assert_eq!(output.messages.len(), 5);
         assert_eq!(output.messages[0].role(), Role::System);
         assert_eq!(
             output.messages[0].text_content(),
@@ -1853,8 +1888,8 @@ mod tests {
         assert_eq!(output.messages[2].text_content(), "hello");
         // A message handed back as given keeps its shape: the tool result
         // is still a tool result, answering its call.
-        assert_eq!(output.messages[3].role(), Role::Tool);
-        assert_eq!(output.messages[3].tool_call_id(), Some("call-1"));
+        assert_eq!(output.messages[4].role(), Role::Tool);
+        assert_eq!(output.messages[4].tool_call_id(), Some("call-1"));
         assert_eq!(
             output.report.total_tokens,
             tokeniser.count_messages(&output.messages),
@@ -1884,6 +1919,32 @@ mod tests {
             .expect_err("refused");
         assert!(
             error.contains("message 1 of the composition is a tool result without its call"),
+            "{error}"
+        );
+
+        // Handing back a tool result and leaving out the call it answers
+        // is the slot's failure too: a provider would refuse the request.
+        let cutting = slot(
+            "cutting",
+            "[[provides.slots]]\nname = \"context_program\"",
+            r#"swage.provide.slot("context_program", (input) => ({
+                messages: input.elements.find((e) => e.name === "history").messages.slice(-1),
+            }));"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        let error = cutting
+            .context_program(
+                &elements,
+                &variables,
+                &tokeniser,
+                "default",
+                &swage_config::ResolvedConfig::default().context,
+                kernel,
+            )
+            .expect_err("refused");
+        assert!(
+            error.contains("message 0 is the result of tool call 'call-1'"),
             "{error}"
         );
     }
