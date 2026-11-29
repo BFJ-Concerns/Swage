@@ -1057,6 +1057,10 @@ pub struct WorkflowRunStartResult {
     pub run: WorkflowRun,
     pub status_as_of: DateTime<Utc>,
     pub workers_dispatched: Option<u32>,
+    /// The skill that carries this workflow, activated in the conversation
+    /// that started it. Absent when no skill carries the workflow or the
+    /// skill was already active.
+    pub activated_skill: Option<String>,
 }
 
 /// The recorded request which cancelled a run.

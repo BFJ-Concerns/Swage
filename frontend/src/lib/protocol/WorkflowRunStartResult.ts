@@ -14,6 +14,12 @@ export type WorkflowRunStartResult = {
  */
 view_url: string, status_as_of: string, workers_dispatched?: number | null,
 /**
+ * The skill that carries this workflow, activated in the conversation
+ * that started it. Absent when no skill carries the workflow or the
+ * skill was already active.
+ */
+activated_skill?: string | null,
+/**
  * The conversation whose turn launched this run, when there is one.
  */
 dispatching_session_id?: string | null,

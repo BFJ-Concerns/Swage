@@ -10731,6 +10731,13 @@
     "WorkflowRunStartResult": {
       "description": "A run's observed state when its start request returns.",
       "properties": {
+        "activated_skill": {
+          "description": "The skill that carries this workflow, activated in the conversation\nthat started it. Absent when no skill carries the workflow or the\nskill was already active.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "args": true,
         "budget": {
           "$ref": "#/$defs/WorkflowBudget"
