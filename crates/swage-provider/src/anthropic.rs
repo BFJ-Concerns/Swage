@@ -681,13 +681,20 @@ async fn forward_anthropic_stream(
         }
     }
 
-    // A tool call the output limit cut off is left without its closing
-    // block; the reply reads as cut short, not as a broken stream.
-    if tool_acc.pending.is_some() && witness.witness.stop_reason.as_deref() != Some("max_tokens") {
+    // A tool call the output limit cut off ends with its block left open, or
+    // closed on arguments that do not parse; the reply reads as cut short,
+    // not as a broken stream.
+    let unfinished = tool_acc.unparsed.take().or_else(|| {
+        tool_acc
+            .pending
+            .is_some()
+            .then(|| "Anthropic stream ended before its tool call finished".to_owned())
+    });
+    if let Some(message) = unfinished
+        && witness.witness.stop_reason.as_deref() != Some("max_tokens")
+    {
         let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(StreamChunk::Error {
-            message: "Anthropic stream ended before its tool call finished".into(),
-        });
+        let _ = tx.send(StreamChunk::Error { message });
         return;
     }
 
@@ -720,6 +727,10 @@ async fn forward_anthropic_stream(
 /// `StreamChunk::ToolUse` when the block completes.
 struct ToolUseAccumulator {
     pending: Option<PendingToolUse>,
+    /// Why a closed tool_use block's arguments did not parse. It is reported
+    /// once the stream ends, unless the stop reason shows the output limit
+    /// cut the arguments off.
+    unparsed: Option<String>,
 }
 
 struct PendingToolUse {
@@ -731,7 +742,10 @@ struct PendingToolUse {
 
 impl ToolUseAccumulator {
     fn new() -> Self {
-        Self { pending: None }
+        Self {
+            pending: None,
+            unparsed: None,
+        }
     }
 
     /// Process an SSE event. Returns `Some(ToolUse)` when a tool_use block
@@ -796,9 +810,9 @@ impl ToolUseAccumulator {
                     match serde_json::from_str(&pending.json) {
                         Ok(arguments) => arguments,
                         Err(error) => {
-                            return Some(StreamChunk::Error {
-                                message: format!("invalid Anthropic tool arguments: {error}"),
-                            });
+                            self.unparsed =
+                                Some(format!("invalid Anthropic tool arguments: {error}"));
+                            return None;
                         }
                     }
                 };

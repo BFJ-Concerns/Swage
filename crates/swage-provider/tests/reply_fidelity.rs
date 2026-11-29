@@ -606,3 +606,52 @@ async fn gemini_reports_a_stream_ending_without_a_finish_reason_as_cut_off() {
     server.join().unwrap();
     assert_cut_off_after(&chunks, "Visible text");
 }
+
+/// The block is closed on arguments that do not parse, before the stop
+/// reason names the output limit.
+#[tokio::test]
+async fn anthropic_reports_a_closed_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":32}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"story.md\",\"content\":\"The lamp"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":300}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn anthropic_reports_unparsable_tool_arguments_without_an_output_limit() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":32}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.starts_with("invalid Anthropic tool arguments")),
+        "{chunks:?}"
+    );
+}
