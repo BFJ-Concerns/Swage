@@ -635,10 +635,13 @@ export function createStreamingStore(
         case "approval_confirmed":
         case "approval_expired":
         case "approval_decision_error":
-          // Approval resolved or aborted — clear the pending state so the
-          // input returns. The approval API responds via fetch; the WS event
-          // is an authoritative signal that the gate has closed.
-          stream.pendingApprovalStore.set(null);
+          // The question this event names is settled: its card goes and the
+          // input returns. An event for another question — a late or repeated
+          // one for a question already gone — leaves the card that is showing,
+          // which may be the next question of the same turn.
+          stream.pendingApprovalStore.update((pending) =>
+            pending?.approval_id === event.approval_id ? null : pending,
+          );
           break;
 
         case "message_queued":

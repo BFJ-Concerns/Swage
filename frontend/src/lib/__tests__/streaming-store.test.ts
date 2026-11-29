@@ -1686,3 +1686,22 @@ describe("opened delegated view settlement", () => {
     expect(store.streamFor!("other-tab").isStreaming).toBe(true);
   });
 });
+
+describe("approval card", () => {
+  const question = (approval_id: string, tool: string): ServerEvent => ({
+    type: "approval_required", approval_id, turn_id: "turn", agent_id: "gateway",
+    subject: { kind: "tool_call", tool }, offered: ["once"], tool_name: tool,
+    prompt: `Approval required to execute tool: ${tool}`, timeout_at: null, timeout_policy: "reject",
+  } as ServerEvent);
+
+  it("keeps the next question's card when a repeated answer to the last one arrives", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(question("first", "file_write"));
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "first", decision: "approved" });
+    store.handleServerEvent(question("second", "shell"));
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "first", decision: "approved" });
+    expect(store.pendingApproval?.approval_id).toBe("second");
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "second", decision: "approved" });
+    expect(store.pendingApproval).toBeNull();
+  });
+});
