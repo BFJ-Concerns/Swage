@@ -54,7 +54,10 @@ pub use error::{
     PermissionDeniedReason, ProviderError, RuntimeError, SafetyError, SandboxError, SecretError,
     StorageError, SwageError, ToolError,
 };
-pub use message::{ChatMessage, ContentPart, Role, ToolReplayPart};
+pub use message::{
+    ChatMessage, ContentPart, Role, ToolReplayPart, UnansweredToolResult,
+    tool_result_without_its_call,
+};
 pub use message_rendering::{
     render_message_for_model_context, speaker_label_for_model_context, transcript_for_model_context,
 };

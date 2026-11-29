@@ -278,6 +278,42 @@ impl ChatMessage {
             })
     }
 
+    /// The ids of the tool calls this message raises, in either stored
+    /// shape: an assistant message's calls, or the replayed parts of a tool
+    /// round.
+    pub fn raised_call_ids(&self) -> impl Iterator<Item = &str> {
+        let calls = self
+            .tool_calls
+            .iter()
+            .flatten()
+            .map(|call| call.call_id.as_str());
+        let replayed = self
+            .tool_replay
+            .iter()
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            });
+        calls.chain(replayed)
+    }
+
+    /// The ids of the tool calls whose results this message carries, in
+    /// either stored shape. A tool-role message with no call id answers none
+    /// it could be matched to.
+    pub fn answered_call_ids(&self) -> impl Iterator<Item = &str> {
+        let answered = self.tool_call_id.as_deref().into_iter();
+        let replayed = self
+            .tool_replay
+            .iter()
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            });
+        answered.chain(replayed)
+    }
+
     pub fn text_content(&self) -> String {
         self.content
             .iter()
@@ -288,6 +324,61 @@ impl ChatMessage {
             .collect::<Vec<_>>()
             .join("")
     }
+}
+
+/// A tool result a message list holds without the call it answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnansweredToolResult {
+    /// The position of the message carrying the result.
+    pub position: usize,
+    /// The id of the call it answers, where it names one.
+    pub call_id: Option<String>,
+}
+
+impl std::fmt::Display for UnansweredToolResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.call_id {
+            Some(call_id) => write!(
+                f,
+                "message {} is the result of tool call '{call_id}', which no earlier message raises",
+                self.position
+            ),
+            None => write!(
+                f,
+                "message {} is a tool result that names no call",
+                self.position
+            ),
+        }
+    }
+}
+
+/// The first message in `messages` that carries a tool result whose call no
+/// earlier message raises.
+///
+/// Providers refuse a request holding a tool result without the call it
+/// answers, so a context that would hold one is not sent.
+pub fn tool_result_without_its_call(messages: &[ChatMessage]) -> Option<UnansweredToolResult> {
+    let mut raised = std::collections::HashSet::new();
+    for (position, message) in messages.iter().enumerate() {
+        raised.extend(message.raised_call_ids());
+        if !message.carries_tool_result() {
+            continue;
+        }
+        let mut answered = message.answered_call_ids().peekable();
+        if answered.peek().is_none() {
+            return Some(UnansweredToolResult {
+                position,
+                call_id: None,
+            });
+        }
+        if let Some(call_id) = answered.find(|call_id| !raised.contains(*call_id)) {
+            return Some(UnansweredToolResult {
+                position,
+                call_id: Some(call_id.to_owned()),
+            });
+        }
+    }
+    None
 }
 
 impl PartialEq for ChatMessage {
@@ -355,6 +446,40 @@ pub fn sanitize_tool_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(call_id: &str) -> crate::tool::ToolCall {
+        crate::tool::ToolCall {
+            call_id: call_id.into(),
+            name: "file_list".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn a_tool_result_after_its_call_is_answered() {
+        let messages = vec![
+            ChatMessage::new(Role::User, "list the files"),
+            ChatMessage::assistant_tool_calls("", vec![call("c1"), call("c2")]),
+            ChatMessage::tool_result("c1", "a.txt"),
+            ChatMessage::tool_result("c2", "b.txt"),
+        ];
+        assert_eq!(tool_result_without_its_call(&messages), None);
+    }
+
+    #[test]
+    fn a_tool_result_whose_call_was_cut_is_found() {
+        let messages = vec![
+            ChatMessage::tool_result("c1", "a.txt"),
+            ChatMessage::new(Role::Assistant, "done"),
+        ];
+        assert_eq!(
+            tool_result_without_its_call(&messages),
+            Some(UnansweredToolResult {
+                position: 0,
+                call_id: Some("c1".to_owned()),
+            })
+        );
+    }
 
     // -- Construction ----------------------------------------------------------
 
