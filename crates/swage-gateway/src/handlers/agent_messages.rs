@@ -1,2 +1,346 @@
 //! Messages sent to an agent (`/api/messages`): delivering one, running the
 //! delegate it starts, and reading its delivery status.
+
+use std::sync::Arc;
+
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
+use uuid::Uuid;
+
+use crate::{
+    error::{ApiError, Json, Path},
+    state::AppState,
+};
+
+pub use swage_protocol::client::turn::{MessageResponse, SendMessageRequest};
+
+/// `POST /api/messages` — send a typed message to an agent.
+///
+/// Creates a durable message (Delegate, Result, Cancel, Shutdown) or an
+/// ephemeral Notify. Returns the message ID and initial status.
+pub async fn send_agent_message(
+    State(state): State<AppState>,
+    Json(req): Json<SendMessageRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+
+    let kind: MessageKind = req
+        .kind
+        .parse::<MessageKind>()
+        .map_err(|e| ApiError::validation(e.to_string()))?;
+    let topic_id = req.topic_id;
+
+    if kind == MessageKind::Delegate && topic_id.is_none() {
+        return Err(ApiError::validation(
+            "delegate messages require topic_id so execution uses the correct topic configuration"
+                .to_string(),
+        ));
+    }
+
+    // Durable messages are persisted first; delegate messages then start
+    // background execution so the caller can poll the message status.
+    let router = state.message_router();
+    let sender_agent_id = req.sender_agent_id;
+    let recipient_agent_id = req.recipient_agent_id;
+    let payload = req.payload;
+    let sender_turn_id = req.sender_turn_id;
+
+    let msg = router
+        .send_message(NewAgentMessage {
+            sender_agent_id,
+            recipient_agent_id,
+            kind,
+            correlation_id: req.correlation_id,
+            payload,
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if msg.kind == MessageKind::Delegate {
+        let execution_topic_id = topic_id.expect("delegate topic_id was validated before storage");
+        let state_for_task = state.clone();
+        let msg_for_task = msg.clone();
+        tokio::spawn(async move {
+            let message_id = msg_for_task.id;
+            if let Err(error) = Box::pin(execute_external_delegate_message(
+                state_for_task.clone(),
+                msg_for_task,
+                execution_topic_id,
+                sender_turn_id,
+            ))
+            .await
+            {
+                tracing::warn!(error = ?error, "external delegate execution failed");
+                let router = state_for_task.message_router();
+                if let Err(fail_error) = router.fail_message(message_id, error.message()).await {
+                    tracing::warn!(
+                        message_id = %message_id,
+                        error = ?fail_error,
+                        "failed to mark external delegate message failed"
+                    );
+                }
+            }
+        });
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(MessageResponse {
+            id: msg.id,
+            status: msg.status.to_string(),
+        }),
+    ))
+}
+
+async fn execute_external_delegate_message(
+    state: AppState,
+    delegate_msg: swage_storage::model::AgentMessage,
+    topic_id: Uuid,
+    sender_turn_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    use std::sync::Arc;
+
+    use swage_agent::DelegationExecutor;
+
+    let topic = state
+        .topic_store
+        .get(topic_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
+
+    let target_resolved = crate::turn::load_session_config(
+        &state,
+        &topic.location(),
+        &delegate_msg.recipient_agent_id,
+    )
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let mut bound_agent_ids = match sender_turn_id {
+        Some(turn_id) => crate::turn::dispatch_bound_agent_ids_for_turn(&state, turn_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+        None => Vec::new(),
+    };
+    bound_agent_ids.push(delegate_msg.sender_agent_id.clone());
+    let bound_task_definition_ids = match sender_turn_id {
+        Some(turn_id) => crate::turn::dispatch_bound_task_definition_ids_for_turn(&state, turn_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+        None => Vec::new(),
+    };
+    let effective_target_resolved = crate::turn::apply_dispatch_bounds(
+        &state,
+        &topic.location(),
+        topic_id,
+        target_resolved.clone(),
+        &bound_agent_ids,
+        &format!("delegated agent {:?}", delegate_msg.recipient_agent_id),
+    )
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let effective_target_resolved = crate::turn::apply_dispatch_task_bounds(
+        &state,
+        effective_target_resolved,
+        &bound_task_definition_ids,
+        &format!("delegated agent {:?}", delegate_msg.recipient_agent_id),
+    )
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let mut session_metadata = crate::turn::dispatch_bound_metadata(&bound_agent_ids)
+        .expect("a delegated session always has at least its sender bound");
+    crate::turn::add_dispatch_bound_task_definition_ids(
+        &mut session_metadata,
+        &bound_task_definition_ids,
+    );
+    let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
+
+    let active_workspace_attachment_id =
+        active_workspace_attachment_for_sender_turn(&state, sender_turn_id).await?;
+    let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
+        &state,
+        delegate_msg.recipient_agent_id.clone(),
+        &target_resolved,
+        None,
+        &topic,
+        sender_turn_id.unwrap_or_else(Uuid::new_v4),
+        active_workspace_attachment_id,
+    )
+    .await;
+    target_agent_config.approval_prompts_enabled = false;
+    let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+    let composition = crate::turn::DispatchContextComposition::from_payload(&delegate_msg.payload)
+        .map_err(|error| ApiError::validation(error.to_string()))?;
+    // Delegated activity must not reach the parent WebSocket. Shared assembly
+    // still emits ContextAssembled into this silent channel; the stored child-
+    // turn snapshot is the delegated assembly's audit record.
+    let (silent_ws_tx, silent_ws_rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(silent_ws_rx);
+    let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
+        &state,
+        crate::turn::GatewayDispatcherRequest {
+            config: &effective_target_resolved,
+            agent_config: &target_agent_config,
+            session_metadata: None,
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            ws_tx: silent_ws_tx.clone(),
+            session_id: None,
+            turn_id: sender_turn_id,
+            call_hook: None,
+        },
+        "external delegated turn",
+    )
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+
+    let router = Arc::new(state.message_router());
+
+    let executor = DelegationExecutor {
+        execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
+        storage: state.storage.clone(),
+        provider: state.active_provider(),
+        hook_registry: state.hook_registry.clone(),
+        leak_detector: None,
+        approval_registrar: Some(crate::turn::build_approval_registrar(
+            state.approval_channels.clone(),
+        )),
+        request_judge: Some(Arc::new(crate::request_judge::GatewayRequestJudge::new(
+            state.clone(),
+        ))),
+        delegation_handler: Some(Arc::new(delegation_handler)),
+        router: router.clone(),
+        active_delegations: swage_agent::active_delegations(),
+        context_assembler: crate::turn::delegated_context_assembler(
+            state.clone(),
+            topic.clone(),
+            target_resolved.clone(),
+            delegate_msg.recipient_agent_id.clone(),
+            tool_root,
+            silent_ws_tx,
+            crate::turn::effective_tool_permissions_record(&effective_target_resolved),
+            composition,
+            dispatcher_build.dispatcher.offered(),
+        ),
+        snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
+            state.clone(),
+        )),
+    };
+
+    let result = executor
+        .execute_delegation(
+            &delegate_msg,
+            sender_turn_id,
+            None,
+            topic_id,
+            target_agent_config,
+            target_context_transfer_config,
+            Some(dispatcher_build.dispatcher),
+            session_metadata,
+            tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+    crate::turn::shutdown_sandbox_guard(
+        &dispatcher_build.sandbox_guard,
+        "failed to shut down external delegated sandbox",
+    )
+    .await;
+
+    let result_msg = result.map_err(|error| ApiError::internal(error.to_string()))?;
+    deliver_external_delegate_completion(
+        state.storage.clone(),
+        &router,
+        delegate_msg.id,
+        &result_msg,
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn active_workspace_attachment_for_sender_turn(
+    state: &AppState,
+    sender_turn_id: Option<Uuid>,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(turn_id) = sender_turn_id else {
+        return Ok(None);
+    };
+    let Some(turn) = state
+        .storage
+        .get_turn(turn_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let Some(thread) = swage_storage::store::ThreadStore::get(&*state.storage, turn.thread_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let Some(session) = state
+        .storage
+        .get_session(thread.session_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    Ok(session.active_workspace_attachment_id)
+}
+
+async fn deliver_external_delegate_completion(
+    storage: Arc<dyn swage_storage::store::Storage>,
+    router: &swage_agent::MessageRouter,
+    delegate_message_id: Uuid,
+    result_msg: &swage_storage::model::AgentMessage,
+) -> Result<(), ApiError> {
+    // Deliver the result before completing the delegate. If result delivery
+    // fails, the spawned caller still has a pending delegate it can fail with a
+    // machine-readable status.
+    router
+        .deliver_message(result_msg)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let current_delegate = storage
+        .get_agent_message(delegate_message_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("message", delegate_message_id))?;
+
+    if current_delegate.status == swage_core::MessageStatus::Pending {
+        router
+            .deliver_message(&current_delegate)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+/// `GET /api/messages/:id` — query message delivery status.
+pub async fn get_message_status(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let msg = state
+        .storage
+        .get_agent_message(id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("message", id))?;
+
+    Ok(Json(MessageResponse {
+        id: msg.id,
+        status: msg.status.to_string(),
+    }))
+}
+
+#[cfg(test)]
+mod tests;

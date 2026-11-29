@@ -424,7 +424,7 @@ Topic-targeted creation uses a separate path-based endpoint:
 POST /api/topics/{topic_id}/sessions
 ```
 
-The handler (`create_topic_session` in `handlers.rs`) accepts the same
+`handlers::conversations::create_topic_session` accepts the same
 `CreateConversationRequest` body (or no body) and creates the session
 directly in the named topic, returning 201 on success or 404 if the topic is
 not found.

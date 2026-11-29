@@ -206,24 +206,41 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/conversations/{id}/branches",
-            get(handlers::list_conversation_branches).post(handlers::create_conversation_branch),
+            get(handlers::conversations::list_conversation_branches)
+                .post(handlers::conversations::create_conversation_branch),
         )
-        .route("/api/threads/{id}", get(handlers::get_thread_detail))
-        .route("/api/threads/{id}/abandon", post(handlers::abandon_thread))
+        .route(
+            "/api/threads/{id}",
+            get(handlers::conversations::get_thread_detail),
+        )
+        .route(
+            "/api/threads/{id}/abandon",
+            post(handlers::conversations::abandon_thread),
+        )
         // The platform's own documentation, compiled in and read-only.
         .route("/api/docs", get(shipped_docs::list_documents))
         .route("/api/docs/{name}", get(shipped_docs::get_document))
         // Conversation CRUD
-        .route("/api/conversations", post(handlers::create_conversation))
-        .route("/api/conversations", get(handlers::list_conversations))
-        .route("/api/sessions", get(handlers::list_recent_sessions))
+        .route(
+            "/api/conversations",
+            post(handlers::conversations::create_conversation),
+        )
+        .route(
+            "/api/conversations",
+            get(handlers::conversations::list_conversations),
+        )
+        .route(
+            "/api/sessions",
+            get(handlers::conversations::list_recent_sessions),
+        )
         .route(
             "/api/conversations/{id}",
-            get(handlers::get_conversation).delete(handlers::delete_conversation),
+            get(handlers::conversations::get_conversation)
+                .delete(handlers::conversations::delete_conversation),
         )
         .route(
             "/api/conversations/{id}/cancel",
-            post(handlers::cancel_conversation_turn),
+            post(handlers::turns::cancel_conversation_turn),
         )
         .route("/api/conversations/{id}/ws", get(websocket::ws_handler))
         .route(
@@ -232,111 +249,126 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/sessions/{id}/attachments",
-            get(handlers::list_session_attachments),
+            get(handlers::attachments::list_session_attachments),
         )
         .route(
             "/api/sessions/{id}/materials",
-            get(handlers::list_session_materials),
+            get(handlers::materials::list_session_materials),
         )
         // Topic-scoped session routes. These supplement /api/conversations
         // and allow the frontend to fetch/create sessions per topic.
         .route(
             "/api/topics/{topic_id}/sessions",
-            get(handlers::list_topic_sessions).post(handlers::create_topic_session),
+            get(handlers::conversations::list_topic_sessions)
+                .post(handlers::conversations::create_topic_session),
         )
         .route(
             "/api/topics/{id}/attachments",
-            get(handlers::list_topic_attachments),
+            get(handlers::attachments::list_topic_attachments),
         )
         .route(
             "/api/topics/{id}/materials",
-            get(handlers::list_topic_materials),
+            get(handlers::materials::list_topic_materials),
         )
         // Skills listing — resolved hierarchy for a topic/agent combination.
-        .route("/api/skills", get(handlers::list_skills))
+        .route("/api/skills", get(handlers::skills::list_skills))
         // Installed plugins: list, install, and enable per install or topic.
         .route(
             "/api/plugins",
-            get(handlers::list_plugins).post(handlers::install_plugin),
+            get(handlers::plugins::list_plugins).post(handlers::plugins::install_plugin),
         )
         .route(
             "/api/plugins/{name}/enablement",
-            put(handlers::set_plugin_enablement),
+            put(handlers::plugins::set_plugin_enablement),
         )
-        .route("/api/turn-graph", get(handlers::get_turn_graph))
+        .route("/api/turn-graph", get(handlers::turn_graph::get_turn_graph))
         .route(
             "/api/turn-graph/revisions",
-            post(handlers::propose_turn_graph),
+            post(handlers::turn_graph::propose_turn_graph),
         )
         .route(
             "/api/turn-graph/revisions/{revision}",
-            get(handlers::get_turn_graph_revision),
+            get(handlers::turn_graph::get_turn_graph_revision),
         )
         .route(
             "/api/turn-graph/revisions/{revision}/activate",
-            post(handlers::activate_turn_graph_revision),
+            post(handlers::turn_graph::activate_turn_graph_revision),
         )
         .route(
             "/api/turn-graph/diff/{from}/{to}",
-            get(handlers::diff_turn_graph),
+            get(handlers::turn_graph::diff_turn_graph),
         )
-        .route("/api/capabilities", get(handlers::workflow_capabilities))
+        .route(
+            "/api/capabilities",
+            get(handlers::gateway::workflow_capabilities),
+        )
         // External communication channel gateway.
         .route(
             "/api/channels/dev-dm/inbound",
-            post(handlers::channel_dev_dm_inbound),
+            post(handlers::channels::channel_dev_dm_inbound),
         )
         .route(
             "/api/channels/dev-thread/inbound",
-            post(handlers::channel_dev_thread_inbound),
+            post(handlers::channels::channel_dev_thread_inbound),
         )
-        .route("/api/channels", get(handlers::list_channel_statuses))
+        .route(
+            "/api/channels",
+            get(handlers::channels::list_channel_statuses),
+        )
         .route(
             "/api/onboarding/channels",
-            get(handlers::list_channel_links).post(handlers::create_channel_link),
+            get(handlers::channels::list_channel_links)
+                .post(handlers::channels::create_channel_link),
         )
         .route(
             "/api/onboarding/channels/link-codes",
-            get(handlers::list_channel_link_codes).post(handlers::create_channel_link_code),
+            get(handlers::channels::list_channel_link_codes)
+                .post(handlers::channels::create_channel_link_code),
         )
         .route(
             "/api/onboarding/devices/pairing-codes",
-            post(handlers::create_device_pairing_code),
+            post(handlers::devices::create_device_pairing_code),
         )
         .route(
             "/api/onboarding/devices/redeem",
-            post(handlers::redeem_device_pairing_code),
+            post(handlers::devices::redeem_device_pairing_code),
         )
         .route(
             "/api/recovery/export",
-            get(handlers::export_gateway_recovery),
+            get(handlers::recovery::export_gateway_recovery),
         )
         .route(
             "/api/recovery/exports",
-            get(handlers::list_gateway_recovery_exports),
+            get(handlers::recovery::list_gateway_recovery_exports),
         )
         .route(
             "/api/recovery/exports/{id}",
-            get(handlers::get_gateway_recovery_export),
+            get(handlers::recovery::get_gateway_recovery_export),
         )
         .route(
             "/api/recovery/import",
-            post(handlers::import_gateway_recovery),
+            post(handlers::recovery::import_gateway_recovery),
         )
-        .route("/api/deliveries/log", get(handlers::delivery_log))
-        .route("/api/operator/overview", get(handlers::operator_overview))
-        .route("/api/operator/history", get(handlers::operator_history))
+        .route("/api/deliveries/log", get(handlers::channels::delivery_log))
+        .route(
+            "/api/operator/overview",
+            get(handlers::operator::operator_overview),
+        )
+        .route(
+            "/api/operator/history",
+            get(handlers::operator::operator_history),
+        )
         .route(
             "/api/operator/audit-events",
-            get(handlers::operator_audit_events),
+            get(handlers::operator::operator_audit_events),
         )
         .route(
             "/api/topics/{topic_id}/agent-definitions",
-            get(handlers::list_effective_agent_definitions),
+            get(handlers::agent_definitions::list_effective_agent_definitions),
         )
         .route(
             "/api/agent-definitions",
-            get(handlers::list_general_agent_definitions),
+            get(handlers::agent_definitions::list_general_agent_definitions),
         )
         .route(
             "/api/sessions/{session_id}/surfaces",
@@ -391,151 +423,218 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/operator/agent-definitions",
-            get(handlers::list_agent_definitions).post(handlers::create_agent_definition),
+            get(handlers::agent_definitions::list_agent_definitions)
+                .post(handlers::agent_definitions::create_agent_definition),
         )
         .route(
             "/api/operator/agent-definitions/{agent_id}",
-            put(handlers::update_agent_definition).delete(handlers::delete_agent_definition),
+            put(handlers::agent_definitions::update_agent_definition)
+                .delete(handlers::agent_definitions::delete_agent_definition),
         )
-        .route("/api/operator/search", get(handlers::operator_search))
-        .route("/api/operator/usage", get(handlers::operator_usage))
+        .route(
+            "/api/operator/search",
+            get(handlers::operator::operator_search),
+        )
+        .route(
+            "/api/operator/usage",
+            get(handlers::operator::operator_usage),
+        )
         .route(
             "/api/secrets",
-            get(handlers::list_secrets).post(handlers::create_secret),
+            get(handlers::secrets::list_secrets).post(handlers::secrets::create_secret),
         )
-        .route("/api/secrets/generate", post(handlers::generate_secret))
-        .route("/api/secrets/{id}", get(handlers::get_secret))
-        .route("/api/secrets/{id}/rotate", post(handlers::rotate_secret))
-        .route("/api/secrets/{id}/revoke", post(handlers::revoke_secret))
-        .route("/api/secrets/{id}/restore", post(handlers::restore_secret))
+        .route(
+            "/api/secrets/generate",
+            post(handlers::secrets::generate_secret),
+        )
+        .route("/api/secrets/{id}", get(handlers::secrets::get_secret))
+        .route(
+            "/api/secrets/{id}/rotate",
+            post(handlers::secrets::rotate_secret),
+        )
+        .route(
+            "/api/secrets/{id}/revoke",
+            post(handlers::secrets::revoke_secret),
+        )
+        .route(
+            "/api/secrets/{id}/restore",
+            post(handlers::secrets::restore_secret),
+        )
         .route(
             "/api/secrets/{id}/validate",
-            post(handlers::validate_secret),
+            post(handlers::secrets::validate_secret),
         )
-        .route("/api/memory/pages", get(handlers::list_memory_pages))
-        .route("/api/memory/page", get(handlers::get_memory_page))
+        .route(
+            "/api/memory/pages",
+            get(handlers::memory::list_memory_pages),
+        )
+        .route("/api/memory/page", get(handlers::memory::get_memory_page))
         .route(
             "/api/memory/instructions",
-            post(handlers::apply_memory_instruction),
+            post(handlers::memory::apply_memory_instruction),
         )
-        .route("/api/operator/runs", get(handlers::list_operator_runs))
+        .route(
+            "/api/operator/runs",
+            get(handlers::operator::list_operator_runs),
+        )
         .route(
             "/api/operator/runs/{kind}/{id}",
-            get(handlers::get_operator_run),
+            get(handlers::operator::get_operator_run),
         )
         // Turn context snapshots — assembly reports for past turns.
-        .route("/api/turns/{id}/context", get(handlers::get_turn_context))
+        .route(
+            "/api/turns/{id}/context",
+            get(handlers::turns::get_turn_context),
+        )
         // Programmatic interface — async turn submission and polling.
-        .route("/api/turns", post(handlers::submit_turn))
-        .route("/api/turns/{id}", get(handlers::get_turn))
+        .route("/api/turns", post(handlers::turns::submit_turn))
+        .route("/api/turns/{id}", get(handlers::turns::get_turn))
         // Turn listing per conversation.
-        .route("/api/conversations/{id}/turns", get(handlers::list_turns))
+        .route(
+            "/api/conversations/{id}/turns",
+            get(handlers::turns::list_turns),
+        )
         // Agent messaging — send and query inter-agent messages.
-        .route("/api/messages", post(handlers::send_agent_message))
-        .route("/api/messages/{id}", get(handlers::get_message_status))
-        .route("/api/attachments", post(handlers::create_attachment))
-        .route("/api/materials", post(handlers::create_material))
-        .route("/api/materials/{id}", get(handlers::get_material))
+        .route(
+            "/api/messages",
+            post(handlers::agent_messages::send_agent_message),
+        )
+        .route(
+            "/api/messages/{id}",
+            get(handlers::agent_messages::get_message_status),
+        )
+        .route(
+            "/api/attachments",
+            post(handlers::attachments::create_attachment),
+        )
+        .route("/api/materials", post(handlers::materials::create_material))
+        .route(
+            "/api/materials/{id}",
+            get(handlers::materials::get_material),
+        )
         .route(
             "/api/materials/{id}/archive",
-            post(handlers::archive_material),
+            post(handlers::materials::archive_material),
         )
         .route(
             "/api/materials/{id}/restore",
-            post(handlers::restore_material),
+            post(handlers::materials::restore_material),
         )
         .route(
             "/api/materials/{id}/promote",
-            post(handlers::promote_material),
+            post(handlers::materials::promote_material),
         )
         .route(
             "/api/background-jobs/{id}",
-            get(handlers::get_background_job),
+            get(handlers::attachments::get_background_job),
         )
         .route(
             "/api/background-jobs/{id}/retry",
-            post(handlers::retry_background_job),
+            post(handlers::attachments::retry_background_job),
         )
         // Durable schedules and their recorded runs.
         .route(
             "/api/schedules",
-            get(handlers::list_schedules).post(handlers::create_schedule),
+            get(handlers::schedules::list_schedules).post(handlers::schedules::create_schedule),
         )
         .route(
             "/api/schedules/{id}",
-            put(handlers::update_schedule).delete(handlers::delete_schedule),
+            put(handlers::schedules::update_schedule).delete(handlers::schedules::delete_schedule),
         )
-        .route("/api/schedules/{id}/pause", post(handlers::pause_schedule))
+        .route(
+            "/api/schedules/{id}/pause",
+            post(handlers::schedules::pause_schedule),
+        )
         .route(
             "/api/schedules/{id}/resume",
-            post(handlers::resume_schedule),
+            post(handlers::schedules::resume_schedule),
         )
         .route(
             "/api/schedules/{id}/trigger",
-            post(handlers::trigger_schedule),
+            post(handlers::schedules::trigger_schedule),
         )
         .route(
             "/api/schedules/{id}/runs",
-            get(handlers::list_schedule_runs),
+            get(handlers::schedules::list_schedule_runs),
         )
         // Runtime presence and liveness.
-        .route("/api/presence", get(handlers::presence_snapshot))
+        .route("/api/presence", get(handlers::devices::presence_snapshot))
         .route(
             "/api/presence/devices/{id}",
-            axum::routing::delete(handlers::disconnect_device),
+            axum::routing::delete(handlers::devices::disconnect_device),
         )
         // Devices and attached devices.
-        .route("/api/devices", get(handlers::list_devices))
-        .route("/api/devices/register", post(handlers::register_device))
+        .route("/api/devices", get(handlers::devices::list_devices))
+        .route(
+            "/api/devices/register",
+            post(handlers::devices::register_device),
+        )
         // The connection a paired device dials; the gateway invokes
         // operations back over it.
         .route("/api/devices/connect", get(device::connect_handler))
-        .route("/api/voice/capabilities", get(handlers::voice_capabilities))
-        .route("/api/settings", get(handlers::get_settings))
-        .route("/api/settings", put(handlers::save_settings))
+        .route(
+            "/api/voice/capabilities",
+            get(handlers::voice::voice_capabilities),
+        )
+        .route("/api/settings", get(handlers::settings::get_settings))
+        .route("/api/settings", put(handlers::settings::save_settings))
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
-        .route("/api/access", get(handlers::access_status))
-        .route("/api/pair/codes", post(handlers::issue_pairing_code))
-        .route("/api/pair", post(handlers::pair_client))
+        .route("/api/access", get(handlers::access::access_status))
+        .route(
+            "/api/pair/codes",
+            post(handlers::access::issue_pairing_code),
+        )
+        .route("/api/pair", post(handlers::access::pair_client))
         // Security checks per scope: the install here, a topic under
         // /api/topics/{id}/settings/security.
         .route(
             "/api/settings/security",
-            get(handlers::get_install_security_settings)
-                .put(handlers::save_install_security_settings),
+            get(handlers::settings::get_install_security_settings)
+                .put(handlers::settings::save_install_security_settings),
         )
         .route(
             "/api/topics/{id}/settings/security",
-            get(handlers::get_topic_security_settings).put(handlers::save_topic_security_settings),
+            get(handlers::settings::get_topic_security_settings)
+                .put(handlers::settings::save_topic_security_settings),
         )
         .route(
             "/api/settings/providers/{id}/models",
-            get(handlers::discover_provider_models).post(handlers::discover_draft_provider_models),
+            get(handlers::providers::discover_provider_models)
+                .post(handlers::providers::discover_draft_provider_models),
         )
         .route(
             "/api/settings/providers/{id}/sign-in",
-            get(handlers::provider_sign_in_state)
-                .post(handlers::start_provider_sign_in)
-                .delete(handlers::provider_sign_out),
+            get(handlers::providers::provider_sign_in_state)
+                .post(handlers::providers::start_provider_sign_in)
+                .delete(handlers::providers::provider_sign_out),
         )
         .route(
             "/api/settings/restart-required",
-            get(handlers::restart_status),
+            get(handlers::gateway::restart_status),
         )
-        .route("/api/settings/restart", post(handlers::restart_gateway))
+        .route(
+            "/api/settings/restart",
+            post(handlers::gateway::restart_gateway),
+        )
         .route(
             "/api/voice/transcriptions",
-            post(handlers::transcribe_audio),
+            post(handlers::voice::transcribe_audio),
         )
-        .route("/api/voice/speech", post(handlers::synthesise_speech))
+        .route(
+            "/api/voice/speech",
+            post(handlers::voice::synthesise_speech),
+        )
         // Approval decisions via REST (same path for the web UI, CLI and external scripts).
-        .route("/api/approvals", get(handlers::list_approvals))
-        .route("/api/approvals/{id}", post(handlers::decide_approval))
+        .route("/api/approvals", get(handlers::approvals::list_approvals))
+        .route(
+            "/api/approvals/{id}",
+            post(handlers::approvals::decide_approval),
+        )
         // Graceful shutdown endpoint — localhost only, broadcasts Shutdown event.
-        .route("/api/shutdown", post(handlers::shutdown))
+        .route("/api/shutdown", post(handlers::gateway::shutdown))
         // Health check — lightweight, no DB or provider calls.
-        .route("/api/health", get(handlers::health))
+        .route("/api/health", get(handlers::gateway::health))
         // Serve the compiled frontend SPA for all non-API paths.
         // API routes above take priority - the fallback only fires for
         // paths that don't match any registered route.
