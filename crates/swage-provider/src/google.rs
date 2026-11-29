@@ -998,7 +998,18 @@ impl LlmProvider for GoogleProvider {
             }
 
             // A stream whose last candidate carried no finishReason was cut off.
+            // The usage it reported before ending still reaches the record.
             if stream.finish_reason.is_none() {
+                let _ = tx.send(StreamChunk::ProviderResponseWitness(
+                    ProviderResponseWitness {
+                        http_status,
+                        usage: stream.usage.clone(),
+                        ..ProviderResponseWitness::default()
+                    },
+                ));
+                if let Some(usage) = stream.usage {
+                    let _ = tx.send(StreamChunk::Usage(usage));
+                }
                 let _ = tx.send(stream_ended_early("Gemini", saw_output));
                 return;
             }

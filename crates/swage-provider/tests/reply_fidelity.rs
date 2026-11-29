@@ -595,7 +595,10 @@ async fn anthropic_reports_a_stream_ending_before_message_stop_as_cut_off() {
 #[tokio::test]
 async fn gemini_reports_a_stream_ending_without_a_finish_reason_as_cut_off() {
     let body = events(
-        &[json!({"candidates":[{"content":{"parts":[{"text":"Visible text"}]}}]})],
+        &[json!({
+            "candidates":[{"content":{"parts":[{"text":"Visible text"}]}}],
+            "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4}
+        })],
         false,
     );
     let (config, server) = server("text/event-stream", body);
@@ -605,6 +608,13 @@ async fn gemini_reports_a_stream_ending_without_a_finish_reason_as_cut_off() {
         .await;
     server.join().unwrap();
     assert_cut_off_after(&chunks, "Visible text");
+    assert!(
+        chunks.contains(&StreamChunk::Usage(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 4
+        })),
+        "{chunks:?}"
+    );
 }
 
 /// The block is closed on arguments that do not parse, before the stop
