@@ -14,7 +14,8 @@
 //!
 //! ## The script contract
 //!
-//! The script body runs with three globals and communicates by calling `add`:
+//! The script body runs with four globals and communicates by calling `add`
+//! and `omit`:
 //!
 //! - `elements` — the turn's elements, read-only:
 //!   `[{ name, priority, source, tokenCount, messages, render? }]` where
