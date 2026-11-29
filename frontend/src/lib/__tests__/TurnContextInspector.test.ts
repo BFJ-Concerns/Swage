@@ -322,18 +322,30 @@ it("opens the serving attempt's full request and retains failed requests beside 
   expect(attempts[1]?.querySelector("details")?.textContent).toContain("Secondary wire body");
 });
 
-it("names the model selected and the attempt that served it after failover", async () => {
+it("shows typed destinations for the serving request and both attempts after failover", async () => {
   const report = failoverReport();
-  const secondary = { provider: "anthropic", endpoint: "https://proxy.example/v1/messages?beta=true", body: {} };
+  const primaryUrl = "https://primary.example/v1/chat/completions";
+  const secondaryUrl = "https://proxy.example/v1/messages?beta=true";
+  const secondary = { provider: "anthropic", body: {} };
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,
-    provider_attempts: report.provider_attempts.map((attempt, index) => index === 1 ? { ...attempt, request: secondary } : attempt),
+    provider_visible: { ...report.provider_visible, requests: [
+      { round: 1, attempt_id: "secondary-attempt", request: secondary },
+    ] },
+    provider_attempts: report.provider_attempts.map((attempt, index) => index === 1
+      ? { ...attempt, destination: { url: secondaryUrl }, request: secondary }
+      : { ...attempt, destination: { url: primaryUrl } }),
   }, running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "failover", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
   const effective = document.querySelector('[aria-label="Effective request"]')!.textContent!;
   expect(effective).toContain("Selected model: serving-model");
   expect(effective).toContain("Served by: anthropic · secondary-model · route 1");
-  expect(effective).toContain("Endpoint: https://proxy.example/v1/messages?beta=true");
+  expect(effective).toContain(`Endpoint: ${secondaryUrl}`);
+  const request = document.querySelector('[aria-label="Provider requests"] details');
+  expect(request?.textContent).toContain(`Endpoint: ${secondaryUrl}`);
+  const attempts = document.querySelectorAll('[aria-label="Provider attempts"] li');
+  expect(attempts[0]?.textContent).toContain(`Endpoint: ${primaryUrl}`);
+  expect(attempts[1]?.textContent).toContain(`Endpoint: ${secondaryUrl}`);
 });
 
 it("labels a request prepared before its round as not yet sent, and an attempt's as sent", async () => {

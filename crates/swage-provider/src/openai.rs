@@ -12,11 +12,11 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
-    EffortControl, FinishReason, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, ProviderAttemptDestination, ProviderError, Role, StreamChunk,
+    ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent, recorded_endpoint};
+use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
@@ -866,11 +866,18 @@ impl LlmProvider for OpenAiProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "chat_completions",
-            "endpoint": recorded_endpoint(&self.config.base_url, CHAT_COMPLETIONS_PATH),
             "divergences": OPENAI_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request(request, stream),
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        _: &CompletionRequest,
+        _: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        request_destination(&self.config.base_url, CHAT_COMPLETIONS_PATH)
     }
 
     async fn complete(
@@ -1438,7 +1445,12 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "chat_completions");
-        assert_eq!(snapshot["endpoint"], "http://localhost/chat/completions");
+        assert!(snapshot.get("endpoint").is_none());
+        let destination = provider.provider_request_destination(&request, true);
+        assert_eq!(
+            destination.map(|d| d.url).as_deref(),
+            Some("http://localhost/chat/completions")
+        );
         assert_eq!(
             snapshot["divergences"],
             serde_json::json!([[

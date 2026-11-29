@@ -13,11 +13,12 @@ use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
-    EffortControl, FinishReason, ProviderError, ProviderResponseWitness, Role, StreamChunk,
-    TokenUsage, ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, ProviderAttemptDestination, ProviderError,
+    ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
+    ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{provider_client_builder, recorded_endpoint, sse_stream_from_bytes};
+use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 // ---------------------------------------------------------------------------
@@ -827,16 +828,18 @@ impl LlmProvider for GoogleProvider {
         serde_json::json!({
             "provider": "google",
             "protocol": "generate_content",
-            "endpoint": recorded_endpoint(
-                &self.config.base_url,
-                &generate_content_path(
-                    request.model.as_deref().unwrap_or(&self.config.model),
-                    stream,
-                ),
-            ),
             "stream": stream,
             "body": self.build_request(request),
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        let model = request.model.as_deref().unwrap_or(&self.config.model);
+        request_destination(&self.config.base_url, &generate_content_path(model, stream))
     }
 
     async fn complete(
@@ -1229,9 +1232,24 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "google");
         assert_eq!(snapshot["protocol"], "generate_content");
+        assert!(snapshot.get("endpoint").is_none());
+        let stream_destination = provider.provider_request_destination(&request, true);
         assert_eq!(
-            snapshot["endpoint"],
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+            stream_destination.map(|d| d.url).as_deref(),
+            Some(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+            )
+        );
+        let whole_request = CompletionRequest {
+            model: Some("gemini-flash".into()),
+            ..request
+        };
+        let destination = provider.provider_request_destination(&whole_request, false);
+        assert_eq!(
+            destination.map(|d| d.url).as_deref(),
+            Some(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash:generateContent"
+            )
         );
         assert_eq!(snapshot["stream"], true);
         assert_eq!(

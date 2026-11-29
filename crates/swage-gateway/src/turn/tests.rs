@@ -350,10 +350,28 @@ async fn provider_reply_texts_are_masked_or_left_out() {
 /// and the redacted request already held is not replaced with nothing.
 #[tokio::test]
 async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it_left() {
-    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+    use swage_protocol::client::context::{
+        ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+    };
 
     let storage = Arc::new(MockStorage::new());
     let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "registered-destination-token";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Destination token".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("destination-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
     let turn_id = Uuid::new_v4();
     let mut report = serde_json::json!({});
     let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
@@ -364,7 +382,9 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider: "anthropic".into(),
         model_id: "m".into(),
         route_id: "direct".into(),
-        destination: None,
+        destination: Some(ProviderAttemptDestination {
+            url: format!("https://proxy.example/v1/messages?key={secret}"),
+        }),
         request: Some(request.clone()),
         started_at_ms: 1,
         ended_at_ms: None,
@@ -382,6 +402,12 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     )
     .await;
 
+    assert_eq!(
+        report["provider_attempts"][0]["destination"]["url"],
+        "https://proxy.example/v1/messages?key=[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
+
     storage.fail_secret_reads();
     record.ended_at_ms = Some(2);
     record.outcome = ProviderAttemptOutcome::Succeeded;
@@ -398,6 +424,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         request
     );
     assert_eq!(report["provider_attempts"][0]["request"], request);
+    assert!(report["provider_attempts"][0]["destination"].is_null());
     assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
     assert_eq!(
         report["provider_visible"]["capture_errors"],
@@ -26003,6 +26030,13 @@ impl LlmProvider for InspectorProtocolProvider {
     ) -> serde_json::Value {
         self.adapter.provider_request_snapshot(request, stream)
     }
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<swage_core::ProviderAttemptDestination> {
+        self.adapter.provider_request_destination(request, stream)
+    }
     async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         unreachable!()
     }
@@ -26090,6 +26124,14 @@ async fn inspector_cross_protocol_failover_identifies_each_attempt() {
     assert_eq!(attempts[1]["provider"], "anthropic");
     assert_eq!(attempts[0]["model_id"], "primary-model");
     assert_eq!(attempts[1]["model_id"], "secondary-model");
+    assert_eq!(
+        attempts[0]["destination"]["url"],
+        "http://unused.invalid/v1/chat/completions"
+    );
+    assert_eq!(
+        attempts[1]["destination"]["url"],
+        "https://api.anthropic.com/v1/messages?beta=true"
+    );
     assert_ne!(attempts[0]["route_id"], attempts[1]["route_id"]);
     assert!(attempts[0]["route_id"].is_string());
     assert!(attempts[1]["route_id"].is_string());

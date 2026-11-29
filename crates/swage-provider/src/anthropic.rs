@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 use swage_core::ToolResult;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
-    EffortControl, FinishReason, ProviderContentBlockWitness, ProviderError,
-    ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, ProviderAttemptDestination, ProviderContentBlockWitness,
+    ProviderError, ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall,
+    ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, recorded_endpoint};
+use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -1265,11 +1265,18 @@ impl LlmProvider for AnthropicProvider {
         serde_json::json!({
             "provider": "anthropic",
             "protocol": "messages",
-            "endpoint": recorded_endpoint(&self.config.base_url, ANTHROPIC_MESSAGES_PATH),
             "divergences": ANTHROPIC_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request_for_completion(request, stream),
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        _: &CompletionRequest,
+        _: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        request_destination(&self.config.base_url, ANTHROPIC_MESSAGES_PATH)
     }
 
     async fn count_tokens(
@@ -2596,9 +2603,11 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "anthropic");
         assert_eq!(snapshot["protocol"], "messages");
+        assert!(snapshot.get("endpoint").is_none());
+        let destination = provider.provider_request_destination(&request, true);
         assert_eq!(
-            snapshot["endpoint"],
-            "https://api.anthropic.com/v1/messages?beta=true"
+            destination.map(|d| d.url).as_deref(),
+            Some("https://api.anthropic.com/v1/messages?beta=true")
         );
         assert_eq!(snapshot["stream"], true);
         assert!(snapshot["body"].get("metadata").is_none());
