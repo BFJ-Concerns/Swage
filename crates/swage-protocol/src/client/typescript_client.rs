@@ -29,23 +29,45 @@ pub fn render() -> String {
         let _ = writeln!(out, "import type {{ {name} }} from \"./{name}\";");
     }
     out.push_str("import { ApiError } from \"../api/error\";\n\n");
+    let _ = writeln!(
+        out,
+        "/** The header the gateway's own page sets on a request that can change\n \
+         * something; another site's page cannot send it. */\n\
+         export const PAGE_REQUEST_HEADER = \"{}\";\n",
+        super::page_token::PAGE_REQUEST_HEADER
+    );
     out.push_str(
         "let baseUrl = \"\";\n\n\
          /** Prefix every request with a base URL (empty means same-origin). */\n\
          export function setClientBaseUrl(url: string): void {\n\
          \x20 baseUrl = url;\n\
          }\n\n\
+         /**\n \
+         * The fetch options for a request to the gateway: a JSON body where\n \
+         * there is one, and on a request that can change something the header\n \
+         * that marks it as the gateway's own page's.\n \
+         */\n\
+         export function gatewayRequestInit(method: string, body?: unknown): RequestInit {\n\
+         \x20 const init: RequestInit = { method };\n\
+         \x20 const headers: Record<string, string> = {};\n\
+         \x20 if (method !== \"GET\") {\n\
+         \x20   headers[PAGE_REQUEST_HEADER] = \"1\";\n\
+         \x20 }\n\
+         \x20 if (body !== undefined) {\n\
+         \x20   headers[\"Content-Type\"] = \"application/json\";\n\
+         \x20   init.body = JSON.stringify(body);\n\
+         \x20 }\n\
+         \x20 if (Object.keys(headers).length > 0) {\n\
+         \x20   init.headers = headers;\n\
+         \x20 }\n\
+         \x20 return init;\n\
+         }\n\n\
          async function request<T>(\n\
          \x20 method: string,\n\
          \x20 path: string,\n\
          \x20 body?: unknown,\n\
          ): Promise<T> {\n\
-         \x20 const init: RequestInit = { method };\n\
-         \x20 if (body !== undefined) {\n\
-         \x20   init.headers = { \"Content-Type\": \"application/json\" };\n\
-         \x20   init.body = JSON.stringify(body);\n\
-         \x20 }\n\
-         \x20 const response = await fetch(`${baseUrl}${path}`, init);\n\
+         \x20 const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));\n\
          \x20 if (!response.ok) {\n\
          \x20   throw await ApiError.fromResponse(response, method, path);\n\
          \x20 }\n\

@@ -4,6 +4,7 @@ import type { AuditEventListResponse } from "../protocol/AuditEventListResponse"
 import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
+import { gatewayRequestInit } from "../protocol/client";
 import { ApiError } from "./error";
 
 let baseUrl = "";
@@ -17,14 +18,7 @@ async function request(
   method: string,
   body?: unknown,
 ): Promise<Response> {
-  const init: RequestInit = { method };
-
-  if (body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(body);
-  }
-
-  const response = await fetch(`${baseUrl}${path}`, init);
+  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
 
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);

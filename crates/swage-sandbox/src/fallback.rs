@@ -12,7 +12,6 @@ use swage_core::SandboxError;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::CREDENTIAL_ENV_VARS;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
 use crate::ipc::in_flight::InFlightToolCall;
@@ -101,8 +100,8 @@ impl FallbackSandbox {
 impl Sandbox for FallbackSandbox {
     /// Spawn a regular (non-isolated) child process connected over IPC.
     ///
-    /// Creates the Unix socket, spawns the agent binary with `--sandbox-mode`,
-    /// strips credential env vars, accepts the connection, and waits for the
+    /// Creates the Unix socket, spawns the agent binary with `--sandbox-mode`
+    /// in the constructed environment, accepts the connection, and waits for the
     /// agent's `Ready` signal.
     // Timeout only cancels `listener.accept()` while startup owns the socket and
     // child process; the timeout arm immediately tears down that child.
@@ -117,6 +116,10 @@ impl Sandbox for FallbackSandbox {
 
         let mut cmd = tokio::process::Command::new(&agent_binary);
         cmd.arg("--sandbox-mode");
+        // The constructed environment, as a sandboxed child is given: no
+        // provider key, the secret store's key or anything else of the
+        // gateway's own. The policy's environment carries the rest.
+        crate::construct_environment(&mut cmd, crate::CommandPlacement::Sandboxed);
         // Tell the agent where to connect.
         cmd.env("SWAGE_IPC_SOCKET", socket_path.as_os_str());
         let config_json =
@@ -135,12 +138,6 @@ impl Sandbox for FallbackSandbox {
         }
 
         cmd.envs(&self.config.environment);
-
-        // Strip provider API keys — the agent gets completions via IPC proxy,
-        // never directly from providers.
-        for var in CREDENTIAL_ENV_VARS {
-            cmd.env_remove(var);
-        }
 
         let process = ChildProcessManager::spawn(cmd)?;
         tracing::debug!(pid = process.pid(), "fallback sandbox agent spawned");
@@ -412,7 +409,7 @@ mod tests {
     use swage_core::{CompletionResponse, FinishReason, SandboxError};
     use tokio::net::UnixStream;
 
-    use super::{CREDENTIAL_ENV_VARS, FallbackSandbox};
+    use super::FallbackSandbox;
     use crate::config::SandboxConfig;
     use crate::ipc::message::IpcMessage;
     use crate::ipc::transport::IpcTransport;
@@ -590,26 +587,6 @@ mod tests {
         assert!(
             !is_pid_running(pid),
             "timed-out fallback startup should terminate and reap child process {pid}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Credential isolation
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn credential_env_vars_list_includes_known_api_keys() {
-        assert!(
-            CREDENTIAL_ENV_VARS.contains(&"OPENAI_API_KEY"),
-            "OPENAI_API_KEY must be stripped from child env"
-        );
-        assert!(
-            CREDENTIAL_ENV_VARS.contains(&"ANTHROPIC_API_KEY"),
-            "ANTHROPIC_API_KEY must be stripped from child env"
-        );
-        assert!(
-            CREDENTIAL_ENV_VARS.contains(&"GOOGLE_API_KEY"),
-            "GOOGLE_API_KEY must be stripped from child env"
         );
     }
 

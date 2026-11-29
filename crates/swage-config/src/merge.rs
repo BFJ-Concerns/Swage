@@ -51,6 +51,7 @@ pub struct PartialSandboxConfig {
     pub allow_degraded_execution: Option<bool>,
     pub network: Option<swage_protocol::client::settings::SandboxNetwork>,
     pub egress_hosts: Option<Vec<String>>,
+    pub environment_passthrough: Option<Vec<String>>,
 }
 
 /// Partial mirror of `LoggingConfig`.
@@ -344,6 +345,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 allow_degraded_execution: Some(sandbox.allow_degraded_execution),
                 network: Some(sandbox.network),
                 egress_hosts: Some(sandbox.egress_hosts),
+                environment_passthrough: Some(sandbox.environment_passthrough),
             }),
             logging: Some(PartialLoggingConfig {
                 level: Some(logging.level),
@@ -535,6 +537,7 @@ impl_merge_overlay!(PartialSandboxConfig {
     allow_degraded_execution,
     network,
     egress_hosts,
+    environment_passthrough,
 });
 impl_merge_overlay!(PartialLoggingConfig { level });
 impl_merge_overlay!(PartialContextConfig {
@@ -852,6 +855,9 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                 .unwrap_or(dsb.allow_degraded_execution),
             network: sb.network.unwrap_or(dsb.network),
             egress_hosts: sb.egress_hosts.unwrap_or(dsb.egress_hosts),
+            environment_passthrough: sb
+                .environment_passthrough
+                .unwrap_or(dsb.environment_passthrough),
         },
         logging: LoggingConfig {
             level: lg.level.unwrap_or(dlg.level),

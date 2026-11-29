@@ -132,7 +132,7 @@ describe("createTopic", () => {
       "/api/topics",
       expect.objectContaining({
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
         // The generated client sends the wire contract whole: the view
         // type's optional description is the wire's required one.
         body: JSON.stringify({ description: "", name: "My Topic" }),
@@ -191,7 +191,7 @@ describe("updateTopic", () => {
       "/api/topics/proj-1",
       expect.objectContaining({
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
         body: JSON.stringify({ name: "Renamed", description: "Ops topic" }),
       }),
     );
@@ -266,7 +266,7 @@ describe("topic workspaces", () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/topics/proj-1/workspaces/workspace-1",
-      { method: "DELETE" },
+      { method: "DELETE", headers: { "x-swage-page-request": "1" } },
     );
   });
 
@@ -297,6 +297,7 @@ describe("deleteTopic", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("/api/topics/proj-1", {
       method: "DELETE",
+      headers: { "x-swage-page-request": "1" },
     });
     expect(result).toBeUndefined();
   });
