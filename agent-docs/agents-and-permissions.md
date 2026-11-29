@@ -767,9 +767,9 @@ with four globals:
   carries beyond the role and text the script sees. A message the script
   writes is text in the `system`, `user` or `assistant` role; one in the
   `tool` role fails the assembly, and the default assembly serves the turn.
-  A composition that carries a tool result without the message that raised
-  its call fails the same way, since providers refuse such a request: pass
-  on a tool round whole.
+  A composition that holds only part of a tool round — a result without
+  the call it answers, or a call without its result — fails the same way,
+  since providers refuse such a request: pass on a tool round whole.
 - `omit(name, reason)` — declares that the composition deliberately leaves
   the named element out. Any baseline element neither added nor declared
   through `omit` is restored with a warning.

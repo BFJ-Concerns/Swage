@@ -326,53 +326,87 @@ impl ChatMessage {
     }
 }
 
-/// A tool result a message list holds without the call it answers.
+/// A tool round a message list holds only half of.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnansweredToolResult {
-    /// The position of the message carrying the result.
-    pub position: usize,
-    /// The id of the call it answers, where it names one.
-    pub call_id: Option<String>,
+pub enum IncompleteToolRound {
+    /// A message carries a tool result whose call no earlier message raises.
+    ResultWithoutCall {
+        /// The position of the message carrying the result.
+        position: usize,
+        /// The id of the call it answers, where it names one.
+        call_id: Option<String>,
+    },
+    /// A message raises a tool call whose result no later message carries.
+    CallWithoutResult {
+        /// The position of the message raising the call.
+        position: usize,
+        /// The id of the call.
+        call_id: String,
+    },
 }
 
-impl std::fmt::Display for UnansweredToolResult {
+impl std::fmt::Display for IncompleteToolRound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.call_id {
-            Some(call_id) => write!(
+        match self {
+            Self::ResultWithoutCall {
+                position,
+                call_id: Some(call_id),
+            } => write!(
                 f,
-                "message {} is the result of tool call '{call_id}', which no earlier message raises",
-                self.position
+                "message {position} is the result of tool call '{call_id}', which no earlier message raises"
             ),
-            None => write!(
+            Self::ResultWithoutCall {
+                position,
+                call_id: None,
+            } => write!(f, "message {position} is a tool result that names no call"),
+            Self::CallWithoutResult { position, call_id } => write!(
                 f,
-                "message {} is a tool result that names no call",
-                self.position
+                "message {position} raises tool call '{call_id}', whose result no later message carries"
             ),
         }
     }
 }
 
-/// The first message in `messages` that carries a tool result whose call no
-/// earlier message raises.
+/// The first half-held tool round in `messages`: a tool result whose call no
+/// earlier message raises, or a tool call whose result no later message
+/// carries, whichever comes first.
 ///
-/// Providers refuse a request holding a tool result without the call it
-/// answers, so a context that would hold one is not sent.
-pub fn tool_result_without_its_call(messages: &[ChatMessage]) -> Option<UnansweredToolResult> {
+/// Providers refuse a request holding either, so a context that would hold
+/// one is not sent.
+pub fn incomplete_tool_round(messages: &[ChatMessage]) -> Option<IncompleteToolRound> {
     let mut raised = std::collections::HashSet::new();
+    let mut answered_later: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
     for (position, message) in messages.iter().enumerate() {
-        raised.extend(message.raised_call_ids());
+        for call_id in message.answered_call_ids() {
+            answered_later.insert(call_id, position);
+        }
+    }
+    for (position, message) in messages.iter().enumerate() {
+        for call_id in message.raised_call_ids() {
+            raised.insert(call_id);
+            if answered_later
+                .get(call_id)
+                .is_none_or(|&answered| answered < position)
+            {
+                return Some(IncompleteToolRound::CallWithoutResult {
+                    position,
+                    call_id: call_id.to_owned(),
+                });
+            }
+        }
         if !message.carries_tool_result() {
             continue;
         }
         let mut answered = message.answered_call_ids().peekable();
         if answered.peek().is_none() {
-            return Some(UnansweredToolResult {
+            return Some(IncompleteToolRound::ResultWithoutCall {
                 position,
                 call_id: None,
             });
         }
         if let Some(call_id) = answered.find(|call_id| !raised.contains(*call_id)) {
-            return Some(UnansweredToolResult {
+            return Some(IncompleteToolRound::ResultWithoutCall {
                 position,
                 call_id: Some(call_id.to_owned()),
             });
@@ -463,7 +497,23 @@ mod tests {
             ChatMessage::tool_result("c1", "a.txt"),
             ChatMessage::tool_result("c2", "b.txt"),
         ];
-        assert_eq!(tool_result_without_its_call(&messages), None);
+        assert_eq!(incomplete_tool_round(&messages), None);
+    }
+
+    #[test]
+    fn a_tool_call_whose_result_was_cut_is_found() {
+        let messages = vec![
+            ChatMessage::new(Role::User, "list the files"),
+            ChatMessage::assistant_tool_calls("", vec![call("c1"), call("c2")]),
+            ChatMessage::tool_result("c1", "a.txt"),
+        ];
+        assert_eq!(
+            incomplete_tool_round(&messages),
+            Some(IncompleteToolRound::CallWithoutResult {
+                position: 1,
+                call_id: "c2".to_owned(),
+            })
+        );
     }
 
     #[test]
@@ -473,8 +523,8 @@ mod tests {
             ChatMessage::new(Role::Assistant, "done"),
         ];
         assert_eq!(
-            tool_result_without_its_call(&messages),
-            Some(UnansweredToolResult {
+            incomplete_tool_round(&messages),
+            Some(IncompleteToolRound::ResultWithoutCall {
                 position: 0,
                 call_id: Some("c1".to_owned()),
             })

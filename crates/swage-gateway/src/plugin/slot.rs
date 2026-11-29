@@ -563,9 +563,9 @@ impl PluginSlot {
         if messages.is_empty() {
             return Err(format!("{}: the slot composed no messages", self.plugin));
         }
-        if let Some(unanswered) = swage_core::tool_result_without_its_call(&messages) {
+        if let Some(incomplete) = swage_core::incomplete_tool_round(&messages) {
             return Err(format!(
-                "{}: the composition would be refused by a provider: {unanswered}",
+                "{}: the composition would be refused by a provider: {incomplete}",
                 self.plugin
             ));
         }

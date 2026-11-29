@@ -55,8 +55,7 @@ pub use error::{
     StorageError, SwageError, ToolError,
 };
 pub use message::{
-    ChatMessage, ContentPart, Role, ToolReplayPart, UnansweredToolResult,
-    tool_result_without_its_call,
+    ChatMessage, ContentPart, IncompleteToolRound, Role, ToolReplayPart, incomplete_tool_round,
 };
 pub use message_rendering::{
     render_message_for_model_context, speaker_label_for_model_context, transcript_for_model_context,

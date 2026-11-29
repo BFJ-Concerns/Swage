@@ -385,7 +385,7 @@ mod tests {
 
         let (result, record) = compactor.compact(msgs, budget, &t);
 
-        assert_eq!(swage_core::tool_result_without_its_call(&result), None);
+        assert_eq!(swage_core::incomplete_tool_round(&result), None);
         assert_eq!(record.messages_removed, 3);
         assert_eq!(result[0].text_content(), "There are three files.");
     }
@@ -420,7 +420,7 @@ mod tests {
 
         let (result, record) = compactor.compact(msgs, 1, &t);
 
-        assert_eq!(swage_core::tool_result_without_its_call(&result), None);
+        assert_eq!(swage_core::incomplete_tool_round(&result), None);
         assert_eq!(record.messages_removed, 1);
     }
 

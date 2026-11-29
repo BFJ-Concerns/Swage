@@ -31,8 +31,9 @@
 //!   its own — reaches the context whole, with the tool calls, tool results
 //!   and images it carries beyond the role and text the script sees. A
 //!   message the script writes is text in the `system`, `user` or
-//!   `assistant` role. A composition that carries a tool result without the
-//!   message that raised its call fails, as a provider would refuse it.
+//!   `assistant` role. A composition that holds only part of a tool round —
+//!   a result without the call it answers, or a call without its result —
+//!   fails, as a provider would refuse it.
 //! - `omit(name, reason)` — declares that the composition deliberately leaves
 //!   the named element out, and why.
 //!
@@ -62,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use swage_config::HierarchyLevel;
 use swage_config::model::ContextConfig;
-use swage_core::{ChatMessage, Role, tool_result_without_its_call};
+use swage_core::{ChatMessage, Role, incomplete_tool_round};
 use swage_isolate::{IsolateLimits, Program};
 
 use crate::assembly::{
@@ -254,9 +255,9 @@ fn compose(
         .iter()
         .flat_map(|block| block.messages.iter().cloned())
         .collect();
-    if let Some(unanswered) = tool_result_without_its_call(&assembled) {
+    if let Some(incomplete) = incomplete_tool_round(&assembled) {
         return Err(format!(
-            "assembly '{name}' composed a context a provider would refuse: {unanswered}; \
+            "assembly '{name}' composed a context a provider would refuse: {incomplete}; \
              pass on a tool round whole"
         ));
     }
@@ -1090,9 +1091,29 @@ mod tests {
                 .contains("message 0 is the result of tool call 'call-1'"),
             "{error:?}"
         );
-        assert_eq!(
-            swage_core::tool_result_without_its_call(&output.messages),
-            None
+        assert_eq!(swage_core::incomplete_tool_round(&output.messages), None);
+    }
+
+    /// Keeping a tool call and cutting its result is the other half of the
+    /// same refusal: the assembly fails and the default serves.
+    #[test]
+    fn a_tool_call_cut_from_its_result_falls_back_to_the_default_assembly() {
+        let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(
+            history_with_tool_round_and_image(),
+        ))];
+        let output = assemble_source(
+            "add(elements[0].messages.slice(0, 2)); omit('history', 'the opening messages');",
+            &elements,
+        );
+        assert_eq!(output.report.assembly_name, "default");
+        let [error] = output.report.errors.as_slice() else {
+            panic!("expected one assembly error: {:?}", output.report.errors);
+        };
+        assert!(
+            error
+                .message
+                .contains("message 1 raises tool call 'call-1'"),
+            "{error:?}"
         );
     }
 
