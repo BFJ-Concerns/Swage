@@ -152,6 +152,9 @@ impl Default for TruncationCompactor {
 ///   (the most recent complete exchange), or
 /// - Just the last assistant or user message when a complete pair cannot be found.
 ///
+/// The region never opens on a tool result: it reaches back to the message
+/// that raised the call.
+///
 /// System messages are unconditionally protected independently — this function
 /// only finds where the "recent exchange" starts within the non-system slice.
 fn find_protected_start(messages: &[ChatMessage]) -> usize {
@@ -169,14 +172,22 @@ fn find_protected_start(messages: &[ChatMessage]) -> usize {
         None => messages.iter().rposition(|m| m.role() == Role::User),
     };
 
-    match (last_asst, last_user) {
+    let mut start = match (last_asst, last_user) {
         // Both exist — protect from the earlier of the two.
         (Some(a), Some(u)) => u.min(a),
         (Some(a), None) => a,
         (None, Some(u)) => u,
         // No user or assistant messages — nothing extra to protect.
         (None, None) => messages.len(),
+    };
+    // A tool round's results can be replayed in a user-role message, which
+    // the search above may take for the exchange's start. The region then
+    // reaches back to the message that raised the calls, so the call is kept
+    // with its results.
+    while start > 0 && start < messages.len() && messages[start].carries_tool_result() {
+        start -= 1;
     }
+    start
 }
 
 #[cfg(test)]
@@ -377,6 +388,40 @@ mod tests {
         assert_eq!(swage_core::tool_result_without_its_call(&result), None);
         assert_eq!(record.messages_removed, 3);
         assert_eq!(result[0].text_content(), "There are three files.");
+    }
+
+    /// A tool round replayed in a user-role message is not taken for the
+    /// start of the protected exchange with its call left droppable.
+    #[test]
+    fn a_replayed_tool_round_keeps_its_call() {
+        let compactor = TruncationCompactor::new();
+        let t = tokeniser();
+        let msgs = vec![
+            make(Role::User, &"Which models are there? ".repeat(30)),
+            ChatMessage::with_tool_replay(
+                Role::Assistant,
+                vec![swage_core::ToolReplayPart::ToolCall {
+                    call_id: "probe-call".into(),
+                    name: "model_list".into(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            ChatMessage::with_tool_replay(
+                Role::User,
+                vec![swage_core::ToolReplayPart::ToolResult {
+                    call_id: "probe-call".into(),
+                    content: "a, b".into(),
+                    is_error: false,
+                }],
+            ),
+            make(Role::Assistant, "There are two models."),
+            make(Role::User, "And then?"),
+        ];
+
+        let (result, record) = compactor.compact(msgs, 1, &t);
+
+        assert_eq!(swage_core::tool_result_without_its_call(&result), None);
+        assert_eq!(record.messages_removed, 1);
     }
 
     // ── Budget already exceeded by protected content ──────────────────────────
