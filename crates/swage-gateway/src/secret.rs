@@ -755,6 +755,7 @@ fn secret_response(record: SecretRecord, revealed_value: Option<String>) -> Secr
         scope_kind: record.scope_kind,
         scope_id: record.scope_id,
         reference: record.reference,
+        external_reference: record.external_reference,
         metadata: record.metadata,
         status: record.status,
         created_at: record.created_at,

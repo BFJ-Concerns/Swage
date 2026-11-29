@@ -53,8 +53,8 @@
   const canPasteCredential = $derived(!provider.api_key_secret_ref || selectedSecret?.backend_kind === "managed");
   const credentialGuidance = $derived(canPasteCredential
     ? "Paste a new value to store or rotate this provider's credential."
-    : selectedSecret?.backend_kind === "env" ? "Update this credential in its environment variable."
-    : selectedSecret?.backend_kind === "file" ? "Update this credential in its source file."
+    : selectedSecret?.backend_kind === "env" ? selectedSecret.external_reference ? `Update this credential in the environment variable ${selectedSecret.external_reference}.` : "Update this credential in its environment variable."
+    : selectedSecret?.backend_kind === "file" ? selectedSecret.external_reference ? `Update this credential in the file ${selectedSecret.external_reference}.` : "Update this credential in its source file."
     : "Credential source unavailable. Choose another credential or clear the selection to store a new key.");
   function selectSecret(event: Event): void {
     provider.api_key_secret_ref = (event.currentTarget as HTMLSelectElement).value || null;
@@ -85,7 +85,7 @@
           </select>
           {#if secretsError}<p role="status">{secretsError}</p>{/if}
         </div></div>
-        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.api_key"]}<small>{credentialGuidance}</small></div><div class="val key-val"><input aria-label={`${SETTINGS_LABELS["providers.*.api_key"]} for ${displayName}`} type="password" class="text" disabled={!canPasteCredential} bind:value={provider.api_key} placeholder={provider.api_key_secret_ref ? credentialSource : provider.api_key_env ? "Resolved from environment" : "Paste to store"} autocomplete="off" /><span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving credential" : "Credential not saved" : credentialSource}</span></div></div>
+        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.api_key"]}<small>{credentialGuidance}</small></div><div class="val key-val"><input aria-label={`${SETTINGS_LABELS["providers.*.api_key"]} for ${displayName}`} type="password" class="text" disabled={!canPasteCredential} bind:value={provider.api_key} placeholder={provider.api_key_secret_ref ? credentialSource : provider.api_key_env ? `Resolved from ${provider.api_key_env}` : "Paste to store"} autocomplete="off" /><span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving credential" : "Credential not saved" : credentialSource}</span></div></div>
         <div class="field">
           <div class="key">
             <label for={`provider-${id}-plaintext`}>{SETTINGS_LABELS["providers.*.plaintext_credentials"]}</label>

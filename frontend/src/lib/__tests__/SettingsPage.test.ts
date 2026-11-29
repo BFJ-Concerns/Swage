@@ -218,7 +218,7 @@ describe("SettingsPage", () => {
     const header = document.querySelector(".provider-collapse")!;
     expect(header.textContent).toContain(source === "environment" ? "Environment credential" : source === "stored" ? "Stored credential" : "No credential");
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
-    expect(input.placeholder).toBe(source === "environment" ? "Resolved from environment" : source === "stored" ? "Stored credential" : "Paste to store");
+    expect(input.placeholder).toBe(source === "environment" ? "Resolved from PROXY_KEY" : source === "stored" ? "Stored credential" : "Paste to store");
     if (source === "none") expect(document.body.textContent).toContain("Authenticated turns cannot run");
   });
 
@@ -227,12 +227,12 @@ describe("SettingsPage", () => {
     const reference = "secret://" + backend + "/chosen";
     settings.providers.proxy.api_key_secret_ref = reference;
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: backend, scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: backend, scope_kind: "global", scope_id: null, external_reference: backend === "env" ? "PROXY_KEY" : "/run/keys/proxy", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const source = backend === "env" ? "Environment credential" : "File credential";
     expect(document.querySelector(".provider-collapse")?.textContent).toContain(source);
-    expect(document.body.textContent).toContain(backend === "env" ? "Update this credential in its environment variable." : "Update this credential in its source file.");
+    expect(document.body.textContent).toContain(backend === "env" ? "Update this credential in the environment variable PROXY_KEY." : "Update this credential in the file /run/keys/proxy.");
     expect(document.body.textContent).not.toContain("Paste a new value to store or rotate");
     expect(document.querySelector('input[type="password"]:not(:disabled)')).toBeNull();
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.placeholder).toBe(source);
@@ -320,6 +320,17 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".provider-head h2")?.textContent).toBe("Homelab proxy");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers["homelab-proxy"].display_name).toBe("Homelab proxy");
+  });
+
+  it("tells apart default model choices from providers sharing a name", async () => {
+    const settings = configuredProvider();
+    settings.providers.second = { ...settings.providers.proxy };
+    settings.models["second:MixedCase-Model"] = { provider_id: "second", model_id: "MixedCase-Model", aliases: [], generation_preset: null };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("MixedCase-Model · Homelab proxy (proxy)");
+    expect(document.body.textContent).toContain("MixedCase-Model · Homelab proxy (second)");
   });
 
   it("shows readable default labels and disables selecting the current model again", async () => {
