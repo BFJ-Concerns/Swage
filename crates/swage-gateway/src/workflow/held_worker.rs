@@ -1,0 +1,361 @@
+//! Workers a script keeps open across calls.
+//!
+//! A held worker is settled when it is opened: its model, effort, placement
+//! and grants. Each later turn is checked against that, its idle time is
+//! read against its route's staleness threshold, and every worker still
+//! open is closed when its run ends.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+use swage_storage::{NewWorkflowJournalIntent, Storage, WorkflowJournalRecord};
+use swage_workflow::{AgentCallRequest, HeldWorkerOpen, journal_args_hash};
+use uuid::Uuid;
+
+use super::agent_call::BARE_WORKFLOW_AGENT_ID;
+use super::journal::is_positional_journal_entry;
+
+use crate::state::AppState;
+
+/// A worker the script is holding open, including the resolved execution
+/// envelope that every turn must retain.
+pub(super) struct HeldWorker {
+    pub(super) open: HeldWorkerOpen,
+    pub(super) session: Arc<std::sync::Mutex<Option<swage_workflow::AgentSessionRef>>>,
+    pub(super) selected_model: Arc<std::sync::Mutex<Option<String>>>,
+    pub(super) last_completed_at: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct HeldWorkerTurnState {
+    pub(super) session: Arc<std::sync::Mutex<Option<swage_workflow::AgentSessionRef>>>,
+    pub(super) selected_model: Arc<std::sync::Mutex<Option<String>>>,
+    pub(super) last_completed_at: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
+}
+
+/// Whether a turn may be sent to this worker.
+///
+/// Model, effort, placement and requested grants are settled when a worker is
+/// opened. Wanting a bigger model or more effort partway through is a fresh
+/// dispatch — a new worker with its own context — never a switch under a
+/// conversation the provider has already seen.
+pub(super) fn check_held_worker_turn(
+    worker: &HeldWorker,
+    worker_id: Uuid,
+    request: &AgentCallRequest,
+) -> Result<(), String> {
+    let fixed = [
+        (
+            "agent",
+            serde_json::json!(request.agent),
+            serde_json::json!(worker.open.agent),
+        ),
+        (
+            "task",
+            serde_json::json!(request.task),
+            serde_json::json!(worker.open.task),
+        ),
+        (
+            "tools",
+            serde_json::json!(request.tools),
+            serde_json::json!(worker.open.tools),
+        ),
+        (
+            "skills",
+            serde_json::json!(request.skills),
+            serde_json::json!(worker.open.skills),
+        ),
+        (
+            "effort",
+            serde_json::json!(request.effort),
+            serde_json::json!(worker.open.effort),
+        ),
+    ];
+    if let Some((field, requested, opened)) = fixed
+        .into_iter()
+        .find(|(_, requested, opened)| requested != opened)
+    {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} fixes {field} at creation ({opened}); received {requested}"
+        ));
+    }
+    if request.session.is_none()
+        && (request.cwd != worker.open.cwd || request.isolation != worker.open.isolation)
+    {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} must start in its creation placement"
+        ));
+    }
+    if request.session.is_none() && request.model != worker.open.model
+        || request.session.is_some()
+            && request.model.is_some()
+            && request.model != worker.open.model
+    {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} fixes model at creation"
+        ));
+    }
+    if (request.session.is_none() && request.fallback_model != worker.open.fallback_model)
+        || (request.session.is_some() && request.fallback_model.is_some())
+        || request.elements.is_some()
+        || request.variables.is_some()
+        || request.assembly.is_some()
+    {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} cannot change fallback model or context composition after creation"
+        ));
+    }
+    let opened_session = worker
+        .session
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if request.session != opened_session {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} must continue with its own session token"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn resolve_held_worker_open(
+    state: &AppState,
+    topic_id: Uuid,
+    mut open: HeldWorkerOpen,
+) -> Result<HeldWorkerOpen, String> {
+    let agent_id = open.agent.as_deref().unwrap_or(BARE_WORKFLOW_AGENT_ID);
+    let topic = state
+        .topic_store
+        .get(topic_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
+    let mut config = crate::turn::load_session_config(state, &topic.location(), agent_id)
+        .map_err(|error| error.to_string())?;
+    if let Some(definition) = crate::service::resolve_effective_agent_definition(
+        state.storage.as_ref(),
+        agent_id,
+        topic_id,
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    {
+        config = crate::turn::apply_agent_definition(config, &definition.definition);
+    }
+    if let Some(task) = open.task.as_deref() {
+        let definition = crate::service::resolve_task_definition(state.storage.as_ref(), task)
+            .await
+            .map_err(|error| error.to_string())?;
+        config = crate::turn::apply_task_definition(config, &definition)
+            .map_err(|error| error.to_string())?;
+    }
+    // An omitted model is resolved here, so the worker keeps the route it was
+    // opened against even if the configured default moves afterwards. A
+    // configuration that names no default has nothing to pin: the worker then
+    // carries no model selection, exactly as a single call would.
+    let model = match open.model.as_deref() {
+        Some(model) => Some(
+            crate::turn::resolve_requested_turn_model(&config, model)
+                .map_err(|error| error.to_string())?,
+        ),
+        None => Some(config.models.default.clone()).filter(|model| !model.is_empty()),
+    };
+    open.fallback_model = open
+        .fallback_model
+        .as_deref()
+        .map(|model| crate::turn::resolve_requested_turn_model(&config, model))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    if open.effort.is_none() {
+        open.effort = model
+            .as_ref()
+            .and_then(|model| config.models.entries.get(model))
+            .and_then(|model| model.default_effort);
+    }
+    open.model = model;
+    Ok(open)
+}
+
+pub(super) fn held_worker_replay_matches(
+    config: &swage_config::ResolvedConfig,
+    requested: &HeldWorkerOpen,
+    recorded: &HeldWorkerOpen,
+) -> bool {
+    let requested_model = requested
+        .model
+        .as_deref()
+        .and_then(|model| crate::turn::resolve_requested_turn_model(config, model).ok());
+    let requested_fallback = requested
+        .fallback_model
+        .as_deref()
+        .and_then(|model| crate::turn::resolve_requested_turn_model(config, model).ok());
+    requested.agent == recorded.agent
+        && requested.task == recorded.task
+        && requested.tools == recorded.tools
+        && requested.skills == recorded.skills
+        && requested.cwd == recorded.cwd
+        && requested.isolation == recorded.isolation
+        && requested.label == recorded.label
+        && requested.fallback_model.is_none() == recorded.fallback_model.is_none()
+        && requested_fallback == recorded.fallback_model
+        && requested
+            .model
+            .as_ref()
+            .is_none_or(|_| requested_model == recorded.model)
+        && requested
+            .effort
+            .as_ref()
+            .is_none_or(|effort| recorded.effort.as_ref() == Some(effort))
+}
+
+/// A worker's identity is the journal entry that opened it, so every later
+/// reference to the worker resolves to a row this run wrote.
+pub(super) async fn complete_worker_open(
+    state: &AppState,
+    entry_id: Uuid,
+    open: &HeldWorkerOpen,
+) -> Result<Value, String> {
+    let result = serde_json::json!({ "worker_id": entry_id, "creation": open });
+    state
+        .complete_workflow_journal_entry(entry_id, result.clone())
+        .await
+        .map(|_| result)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) async fn complete_worker_close(
+    state: &AppState,
+    entry_id: Uuid,
+    worker_id: Uuid,
+    closed_by: &str,
+) -> Result<Value, String> {
+    let result = serde_json::json!({ "worker_id": worker_id, "closed_by": closed_by });
+    state
+        .complete_workflow_journal_entry(entry_id, result.clone())
+        .await
+        .map(|_| result)
+        .map_err(|error| error.to_string())
+}
+
+/// The worker's idle gap and the threshold of the route its model draws on,
+/// as recorded facts. A route declaring no threshold yields `stale: null`: the
+/// gap is still reported, and the script is told the verdict is unknown rather
+/// than handed a guess.
+pub(super) fn held_worker_staleness_reading(
+    config: &swage_config::ResolvedConfig,
+    worker: &HeldWorker,
+) -> Value {
+    let last_completed_at = *worker
+        .last_completed_at
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let idle_ms = chrono::Utc::now()
+        .signed_duration_since(last_completed_at)
+        .num_milliseconds()
+        .max(0) as u64;
+    let selected_model = worker
+        .selected_model
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let route = swage_config::resolve_provider_route(
+        &config.models,
+        &config.providers,
+        selected_model.as_deref(),
+    );
+    let threshold_ms = route.and_then(|route| route.endpoint.worker_staleness_threshold_ms);
+    serde_json::json!({
+        "stale": threshold_ms.map(|threshold| idle_ms >= threshold),
+        "idle_ms": idle_ms,
+        "threshold_ms": threshold_ms,
+        "route": route.map(|route| route.provider_id),
+    })
+}
+
+/// Close every worker the run still holds open.
+///
+/// Run at every terminal outcome — return, throw, or cancellation — so a
+/// worker outlives its run by no path. A parked run is deliberately not
+/// terminal: it resumes, and its workers are stored sessions that must still
+/// be there when it does.
+pub(super) async fn close_open_held_workers(storage: &dyn Storage, run_id: Uuid) {
+    let journal = match storage.list_workflow_journal(run_id).await {
+        Ok(journal) => journal,
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not read journal to close held workers");
+            return;
+        }
+    };
+    let worker_id_of = |entry: &WorkflowJournalRecord| -> Option<Uuid> {
+        entry
+            .result
+            .as_ref()?
+            .get("worker_id")?
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+    };
+    let closed = journal
+        .iter()
+        .filter(|entry| {
+            entry.kind == "worker"
+                && entry.status == "completed"
+                && entry.request.get("action").and_then(Value::as_str) == Some("close")
+        })
+        .filter_map(worker_id_of)
+        .collect::<std::collections::HashSet<_>>();
+    let open = journal
+        .iter()
+        .filter(|entry| {
+            entry.kind == "worker"
+                && entry.status == "completed"
+                && entry.request.get("action").and_then(Value::as_str) == Some("open")
+        })
+        .filter_map(worker_id_of)
+        .filter(|worker_id| !closed.contains(worker_id))
+        .collect::<Vec<_>>();
+    // The terminal audit record sits at the reserved top of the range, so the
+    // next ordinary sequence is taken from the positional entries alone —
+    // otherwise a closure would be numbered past it and sort before the open
+    // it answers.
+    let first_seq = journal
+        .iter()
+        .filter(|entry| is_positional_journal_entry(entry))
+        .map(|entry| entry.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    for (next_seq, worker_id) in (first_seq..).zip(open) {
+        let request = serde_json::json!({
+            "action": "close", "worker_id": worker_id, "closed_by": "run_end",
+        });
+        let intent = storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id,
+                seq: next_seq,
+                kind: "worker".into(),
+                args_hash: journal_args_hash(&request),
+                request,
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await;
+        match intent {
+            Ok(intent) => {
+                let result = serde_json::json!({ "worker_id": worker_id, "closed_by": "run_end" });
+                if let Err(error) = storage
+                    .complete_workflow_journal_entry(intent.id, result)
+                    .await
+                {
+                    tracing::warn!(%run_id, %worker_id, %error, "could not record held-worker closure");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%run_id, %worker_id, %error, "could not record held-worker closure");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

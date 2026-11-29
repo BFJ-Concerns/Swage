@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{HostCommand, HostCommandAdmission, HostCommandAdmissionState};
+use super::host::{HostCommand, HostCommandAdmission, HostCommandAdmissionState};
 
 pub(super) struct RunParking {
     /// In-process timers by script-assigned id: the token cancels the armed
@@ -100,7 +100,7 @@ impl SettledWork {
     pub(super) async fn hand_off(self, run_id: Uuid) {
         tracing::trace!(%run_id, remaining = self.remaining, "host work settled");
         #[cfg(test)]
-        super::completion_handoff_test_support::pause(run_id, self.remaining).await;
+        completion_handoff_test_support::pause(run_id, self.remaining).await;
     }
 }
 
@@ -265,11 +265,60 @@ impl RunParking {
 }
 
 #[cfg(test)]
+pub(super) mod completion_handoff_test_support {
+    use std::sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    pub(in crate::workflow) struct Pause {
+        pub(in crate::workflow) run_id: Uuid,
+        pub(in crate::workflow) entered: Arc<Notify>,
+        pub(in crate::workflow) release: Arc<Notify>,
+        pub(in crate::workflow) observed_in_flight: AtomicU32,
+    }
+
+    static PAUSE: LazyLock<Mutex<Option<Arc<Pause>>>> = LazyLock::new(|| Mutex::new(None));
+
+    pub(in crate::workflow) fn install(pause: Arc<Pause>) {
+        let mut active = PAUSE.lock().expect("completion hand-off pause");
+        assert!(
+            active.is_none(),
+            "a completion hand-off pause is already active"
+        );
+        *active = Some(pause);
+    }
+
+    pub(in crate::workflow) fn remove() {
+        *PAUSE.lock().expect("completion hand-off pause") = None;
+    }
+
+    pub(super) async fn pause(run_id: Uuid, in_flight_at_reply: u32) {
+        let pause = PAUSE
+            .lock()
+            .expect("completion hand-off pause")
+            .as_ref()
+            .filter(|pause| pause.run_id == run_id)
+            .cloned();
+        if let Some(pause) = pause {
+            pause
+                .observed_in_flight
+                .store(in_flight_at_reply, Ordering::SeqCst);
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use super::super::ChannelWorkflowHost;
     use super::*;
+    use crate::workflow::host::ChannelWorkflowHost;
 
     fn parking() -> (
         RunParking,

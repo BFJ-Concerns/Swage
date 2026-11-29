@@ -1,0 +1,354 @@
+//! Which workflow a name or an id means.
+//!
+//! A topic's effective workflows are the scripts saved in it and the ones
+//! its skills carry, shipped or authored. A saved script shadows a carried
+//! one of the same name, and the first carrier of a name shadows the rest. A
+//! carried workflow's id is derived from where its skill comes from, so
+//! resolving by id never lands on another carrier's source or grants.
+
+use serde_json::Value;
+use swage_config::skill::SkillDefinition;
+use swage_storage::{NewAuditEvent, WorkflowScriptRecord};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+pub(super) const CARRIED_WORKFLOW_ID_DOMAIN: &[u8] = b"swage skill carried workflow";
+
+#[derive(Clone)]
+pub(super) struct EffectiveWorkflow {
+    pub(super) id: Uuid,
+    pub(super) topic_id: Uuid,
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) head_version: u32,
+    pub(super) source: String,
+    pub(super) script_version_id: Option<Uuid>,
+    pub(super) delivery_grant: Option<Value>,
+    pub(super) captured_sources_grant: bool,
+    pub(super) created_at: chrono::DateTime<chrono::Utc>,
+    pub(super) updated_at: chrono::DateTime<chrono::Utc>,
+    pub(super) immutable: bool,
+    pub(super) carrying_skill: Option<String>,
+    pub(super) argument_schema: Option<Value>,
+    pub(super) task: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct InlineWorkflowIdentity {
+    pub(super) id: Uuid,
+    pub(super) name: String,
+    pub(super) version: u32,
+}
+
+impl EffectiveWorkflow {
+    pub(super) fn inline_identity(&self) -> Option<InlineWorkflowIdentity> {
+        // Immutable workflows — skill-carried ones — keep their source inline
+        // rather than in the authored-version tables.
+        self.immutable.then(|| InlineWorkflowIdentity {
+            id: self.id,
+            name: self.name.clone(),
+            version: self.head_version,
+        })
+    }
+
+    pub(super) fn from_carried(
+        topic_id: Uuid,
+        skill: &SkillDefinition,
+        name: String,
+        source: String,
+        captured_sources_grant: bool,
+    ) -> Result<Self, String> {
+        let identity = carried_workflow_identity(skill, &name);
+        let meta = swage_workflow::script_meta(&source).map_err(|error| {
+            format!(
+                "workflow {name} carried by skill {} has invalid metadata: {error}",
+                skill.name
+            )
+        })?;
+        Ok(Self {
+            id: crate::synthetic_id::synthetic_id(CARRIED_WORKFLOW_ID_DOMAIN, topic_id, &identity),
+            topic_id,
+            name,
+            description: format!("Workflow carried by the {} skill.", skill.name),
+            head_version: 1,
+            source,
+            script_version_id: None,
+            delivery_grant: None,
+            captured_sources_grant,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            updated_at: chrono::DateTime::UNIX_EPOCH,
+            immutable: true,
+            carrying_skill: Some(skill.name.clone()),
+            argument_schema: meta.argument_schema,
+            task: meta.task,
+        })
+    }
+}
+
+/// The name a carried workflow's id is derived from. It names where the
+/// carrying skill comes from as well as the skill and the workflow: a skill
+/// the product ships and a skill a topic or a person authors under the same
+/// name carry workflows with different ids, so resolving a run's workflow by
+/// id never lands on the other one's source or grants, whichever of the two
+/// discovery happens to find in the scope that resolves it.
+fn carried_workflow_identity(skill: &SkillDefinition, workflow: &str) -> String {
+    let provenance = if skill.shipped { "shipped" } else { "authored" };
+    format!("{provenance}:{}/{workflow}", skill.name)
+}
+
+async fn carried_workflows(
+    state: &AppState,
+    topic_id: Uuid,
+    skills: &[SkillDefinition],
+) -> Result<Vec<EffectiveWorkflow>, String> {
+    let mut workflows = Vec::new();
+    for skill in skills {
+        if skill.shipped {
+            for file in crate::shipped_skills::workflow_files(&skill.name) {
+                let name = file
+                    .path
+                    .rsplit_once('/')
+                    .and_then(|(_, file)| file.strip_suffix(".js"))
+                    .ok_or_else(|| format!("invalid shipped workflow path: {}", file.path))?;
+                match EffectiveWorkflow::from_carried(
+                    topic_id,
+                    skill,
+                    name.into(),
+                    file.contents.into(),
+                    file.captured_sources_grant,
+                ) {
+                    Ok(workflow) => workflows.push(workflow),
+                    Err(error) => {
+                        record_carried_workflow_exclusion(
+                            state,
+                            topic_id,
+                            &skill.name,
+                            name,
+                            &error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let directory = skill
+            .source_path
+            .parent()
+            .ok_or_else(|| format!("skill {} has no source directory", skill.name))?
+            .join("workflows");
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "failed to read workflows carried by skill {}: {error}",
+                    skill.name
+                ));
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|error| {
+                    format!(
+                        "failed to inspect workflows carried by skill {}: {error}",
+                        skill.name
+                    )
+                })?
+                .path();
+            if path.extension().is_some_and(|extension| extension == "js") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let source = std::fs::read_to_string(&path).map_err(|error| {
+                format!(
+                    "failed to read workflow {} carried by skill {}: {error}",
+                    path.display(),
+                    skill.name
+                )
+            })?;
+            match EffectiveWorkflow::from_carried(topic_id, skill, name.into(), source, false) {
+                Ok(workflow) => workflows.push(workflow),
+                Err(error) => {
+                    record_carried_workflow_exclusion(state, topic_id, &skill.name, name, &error)
+                        .await;
+                }
+            }
+        }
+    }
+    Ok(workflows)
+}
+
+async fn record_carried_workflow_exclusion(
+    state: &AppState,
+    topic_id: Uuid,
+    skill_name: &str,
+    workflow_name: &str,
+    error: &str,
+) {
+    tracing::warn!(%error, skill = skill_name, workflow = workflow_name, "excluding carried workflow with invalid metadata");
+    if let Err(audit_error) = state
+        .storage
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "workflow_script".into(),
+            entity_id: format!("{skill_name}/{workflow_name}"),
+            event_kind: "excluded".into(),
+            summary: "Excluded carried workflow with invalid metadata".into(),
+            metadata: serde_json::json!({
+                "topic_id": topic_id,
+                "skill": skill_name,
+                "workflow": workflow_name,
+                "error": error,
+            }),
+        })
+        .await
+    {
+        tracing::warn!(%audit_error, skill = skill_name, workflow = workflow_name, "could not audit carried workflow exclusion");
+    }
+}
+
+pub(super) async fn discover_skills_for_topic(
+    state: &AppState,
+    topic_id: Uuid,
+    agent_id: Option<&str>,
+) -> Result<Vec<SkillDefinition>, String> {
+    crate::skill::discover_available_for_topic_from_config(state, topic_id, agent_id).await
+}
+
+async fn authored_workflow(
+    state: &AppState,
+    record: WorkflowScriptRecord,
+) -> Result<EffectiveWorkflow, String> {
+    let head = state
+        .storage
+        .get_workflow_script_head(record.id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "workflow script has no version".to_string())?;
+    // A run resolved from a script reads the grant the script may actually
+    // use, never the stored column: a model-authored script resolves none.
+    // See service::workflow_script.
+    let delivery_grant = record.effective_delivery_grant();
+    let meta = swage_workflow::script_meta(&head.source)?;
+    Ok(EffectiveWorkflow {
+        id: record.id,
+        topic_id: record.topic_id,
+        name: record.name,
+        description: record.description,
+        head_version: head.version,
+        source: head.source,
+        script_version_id: Some(head.id),
+        delivery_grant,
+        captured_sources_grant: record.captured_sources_grant,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        immutable: false,
+        carrying_skill: None,
+        argument_schema: meta.argument_schema,
+        task: meta.task,
+    })
+}
+
+pub(super) async fn resolve_workflow_by_name(
+    state: &AppState,
+    topic_id: Uuid,
+    name: &str,
+    skills: &[SkillDefinition],
+) -> Result<Option<EffectiveWorkflow>, String> {
+    if let Some(record) = state
+        .storage
+        .list_workflow_scripts(topic_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|script| script.name == name)
+    {
+        return authored_workflow(state, record).await.map(Some);
+    }
+    Ok(carried_workflows(state, topic_id, skills)
+        .await?
+        .into_iter()
+        .find(|workflow| workflow.name == name))
+}
+
+pub(super) async fn resolve_workflow_by_id(
+    state: &AppState,
+    id: Uuid,
+    agent_id: Option<&str>,
+) -> Result<Option<EffectiveWorkflow>, String> {
+    if let Some(agent_id) = agent_id {
+        crate::skill::validate_agent_scope_id(agent_id).map_err(|error| error.to_string())?;
+    }
+    if let Some(record) = state
+        .storage
+        .get_workflow_script(id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return authored_workflow(state, record).await.map(Some);
+    }
+    for topic in state
+        .topic_store
+        .list_scopes()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        if let Some(agent_id) = agent_id
+            && !crate::skill::agent_scope_is_visible(state, topic.id, agent_id)
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            continue;
+        }
+        let skills = discover_skills_for_topic(state, topic.id, agent_id).await?;
+        if let Some(workflow) = list_effective_workflows(state, topic.id, &skills)
+            .await?
+            .into_iter()
+            .find(|workflow| workflow.id == id)
+        {
+            return Ok(Some(workflow));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) async fn list_effective_workflows(
+    state: &AppState,
+    topic_id: Uuid,
+    skills: &[SkillDefinition],
+) -> Result<Vec<EffectiveWorkflow>, String> {
+    let records = state
+        .storage
+        .list_workflow_scripts(topic_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let authored_names: std::collections::HashSet<_> =
+        records.iter().map(|record| record.name.clone()).collect();
+    let mut workflows = Vec::with_capacity(records.len());
+    for record in records {
+        workflows.push(authored_workflow(state, record).await?);
+    }
+    // Carried workflows arrive in skill precedence order (the discovery
+    // sort), so the first carrier of a name wins and later ones are shadowed.
+    let mut effective_names = authored_names;
+    for workflow in carried_workflows(state, topic_id, skills).await? {
+        if effective_names.insert(workflow.name.clone()) {
+            workflows.push(workflow);
+        }
+    }
+    workflows.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(workflows)
+}
+
+#[cfg(test)]
+mod tests;

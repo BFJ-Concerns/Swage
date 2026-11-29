@@ -452,6 +452,12 @@ granted write. A cache that does not exist yet is created before the turn
 where its tool is installed, so a first fetch can fill it; a token kept
 inside a cache stays masked.
 
+A turn's sandbox follows its grants while the turn runs. A folder attached
+to the topic, detached from it, or whose trust is changed part-way through a
+turn is in place for that turn's next command, as it would be for a turn
+started then; each such change of a running turn's sandbox is in the audit
+trail as a `sandbox_policy_changed` event, with the policy it changed to.
+
 The child receives only named settings from the gateway's environment
 (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings and git's configuration-file selectors) and never a

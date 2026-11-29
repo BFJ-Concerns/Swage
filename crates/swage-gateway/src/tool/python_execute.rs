@@ -120,9 +120,27 @@ impl Tool for PythonExecuteTool {
         )
         .with_app_state(gateway_ctx.app_state().cloned());
 
+        // The policy the turn's commands run under at this call, held to
+        // the call's end: the host services it names live as long as it
+        // does.
+        let policy = match &execution.sandbox {
+            Some(sandbox) => {
+                sandbox
+                    .policy()
+                    .await
+                    .map_err(|error| ToolError::ExecutionFailed {
+                        name: self.name().to_owned(),
+                        message: error.to_string(),
+                    })?
+            }
+            None => None,
+        };
         let mut lease = self
             .pool
-            .acquire_for_turn(execution.sandbox.clone(), execution.egress.clone())
+            .acquire_for_turn(
+                policy.as_ref().map(|policy| policy.sandbox().clone()),
+                execution.egress.clone(),
+            )
             .await
             .map_err(|error| ToolError::ExecutionFailed {
                 name: self.name().to_owned(),

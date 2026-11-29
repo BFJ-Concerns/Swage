@@ -143,6 +143,10 @@ pub struct AppState {
     pub plugins: Arc<crate::plugin::PluginService>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
+    /// The count of changes to what sandbox policies are derived from.
+    /// Whatever changes a grant in the record calls `changed()` on it, and
+    /// every running turn's sandbox follows (turn/sandbox_policy.rs).
+    pub(crate) sandbox_grants: crate::turn::SandboxGrants,
     /// Session routing map for external channels.
     pub channel_routes: Arc<AsyncMutex<HashMap<ChannelOrigin, Uuid>>>,
     /// Runtime presence for recent clients and registered devices.
@@ -361,6 +365,7 @@ impl AppState {
             hook_registry,
             plugins,
             turn_graph,
+            sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
             devices: Arc::new(AsyncMutex::new(DeviceRuntime::default())),

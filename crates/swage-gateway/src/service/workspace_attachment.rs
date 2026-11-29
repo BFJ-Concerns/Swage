@@ -222,6 +222,10 @@ impl WorkspaceAttachmentService {
         prior_state: Option<serde_json::Value>,
         new_state: Option<serde_json::Value>,
     ) -> Result<(), GatewayError> {
+        // An attachment is a grant sandbox policies are derived from, and
+        // the change is already written: the turns that are running take it
+        // at their next command (turn/sandbox_policy.rs).
+        self.audit_state.sandbox_grants.changed();
         record_config_change(
             &self.audit_state,
             ConfigChange {

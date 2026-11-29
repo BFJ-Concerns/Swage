@@ -1,0 +1,266 @@
+//! Events posted to a run, awaited and delivered.
+//!
+//! A script posts events and waits for them by kind; an operator or an
+//! agent posts from outside, which wakes a parked run. Each event is
+//! claimed once, and a delivery records which events it carried.
+
+use axum::extract::State;
+use serde_json::Value;
+use swage_protocol::client::workflow::{
+    PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRunEvent,
+    WorkflowRunEventSource,
+};
+use swage_storage::{NewWorkflowRunEvent, WorkflowRunEventRecord};
+use swage_workflow::{EventDelivery, RunEventPost};
+use uuid::Uuid;
+
+use super::internal;
+use super::resumption::resume_owed_workflow_runs;
+
+use crate::error::{ApiError, Json, Path};
+use crate::state::AppState;
+use crate::websocket::ServerEvent;
+
+pub(super) async fn complete_event_post(
+    state: &AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+    event: RunEventPost,
+) -> Result<Value, String> {
+    let record = state
+        .storage
+        .create_workflow_run_event(NewWorkflowRunEvent {
+            run_id,
+            journal_entry_id: entry_id,
+            kind: event.kind,
+            payload: event.payload,
+            source_surface: "script".into(),
+            source_agent_id: None,
+            source_session_id: None,
+            source_turn_id: None,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let result = serde_json::json!({
+        "seq": record.seq, "kind": record.kind, "payload": record.payload,
+        "source": {"surface": record.source_surface, "agent_id": record.source_agent_id,
+            "session_id": record.source_session_id, "turn_id": record.source_turn_id},
+    });
+    state
+        .complete_workflow_journal_entry(entry_id, result.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
+#[derive(Clone)]
+pub(crate) struct RunEventSource {
+    pub surface: &'static str,
+    pub agent_id: Option<String>,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+}
+
+/// The one external post service used by operator, agent, and future posters.
+pub(crate) async fn post_external_run_event(
+    state: &AppState,
+    run_id: Uuid,
+    request: PostWorkflowRunEventRequest,
+    source: RunEventSource,
+) -> Result<PostWorkflowRunEventResponse, ApiError> {
+    let kind = normalise_run_event_kind(&request.kind).map_err(ApiError::validation)?;
+    let run = state
+        .storage
+        .get_workflow_run(run_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", run_id))?;
+    if matches!(run.state.as_str(), "completed" | "failed" | "cancelled") {
+        return Err(ApiError::conflict(format!(
+            "workflow run {run_id} is already {}",
+            run.state
+        )));
+    }
+    let record = state
+        .storage
+        .create_workflow_run_event(NewWorkflowRunEvent {
+            run_id,
+            journal_entry_id: Uuid::new_v4(),
+            kind,
+            payload: request.payload,
+            source_surface: source.surface.into(),
+            source_agent_id: source.agent_id,
+            source_session_id: source.session_id,
+            source_turn_id: source.turn_id,
+        })
+        .await
+        .map_err(internal)?;
+    let wake_provisioned = state
+        .storage
+        .make_parked_workflow_run_due(run_id)
+        .await
+        .map_err(internal)?;
+    let _ = state
+        .broadcast
+        .send(ServerEvent::WorkflowRunUpdated { run_id });
+    if wake_provisioned {
+        resume_owed_workflow_runs(state).await;
+    }
+    Ok(PostWorkflowRunEventResponse {
+        event: WorkflowRunEvent {
+            seq: record.seq,
+            kind: record.kind,
+            payload: record.payload,
+            source: WorkflowRunEventSource {
+                surface: record.source_surface,
+                agent_id: record.source_agent_id,
+                session_id: record.source_session_id,
+                turn_id: record.source_turn_id,
+            },
+        },
+        wake_provisioned,
+    })
+}
+
+pub async fn post_operator_run_event(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<PostWorkflowRunEventRequest>,
+) -> Result<Json<PostWorkflowRunEventResponse>, ApiError> {
+    Ok(Json(
+        post_external_run_event(
+            &state,
+            id,
+            request,
+            RunEventSource {
+                surface: "operator",
+                agent_id: None,
+                session_id: None,
+                turn_id: None,
+            },
+        )
+        .await?,
+    ))
+}
+
+pub(super) fn normalise_run_event_kind(kind: &str) -> Result<String, String> {
+    let kind = kind.trim();
+    let segments = kind.split(['.', ':', '/']).collect::<Vec<_>>();
+    let namespaced = segments.len() >= 2 && segments.iter().all(|segment| !segment.is_empty());
+    let valid_chars = kind.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | ':' | '/' | '_' | '-')
+    });
+    if kind.is_empty() || !namespaced || !valid_chars {
+        return Err(format!(
+            "RunEventError: event kind {kind:?} must be a non-empty namespaced name using letters, numbers, '.', ':', '/', '_' or '-'"
+        ));
+    }
+    Ok(kind.to_string())
+}
+
+pub(super) async fn complete_await_event(
+    state: &AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+    delivery_seq: u64,
+    kinds: &[String],
+) -> Result<Option<Value>, String> {
+    // Delivery and journal settlement are separate writes. If the process
+    // stopped between them, the delivery stamp identifies the event this
+    // started await already claimed; settle it before considering newer
+    // pending rows.
+    let events = state
+        .storage
+        .list_workflow_run_events(run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(claimed) = events
+        .iter()
+        .find(|event| event.delivered_wake_seq == Some(delivery_seq))
+    {
+        let result = await_event_result(claimed);
+        state
+            .complete_workflow_journal_entry(entry_id, result.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(Some(result));
+    }
+    let pending = state
+        .storage
+        .list_pending_workflow_run_events(run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(matched) = pending.iter().find(|event| kinds.contains(&event.kind)) else {
+        return Ok(None);
+    };
+    let delivered = state
+        .storage
+        .mark_workflow_run_event_delivered(run_id, matched.seq, delivery_seq)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !delivered {
+        return Err(format!(
+            "RunEventError: event {} was delivered concurrently",
+            matched.seq
+        ));
+    }
+    let result = await_event_result(matched);
+    state
+        .complete_workflow_journal_entry(entry_id, result.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Some(result))
+}
+
+fn await_event_result(event: &WorkflowRunEventRecord) -> Value {
+    serde_json::json!({
+        "seq": event.seq,
+        "kind": event.kind,
+        "payload": event.payload,
+        "source": {"surface": event.source_surface, "agent_id": event.source_agent_id,
+            "session_id": event.source_session_id, "turn_id": event.source_turn_id},
+    })
+}
+
+pub(super) async fn complete_events_delivery(
+    state: &AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+    delivery_seq: u64,
+    selection: &EventDelivery,
+) -> Result<Value, String> {
+    match selection {
+        EventDelivery::Through { up_to_seq } => {
+            state
+                .storage
+                .mark_workflow_run_events_delivered(run_id, *up_to_seq, delivery_seq)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        EventDelivery::One { event_seq } => {
+            state
+                .storage
+                .mark_workflow_run_event_delivered(run_id, *event_seq, delivery_seq)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    // Recover the same result if delivery committed before journal settlement.
+    let delivered = state
+        .storage
+        .list_workflow_run_events(run_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .iter()
+        .filter(|event| event.delivered_wake_seq == Some(delivery_seq))
+        .count();
+    let result = serde_json::json!({ "delivered": delivered });
+    state
+        .complete_workflow_journal_entry(entry_id, result.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;
