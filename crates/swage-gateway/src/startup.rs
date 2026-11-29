@@ -816,8 +816,12 @@ fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) 
 /// device process runs exactly this set over its dialled connection.
 pub fn workspace_tools(config: &swage_config::ResolvedConfig) -> Vec<Arc<dyn crate::tool::Tool>> {
     use crate::tool::{
-        file_edit::FileEditTool, file_list::FileListTool, file_read::FileReadTool,
-        file_search::FileSearchTool, file_write::FileWriteTool, shell::ShellTool,
+        file_edit::FileEditTool,
+        file_list::FileListTool,
+        file_read::FileReadTool,
+        file_search::FileSearchTool,
+        file_write::FileWriteTool,
+        shell::{ShellEnvironment, ShellTool},
     };
     use std::time::Duration;
 
@@ -826,6 +830,9 @@ pub fn workspace_tools(config: &swage_config::ResolvedConfig) -> Vec<Arc<dyn cra
         Arc::new(ShellTool {
             timeout: Duration::from_secs(config.tools.shell_timeout_secs),
             max_output_bytes: max_output,
+            environment: ShellEnvironment::Constructed {
+                passthrough: config.sandbox.environment_passthrough.clone(),
+            },
         }),
         Arc::new(FileReadTool {
             max_output_bytes: max_output,
@@ -974,7 +981,10 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     } else {
         match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()) {
             Ok(runtime) if runtime.python_execute_available() => {
-                let runtime = Arc::new(runtime);
+                let runtime =
+                    Arc::new(runtime.with_environment_passthrough(
+                        config.sandbox.environment_passthrough.clone(),
+                    ));
                 match swage_python::WorkerPool::new(Arc::clone(&runtime)) {
                     Ok(pool) => {
                         all_tools.push(Arc::new(PythonExecuteTool::new(runtime, pool, storage)));

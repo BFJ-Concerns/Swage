@@ -516,6 +516,7 @@ async fn cancelling_a_device_shell_operation_stops_its_child_process() {
         vec![Arc::new(ShellTool {
             timeout: Duration::from_secs(10),
             max_output_bytes: 1024,
+            environment: swage_gateway::tool::shell::ShellEnvironment::Inherited,
         })],
         workspace.path(),
     );

@@ -359,6 +359,7 @@ fn apply_overrides(
             && sandbox.allow_degraded_execution.is_none()
             && sandbox.network.is_none()
             && sandbox.egress_hosts.is_none()
+            && sandbox.environment_passthrough.is_none()
     }) {
         partial.sandbox = None;
     }

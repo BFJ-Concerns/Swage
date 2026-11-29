@@ -4545,6 +4545,13 @@
           "enabled": {
             "type": "boolean"
           },
+          "environment_passthrough": {
+            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "network": {
             "$ref": "#/components/schemas/SandboxNetwork",
             "description": "What a sandboxed command can reach on the network."
@@ -4554,7 +4561,8 @@
           "enabled",
           "allow_degraded_execution",
           "network",
-          "egress_hosts"
+          "egress_hosts",
+          "environment_passthrough"
         ],
         "type": "object"
       },

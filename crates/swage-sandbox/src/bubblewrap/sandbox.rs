@@ -12,8 +12,6 @@ use swage_core::SandboxError;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-#[cfg(test)]
-use crate::CREDENTIAL_ENV_VARS;
 use crate::bubblewrap::command::build_bwrap_command;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
@@ -186,7 +184,7 @@ impl BubblewrapSandbox {
 impl Sandbox for BubblewrapSandbox {
     /// Spawn the agent inside a bubblewrap sandbox.
     ///
-    /// Builds the `bwrap` command, strips credential env vars, and waits for
+    /// Builds the `bwrap` command in the constructed environment, and waits for
     /// the agent's `Ready` signal before returning.
     // Timeout only cancels `listener.accept()` while startup owns the socket and
     // child process; the timeout arm immediately tears down that child.
@@ -499,7 +497,7 @@ mod tests {
     use swage_core::{CompletionResponse, FinishReason, SandboxError};
     use tokio::net::UnixStream;
 
-    use super::{BubblewrapSandbox, CREDENTIAL_ENV_VARS};
+    use super::BubblewrapSandbox;
     use crate::config::SandboxConfig;
     use crate::ipc::message::IpcMessage;
     use crate::ipc::transport::IpcTransport;
@@ -765,26 +763,6 @@ sys.exit(1)
         )
         .await;
         assert_startup_quotes_cause(result, elapsed);
-    }
-
-    // -----------------------------------------------------------------------
-    // Credential isolation
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn credential_env_vars_list_includes_known_api_keys() {
-        assert!(
-            CREDENTIAL_ENV_VARS.contains(&"OPENAI_API_KEY"),
-            "OPENAI_API_KEY must be stripped from child env"
-        );
-        assert!(
-            CREDENTIAL_ENV_VARS.contains(&"ANTHROPIC_API_KEY"),
-            "ANTHROPIC_API_KEY must be stripped from child env"
-        );
-        assert!(
-            CREDENTIAL_ENV_VARS.contains(&"GOOGLE_API_KEY"),
-            "GOOGLE_API_KEY must be stripped from child env"
-        );
     }
 
     // -----------------------------------------------------------------------

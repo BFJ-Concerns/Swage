@@ -29,6 +29,20 @@ use super::workspace::{
 pub struct ShellTool {
     pub timeout: Duration,
     pub max_output_bytes: usize,
+    pub environment: ShellEnvironment,
+}
+
+/// What a command's environment is built from.
+#[derive(Debug, Clone)]
+pub enum ShellEnvironment {
+    /// The process's own: inside a sandbox child, whose environment is
+    /// already the constructed one the host gave it.
+    Inherited,
+    /// The constructed environment (`swage_sandbox::constructed_environment`)
+    /// with the operator's pass-through names, wherever the tool runs in the
+    /// gateway or a device process, whose own environment holds what no
+    /// command is given.
+    Constructed { passthrough: Vec<String> },
 }
 
 #[async_trait]
@@ -101,6 +115,13 @@ impl Tool for ShellTool {
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
+        if let ShellEnvironment::Constructed { passthrough } = &self.environment {
+            swage_sandbox::construct_environment(
+                &mut process,
+                passthrough,
+                swage_sandbox::CommandNetwork::Host,
+            );
+        }
         process
             .arg("-c")
             .arg(&command)
@@ -480,11 +501,44 @@ mod tests {
         ShellTool {
             timeout: Duration::from_secs(timeout_secs),
             max_output_bytes: 1024 * 1024, // 1 MiB default
+            environment: ShellEnvironment::Inherited,
         }
     }
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    /// A command the gateway runs is given the constructed environment: the
+    /// secret store's key and a variable nothing names stay with the
+    /// gateway, a listed name is passed through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gateway_command_gets_the_constructed_environment() {
+        // SAFETY: the variables are this test's own, and nextest runs each
+        // test in a process of its own.
+        unsafe {
+            std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, "store-key-kept-out");
+            std::env::set_var("SWAGE_TEST_UNNAMED_VARIABLE", "kept-out");
+            std::env::set_var("SWAGE_TEST_PASSED_VARIABLE", "passed");
+        }
+        let tool = ShellTool {
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 1024 * 1024,
+            environment: ShellEnvironment::Constructed {
+                passthrough: vec!["SWAGE_TEST_PASSED_VARIABLE".into()],
+            },
+        };
+        let result = tool
+            .execute(json!({"command": "env"}), &ctx())
+            .await
+            .unwrap();
+        let output = result["output"].as_str().unwrap();
+        assert!(
+            output.contains("SWAGE_TEST_PASSED_VARIABLE=passed"),
+            "{output}"
+        );
+        assert!(!output.contains("kept-out"), "{output}");
+        assert!(output.contains("PATH="), "{output}");
     }
 
     fn ctx_in_dir_with_ids(dir: &tempfile::TempDir) -> MockToolContext {
@@ -575,6 +629,7 @@ mod tests {
             // Very short timeout — the sleep is 10s, so this should fire.
             timeout: Duration::from_millis(200),
             max_output_bytes: 1024 * 1024,
+            environment: ShellEnvironment::Inherited,
         };
         let result = t.execute(json!({"command": "sleep 10"}), &ctx()).await;
         assert!(result.is_err(), "timeout should produce an error");
@@ -592,6 +647,7 @@ mod tests {
         let t = ShellTool {
             timeout: Duration::from_millis(200),
             max_output_bytes: 1024 * 1024,
+            environment: ShellEnvironment::Inherited,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(1),
@@ -642,6 +698,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             // Small cap to trigger truncation.
             max_output_bytes: 10,
+            environment: ShellEnvironment::Inherited,
         };
         let result = t
             .execute(
@@ -674,6 +731,7 @@ mod tests {
         let t = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 40,
+            environment: ShellEnvironment::Inherited,
         };
 
         let val = t
@@ -714,6 +772,7 @@ mod tests {
         let tool = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 100,
+            environment: ShellEnvironment::Inherited,
         };
         let result = tool
             .execute(
@@ -746,6 +805,7 @@ mod tests {
         let t = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 10,
+            environment: ShellEnvironment::Inherited,
         };
 
         let val = t
@@ -782,6 +842,7 @@ mod tests {
         let t = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 10,
+            environment: ShellEnvironment::Inherited,
         };
         let result = t
             .execute(
@@ -812,6 +873,7 @@ mod tests {
         let t = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 10,
+            environment: ShellEnvironment::Inherited,
         };
 
         let val = t
@@ -847,6 +909,7 @@ mod tests {
         let t = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 1024 * 1024,
+            environment: ShellEnvironment::Inherited,
         };
         // `pwd` should print the workspace root (canonicalised).
         let result = t.execute(json!({"command": "pwd"}), &ctx).await;
@@ -880,6 +943,7 @@ mod regression_tests {
         let result = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 16,
+            environment: ShellEnvironment::Inherited,
         }
         .execute(json!({"command":"ls -la; seq 1 100"}), &ctx)
         .await

@@ -515,6 +515,14 @@ turn boundary is `SandboxDisabled`, and the audit trail carries an
 `execution_isolation_degraded` are kept for a sandbox that was meant to run
 and could not.
 
+A command an agent runs never inherits the gateway's environment, sandboxed
+or not: it gets the variables `constructed_environment`
+(`swage-sandbox/src/environment.rs`) names — path, home, locale, terminal,
+tool caches, git configuration selectors, and the proxy variables on the
+host's network — plus the names in `sandbox.environment_passthrough`, read
+from the install's configuration for commands run without the sandbox. The
+secret store's key and provider keys are never among them.
+
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
 ```toml

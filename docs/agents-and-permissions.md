@@ -542,6 +542,22 @@ config options govern sandbox behaviour:
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
 | `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge |
+| `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
+
+A command an agent runs never inherits the gateway's own environment,
+sandboxed or not. It is given the program path, home, user, shell, locale,
+terminal, time zone and temporary directory; the XDG, Cargo, Rust, Go, uv
+and npm locations; the git configuration selectors; and, where it reaches
+the host's network, the proxy variables. Any other variable the gateway was
+started with, the secret store's key and provider keys included, stays with
+the gateway. To give commands another variable, name it in
+`environment_passthrough`. Set the list in the install's `config.toml`:
+commands that run without the sandbox read it from there.
+
+```toml
+[sandbox]
+environment_passthrough = ["JAVA_HOME", "PIP_INDEX_URL"]
+```
 
 With sandboxing disabled, local gateway turns, Python included, run without
 sandbox isolation and record that the sandbox was switched off

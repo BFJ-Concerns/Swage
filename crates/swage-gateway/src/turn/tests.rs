@@ -22853,6 +22853,7 @@ async fn operation_outcome_turn_with_config(
             Arc::new(crate::tool::shell::ShellTool {
                 timeout: Duration::from_secs(5),
                 max_output_bytes: 4096,
+                environment: crate::tool::shell::ShellEnvironment::Inherited,
             }) as Arc<dyn crate::tool::Tool>,
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
             Arc::new(crate::tool::file_read::FileReadTool {
