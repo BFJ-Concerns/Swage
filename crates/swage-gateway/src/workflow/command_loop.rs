@@ -200,12 +200,10 @@ async fn run_host_commands_inner(
     // process — which is what keeps a parked run free of resident state.
     let mut held_workers: std::collections::HashMap<Uuid, HeldWorker> =
         std::collections::HashMap::new();
-    let effect_seq = Arc::new(AtomicU64::new(
-        replay
-            .iter()
-            .filter(|entry| entry.kind == "effect" && entry.status == "completed")
-            .count() as u64,
-    ));
+    // An effect's sequence is its place among the run's delivered effects.
+    // A resumed run replays the script from its start, so the count starts
+    // at zero and each delivered effect, replayed or new, takes the next.
+    let effect_seq = Arc::new(AtomicU64::new(0));
     let seq = Arc::new(AtomicU64::new(0));
     let semaphore = Arc::new(Semaphore::new(
         budget.max_concurrent_agent_calls.unwrap_or(4).max(1) as usize,
