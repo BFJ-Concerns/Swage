@@ -807,19 +807,20 @@ its metadata (for example after a metadata directory was cleaned), the
 start command probes the configured address, recovers the metadata, and
 reports the gateway as already running rather than starting a duplicate.
 
-Turns the previous gateway left in flight are interrupted at startup. For
-a top-level turn that was waiting on a delegated agent, recovery routes
-any outstanding child result to the parent agent's mailbox under the
-delegation that started it. The result gives the child's answer or
-failure, or says it was cut off and names its session and thread. If
-the parent turn belongs to a conversation, startup queues a continuation
-in that conversation with the original turn's attendance. The startup
-drain starts the continuation and delivers the child's result into the
-parent's thread as a delegation notice. The parent can then carry on or return
-to a cut-off child's thread. Startup leaves an interrupted child's
-thread for its parent to return to. Automation-owned turns follow their
-own recovery path. A child whose delegation record cannot be found is
-noted as a degraded turn record in the audit trail.
+Turns the previous gateway left in flight are interrupted at startup. When
+a top-level turn was waiting on a delegated agent, recovery sends each
+outstanding child outcome to the parent's mailbox under the original
+delegation. It records the child's answer, failure or interruption.
+An interrupted child's work remains on its own thread. A child whose
+delegation record cannot be found is noted as a degraded turn record in
+the audit trail.
+
+A schedule or workflow owns recovery for the turns it starts, including
+turns it starts in an existing conversation. For other top-level parent
+turns that were waiting on a delegation, startup queues a continuation
+in the original conversation with the original turn's attendance. When
+the continuation runs, it adds the child's outcome to the parent's
+thread as a delegation notice.
 
 ## API error contract
 
