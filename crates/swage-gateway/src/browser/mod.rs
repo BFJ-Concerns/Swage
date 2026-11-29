@@ -949,11 +949,15 @@ impl BrowserErrorOutput {
     }
 }
 
+/// A tool error reaches the model as its first line, so the browser's last
+/// line goes on it; the whole of what it wrote goes to the gateway's log.
 fn with_browser_words(message: String, words: &str) -> String {
-    if words.is_empty() {
-        format!("{message}; it wrote nothing to its error output")
-    } else {
-        format!("{message}; its last output was:\n{words}")
+    match words.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        None => format!("{message}; it wrote nothing to its error output"),
+        Some(last) => {
+            warn!(output = %words, "{message}");
+            format!("{message}; it last wrote: {last}")
+        }
     }
 }
 
