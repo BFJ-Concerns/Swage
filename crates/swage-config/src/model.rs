@@ -649,19 +649,33 @@ impl HitlConfig {
     /// The timer a question of `kind` runs under, or `None` where it waits
     /// until answered.
     pub fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer> {
-        let for_kind = match kind {
+        let seconds = self
+            .for_kind(kind)
+            .and_then(|timer| timer.timeout)
+            .or(self.timeout)?;
+        Some(QuestionTimer {
+            after: std::time::Duration::from_secs(seconds),
+            policy: self.policy_for(kind),
+        })
+    }
+
+    /// What a timer that runs out does to the turn, for a question of
+    /// `kind`: its kind's policy, or else the one for every kind. A timer
+    /// its asker sets without a policy (a tool's `require_approval` entry,
+    /// a hook's request) takes this one.
+    pub fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy {
+        self.for_kind(kind)
+            .and_then(|timer| timer.timeout_policy.clone())
+            .unwrap_or_else(|| self.timeout_policy.clone())
+    }
+
+    fn for_kind(&self, kind: QuestionKind) -> Option<&QuestionTimerConfig> {
+        match kind {
             QuestionKind::ToolCall => self.tool_call.as_ref(),
             QuestionKind::Location => self.location.as_ref(),
             QuestionKind::Site => self.site.as_ref(),
             QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
-        };
-        let seconds = for_kind.and_then(|timer| timer.timeout).or(self.timeout)?;
-        Some(QuestionTimer {
-            after: std::time::Duration::from_secs(seconds),
-            policy: for_kind
-                .and_then(|timer| timer.timeout_policy.clone())
-                .unwrap_or_else(|| self.timeout_policy.clone()),
-        })
+        }
     }
 }
 

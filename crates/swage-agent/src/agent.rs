@@ -420,6 +420,37 @@ mod approval_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timer_its_asker_sets_takes_its_kind_s_policy() {
+        use swage_protocol::client::question::QuestionKind;
+        let (mut agent, _) = approval_fixture(Arc::new(|_, _| {
+            crate::approval::ApprovalChannelRegistration::default()
+        }))
+        .await;
+        agent.config.question_timers.tool_call = Some(swage_config::model::QuestionTimerConfig {
+            timeout: None,
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+        });
+        let one_second = Some(std::time::Duration::from_secs(1));
+        assert_eq!(
+            agent.question_timer(QuestionKind::ToolCall, one_second, None),
+            Some(swage_core::QuestionTimer {
+                after: std::time::Duration::from_secs(1),
+                policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+            })
+        );
+        assert_eq!(
+            agent
+                .question_timer(QuestionKind::Location, one_second, None)
+                .map(|timer| timer.policy),
+            Some(swage_core::ApprovalTimeoutPolicy::Reject)
+        );
+        assert_eq!(
+            agent.question_timer(QuestionKind::ToolCall, None, None),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_question_with_no_timer_waits_for_its_answer() {
         let registered = Arc::new(Mutex::new(None));
         let slot = registered.clone();
@@ -3835,13 +3866,11 @@ impl Agent {
         asker_timeout: Option<std::time::Duration>,
         asker_policy: Option<swage_core::ApprovalTimeoutPolicy>,
     ) -> Option<swage_core::QuestionTimer> {
-        let configured = self.config.question_timers.timer_for(kind);
-        let after = asker_timeout.or(configured.as_ref().map(|timer| timer.after))?;
+        let timers = &self.config.question_timers;
+        let after = asker_timeout.or(timers.timer_for(kind).map(|timer| timer.after))?;
         Some(swage_core::QuestionTimer {
             after,
-            policy: asker_policy
-                .or(configured.map(|timer| timer.policy))
-                .unwrap_or_else(|| self.config.question_timers.timeout_policy.clone()),
+            policy: asker_policy.unwrap_or_else(|| timers.policy_for(kind)),
         })
     }
 
