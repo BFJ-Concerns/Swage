@@ -15,7 +15,7 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
-use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder, stream_ended_early};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -621,6 +621,7 @@ async fn forward_anthropic_stream(
     tokio::pin!(sse_stream);
     let mut tool_acc = ToolUseAccumulator::new();
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
+    let mut stopped = false;
 
     while let Some(result) = sse_stream.next().await {
         let event = match result {
@@ -662,6 +663,7 @@ async fn forward_anthropic_stream(
         }
 
         if event.event_type.as_deref() == Some("message_stop") {
+            stopped = true;
             break;
         }
 
@@ -686,6 +688,13 @@ async fn forward_anthropic_stream(
         let _ = tx.send(StreamChunk::Error {
             message: "Anthropic stream ended before its tool call finished".into(),
         });
+        return;
+    }
+
+    if !stopped {
+        let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
+        let _ = tx.send(witness.witness_chunk());
+        let _ = tx.send(stream_ended_early("Anthropic", saw_output));
         return;
     }
 

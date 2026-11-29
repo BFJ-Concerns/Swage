@@ -533,3 +533,76 @@ async fn anthropic_counts_the_cached_prompt_among_the_input_tokens() {
         "{chunks:?}"
     );
 }
+
+/// What every adapter reports when its stream ends after some of the reply
+/// arrived but before the protocol's closing signal: the text it delivered,
+/// then a reply cut off — not an endpoint that sent nothing.
+fn assert_cut_off_after(chunks: &[StreamChunk], text: &str) {
+    assert!(
+        chunks.contains(&StreamChunk::Delta {
+            content: text.into()
+        }),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Done { .. })),
+        "{chunks:?}"
+    );
+    match chunks.last() {
+        Some(StreamChunk::ProviderAnomaly { message }) => {
+            assert!(message.contains("the reply was cut off"), "{message}")
+        }
+        other => panic!("expected a cut-off report, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_completions_reports_a_stream_ending_before_its_finish_as_cut_off() {
+    let body = events(
+        &[json!({"choices":[{"delta":{"content":"Visible text"},"finish_reason":null}]})],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_off_after(&chunks, "Visible text");
+}
+
+#[tokio::test]
+async fn anthropic_reports_a_stream_ending_before_message_stop_as_cut_off() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Visible text"}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_off_after(&chunks, "Visible text");
+}
+
+#[tokio::test]
+async fn gemini_reports_a_stream_ending_without_a_finish_reason_as_cut_off() {
+    let body = events(
+        &[json!({"candidates":[{"content":{"parts":[{"text":"Visible text"}]}}]})],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = GoogleProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_off_after(&chunks, "Visible text");
+}
