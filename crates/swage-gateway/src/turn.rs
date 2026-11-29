@@ -1317,11 +1317,16 @@ async fn coordinate_turn(
                 if let Err(error) = state.storage.force_turn_failure(final_turn_id).await {
                     tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
                 }
+                let message = format!(
+                    "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
+                );
+                // Kept on the turn as the other integrity failures are, so a
+                // reload and the turn's poll say what the live view was told.
+                projection::record_failure_explanation(state, session_id, final_turn_id, &message)
+                    .await;
                 let _ = ws_tx.send(ServerEvent::Error {
                     code: "turn_record_lost".to_string(),
-                    message: format!(
-                        "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
-                    ),
+                    message,
                 });
             }
             TurnState::Completed
