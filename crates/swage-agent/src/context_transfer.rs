@@ -6,7 +6,9 @@
 //! precedence, falling back to the default mode.
 
 use swage_config::{ContextTransferConfig, ContextTransferField, ContextTransferMode};
-use swage_core::{ChatMessage, CompletionRequest, Role, transcript_for_model_context};
+use swage_core::{
+    ChatMessage, CompletionRequest, Role, UnusableSummary, transcript_for_model_context,
+};
 use swage_provider::LlmProvider;
 
 /// The resolved context to embed in a Delegate message payload.
@@ -143,15 +145,17 @@ pub async fn evaluate_transfer_async(
                 // A reply that cannot stand in for the conversation — cut,
                 // refused, filtered or empty — is not handed on: the agent is
                 // told it has no summary, and why.
-                Ok(response) => match crate::compaction::unusable_summary(&response) {
-                    Some(reason) => unavailable_summary_context(reason),
-                    None => TransferredContext {
-                        messages: vec![ChatMessage::new(
-                            Role::System,
-                            format!("{SUMMARY_FRAME}\n\n{}", response.content),
-                        )],
-                    },
-                },
+                Ok(response) => {
+                    match UnusableSummary::of(&response.finish_reason, &response.content) {
+                        Some(unusable) => unavailable_summary_context(&unusable.to_string()),
+                        None => TransferredContext {
+                            messages: vec![ChatMessage::new(
+                                Role::System,
+                                format!("{SUMMARY_FRAME}\n\n{}", response.content),
+                            )],
+                        },
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -220,7 +224,7 @@ The agent that gave you this task was working in a conversation you cannot \
 see. What follows is a summary of that conversation, written for you. Where \
 it states rules the user set, they apply to your work too.";
 
-fn unavailable_summary_context(reason: &'static str) -> TransferredContext {
+fn unavailable_summary_context(reason: &str) -> TransferredContext {
     TransferredContext {
         messages: vec![ChatMessage::new(
             Role::System,
@@ -488,7 +492,7 @@ mod tests {
         .await;
         assert_eq!(result.messages.len(), 1);
         let text = result.messages[0].text_content();
-        assert!(text.contains("cut short at its output limit"), "{text}");
+        assert!(text.contains(&UnusableSummary::Cut.to_string()), "{text}");
         assert!(!text.contains("The user requires"), "{text}");
     }
 
@@ -500,14 +504,14 @@ mod tests {
             (
                 "PROBE_REFUSAL",
                 FinishReason::Refusal,
-                "refused to write it",
+                UnusableSummary::Refused,
             ),
             (
                 "PROBE_FILTERED",
                 FinishReason::ContentFilter,
-                "a content filter stopped the summary",
+                UnusableSummary::Filtered,
             ),
-            ("  \n", FinishReason::Stop, "the summary came back empty"),
+            ("  \n", FinishReason::Stop, UnusableSummary::Empty),
         ] {
             let provider = MockSummaryProvider {
                 summary: summary.into(),
@@ -524,7 +528,7 @@ mod tests {
             .await;
             assert_eq!(result.messages.len(), 1);
             let text = result.messages[0].text_content();
-            assert!(text.contains(reason), "{text}");
+            assert!(text.contains(&reason.to_string()), "{text}");
             assert!(!text.contains(SUMMARY_FRAME), "{text}");
             if !summary.trim().is_empty() {
                 assert!(!text.contains(summary), "{text}");

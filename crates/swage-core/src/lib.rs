@@ -63,7 +63,7 @@ pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_li
 pub use request::{
     CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,
     ProviderContentBlockWitness, ProviderResponseWitness, StreamChunk, TokenUsage,
-    ToolCompletionRequest, ToolCompletionResponse,
+    ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};

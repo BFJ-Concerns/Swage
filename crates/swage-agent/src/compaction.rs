@@ -13,7 +13,7 @@
 use uuid::Uuid;
 
 use swage_core::{
-    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, FinishReason, Role,
+    ChatMessage, CompletionRequest, ContentPart, Role, UnusableSummary,
     transcript_for_model_context,
 };
 use swage_protocol::client::context::CompactionRecord;
@@ -360,8 +360,8 @@ async fn try_summarise(
             );
         }
     };
-    if let Some(reason) = unusable_summary(&response) {
-        return SummaryOutcome::unchanged(messages, Some(reason.to_owned()));
+    if let Some(unusable) = UnusableSummary::of(&response.finish_reason, &response.content) {
+        return SummaryOutcome::unchanged(messages, Some(unusable.to_string()));
     }
     let summary = ChatMessage::new(
         Role::System,
@@ -393,25 +393,6 @@ impl SummaryOutcome {
             removed: 0,
             failure_reason,
         }
-    }
-}
-
-/// Why a summary reply cannot stand in for the conversation it summarises,
-/// when it cannot.
-///
-/// A reply cut at the output limit stops mid-account, and nothing in it says
-/// so; a refusal's or a content filter's words read as a summary and say
-/// nothing of the conversation; an empty reply carries nothing. None of them
-/// replaces the conversation. The reason completes the sentence "A summary
-/// … could not be written: …", which a delegated agent reads when its
-/// task arrives without the summary it was meant to bring.
-pub(crate) fn unusable_summary(response: &CompletionResponse) -> Option<&'static str> {
-    match response.finish_reason {
-        FinishReason::Length => Some("the summary was cut short at its output limit"),
-        FinishReason::Refusal => Some("the summariser refused to write it"),
-        FinishReason::ContentFilter => Some("a content filter stopped the summary"),
-        _ if response.content.trim().is_empty() => Some("the summary came back empty"),
-        _ => None,
     }
 }
 
@@ -1374,19 +1355,19 @@ mod tests {
             (
                 "The user requires",
                 FinishReason::Length,
-                "the summary was cut short at its output limit",
+                UnusableSummary::Cut,
             ),
             (
                 "I can't help with that.",
                 FinishReason::Refusal,
-                "the summariser refused to write it",
+                UnusableSummary::Refused,
             ),
             (
                 "I can't help with that.",
                 FinishReason::ContentFilter,
-                "a content filter stopped the summary",
+                UnusableSummary::Filtered,
             ),
-            ("  \n", FinishReason::Stop, "the summary came back empty"),
+            ("  \n", FinishReason::Stop, UnusableSummary::Empty),
         ] {
             let messages = vec![
                 text_msg(Role::User, "m1"),
@@ -1413,7 +1394,10 @@ mod tests {
 
             let record = record.expect("an audit record");
             assert_eq!(record.actual_strategy, "truncation", "{finish_reason:?}");
-            assert_eq!(record.failure_reason.as_deref(), Some(reason));
+            assert_eq!(
+                record.failure_reason.as_deref(),
+                Some(reason.to_string().as_str())
+            );
             // The conversation holds no system message, so one in the
             // result could only be the reply taken as a summary.
             assert!(

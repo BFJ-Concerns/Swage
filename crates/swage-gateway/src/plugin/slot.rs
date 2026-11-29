@@ -20,7 +20,7 @@ use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
-use swage_core::{ChatMessage, CompletionRequest, Role};
+use swage_core::{ChatMessage, CompletionRequest, Role, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_protocol::client::turn_graph::{HookAttachment, HookMode, HookPoint, TurnGraph};
@@ -235,7 +235,7 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
         .cloned()
         .and_then(|reason| serde_json::from_value(reason).ok())
         .unwrap_or(swage_core::FinishReason::Unknown);
-    let unusable = succession::unusable_summary(&finish_reason, content.unwrap_or_default());
+    let unusable = UnusableSummary::of(&finish_reason, content.unwrap_or_default());
     RecordedSummaryCall {
         call: SuccessionCall {
             stage: SuccessionStage::Summary,
@@ -256,7 +256,9 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         },
-        fails_pass: unusable.filter(|unusable| !matches!(unusable, SuccessionError::EmptySummary)),
+        fails_pass: unusable
+            .filter(|unusable| *unusable != UnusableSummary::Empty)
+            .map(SuccessionError::from),
     }
 }
 
@@ -1325,10 +1327,17 @@ mod tests {
             .summarise(completion.clone(), &mut calls)
             .await
             .expect_err("cut");
-        assert!(matches!(error, SuccessionError::SummaryCut), "{error}");
+        assert!(
+            matches!(error, SuccessionError::Unusable(UnusableSummary::Cut)),
+            "{error}"
+        );
         assert_eq!(
             calls[0].failure_reason.as_deref(),
-            Some(SuccessionError::SummaryCut.to_string().as_str())
+            Some(
+                SuccessionError::Unusable(UnusableSummary::Cut)
+                    .to_string()
+                    .as_str()
+            )
         );
 
         // A reply the provider refused or filtered is not notes: its words
@@ -1337,14 +1346,14 @@ mod tests {
             (
                 "refusal",
                 None,
-                SuccessionError::SummaryRefused,
-                SuccessionError::SummaryRefused.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Refused),
+                SuccessionError::Unusable(UnusableSummary::Refused).to_string(),
             ),
             (
                 "content_filter",
                 Some("Provider safety rule: summary blocked."),
-                SuccessionError::SummaryFiltered,
-                SuccessionError::SummaryFiltered.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Filtered),
+                SuccessionError::Unusable(UnusableSummary::Filtered).to_string(),
             ),
         ] {
             let host = Arc::new(SummarisingHost {
@@ -1431,7 +1440,7 @@ mod tests {
                     blank: true,
                     ..Default::default()
                 },
-                SuccessionError::EmptySummary.to_string(),
+                SuccessionError::Unusable(UnusableSummary::Empty).to_string(),
             ),
             (
                 SummarisingHost {
