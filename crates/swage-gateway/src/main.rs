@@ -10,8 +10,12 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_gateway::cli::{Cli, Command, GatewayCommand};
 use swage_gateway::tool::{
-    file_edit::FileEditTool, file_list::FileListTool, file_read::FileReadTool,
-    file_search::FileSearchTool, file_write::FileWriteTool, shell::ShellTool,
+    file_edit::FileEditTool,
+    file_list::FileListTool,
+    file_read::FileReadTool,
+    file_search::FileSearchTool,
+    file_write::FileWriteTool,
+    shell::{ShellEnvironment, ShellTool},
 };
 use swage_tool::context::ToolContext;
 use swage_tool::tool::Tool;
@@ -88,6 +92,7 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
         Box::new(ShellTool {
             timeout: std::time::Duration::from_secs(shell_timeout_secs),
             max_output_bytes,
+            environment: ShellEnvironment::Inherited,
         }),
         Box::new(FileReadTool { max_output_bytes }),
         Box::new(FileEditTool),

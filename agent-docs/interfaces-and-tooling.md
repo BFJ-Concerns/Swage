@@ -41,6 +41,34 @@ event naming the checks left relaxed. Every writer of a configuration file
 — general settings, security settings, permanent approvals — holds
 `AppState::config_updates` for its read-modify-write.
 
+## Requests from another site's page
+
+`crates/swage-gateway/src/same_origin.rs` refuses, with 403 and whatever the
+binding, a WebSocket upgrade or any request but `GET`, `HEAD` and `OPTIONS`
+that another site's page made. A request with no `Origin` (the CLI, devices,
+channels, scripts) is never refused. The browser's `Sec-Fetch-Site` decides
+where present (`same-origin` and `none` served). Browsers send it only to an
+`https` or loopback address, so a page loaded over plain HTTP by another
+machine's name or address has none, and a WebSocket handshake never has it.
+Without it, `Origin` must match `Host` or `X-Forwarded-Host`, unless the
+gateway's page marks the request as its own:
+
+- A socket presents this run's page token as `page_token` in its query. The
+  token is made at each gateway start, kept in memory (`page_token.rs`), and
+  issued at `GET /api/page-token` with no CORS header, so only the gateway's
+  own page can read it. The web UI's sockets get their address from
+  `frontend/src/lib/api/gateway-socket.ts`, which reads the token afresh for
+  each attempt.
+- Any other changing request carries the `x-swage-page-request` header
+  (`PAGE_REQUEST_HEADER` in `swage-protocol`'s `page_token.rs`). Another
+  site's page cannot send it without a CORS preflight, and the gateway
+  answers none. Every web UI request is built by `gatewayRequestInit` in
+  the generated `frontend/src/lib/protocol/client.ts`, which sets the header
+  on every method but `GET`.
+
+A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
+`page_token` query and the header on unchanged.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and
@@ -106,7 +134,7 @@ a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
 Each assistant message with a `turn_id` shows a "context" button
 (`MessageDisplay.svelte:273`). Clicking it sets the reactive `inspectedTurnId`
 and opens `TurnContextInspector.svelte`, which fetches
-`GET /api/turns/{id}/context` (`handlers.rs:1239`, route at `server.rs:246`).
+`GET /api/turns/{id}/context`, served by `handlers::turns::get_turn_context`.
 
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,

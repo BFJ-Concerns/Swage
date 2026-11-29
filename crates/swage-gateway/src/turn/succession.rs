@@ -33,7 +33,7 @@
 use crate::state::AppState;
 use std::collections::{BTreeMap, HashMap};
 
-use swage_core::{CompletionRequest, Role};
+use swage_core::{CompletionRequest, Role, UnusableSummary};
 use swage_protocol::client::context::{
     CompactionRecord, DiagnosisRecord, SuccessionCall, SuccessionStage,
 };
@@ -1195,8 +1195,8 @@ async fn diagnose(
         calls
             .last_mut()
             .expect("synthesis call was recorded")
-            .failure_reason = Some(SuccessionError::EmptySummary.to_string());
-        return Err(SuccessionError::EmptySummary);
+            .failure_reason = Some(SuccessionError::Unusable(UnusableSummary::Empty).to_string());
+        return Err(SuccessionError::Unusable(UnusableSummary::Empty));
     }
     let succession = succession::successor(
         &request,

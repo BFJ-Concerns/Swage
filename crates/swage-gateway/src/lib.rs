@@ -9,7 +9,7 @@
 //!
 //! | Module | Responsibility |
 //! |--------|----------------|
-//! | [`handlers`] | HTTP route handlers for conversations, topics, and health |
+//! | [`handlers`] | HTTP route handlers, one module for each resource served |
 //! | [`websocket`] | WebSocket upgrade and bidirectional message protocol |
 //! | [`turn`] | Agent turn orchestration: provider streaming, tool dispatch, storage |
 //! | [`tool`] | Tool dispatch pipeline with permission checks and rate limiting |
@@ -71,12 +71,14 @@ pub mod memory;
 pub mod memory_curation;
 pub mod onboarding;
 pub mod operator;
+pub mod page_token;
 pub mod plugin;
 pub mod presence;
 pub mod provider_credential_exposure;
 pub mod recent_sessions;
 pub mod record_durability;
 pub mod request_judge;
+pub mod same_origin;
 pub mod schedule;
 pub mod secret;
 pub mod security_settings;

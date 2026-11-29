@@ -118,6 +118,7 @@ describe("createConversation", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("/api/topics/proj-1/sessions", {
       method: "POST",
+      headers: { "x-swage-page-request": "1" },
     });
     expect(result.id).toBe("new-conv");
     expect(result.topic_id).toBe("proj-1");
@@ -135,7 +136,7 @@ describe("createConversation", () => {
 
     const result = await createConversation(null);
 
-    expect(fetchMock).toHaveBeenCalledWith("/api/conversations", { method: "POST" });
+    expect(fetchMock).toHaveBeenCalledWith("/api/conversations", { method: "POST", headers: { "x-swage-page-request": "1" } });
     expect(result.id).toBe("general-conv");
     expect(result.topic_id).toBeUndefined();
   });
@@ -154,7 +155,7 @@ describe("createConversation", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("/api/topics/proj-1/sessions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         selected_model_id: "small-model",
         agent_id: "researcher",
@@ -219,6 +220,7 @@ describe("deleteConversation", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("/api/conversations/conv-99", {
       method: "DELETE",
+      headers: { "x-swage-page-request": "1" },
     });
     expect(result).toBeUndefined();
   });

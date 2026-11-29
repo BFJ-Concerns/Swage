@@ -8648,7 +8648,7 @@ async fn read_failed_reply(
             _ => {}
         }
     }
-    let crate::error::Json(conversation) = crate::handlers::get_conversation(
+    let crate::error::Json(conversation) = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
         crate::error::Path(session_id),
     )
@@ -22915,6 +22915,7 @@ async fn operation_outcome_turn_with_config(
             Arc::new(crate::tool::shell::ShellTool {
                 timeout: Duration::from_secs(5),
                 max_output_bytes: 4096,
+                environment: crate::tool::shell::ShellEnvironment::Inherited,
             }) as Arc<dyn crate::tool::Tool>,
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
             Arc::new(crate::tool::file_read::FileReadTool {
@@ -23647,10 +23648,10 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     other => panic!("unexpected decision response: {other:?}"),
                 }
             } else {
-                match crate::handlers::decide_approval(
+                match crate::handlers::approvals::decide_approval(
                     State(state),
                     Path(approval_id),
-                    Json(crate::handlers::ApprovalDecisionRequest {
+                    Json(crate::handlers::approvals::ApprovalDecisionRequest {
                         decision: ApprovalDecisionValue::Approved,
                         scope: ApprovalDecisionScope::Once,
                         reason: None,
@@ -23813,10 +23814,10 @@ async fn approval_scope_deadline_race(
                 other => panic!("unexpected response: {other:?}"),
             }
         } else {
-            match crate::handlers::decide_approval(
+            match crate::handlers::approvals::decide_approval(
                 State(decision_state),
                 Path(approval.id),
-                Json(crate::handlers::ApprovalDecisionRequest {
+                Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
                     scope,
                     reason: None,
@@ -23905,10 +23906,10 @@ async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pend
         .unwrap()
         .insert(approval.id, sender.into());
 
-    let Err(refused) = crate::handlers::decide_approval(
+    let Err(refused) = crate::handlers::approvals::decide_approval(
         State(state.clone()),
         Path(approval.id),
-        Json(crate::handlers::ApprovalDecisionRequest {
+        Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
             reason: None,
@@ -24053,10 +24054,10 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
             Some(ServerEvent::ApprovalDecisionError { .. })
         )
     } else {
-        crate::handlers::decide_approval(
+        crate::handlers::approvals::decide_approval(
             State(state),
             Path(approval_id),
-            Json(crate::handlers::ApprovalDecisionRequest {
+            Json(crate::handlers::approvals::ApprovalDecisionRequest {
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                 scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
                 reason: None,
@@ -24146,7 +24147,7 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         reason,
         "Structured output validation failed after 4 attempts: no JSON found in response"
     );
-    let poll = crate::handlers::get_turn(
+    let poll = crate::handlers::turns::get_turn(
         axum::extract::State(state.clone()),
         crate::error::Path(reply.turn_id.unwrap()),
     )
@@ -24351,10 +24352,10 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 ServerEvent::ApprovalConfirmed { .. }
             )
         } else {
-            crate::handlers::decide_approval(
+            crate::handlers::approvals::decide_approval(
                 State(state),
                 Path(approval_id),
-                Json(crate::handlers::ApprovalDecisionRequest {
+                Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
                     scope: ApprovalDecisionScope::Once,
                     reason: None,
@@ -24517,7 +24518,7 @@ async fn settlement_integrity_failure_keeps_the_live_cause_on_readback() {
         Some(reason),
         "record-integrity failure must keep its live explanation"
     );
-    let poll = crate::handlers::get_turn(
+    let poll = crate::handlers::turns::get_turn(
         axum::extract::State(state.clone()),
         crate::error::Path(turn.id),
     )

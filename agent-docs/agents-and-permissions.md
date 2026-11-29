@@ -424,7 +424,7 @@ Topic-targeted creation uses a separate path-based endpoint:
 POST /api/topics/{topic_id}/sessions
 ```
 
-The handler (`create_topic_session` in `handlers.rs`) accepts the same
+`handlers::conversations::create_topic_session` accepts the same
 `CreateConversationRequest` body (or no body) and creates the session
 directly in the named topic, returning 201 on success or 404 if the topic is
 not found.
@@ -514,6 +514,19 @@ turn boundary is `SandboxDisabled`, and the audit trail carries an
 `execution_sandbox_disabled` event; `Degraded` and
 `execution_isolation_degraded` are kept for a sandbox that was meant to run
 and could not.
+
+No process the gateway starts for an agent inherits the gateway's
+environment, sandboxed or not — a command, the Python worker, the driven
+browser, or the operator's git credential and signing programs run for a
+sandboxed git. Each gets the variables `constructed_environment`
+(`swage-sandbox/src/environment.rs`) names: path, home, locale, terminal,
+tool caches and git configuration selectors; the operator's SSH agent and
+proxy variables (a sandboxed command is given the agent by its policy, and
+the proxy only on the host's network); for the operator's own programs, also their session bus, runtime
+directory and GnuPG home; and the names in the install's
+`sandbox.environment_passthrough`, read when the gateway starts. A topic's
+or an agent's `config.toml` that sets that list fails to load. The secret
+store's key and provider keys are never among them.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -764,7 +777,14 @@ with four globals:
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
   `elements`) or a raw `[{ role, text }]` array to the output, in call
-  order.
+  order. A message taken from `elements` — in its element or on its own —
+  reaches the context whole, with any tool calls, tool results and images it
+  carries beyond the role and text the script sees. A message the script
+  writes is text in the `system`, `user` or `assistant` role; one in the
+  `tool` role fails the assembly, and the default assembly serves the turn.
+  A composition that holds only part of a tool round — a result without
+  the call it answers, or a call without its result — fails the same way,
+  since providers refuse such a request: pass on a tool round whole.
 - `omit(name, reason)` — declares that the composition deliberately leaves
   the named element out. Any baseline element neither added nor declared
   through `omit` is restored with a warning.

@@ -3,14 +3,19 @@
 //! Three tiers applied in order, each only if the previous didn't reduce
 //! context below the threshold:
 //!
-//! 1. **Summarise** — condense older turns into a summary via an LLM call.
+//! 1. **Summarise** — condense the older half of the conversation into a
+//!    summary via an LLM call on the turn's model; system messages stay as
+//!    they are.
 //! 2. **Truncate** — remove oldest messages beyond the summary.
 //! 3. **Aggressive truncate** — keep system messages and the most recent
 //!    message with its tool round. All dropped messages are already safe in storage.
 
 use uuid::Uuid;
 
-use swage_core::{ChatMessage, CompletionRequest, ContentPart, Role, transcript_for_model_context};
+use swage_core::{
+    ChatMessage, CompletionRequest, ContentPart, Role, UnusableSummary,
+    transcript_for_model_context,
+};
 use swage_protocol::client::context::CompactionRecord;
 use swage_provider::LlmProvider;
 use swage_storage::Storage;
@@ -112,9 +117,15 @@ pub async fn compact_with_model(
     }
     let tokens_before = estimated_tokens(&messages);
 
-    // Tier 1 — Summarise: condense older half via an LLM call. Falls back
-    // gracefully if the provider call fails.
-    let (messages, mut messages_removed) = try_summarise(messages, provider, focus).await;
+    // Tier 1 — Summarise: condense the older half of the conversation via an
+    // LLM call on the turn's model. Falls back gracefully if the provider
+    // call fails or its reply cannot stand in for the messages.
+    let SummaryOutcome {
+        messages,
+        removed: mut messages_removed,
+        failure_reason,
+    } = try_summarise(messages, provider, focus, model).await;
+    let failure_reason = failure_reason.as_deref();
     let evaluation =
         exceeds_threshold_with_model(&messages, threshold, provider, model, native_breach).await;
     native_breach |= evaluation.native_breach;
@@ -128,6 +139,7 @@ pub async fn compact_with_model(
                 tokens_before,
                 tokens_after,
                 focus,
+                failure_reason,
             )),
         ));
     }
@@ -149,6 +161,7 @@ pub async fn compact_with_model(
                 tokens_before,
                 tokens_after,
                 focus,
+                failure_reason,
             )),
         ));
     }
@@ -170,6 +183,7 @@ pub async fn compact_with_model(
                 tokens_before,
                 tokens_after,
                 focus,
+                failure_reason,
             )),
         ));
     }
@@ -265,39 +279,55 @@ identifiers it will need.
 Write to the assistant as \"you\", in plain text without headings, in no more \
 than 300 words; a conversation that settled little needs fewer.";
 
-/// Attempt to summarise the older half of the message history with an LLM call.
+/// Attempt to summarise the older half of the conversation with an LLM call,
+/// on the model the turn runs on.
 ///
-/// Returns the compacted list and the number of source messages it removed.
-/// A provider failure returns the original list and zero removals so tier 2 can
-/// continue without attributing a list change that did not happen.
+/// System messages are not conversation: they carry the orientation, the
+/// working norms and the rules the turn runs under, so they stay in the
+/// context as they are and only the older half of the other messages is
+/// summarised. The summary stands after the system messages that preceded
+/// the cut, where the messages it replaces stood.
+///
+/// A provider failure, or a reply that cannot stand in for the messages,
+/// returns the original list and zero removals so tier 2 can continue
+/// without attributing a list change that did not happen, with the reason
+/// the summary was not used for the compaction record.
 async fn try_summarise(
     messages: Vec<ChatMessage>,
     provider: &dyn LlmProvider,
     focus: Option<&str>,
-) -> (Vec<ChatMessage>, usize) {
-    if messages.len() < 2 {
-        return (messages, 0);
+    model: Option<&str>,
+) -> SummaryOutcome {
+    let conversation: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role() != Role::System)
+        .map(|(index, _)| index)
+        .collect();
+    if conversation.len() < 2 {
+        return SummaryOutcome::unchanged(messages, None);
     }
 
-    let mut midpoint = messages.len() / 2;
-    while midpoint > 0 && messages[midpoint].carries_tool_result() {
-        midpoint -= 1;
-    }
-    if midpoint == 0 {
-        midpoint = messages.len() / 2;
-        while midpoint < messages.len() && messages[midpoint].carries_tool_result() {
-            midpoint += 1;
-        }
-    }
-    if midpoint == messages.len() {
-        return (messages, 0);
-    }
-    let old_messages = &messages[..midpoint];
-    let new_messages = messages[midpoint..].to_vec();
+    // The cut falls between two conversation messages, never inside a tool
+    // round: the first message kept must not be a tool result.
+    let starts_round = |position: usize| !messages[conversation[position]].carries_tool_result();
+    let half = conversation.len() / 2;
+    let Some(kept_from) = (1..=half)
+        .rev()
+        .find(|&position| starts_round(position))
+        .or_else(|| (half..conversation.len()).find(|&position| starts_round(position)))
+    else {
+        return SummaryOutcome::unchanged(messages, None);
+    };
+    let cut = conversation[kept_from];
+    let (standing, summarised): (Vec<ChatMessage>, Vec<ChatMessage>) = messages[..cut]
+        .iter()
+        .cloned()
+        .partition(|message| message.role() == Role::System);
 
     // Each message opens with who it is from, so that the summariser can
     // tell a rule the user set from a remark of the assistant's.
-    let old_text = transcript_for_model_context(old_messages);
+    let old_text = transcript_for_model_context(&summarised);
 
     // Each part sits in the tags the instruction names, so that nothing in
     // the conversation is read as the summariser's own instruction. The
@@ -313,7 +343,7 @@ async fn try_summarise(
                 "{SUMMARY_INSTRUCTIONS}\n\n<conversation_to_summarise>\n{old_text}\n</conversation_to_summarise>{focus_block}"
             ),
         )],
-        model: None,
+        model: model.map(str::to_owned),
         max_tokens: None,
         temperature: Some(0.3),
         stop_sequences: None,
@@ -321,22 +351,48 @@ async fn try_summarise(
         tool_definitions: vec![],
     };
 
-    match provider.complete(summarise_request).await {
-        // A summary cut at the output limit stops mid-account, and nothing
-        // in it says so. It is treated as a failed summary, not as a whole
-        // one, and tier 2 takes over.
-        Ok(response) if response.finish_reason == swage_core::FinishReason::Length => (messages, 0),
-        Ok(response) => {
-            let summary = ChatMessage::new(
-                Role::System,
-                format!("Summary of earlier conversation: {}", response.content),
+    let response = match provider.complete(summarise_request).await {
+        Ok(response) => response,
+        Err(error) => {
+            return SummaryOutcome::unchanged(
+                messages,
+                Some(format!("the summary could not be written: {error}")),
             );
-            let mut compacted = vec![summary];
-            compacted.extend(new_messages);
-            (compacted, midpoint)
         }
-        // Summarisation failed — return unchanged so tier 2 can take over.
-        Err(_) => (messages, 0),
+    };
+    if let Some(unusable) = UnusableSummary::of(&response.finish_reason, &response.content) {
+        return SummaryOutcome::unchanged(messages, Some(unusable.to_string()));
+    }
+    let summary = ChatMessage::new(
+        Role::System,
+        format!("Summary of earlier conversation: {}", response.content),
+    );
+    let mut compacted = standing;
+    compacted.push(summary);
+    compacted.extend_from_slice(&messages[cut..]);
+    SummaryOutcome {
+        messages: compacted,
+        removed: summarised.len(),
+        failure_reason: None,
+    }
+}
+
+/// What the summarising tier left: the message list, how many source
+/// messages it replaced, and why it replaced none when it tried and could
+/// not.
+struct SummaryOutcome {
+    messages: Vec<ChatMessage>,
+    removed: usize,
+    failure_reason: Option<String>,
+}
+
+impl SummaryOutcome {
+    fn unchanged(messages: Vec<ChatMessage>, failure_reason: Option<String>) -> Self {
+        Self {
+            messages,
+            removed: 0,
+            failure_reason,
+        }
     }
 }
 
@@ -359,6 +415,7 @@ fn compaction_record(
     tokens_before: usize,
     tokens_after: usize,
     focus: Option<&str>,
+    failure_reason: Option<&str>,
 ) -> CompactionRecord {
     CompactionRecord {
         element: "agent_history".to_string(),
@@ -369,7 +426,7 @@ fn compaction_record(
         tokens_after,
         source_message_range: None,
         budget: None,
-        failure_reason: None,
+        failure_reason: failure_reason.map(str::to_owned),
         focus: focus.map(str::to_owned),
         diagnosis: None,
         calls: Vec::new(),
@@ -502,11 +559,11 @@ mod tests {
             })
         }
 
-        /// A provider whose reply stops at its output limit.
-        fn cut_short(summary: impl Into<String>) -> Arc<Self> {
+        /// A provider whose reply ends for `finish_reason`.
+        fn finishing(summary: impl Into<String>, finish_reason: FinishReason) -> Arc<Self> {
             Arc::new(Self {
                 summary: summary.into(),
-                finish_reason: FinishReason::Length,
+                finish_reason,
                 requests: Mutex::new(Vec::new()),
             })
         }
@@ -1115,9 +1172,9 @@ mod tests {
                     ("runtime", compacted),
                     (
                         "summary",
-                        try_summarise(messages.clone(), provider.as_ref(), None)
+                        try_summarise(messages.clone(), provider.as_ref(), None, None)
                             .await
-                            .0,
+                            .messages,
                     ),
                     (
                         "truncate",
@@ -1289,42 +1346,119 @@ mod tests {
         );
     }
 
-    /// A summary the provider reports as cut at its output limit does not
-    /// stand in for the messages: the pass falls through to truncation.
+    /// A summary reply cut at its output limit, refused, stopped by a content
+    /// filter or empty does not stand in for the messages: the pass falls
+    /// through to truncation and none of the reply is carried.
     #[tokio::test]
-    async fn a_summary_cut_at_the_output_limit_falls_through_to_truncate() {
+    async fn an_unusable_summary_falls_through_to_truncate() {
+        for (reply, finish_reason, reason) in [
+            (
+                "The user requires",
+                FinishReason::Length,
+                UnusableSummary::Cut,
+            ),
+            (
+                "I can't help with that.",
+                FinishReason::Refusal,
+                UnusableSummary::Refused,
+            ),
+            (
+                "I can't help with that.",
+                FinishReason::ContentFilter,
+                UnusableSummary::Filtered,
+            ),
+            ("  \n", FinishReason::Stop, UnusableSummary::Empty),
+        ] {
+            let messages = vec![
+                text_msg(Role::User, "m1"),
+                text_msg(Role::Assistant, "m2"),
+                text_msg(Role::User, "m3"),
+                text_msg(Role::Assistant, "m4"),
+                text_msg(Role::User, "m5"),
+            ];
+            let storage = stub_storage();
+            let provider = SummaryProvider::finishing(reply, finish_reason.clone());
+
+            let (result, record) = compact_with_model(
+                messages,
+                &CompactionThreshold::MessageCount(3),
+                provider.as_ref(),
+                storage.as_ref(),
+                Uuid::new_v4(),
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("compact should succeed via truncation fallback");
+
+            let record = record.expect("an audit record");
+            assert_eq!(record.actual_strategy, "truncation", "{finish_reason:?}");
+            assert_eq!(
+                record.failure_reason.as_deref(),
+                Some(reason.to_string().as_str())
+            );
+            // The conversation holds no system message, so one in the
+            // result could only be the reply taken as a summary.
+            assert!(
+                result.iter().all(|message| message.role() != Role::System),
+                "the {finish_reason:?} reply must not be carried: {result:?}"
+            );
+        }
+    }
+
+    /// The orientation and rules a turn runs under arrive as system
+    /// messages; summarising keeps them as they are, sends the summariser
+    /// only the conversation, and asks the turn's own model for the summary.
+    #[tokio::test]
+    async fn summarising_keeps_system_messages_and_uses_the_turns_model() {
         let messages = vec![
-            text_msg(Role::User, "m1"),
-            text_msg(Role::Assistant, "m2"),
-            text_msg(Role::User, "m3"),
-            text_msg(Role::Assistant, "m4"),
-            text_msg(Role::User, "m5"),
+            text_msg(Role::System, "orientation"),
+            text_msg(Role::System, "working norms"),
+            text_msg(Role::User, "old question"),
+            text_msg(Role::Assistant, "old answer"),
+            text_msg(Role::User, "recent question"),
+            text_msg(Role::Assistant, "recent answer"),
         ];
         let storage = stub_storage();
-        let provider = SummaryProvider::cut_short("The user requires");
+        let provider = SummaryProvider::new("the summary");
 
         let (result, record) = compact_with_model(
             messages,
-            &CompactionThreshold::MessageCount(3),
+            &CompactionThreshold::MessageCount(5),
             provider.as_ref(),
             storage.as_ref(),
             Uuid::new_v4(),
             None,
-            None,
+            Some("selected-model"),
             false,
         )
         .await
-        .expect("compact should succeed via truncation fallback");
+        .expect("compact should succeed");
 
+        let texts: Vec<_> = result.iter().map(ChatMessage::text_content).collect();
         assert_eq!(
-            record.expect("an audit record").actual_strategy,
-            "truncation"
+            texts,
+            [
+                "orientation",
+                "working norms",
+                "Summary of earlier conversation: the summary",
+                "recent question",
+                "recent answer",
+            ]
         );
+        let record = record.expect("an audit record");
+        assert_eq!(record.actual_strategy, "summarisation");
+        assert!(record.failure_reason.is_none());
+        assert_eq!(record.messages_removed, 2);
+        let requests = provider.requests.lock().expect("request lock");
+        assert_eq!(requests[0].model.as_deref(), Some("selected-model"));
+        let prompt = requests[0].messages[0].text_content();
         assert!(
-            result
-                .iter()
-                .all(|message| !message.text_content().contains("The user requires")),
-            "the cut summary must not be carried"
+            prompt.ends_with(
+                "<conversation_to_summarise>\n[user] old question\n\n[assistant] old answer\n</conversation_to_summarise>"
+            ),
+            "{prompt}"
         );
     }
 
@@ -1357,6 +1491,14 @@ mod tests {
         let record = record.expect("truncation should emit an audit record");
         assert_eq!(record.actual_strategy, "truncation");
         assert_eq!(record.messages_removed, 2);
+        assert!(
+            record
+                .failure_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("the summary could not be written: ")),
+            "{:?}",
+            record.failure_reason
+        );
 
         assert!(
             !exceeds_threshold_with_model(

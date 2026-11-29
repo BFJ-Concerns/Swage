@@ -13,6 +13,7 @@ import {
 } from "../types";
 
 import { getConversation } from "./conversations";
+import { gatewaySocketUrl } from "./gateway-socket";
 import { ApiError } from "./error";
 
 export type ServerEventHandler = (event: ServerEvent) => void;
@@ -92,15 +93,14 @@ export function createWebSocketClient(
   // connect()/disconnect() clear them so they cannot cross conversations.
   let pendingFrames: ClientEvent[] = [];
   let ownershipConfirmed = false;
+  // Each attempt reads the socket's address (with the page token) before it
+  // dials. An attempt a later connect() or disconnect() has replaced drops
+  // the address it read, and a send() while the address is read queues as
+  // for a connecting socket.
+  let attempt = 0;
+  let readingAddress = false;
 
   // ---- Helpers ----------------------------------------------------------------
-
-  function resolveWsBase(): string {
-    if (options?.wsBaseUrl !== undefined) return options.wsBaseUrl;
-    // Derive from the current surface origin so relative-style routing works.
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${protocol}//${window.location.host}`;
-  }
 
   function emitStatus(status: ConnectionStatus, message?: string, sentPendingMessages?: boolean): void {
     for (const handler of statusHandlers) handler(status, message, sentPendingMessages);
@@ -136,9 +136,32 @@ export function createWebSocketClient(
     if (!conversationId) return;
 
     ownershipConfirmed = false;
-    const url = `${resolveWsBase()}/api/conversations/${conversationId}/ws`;
-    const socket = new WebSocket(url);
+    const thisAttempt = ++attempt;
     const openingConversationId = conversationId;
+    readingAddress = true;
+    gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl).then(
+      (url) => {
+        if (thisAttempt !== attempt) return;
+        readingAddress = false;
+        openSocket(url, openingConversationId);
+      },
+      () => {
+        // No address to dial — the gateway is down or this page is not
+        // paired: the same as a socket that failed to open.
+        if (thisAttempt !== attempt) return;
+        readingAddress = false;
+        if (pendingFrames.length > 0) {
+          pendingFrames = [];
+          emitDeliveryFailure();
+        }
+        emitStatus("reconnecting");
+        scheduleReconnect();
+      },
+    );
+  }
+
+  function openSocket(url: string, openingConversationId: string): void {
+    const socket = new WebSocket(url);
     let opened = false;
     ws = socket;
 
@@ -262,7 +285,7 @@ export function createWebSocketClient(
         ws.send(JSON.stringify(event));
         return;
       }
-      if (ws !== null && ws.readyState === WebSocket.CONNECTING) {
+      if (readingAddress || (ws !== null && ws.readyState === WebSocket.CONNECTING)) {
         pendingFrames.push(event);
         return;
       }
@@ -271,6 +294,8 @@ export function createWebSocketClient(
 
     disconnect(): void {
       pendingFrames = [];
+      attempt += 1;
+      readingAddress = false;
 
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);

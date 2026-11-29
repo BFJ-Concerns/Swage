@@ -235,15 +235,17 @@ fn asking_directory(
 async fn operator_credential_entries(workspace: &std::path::Path) -> Vec<(String, String)> {
     let mut entries = Vec::new();
     for scope in ["--system", "--global"] {
-        let output = tokio::process::Command::new("git")
+        let mut command = tokio::process::Command::new("git");
+        // The constructed environment carries no configuration or repository
+        // selector of the gateway's own.
+        swage_sandbox::construct_environment(
+            &mut command,
+            swage_sandbox::CommandPlacement::OperatorProgram,
+        );
+        let output = command
             .arg("-C")
             .arg(workspace)
             .args(["config", scope, "--includes", "--list", "-z"])
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -277,9 +279,10 @@ fn empty_response() -> GitCredentialResponse {
 /// Ask the operator's own credential helpers, as their git on the host
 /// would: `git credential fill` with their system and global configuration,
 /// never prompting — the gateway has no terminal, and a helper that would
-/// ask a person answers nothing. Configuration and a repository carried in
-/// the gateway's own environment are not the operator's configuration and
-/// are left out, as the sandboxed git leaves them out. So is the repository
+/// ask a person answers nothing. The helpers get the constructed environment
+/// with the operator's session (`CommandPlacement::OperatorProgram`), so
+/// configuration and a repository carried in the gateway's own environment,
+/// and the gateway's own credentials, are left out. So is the repository
 /// the gateway was started in: the lookup runs from the root directory, so
 /// git discovers no repository whose configuration a sandboxed command could
 /// have written. The repository path goes with the request, and the host's
@@ -309,6 +312,10 @@ async fn operator_helper(
     }
     input.push('\n');
     let mut command = tokio::process::Command::new("git");
+    swage_sandbox::construct_environment(
+        &mut command,
+        swage_sandbox::CommandPlacement::OperatorProgram,
+    );
     // Run from the root directory, git reads the operator's files without
     // what they select for the workspace, so their settings as they apply
     // there are given at command scope: an empty helper first clears the
@@ -329,8 +336,6 @@ async fn operator_helper(
             count = index + 1;
         }
         command.env("GIT_CONFIG_COUNT", count.to_string());
-    } else {
-        command.env_remove("GIT_CONFIG_COUNT");
     }
     let child = command
         .args(["credential", "fill"])
@@ -338,12 +343,6 @@ async fn operator_helper(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/bin/false")
         .env("SSH_ASKPASS", "/bin/false")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
