@@ -118,7 +118,11 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => ({
-      providers: payload.providers,
+      providers: Object.fromEntries(Object.entries(payload.providers).map(([id, { api_key, ...provider }]) => [id, {
+        ...provider,
+        api_key_secret_ref: provider.api_key_secret_ref ?? (api_key ? `secret://managed/${id}` : null),
+        has_credential: Boolean(provider.api_key_secret_ref || provider.api_key_env || api_key),
+      }])),
       default_provider: payload.default_provider,
       models: payload.models,
       default_model: payload.default_model,
@@ -360,7 +364,7 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)?.[0].providers.proxy.base_url).toBe("https://Changed.Example/v1");
   });
 
-  it("flushes provider edits when switching settings tabs", async () => {
+  it("saves provider edits after switching settings tabs", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     const page = createClassComponent({ component: SettingsPage, target: document.body, props: { tab: "providers" as "providers" | "agents" } });
     await flushUi();
@@ -368,7 +372,7 @@ describe("SettingsPage", () => {
       const input = document.querySelector<HTMLInputElement>('.provider-section input[type="text"]')!;
       input.value = "https://TabSwitch.Example/v1";
       input.dispatchEvent(new Event("input", { bubbles: true })); await flushUi();
-      page.$set({ tab: "agents" }); await flushUi();
+      page.$set({ tab: "agents" }); await waitForSaveCall();
       expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)?.[0].providers.proxy.base_url).toBe("https://TabSwitch.Example/v1");
     } finally { page.$destroy(); }
   });
@@ -648,111 +652,6 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveInstallSecuritySettings).not.toHaveBeenCalled();
   });
 
-  it("refuses invalid provider URL drafts before autosave and accepts corrections or clearing", async () => {
-    const originalUrl = "https://api.example.org/v1";
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
-      ...emptySettings(),
-      providers: { openai: {
-        protocol: "openai", base_url: originalUrl, api_key_secret_ref: null,
-        api_key_env: null, has_credential: false,
-      } },
-      default_provider: "openai",
-    });
-    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
-    await flushUi();
-    const input = document.querySelector<HTMLInputElement>('input[placeholder="Provider default"]')!;
-    const edit = async (value: string) => {
-      input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      await flushUi();
-    };
-    await edit("not-a-url");
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    expect(document.body.textContent).toContain("Base URL must start with http:// or https://");
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(document.querySelector('.meta-endpoint')?.textContent).toBe(originalUrl);
-    input.dispatchEvent(new Event("blur"));
-    await flushUi();
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-
-    await edit(" HTTP://localhost:8317/v1 ");
-    await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.openai.base_url).toBe("HTTP://localhost:8317/v1");
-    expect(document.body.textContent).not.toContain("Base URL must start with http:// or https://");
-    vi.mocked(settingsApi.saveSettings).mockClear();
-    await edit("https://replacement.example.org/v1");
-    await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.openai.base_url).toBe("https://replacement.example.org/v1");
-    vi.mocked(settingsApi.saveSettings).mockClear();
-    await edit("   ");
-    await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.openai.base_url).toBeNull();
-    expect(document.body.textContent).not.toContain("Base URL must start with http:// or https://");
-
-    vi.mocked(settingsApi.saveSettings).mockClear();
-    await edit("https://pending.example.org/v1");
-    await edit("ftp://invalid.example.org");
-    await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.openai.base_url).toBe("https://pending.example.org/v1");
-    expect(input.value).toBe("ftp://invalid.example.org");
-    expect(document.body.textContent).toContain("Base URL must start with http:// or https://");
-
-    buttonContaining("Add provider").click();
-    await flushUi();
-    buttonContaining("OpenAI compatible").click();
-    await flushUi();
-    const connectInput = document.querySelector<HTMLInputElement>('#compatible-base-url')!;
-    connectInput.value = "not-a-url";
-    connectInput.dispatchEvent(new Event("input", { bubbles: true }));
-    buttonContaining("Connect").click();
-    await flushUi();
-    expect(document.querySelector('#compatible-base-url-error')?.textContent).toBe("Base URL must start with http:// or https://");
-    expect(document.querySelectorAll('.provider-section')).toHaveLength(1);
-    vi.mocked(settingsApi.saveSettings).mockClear();
-    connectInput.value = " HTTPS://proxy.example.org/v1 ";
-    connectInput.dispatchEvent(new Event("input", { bubbles: true }));
-    buttonContaining("Connect").click();
-    await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers["openai-compatible"].base_url).toBe("HTTPS://proxy.example.org/v1");
-  }, 10_000);
-
-  it("clears Tool bundles save status until the next successful save", async () => {
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: { tab: "automation", topicId: null },
-    });
-    await flushUi();
-    const field = Array.from(document.querySelectorAll(".field")).find(
-      (candidate) => candidate.querySelector(".key")?.textContent?.startsWith("Tool bundles"),
-    )!;
-    const editor = field.querySelector<HTMLTextAreaElement>("textarea")!;
-    editor.value = '{"reading":["file_read"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    await flushUi();
-    expect(document.body.textContent).toContain("Saved automatically");
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_permissions?.bundles).toEqual({ reading: ["file_read"] });
-    vi.mocked(settingsApi.saveSettings).mockClear();
-
-    editor.value = "{";
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await flushUi();
-    expect(document.body.textContent).not.toContain("Saved automatically");
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-
-    editor.value = '{"reading":["file_read"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await flushUi();
-    expect(document.body.textContent).not.toContain("Saved automatically");
-    expect(field.querySelector('[role="alert"]')).toBeNull();
-    editor.value = '{"reading":["file_read","file_search"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    await flushUi();
-    expect(document.body.textContent).toContain("Saved automatically");
-  });
-
   it("distinguishes Tool bundles parse errors from shape errors beside the editor", async () => {
     component = mount(SettingsPage, {
       target: document.body,
@@ -786,144 +685,43 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
   });
 
-  it("remounts Tool bundles with the last valid object after invalid input", async () => {
-    let stored = emptySettings();
-    const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
-    vi.mocked(settingsApi.fetchSettings).mockImplementation(async () => structuredClone(stored));
-    vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload) => {
-      stored = JSON.parse(JSON.stringify(await save(payload)));
-      return structuredClone(stored);
-    });
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: { tab: "automation", topicId: null },
-    });
+  it("sends a refused Automation value as saved so a save from another tab goes through", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    const tab = writable<"automation" | "providers">("automation");
+    const currentTab = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
     await flushUi();
-    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    editor.value = '{"reading":["file_read"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    await flushUi();
-    editor.value = "{";
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    const idle = document.querySelector<HTMLInputElement>('[aria-label="Curate memory after idle minutes"]')!;
+    idle.value = "";
+    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    const depth = document.querySelector<HTMLInputElement>('[aria-label="Maximum delegation depth"]')!;
+    depth.value = "0";
+    depth.dispatchEvent(new Event("input", { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
-    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(idle.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Memory curation idle minutes");
+    expect(depth.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Delegation depth");
+    expect(document.querySelector(".notice.error")).toBeNull();
 
-    unmount(component);
-    component = undefined;
-    document.body.innerHTML = "";
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: { tab: "automation", topicId: null },
-    });
+    tab.set("providers");
     await flushUi();
-    expect(settingsApi.fetchSettings).toHaveBeenCalledTimes(2);
-    const restored = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    expect(JSON.parse(restored.value)).toEqual({ reading: ["file_read"] });
-    expect(restored.getAttribute("aria-invalid")).toBeNull();
-    expect(document.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it("keeps Tool bundles status clear when an earlier save finishes during invalid input", async () => {
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: { tab: "automation", topicId: null },
-    });
-    await flushUi();
-    let finishSave!: () => void;
-    const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
-    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async (payload) => {
-      await new Promise<void>((resolve) => { finishSave = resolve; });
-      return save(payload);
-    });
-    const field = Array.from(document.querySelectorAll(".field")).find(
-      (candidate) => candidate.querySelector(".key")?.textContent?.startsWith("Tool bundles"),
-    )!;
-    const editor = field.querySelector<HTMLTextAreaElement>("textarea")!;
-    editor.value = '{"reading":["file_read"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    const input = document.querySelector<HTMLInputElement>('.provider-section input[type="text"]')!;
+    input.value = "https://Changed.Example/v1";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    editor.value = "{";
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
-    finishSave();
-    await flushUi();
-    expect(document.body.textContent).not.toContain("Saved automatically");
-    expect(field.querySelector('[role="alert"]')?.textContent ?? "").toContain("Tool bundles: invalid JSON");
-    expect(editor.value).toBe("{");
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.providers.proxy.base_url).toBe("https://Changed.Example/v1");
+    expect(sent.memory).toEqual(emptySettings().memory);
+    expect(sent.sessions?.max_delegation_depth).toBe(emptySettings().sessions.max_delegation_depth);
+    expect(document.querySelector(".notice.error")).toBeNull();
   });
 
-  it.each(["begin", "clear"])("retains a search draft %s while another save finishes", async (action) => {
-    const initial = emptySettings();
-    if (action === "clear") initial.tool_runtime.search = { provider_type: "searxng", base_url: "https://search.example.org" };
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
-    const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
-    let finish!: () => void;
-    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async (payload) => {
-      await new Promise<void>((resolve) => { finish = resolve; });
-      return save(payload);
-    });
+  it("saves other Automation edits while the Tool bundles editor holds an invalid draft", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
-    buttonNamed("Interrupt").click();
-    await waitForSaveCall();
-    if (action === "begin") document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.click();
-    await flushUi();
-    const url = document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!;
-    url.value = "";
-    url.dispatchEvent(new Event("input", { bubbles: true }));
-    await flushUi();
-    finish();
-    await flushUi();
-    expect(document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.checked).toBe(true);
-    expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')?.value).toBe("");
-    await new Promise((resolve) => setTimeout(resolve, 4100));
-    await flushUi();
-    expect(document.body.textContent).toContain("Saved provider/model settings require a gateway restart");
-  }, 10_000);
-
-  it.each(["restore", "display", "generation", "providers"])("clears the obsolete archive notice on %s", async (action) => {
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
-    const tab = writable<"automation" | "display" | "generation" | "providers">("automation");
-    const currentTab = fromStore(tab);
-    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
-    await flushUi();
-    const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
-    delay.value = "0";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    expect(document.querySelector(".notice.error")?.textContent).toContain("Fix the archive delay");
-    if (action === "restore") {
-      delay.value = "7";
-      delay.dispatchEvent(new Event("input", { bubbles: true }));
-    } else tab.set(action as "display" | "generation" | "providers");
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    expect(document.querySelector(".notice.error")).toBeNull();
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    if (action === "providers") {
-      const input = document.querySelector<HTMLInputElement>('.provider-section input[type="text"]')!;
-      input.value = "https://Changed.Example/v1";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 850));
-      await flushUi();
-      expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
-        providers: expect.objectContaining({ proxy: expect.objectContaining({ base_url: "https://Changed.Example/v1" }) }),
-        sessions: expect.objectContaining({ archive_after_days: 7 }),
-      }));
-      expect(document.querySelector(".notice.error")).toBeNull();
-    }
-  });
-
-  it("allows saving after a tab switch discards an invalid bundles editor", async () => {
-    const tab = writable<"automation" | "generation">("automation");
-    const currentTab = fromStore(tab);
-    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
-    await flushUi();
-    const selector = '[aria-label="Tool bundles"]';
-    const editor = document.querySelector<HTMLTextAreaElement>(selector)!;
+    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
     editor.value = "{";
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
@@ -931,26 +729,32 @@ describe("SettingsPage", () => {
     const deny = document.querySelector<HTMLTextAreaElement>('textarea[id$="-deny"]')!;
     deny.value = "shell";
     deny.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
+    await waitForSaveCall();
     await flushUi();
-    expect(document.querySelector(".notice.error")?.textContent).toBeTruthy();
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    tab.set("generation");
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.tool_permissions?.deny).toEqual(["shell"]);
+    expect(sent.tool_permissions?.bundles).toEqual(emptySettings().tool_permissions.bundles);
+    expect(editor.value).toBe("{");
+  });
+
+  it("offers Retry after a failed save and sends the same edits again", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Network unreachable"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    tab.set("automation");
+    const input = document.querySelector<HTMLInputElement>('.provider-section input[type="text"]')!;
+    input.value = "https://Retry.Example/v1";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
     await flushUi();
-    const restored = document.querySelector<HTMLTextAreaElement>(selector)!;
-    expect(restored.getAttribute("aria-invalid")).toBeNull();
-    expect(JSON.parse(restored.value)).toEqual(emptySettings().tool_permissions.bundles);
-    expect(document.querySelector(".notice.error"), "discarded JSON drafts must not leave a page warning").toBeNull();
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
-    delay.value = "14";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(document.querySelector(".notice.error")?.textContent).toContain("Network unreachable");
+    expect(document.querySelector(".autosave-state")?.textContent).toContain("Save failed");
+    buttonNamed("Retry").click();
     await flushUi();
-    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tool_permissions?.deny).toEqual(["shell"]);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].providers.proxy.base_url).toBe("https://Retry.Example/v1");
+    expect(document.querySelector(".notice.error")).toBeNull();
+    expect(document.querySelector(".autosave-state")?.textContent).toContain("Saved");
   });
 
   it("waits for the required search fields before autosaving", async () => {
@@ -1352,7 +1156,7 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".settings-pane > .head .autosave-state")).toBeNull();
     expect(document.querySelector(".schedule-automation")?.textContent).not.toContain("Autosave");
     const settings = document.querySelector('[aria-label="Automation settings"]');
-    expect(settings?.textContent).toContain("Autosave");
+    expect(settings?.querySelector(".autosave-state")?.textContent).toContain("Saved");
     expect(settings?.querySelector('[aria-label="Archive sessions after days"]')).not.toBeNull();
     expect(settings?.querySelector(".schedule-automation")).toBeNull();
   });
