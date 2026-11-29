@@ -45,6 +45,7 @@ use super::parking::RunParking;
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
 };
+use super::start::check_workflow_arguments;
 use super::wake_gate::complete_gate_entry;
 use super::worker_placement::{
     classify_agent_placement_error, complete_worker_placement_listing, provision_worker_command,
@@ -1188,16 +1189,28 @@ async fn run_host_commands_inner(
                     serde_json::to_value(&request).expect("workflow request serialises");
                 let hash = journal_args_hash(&request_json);
                 // A fresh call resolves its target before it reserves a
-                // sequence number: an unresolvable reference journals no row,
-                // and a consumed slot with no row would shift every later
-                // command out of its recorded position on replay.
+                // sequence number: an unresolvable reference, or arguments the
+                // child's schema refuses, journals no row, and a consumed slot
+                // with no row would shift every later command out of its
+                // recorded position on replay.
                 let resolved =
                     if recorded_call(&replay, seq.load(Ordering::SeqCst), "workflow_call", &hash)
                         .is_some()
                     {
                         None
                     } else {
-                        match resolve_composed_workflow(&state, run_id, topic_id, &request).await {
+                        match resolve_composed_workflow(&state, run_id, topic_id, &request)
+                            .await
+                            .and_then(|script| {
+                                check_workflow_arguments(
+                                    script.argument_schema.as_ref(),
+                                    &request.args,
+                                )
+                                .map_err(|error| {
+                                    format!("WorkflowArgumentsError: {:?}: {error}", request.name)
+                                })?;
+                                Ok(script)
+                            }) {
                             Ok(script) => Some(script),
                             Err(error) => {
                                 let _ = reply.send(Err(error));

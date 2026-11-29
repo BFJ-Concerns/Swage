@@ -293,3 +293,86 @@ async fn a_child_run_cannot_compose_further() {
     assert_eq!(run.state, "completed");
     assert_eq!(run.final_output, Some(serde_json::json!("undefined")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_refuses_arguments_its_schema_rules_out_before_it_starts() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "needs-target".into(),
+            description: String::new(),
+            source: r#"export const meta = {"name": "needs-target", "argumentSchema": {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}};
+return { got: args.target };"#
+                .into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("child script");
+    let (parent, _) = storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "parent".into(),
+            description: String::new(),
+            source: r#"
+                try {
+                    await workflow("needs-target", {});
+                    return "started";
+                } catch (error) {
+                    return { name: error.name, message: error.message };
+                }
+            "#
+            .into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("parent script");
+    let Json(started) = start_saved_run(
+        State(state.clone()),
+        Path(parent.id),
+        Json(StartWorkflowRunRequest {
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    let refusal = run.final_output.expect("the parent caught the refusal");
+    assert_eq!(refusal["name"], "WorkflowArgumentsError", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("\"target\" is a required property")),
+        "{refusal}"
+    );
+    assert!(
+        storage
+            .find_child_workflow_run(started.id, 0)
+            .await
+            .expect("query")
+            .is_none(),
+        "no child run is created for refused arguments"
+    );
+    assert!(
+        storage
+            .list_workflow_journal(started.id)
+            .await
+            .expect("journal")
+            .iter()
+            .all(|entry| entry.kind != "workflow_call"),
+        "a refused call journals no row"
+    );
+}
