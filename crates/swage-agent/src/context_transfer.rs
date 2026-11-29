@@ -135,8 +135,8 @@ pub async fn evaluate_transfer_async(
                 model: model.map(str::to_owned),
                 // The instruction's word limit bounds the summary. An output
                 // limit of the same size would cut a summary that ran over
-                // it mid-sentence, and the cut text would be handed on as
-                // though it were whole.
+                // it mid-sentence, and a cut summary is not handed on, so
+                // the delegated agent would start with none.
                 max_tokens: None,
                 temperature: Some(0.3),
                 stop_sequences: None,
