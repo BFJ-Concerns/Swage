@@ -122,6 +122,14 @@ pub(crate) async fn record_relaxations_set_in_files(
         }
     }
     let _config_update = state.config_updates.lock().await;
+    // An install file edited while the gateway runs is not in force until a
+    // restart, and every turn meanwhile runs on the configuration that is;
+    // one that does not read, mid-edit or mistyped, is left for the restart
+    // to report rather than stopping those turns here.
+    if let Err(error) = read_partial(&state.config_root.join("config.toml")).await {
+        tracing::warn!(%error, "install configuration file does not read; its security settings are compared once it does");
+        return Ok(());
+    }
     for scope in scopes {
         record_file_change(state, &scope)
             .await
@@ -1501,6 +1509,21 @@ mod tests {
                 "security settings found in the configuration file for topic Meadow: approval prompts relaxed",
             ]
         );
+    }
+
+    /// A mistyped install file, not yet in force, leaves turns running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_install_file_that_does_not_read_leaves_turns_running() {
+        let (state, storage, root) = fixture().await;
+        std::fs::write(
+            root.path().join("config.toml"),
+            "[sandbox\nenabled = false\n",
+        )
+        .unwrap();
+        record_relaxations_set_in_files(&state, None)
+            .await
+            .expect("a file not yet in force does not stop the turn");
+        assert!(security_summaries(&storage).await.is_empty());
     }
 
     /// The install's file edited by hand is recorded once the edit is in
