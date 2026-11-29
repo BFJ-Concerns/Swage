@@ -2855,7 +2855,12 @@ mod tests {
             )
             .await
             .expect_err("a recovered approval without a waiter cannot release its call");
-        assert!(error.to_string().contains("expired"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("nothing is waiting for an answer"),
+            "{error}"
+        );
 
         let stored_approval = storage
             .get_approval(approval.id)
