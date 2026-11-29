@@ -20,9 +20,10 @@
 //! default — tightened. The approval prompts' direction comes from the tools
 //! a turn would ask about before and after, bundles expanded. A write that
 //! changes nothing records nothing. A scope's file can also be edited by
-//! hand: each turn compares what the files of the scopes it runs under hold
-//! with what was last recorded for them and records a difference once, the
-//! same kind of record with the file as its source. These records are the ones a relaxation
+//! hand: each turn compares the scopes it runs under with what was last
+//! recorded for them — the install on the checks in force, which take its
+//! file's edits at restart, a topic on what its own file holds — and records
+//! a difference once, the same kind of record with the file as its source. These records are the ones a relaxation
 //! leaves: a turn run under it records only its own isolation. A write takes
 //! effect for the next turn: the install's active configuration is updated
 //! in place, and a topic's file is read by every turn that runs under it.
@@ -103,8 +104,9 @@ pub async fn save_security_settings(
 /// Record, once, a change to a turn's scopes that the audit trail does not
 /// yet hold: a `config.toml` edited by hand rather than saved here. The
 /// install is compared always, and the turn's topic when it has settings of
-/// its own. Each scope is compared on its own overrides — what its file
-/// holds — with the last record for it, or, with none, with holding none;
+/// its own. The install is compared on the checks in force and a topic on
+/// its own overrides — what its file holds — each with the last record for
+/// it, or, with none, with the reading it had before its file held anything;
 /// so a topic inheriting the install's settings adds nothing, and a save
 /// made here is not recorded twice. A difference is recorded as a save is,
 /// its summary naming the way each check moved from the last reading.
@@ -151,8 +153,19 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
         }
         None => unconfigured_reading(state, &current).await?,
     };
-    let overrides = |reading: &SecuritySettingsResponse| serde_json::to_value(&reading.overrides);
-    if overrides(&prior).map_err(snapshot_error)? == overrides(&current).map_err(snapshot_error)? {
+    // What a hand edit changes, as each scope's reading shows it. The
+    // install's file takes effect when the gateway restarts and its active
+    // configuration reloads, so the install is compared on the checks in
+    // force: an edit is recorded once it applies, with the direction it has.
+    // A topic's file is read by every turn, while its checks in force also
+    // follow the install's, so a topic is compared on what it holds itself.
+    let changed_by_hand = |reading: &SecuritySettingsResponse| match reading.scope {
+        SettingsScope::Install => serde_json::to_value(&reading.effective),
+        SettingsScope::Topic { .. } => serde_json::to_value(&reading.overrides),
+    };
+    if changed_by_hand(&prior).map_err(snapshot_error)?
+        == changed_by_hand(&current).map_err(snapshot_error)?
+    {
         return Ok(());
     }
     let prior_gated = gated_tools_for(state, &resolved.location, &prior.effective)?;
@@ -1407,6 +1420,52 @@ mod tests {
                 "security settings saved for the install: sandbox relaxed",
                 "security settings saved for topic Orchard: approval prompts tightened",
                 "security settings found in the configuration file for topic Orchard: approval prompts relaxed",
+            ]
+        );
+    }
+
+    /// The install's file edited by hand is recorded once the edit is in
+    /// force, after the restart that reloads it, and with its direction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_install_file_edit_is_recorded_when_it_applies() {
+        let (state, storage, root) = fixture().await;
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"require_approval": [
+                "shell", "file_edit", "file_write", "python_execute", "browser_navigate"
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .expect("install save");
+        std::fs::write(
+            root.path().join("config.toml"),
+            "[tools]\nrequire_approval = [\"shell\", \"file_edit\", \"file_write\", \"python_execute\"]\n",
+        )
+        .unwrap();
+        // Before the restart the running gateway still asks about the tool.
+        record_relaxations_set_in_files(&state, None)
+            .await
+            .expect("reconcile");
+        // The restart: the active configuration reloads from the file.
+        let reloaded = swage_config::load_resolved_config_from(
+            root.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .expect("reload");
+        *state.runtime_config.write().unwrap() = reloaded;
+        for _ in 0..2 {
+            record_relaxations_set_in_files(&state, None)
+                .await
+                .expect("reconcile");
+        }
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for the install: approval prompts tightened",
+                "security settings found in the configuration file for the install: approval prompts relaxed",
             ]
         );
     }
