@@ -57,6 +57,8 @@
     topics?: Topic[];
     // The memory page a notice link names, opened on the memory tab.
     memoryPage?: MemoryPageAddress | null;
+    // The provider a failed turn's link names, brought into view on Providers.
+    provider?: string | null;
     onSettingsSaved?: () => void | Promise<void>;
     onNavigate?: (path: string) => void;
   }
@@ -66,6 +68,7 @@
     topicId = null,
     topics = [],
     memoryPage = null,
+    provider = null,
     onSettingsSaved,
     onNavigate,
   }: Props = $props();
@@ -538,6 +541,7 @@
         <ProviderSettingsPanel
           bind:settings
           {savedProviderIds}
+          focusProvider={provider}
           {isPersisting}
           bind:error
         />

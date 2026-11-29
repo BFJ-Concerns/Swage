@@ -288,7 +288,7 @@ describe("SettingsPage", () => {
       expect(document.querySelector(".provider-collapse")?.textContent).toContain("Governed credential");
       expect(input.disabled).toBe(true);
       expect(settingsApi.fetchProviderSecrets).toHaveBeenCalledTimes(2);
-      if (record === "failed") expect(document.body.textContent).toContain("Could not load stored credentials.");
+      if (record === "failed") expect(document.body.textContent).toContain("Could not load stored credentials");
       const select = document.querySelector<HTMLSelectElement>(".provider-body select")!;
       select.value = ""; select.dispatchEvent(new Event("change", { bubbles: true }));
       await flushUi();
@@ -320,6 +320,32 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".provider-head h2")?.textContent).toBe("Homelab proxy");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers["homelab-proxy"].display_name).toBe("Homelab proxy");
+  });
+
+  it("lets a failed credential listing be retried in place, which re-enables rotation", async () => {
+    const settings = configuredProvider("stored");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSecrets).mockRejectedValueOnce(new Error("Service unavailable"));
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    expect(input.disabled).toBe(true);
+    buttonNamed("Retry").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Could not load stored credentials");
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.disabled).toBe(false);
+  });
+
+  it("selects the provider a failure link names", async () => {
+    const settings = configuredProvider();
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second proxy" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers", provider: "second" } });
+    await flushUi();
+    const selected = document.querySelector('[data-provider-id="second"]');
+    expect(selected).not.toBeNull();
+    expect(vi.mocked(settingsApi.discoverModels).mock.calls[0]?.[0]).toBe("second");
   });
 
   it("tells apart default model choices from providers sharing a name", async () => {

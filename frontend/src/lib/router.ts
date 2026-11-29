@@ -46,6 +46,9 @@ export interface Route {
   // memory page to open — the target of the curator's change notice — with
   // `?scope=` (`general` or a topic id) naming the scope that holds it.
   settingsMemoryPage: MemoryPageAddress | null;
+  // Set with the providers settings tab when the URL's `?provider=` names
+  // the provider to bring into view — the target of a failed turn's link.
+  settingsProvider: string | null;
   // Set when a conversation ID from the URL was not found in the gateway.
   // The route falls back to "/" and the UI shows a "not found" notice.
   notFound: boolean;
@@ -63,6 +66,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
     settingsTopicSlug: null,
     settingsTopicTab: null,
     settingsMemoryPage: null,
+    settingsProvider: null,
     notFound,
   };
 }
@@ -115,6 +119,7 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
  *   /library                            → the shared surface library's catalogue
  *   /workflow-runs/:id                  → read back that run's record and terminal account
  *   /settings/memory?reference=:ref     → the memory settings tab with that page open
+ *   /settings/providers?provider=:id    → the providers settings tab with that provider in view
  *   anything else                       → treated as root (unrecognised paths get SPA fallback)
  */
 export function parseRoute(location: string): Route {
@@ -158,6 +163,7 @@ export function parseRoute(location: string): Route {
       ...rootRoute(pathname),
       settingsTab,
       settingsMemoryPage: settingsTab === "memory" ? memoryPageAddress(query) : null,
+      settingsProvider: settingsTab === "providers" ? query.get("provider") : null,
     };
   }
   return rootRoute();
