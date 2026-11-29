@@ -31,7 +31,8 @@
 //!   its own — reaches the context whole, with the tool calls, tool results
 //!   and images it carries beyond the role and text the script sees. A
 //!   message the script writes is text in the `system`, `user` or
-//!   `assistant` role.
+//!   `assistant` role. A composition that carries a tool result without the
+//!   message that raised its call fails, as a provider would refuse it.
 //! - `omit(name, reason)` — declares that the composition deliberately leaves
 //!   the named element out, and why.
 //!
@@ -61,7 +62,7 @@ use std::time::{Duration, Instant};
 
 use swage_config::HierarchyLevel;
 use swage_config::model::ContextConfig;
-use swage_core::{ChatMessage, Role};
+use swage_core::{ChatMessage, Role, tool_result_without_its_call};
 use swage_isolate::{IsolateLimits, Program};
 
 use crate::assembly::{
@@ -253,6 +254,12 @@ fn compose(
         .iter()
         .flat_map(|block| block.messages.iter().cloned())
         .collect();
+    if let Some(unanswered) = tool_result_without_its_call(&assembled) {
+        return Err(format!(
+            "assembly '{name}' composed a context a provider would refuse: {unanswered}; \
+             pass on a tool round whole"
+        ));
+    }
 
     report.elements = blocks
         .iter()
@@ -1059,6 +1066,34 @@ mod tests {
             panic!("expected one assembly error: {:?}", output.report.errors);
         };
         assert!(error.message.contains("'tool' role"), "{error:?}");
+    }
+
+    /// A composition that keeps a tool result and cuts the call it answers
+    /// is one a provider refuses: it fails the assembly and the default
+    /// serves.
+    #[test]
+    fn a_tool_result_cut_from_its_call_falls_back_to_the_default_assembly() {
+        let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(
+            history_with_tool_round_and_image(),
+        ))];
+        let output = assemble_source(
+            "add(elements[0].messages.slice(-2)); omit('history', 'the recent messages');",
+            &elements,
+        );
+        assert_eq!(output.report.assembly_name, "default");
+        let [error] = output.report.errors.as_slice() else {
+            panic!("expected one assembly error: {:?}", output.report.errors);
+        };
+        assert!(
+            error
+                .message
+                .contains("message 0 is the result of tool call 'call-1'"),
+            "{error:?}"
+        );
+        assert_eq!(
+            swage_core::tool_result_without_its_call(&output.messages),
+            None
+        );
     }
 
     #[test]

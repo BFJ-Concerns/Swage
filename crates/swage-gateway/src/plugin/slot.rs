@@ -563,6 +563,12 @@ impl PluginSlot {
         if messages.is_empty() {
             return Err(format!("{}: the slot composed no messages", self.plugin));
         }
+        if let Some(unanswered) = swage_core::tool_result_without_its_call(&messages) {
+            return Err(format!(
+                "{}: the composition would be refused by a provider: {unanswered}",
+                self.plugin
+            ));
+        }
         let composed = message_values(&messages);
         // The report is built from what the host supplied and did: a
         // plugin's account names which supplied elements it carried and what
@@ -1508,18 +1514,30 @@ mod tests {
             ("missing", None, true),
             ("missing", Some(50), true),
         ] {
+            let mut history = vec![
+                ChatMessage::new(Role::User, "old conversation ".repeat(80)),
+                ChatMessage::new(Role::Assistant, "old answer ".repeat(80)),
+                ChatMessage::new(Role::User, "latest question"),
+            ];
+            if name == "default" {
+                history.push(ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![swage_core::ToolCall {
+                        call_id: "call-1".into(),
+                        name: "file_list".into(),
+                        arguments: json!({}),
+                    }],
+                ));
+                history.push(ChatMessage::tool_result("call-1", "tool answer"));
+            } else {
+                history.push(ChatMessage::new(
+                    Role::Assistant,
+                    "an ordinary history entry",
+                ));
+            }
+            history.push(ChatMessage::new(Role::Assistant, "latest answer"));
             let mut elements: Vec<Box<dyn ContextElement>> = vec![
-                Box::new(History(vec![
-                    ChatMessage::new(Role::User, "old conversation ".repeat(80)),
-                    ChatMessage::new(Role::Assistant, "old answer ".repeat(80)),
-                    ChatMessage::new(Role::User, "latest question"),
-                    if name == "default" {
-                        ChatMessage::tool_result("call-1", "tool answer")
-                    } else {
-                        ChatMessage::new(Role::Assistant, "an ordinary history entry")
-                    },
-                    ChatMessage::new(Role::Assistant, "latest answer"),
-                ])),
+                Box::new(History(history)),
                 Box::new(swage_context::prompts::PromptsElement::new(vec![
                     swage_config::prompt_rule::PromptRule {
                         priority: 100,
@@ -1829,6 +1847,14 @@ mod tests {
             Box::new(Element("prompts", "be brief")),
             Box::new(History(vec![
                 ChatMessage::new(Role::User, "hello"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![swage_core::ToolCall {
+                        call_id: "call-1".into(),
+                        name: "file_list".into(),
+                        arguments: json!({}),
+                    }],
+                ),
                 ChatMessage::tool_result("call-1", "the tool's answer"),
             ])),
         ];
@@ -1853,7 +1879,7 @@ mod tests {
                 kernel,
             )
             .expect("composes");
-        assert_eq!(output.messages.len(), 4);
+        assert_eq!(output.messages.len(), 5);
         assert_eq!(output.messages[0].role(), Role::System);
         assert_eq!(
             output.messages[0].text_content(),
@@ -1862,8 +1888,8 @@ mod tests {
         assert_eq!(output.messages[2].text_content(), "hello");
         // A message handed back as given keeps its shape: the tool result
         // is still a tool result, answering its call.
-        assert_eq!(output.messages[3].role(), Role::Tool);
-        assert_eq!(output.messages[3].tool_call_id(), Some("call-1"));
+        assert_eq!(output.messages[4].role(), Role::Tool);
+        assert_eq!(output.messages[4].tool_call_id(), Some("call-1"));
         assert_eq!(
             output.report.total_tokens,
             tokeniser.count_messages(&output.messages),
@@ -1893,6 +1919,32 @@ mod tests {
             .expect_err("refused");
         assert!(
             error.contains("message 1 of the composition is a tool result without its call"),
+            "{error}"
+        );
+
+        // Handing back a tool result and leaving out the call it answers
+        // is the slot's failure too: a provider would refuse the request.
+        let cutting = slot(
+            "cutting",
+            "[[provides.slots]]\nname = \"context_program\"",
+            r#"swage.provide.slot("context_program", (input) => ({
+                messages: input.elements.find((e) => e.name === "history").messages.slice(-1),
+            }));"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        let error = cutting
+            .context_program(
+                &elements,
+                &variables,
+                &tokeniser,
+                "default",
+                &swage_config::ResolvedConfig::default().context,
+                kernel,
+            )
+            .expect_err("refused");
+        assert!(
+            error.contains("message 0 is the result of tool call 'call-1'"),
             "{error}"
         );
     }
