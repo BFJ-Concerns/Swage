@@ -636,6 +636,23 @@ impl DelegationExecutor {
                 {
                     return Err(e);
                 }
+                // A child that failed keeps why on its own turn, so its
+                // conversation says what happened, as a conversation's own
+                // failed turn does. A cancelled child needs no explanation.
+                if self
+                    .storage
+                    .get_turn(turn_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.state == TurnState::Failed)
+                    && let Err(error) = self
+                        .storage
+                        .record_turn_failure_message(turn_id, &e.to_string())
+                        .await
+                {
+                    tracing::warn!(%turn_id, %error, "failed to record the delegated turn's failure");
+                }
                 let mut failure_payload = serde_json::json!({
                     "error": e.to_string(),
                 });
@@ -962,6 +979,110 @@ mod tests {
             .expect("list child turns");
         assert_eq!(turns.len(), 1, "expected one child turn");
         assert_eq!(turns[0].state, TurnState::Failed);
+    }
+
+    struct FailingStreamProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingStreamProvider {
+        fn model_id(&self) -> &str {
+            "failing-stream"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("delegated turns stream")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("delegated turns stream")
+        }
+
+        fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(stream::iter([StreamChunk::Error {
+                message: "the provider answered HTTP 500".into(),
+            }]))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_child_keeps_why_on_its_turn() {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
+        let topic = storage.general_scope().await.expect("default topic");
+        let storage_trait: Arc<dyn Storage> = storage.clone();
+        let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
+        let delegate_message = router
+            .send_message(NewAgentMessage {
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({ "task": "Do the work" }),
+            })
+            .await
+            .expect("create delegate message");
+        let executor = DelegationExecutor {
+            execution_isolation: None,
+            storage: storage_trait,
+            provider: Arc::new(FailingStreamProvider),
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            delegation_handler: None,
+            router,
+            active_delegations: ActiveDelegations::new(),
+            context_assembler: Arc::new(PassthroughAssembler),
+            snapshot_recorder: None,
+        };
+        let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
+
+        let result = executor
+            .execute_delegation(
+                &delegate_message,
+                None,
+                None,
+                topic.id,
+                config,
+                swage_config::ContextTransferConfig::default(),
+                None,
+                serde_json::json!({"dispatch_bound_agent_id": "agent-a"}),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a failed child still answers with its Result");
+        let error = result.payload["error"]
+            .as_str()
+            .expect("the Result carries the failure")
+            .to_owned();
+
+        let sessions = storage
+            .list_sessions_by_agent_id("agent-b")
+            .await
+            .expect("list child sessions");
+        let threads = storage
+            .list_by_session(sessions[0].id)
+            .await
+            .expect("list child threads");
+        let turns = storage
+            .list_turns_by_thread(threads[0].id)
+            .await
+            .expect("list child turns");
+        assert_eq!(turns[0].state, TurnState::Failed);
+        assert_eq!(turns[0].failure_message.as_deref(), Some(error.as_str()));
+        assert!(error.contains("the provider answered HTTP 500"), "{error}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
