@@ -916,6 +916,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     assembly_report.tool_scope = Some(serde_json::json!({
         "effective_root": tool_root.path,
     }));
+    assembly_report.effective_tool_permissions = Some(effective_tool_permissions_record(&config));
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.

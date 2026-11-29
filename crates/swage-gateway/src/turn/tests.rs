@@ -12795,6 +12795,10 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         }),
         "the upstream bound must keep shell out even though both immediate sender and child grant it"
     );
+    assert!(
+        child_snapshot["tool_scope"]["effective_root"].is_string(),
+        "a delegated turn's diagnostics must record the root passed to its tools"
+    );
     assert_eq!(
         child_snapshot["provider_visible"]["requests"][0]["request"]["provider"],
         serde_json::json!("capturing-multi-round"),
@@ -20480,6 +20484,11 @@ async fn assembly_report_persisted_as_context_snapshot() {
         parsed["tool_scope"]["effective_root"],
         serde_json::json!(expected),
         "turn diagnostics must record the root passed to tools"
+    );
+    assert_eq!(
+        parsed["effective_tool_permissions"],
+        crate::turn::effective_tool_permissions_record(&state.active_config()),
+        "an ordinary turn's diagnostics must record what its tools may do"
     );
     let provider_request = &parsed["provider_visible"]["requests"][0];
     assert_eq!(provider_request["round"], serde_json::json!(1));
