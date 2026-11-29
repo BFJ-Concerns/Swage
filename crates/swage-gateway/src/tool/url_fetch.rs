@@ -223,6 +223,13 @@ impl UrlFetchTool {
         let is_html = content_type.contains("text/html");
         let is_text_response =
             content_type.contains("text/") || content_type.contains("application/json");
+        // A refused type is refused on its header: nothing of its body is taken.
+        if !is_html && !is_text_response {
+            return Err(ToolError::ExecutionFailed {
+                name: self.name().to_owned(),
+                message: format!("Unsupported content type: {content_type}"),
+            });
+        }
         if offset_bytes > 0 && is_html {
             return Err(ToolError::InvalidParameters {
                 name: self.name().to_owned(),
@@ -295,19 +302,9 @@ impl UrlFetchTool {
 
         // Dispatch on content type.
         let text = if is_html {
-            // Convert HTML to readable plain text.
             html_to_text(&body_bytes)
-        } else if is_text_response {
-            // Plain text and JSON can be returned as-is.
-            String::from_utf8_lossy(&body_bytes).into_owned()
         } else {
-            // Binary content types — reject with a clear message, and keep
-            // nothing: an unsupported body is not a capture candidate.
-            let _ = tokio::fs::remove_file(&raw_body_artifact_path.absolute).await;
-            return Err(ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: format!("Unsupported content type: {content_type}"),
-            });
+            String::from_utf8_lossy(&body_bytes).into_owned()
         };
 
         let retained = RetainedBody {
