@@ -645,7 +645,9 @@ async fn forward_anthropic_stream(
         }
     }
 
-    if tool_acc.pending.is_some() {
+    // A tool call the output limit cut off is left without its closing
+    // block; the reply reads as cut short, not as a broken stream.
+    if tool_acc.pending.is_some() && witness.witness.stop_reason.as_deref() != Some("max_tokens") {
         let _ = tx.send(witness.witness_chunk());
         let _ = tx.send(StreamChunk::Error {
             message: "Anthropic stream ended before its tool call finished".into(),

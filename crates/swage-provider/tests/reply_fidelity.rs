@@ -142,34 +142,6 @@ async fn chat_completions_delivers_a_tool_call_with_empty_arguments() {
 }
 
 #[tokio::test]
-async fn chat_completions_rejects_truncated_tool_arguments() {
-    let body = events(
-        &[
-            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"search","arguments":"{\"query\":"}}]}}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
-        ],
-        false,
-    ) + "data: [DONE]\n\n";
-    let (config, server) = server("text/event-stream", body);
-    let chunks: Vec<_> = OpenAiProvider::from_config(config)
-        .stream(request())
-        .collect()
-        .await;
-    server.join().unwrap();
-    assert!(
-        chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
-        "{chunks:?}"
-    );
-    assert!(
-        !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-    );
-}
-
-#[tokio::test]
 async fn anthropic_reports_both_token_counts_once() {
     let body = events(
         &[
@@ -453,4 +425,83 @@ fn responses_recognises_the_deployed_gpt_6_reasoning_model() {
         "http://localhost",
     ));
     assert!(provider.effort_capability("gpt-6.1-sol").is_some());
+}
+
+/// What every adapter reports when the output limit stops the model part-way
+/// through a tool call's arguments: the reply cut short, with no tool call.
+fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
+    assert!(
+        !chunks.iter().any(|chunk| matches!(
+            chunk,
+            StreamChunk::ToolUse { .. } | StreamChunk::Error { .. }
+        )),
+        "{chunks:?}"
+    );
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Length)
+        }),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":75,"completion_tokens":300}}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn responses_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let call = json!({"type":"function_call","status":"incomplete","call_id":"call_1","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
+    let body = events(
+        &[
+            json!({"type":"response.output_item.done","item":call}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[call],"usage":{"input_tokens":75,"output_tokens":300}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+/// The tool_use block is left open: no `content_block_stop` arrives for it.
+#[tokio::test]
+async fn anthropic_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":32}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"story.md\",\"content\":\"The lamp"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":4,"output_tokens":300}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
 }

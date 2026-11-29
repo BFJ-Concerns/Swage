@@ -614,6 +614,11 @@ impl ResponsesProvider {
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
                         return Vec::new();
                     }
+                    // The output limit leaves a call `incomplete`, its arguments cut
+                    // off; the `response.incomplete` that follows says why.
+                    if item.get("status").and_then(Value::as_str) == Some("incomplete") {
+                        return Vec::new();
+                    }
                     match Self::parse_function_call_item(item) {
                         Ok(call) => {
                             *saw_tool_call = true;
