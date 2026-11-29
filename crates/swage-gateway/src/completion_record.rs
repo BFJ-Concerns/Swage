@@ -392,6 +392,10 @@ impl LlmProvider for RecordingProvider {
         self.inner.provider_request_destination(request, stream)
     }
 
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        self.inner.sends_requests(request)
+    }
+
     async fn count_tokens(
         &self,
         request: &CompletionRequest,

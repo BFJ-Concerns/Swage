@@ -246,6 +246,10 @@ impl LlmProvider for CircuitBreakerProvider {
         self.inner.provider_request_destination(request, stream)
     }
 
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        self.inner.sends_requests(request)
+    }
+
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
         self.inner.effort_capability(model)
     }

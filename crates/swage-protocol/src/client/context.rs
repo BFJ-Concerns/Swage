@@ -274,6 +274,9 @@ pub enum ProviderAttemptOutcome {
     Succeeded,
     Failed,
     Interrupted,
+    /// Nothing left the gateway: the provider answers every request with
+    /// the reason it cannot send, recorded as the attempt's error.
+    NotSent,
 }
 
 #[cfg(test)]
