@@ -634,7 +634,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         session.agent_id.clone(),
         &config,
         output_schema_override,
-        &tool_root.path,
+        &tool_root,
         allowed_paths,
     );
     let output_directory = managed_scratch_workspace(&state.config_root, &scope, session.id);

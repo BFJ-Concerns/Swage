@@ -674,7 +674,20 @@ pub(crate) fn build_sandbox_config(
     let active_grant = workspace_policy
         .and_then(|policy| policy.active_workspace.as_ref())
         .filter(|grant| sandbox_path(&grant.path) == working_directory);
-    let active_can_write = active_grant.is_none_or(|grant| grant.can_write);
+    let managed_scratch =
+        agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch);
+    let active_can_write = match active_grant {
+        Some(grant) => grant.can_write,
+        None if managed_scratch => true,
+        None => {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: format!(
+                    "no current workspace grant for the turn's working directory {}",
+                    working_directory.display()
+                ),
+            });
+        }
+    };
     granted.push(working_directory.clone());
     if active_can_write {
         builder = builder.write_path(&working_directory);

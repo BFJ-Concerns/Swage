@@ -6,6 +6,14 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// How the gateway selected the directory tools run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolRootSource {
+    WorkerPlacement,
+    AttachedWorkspace,
+    ManagedScratch,
+}
+
 /// Configuration for an agent instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -23,8 +31,9 @@ pub struct AgentConfig {
     /// Maximum number of validation retry attempts when output doesn't match
     /// the schema. 0 means no retries — first failure is final.
     pub max_output_retries: u32,
-    /// Whether `working_directory` came from a caller-resolved execution scope.
-    pub has_resolved_workspace: bool,
+    /// Set when the caller resolves the working directory. The sandbox uses
+    /// its source to distinguish managed scratch from a revocable grant.
+    pub working_directory_source: Option<ToolRootSource>,
     /// Working directory exposed to tools executed within this agent.
     pub working_directory: PathBuf,
     /// Gateway-governed allowed path roots for tool execution.
@@ -94,7 +103,7 @@ impl AgentConfig {
             metadata: HashMap::new(),
             output_schema: None,
             max_output_retries: 3,
-            has_resolved_workspace: false,
+            working_directory_source: None,
             working_directory: PathBuf::new(),
             allowed_paths: Vec::new(),
             tool_output_directory: None,
@@ -123,13 +132,26 @@ impl AgentConfig {
     }
 
     pub fn with_workspace(
-        mut self,
+        self,
         working_directory: impl Into<PathBuf>,
         allowed_paths: Vec<PathBuf>,
     ) -> Self {
+        self.with_tool_root(
+            working_directory,
+            allowed_paths,
+            ToolRootSource::AttachedWorkspace,
+        )
+    }
+
+    pub fn with_tool_root(
+        mut self,
+        working_directory: impl Into<PathBuf>,
+        allowed_paths: Vec<PathBuf>,
+        source: ToolRootSource,
+    ) -> Self {
         self.working_directory = working_directory.into();
         self.allowed_paths = allowed_paths;
-        self.has_resolved_workspace = true;
+        self.working_directory_source = Some(source);
         self
     }
 
@@ -144,7 +166,7 @@ impl AgentConfig {
                 "agent_id must not be empty".into(),
             ));
         }
-        if !self.has_resolved_workspace {
+        if self.working_directory_source.is_none() {
             return Err(crate::AgentError::InvalidConfig(
                 "working_directory must be resolved with AgentConfig::with_workspace".into(),
             ));
@@ -173,7 +195,7 @@ mod tests {
             CompactionThreshold::MessageCount(100)
         );
         assert!(config.metadata.is_empty());
-        assert!(!config.has_resolved_workspace);
+        assert!(config.working_directory_source.is_none());
         assert_eq!(config.working_directory, PathBuf::new());
         assert!(config.allowed_paths.is_empty());
     }
