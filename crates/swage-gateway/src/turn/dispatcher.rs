@@ -795,12 +795,6 @@ pub(crate) fn build_sandbox_config(
             }
         }
     }
-    // The variables the operator passes through to every command.
-    for key in &config.sandbox.environment_passthrough {
-        if let Ok(value) = std::env::var(key) {
-            policy.environment.insert(key.clone(), value);
-        }
-    }
     Ok(policy)
 }
 

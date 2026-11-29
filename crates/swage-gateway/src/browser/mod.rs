@@ -841,6 +841,9 @@ pub fn chromium_command(
     no_sandbox: bool,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(binary);
+    // The browser an agent drives is given the constructed environment,
+    // never the gateway's own.
+    swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
     command
         .arg("--headless=new")
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -1292,6 +1295,29 @@ mod tests {
             message.contains("retry after the previous browser exits, or restart the gateway"),
             "launch failure has no recovery advice: {message}"
         );
+    }
+
+    /// The browser is started in the constructed environment: a variable
+    /// of the gateway's own that nothing names does not reach it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_browser_is_started_without_the_gateways_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("environment");
+        let browser = dir.path().join("browser");
+        std::fs::write(&browser, format!("#!/bin/sh\nenv > '{}'\n", seen.display())).unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: the variable is this test's own, and nextest runs each
+        // test in a process of its own.
+        unsafe { std::env::set_var("SWAGE_TEST_UNNAMED_VARIABLE", "kept-out") };
+        let status = chromium_command(&browser, dir.path(), 0, false)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let environment = std::fs::read_to_string(&seen).unwrap();
+        assert!(!environment.contains("kept-out"), "{environment}");
+        assert!(environment.contains("PATH="), "{environment}");
     }
 
     #[test]

@@ -81,9 +81,6 @@ pub trait NestedToolHost: Send + Sync {
 pub struct PythonWorkerRuntime {
     config: PythonExecuteToolConfig,
     runtime: Arc<ResolvedPythonRuntime>,
-    /// The gateway's variables an unsandboxed worker is given beyond the
-    /// constructed environment's own.
-    environment_passthrough: Vec<String>,
 }
 
 impl PythonWorkerRuntime {
@@ -92,16 +89,7 @@ impl PythonWorkerRuntime {
         Ok(Self {
             config,
             runtime: Arc::new(runtime),
-            environment_passthrough: Vec::new(),
         })
-    }
-
-    /// Pass the named variables of the gateway's environment to a worker
-    /// that runs without the sandbox, as `[sandbox] environment_passthrough`
-    /// lists them.
-    pub fn with_environment_passthrough(mut self, names: Vec<String>) -> Self {
-        self.environment_passthrough = names;
-        self
     }
 
     pub fn config(&self) -> &PythonExecuteToolConfig {
@@ -185,11 +173,7 @@ impl PythonWorkerRuntime {
                 .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
             build_sandboxed_command(&self.runtime, &worker_dir, policy, proxy.as_ref())?
         } else {
-            let mut command = build_unsandboxed_command(
-                &self.runtime,
-                &worker_dir,
-                &self.environment_passthrough,
-            );
+            let mut command = build_unsandboxed_command(&self.runtime, &worker_dir);
             command.kill_on_drop(true);
             command
         };
@@ -633,14 +617,9 @@ impl WorkerDirectory {
 fn build_unsandboxed_command(
     runtime: &ResolvedPythonRuntime,
     worker_dir: &WorkerDirectory,
-    environment_passthrough: &[String],
 ) -> Command {
     let mut command = Command::new(&runtime.executable_path);
-    swage_sandbox::construct_environment(
-        &mut command,
-        environment_passthrough,
-        swage_sandbox::CommandNetwork::Host,
-    );
+    swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
     command.args(worker_python_startup_args(runtime));
     command.current_dir(worker_dir.work_dir());
     apply_environment(&mut command, &runtime.environment);
@@ -793,7 +772,6 @@ mod tests {
                 environment,
                 read_only_mounts: vec![],
             }),
-            environment_passthrough: Vec::new(),
         }
     }
 

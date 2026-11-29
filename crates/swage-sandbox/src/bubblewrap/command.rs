@@ -173,7 +173,7 @@ pub fn policy_command(
     // selector, command configuration, askpass or provider credential can
     // become a second authority; what else a command needs the host names
     // in the policy's environment.
-    crate::construct_environment(&mut cmd, &[], crate::CommandNetwork::Isolated);
+    crate::construct_environment(&mut cmd, crate::CommandPlacement::Sandboxed);
     // Git reads the operator's own system and global configuration, as it
     // would outside the sandbox: HOME, XDG_CONFIG_HOME and the GIT_CONFIG_*
     // file selectors the constructed environment carries locate it.

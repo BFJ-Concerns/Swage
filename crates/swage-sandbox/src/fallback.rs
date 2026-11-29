@@ -119,7 +119,7 @@ impl Sandbox for FallbackSandbox {
         // The constructed environment, as a sandboxed child is given: no
         // provider key, the secret store's key or anything else of the
         // gateway's own. The policy's environment carries the rest.
-        crate::construct_environment(&mut cmd, &[], crate::CommandNetwork::Isolated);
+        crate::construct_environment(&mut cmd, crate::CommandPlacement::Sandboxed);
         // Tell the agent where to connect.
         cmd.env("SWAGE_IPC_SOCKET", socket_path.as_os_str());
         let config_json =

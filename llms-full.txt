@@ -516,13 +516,16 @@ turn boundary is `SandboxDisabled`, and the audit trail carries an
 `execution_isolation_degraded` are kept for a sandbox that was meant to run
 and could not.
 
-A command an agent runs never inherits the gateway's environment, sandboxed
-or not: it gets the variables `constructed_environment`
-(`swage-sandbox/src/environment.rs`) names — path, home, locale, terminal,
-tool caches, git configuration selectors, and the proxy variables on the
-host's network — plus the names in `sandbox.environment_passthrough`, read
-from the install's configuration for commands run without the sandbox. The
-secret store's key and provider keys are never among them.
+No process the gateway starts for an agent inherits the gateway's
+environment, sandboxed or not — a command, the Python worker, the driven
+browser, or the operator's git credential and signing programs run for a
+sandboxed git. Each gets the variables `constructed_environment`
+(`swage-sandbox/src/environment.rs`) names: path, home, locale, terminal,
+tool caches and git configuration selectors; the proxy variables off the
+sandbox's network; for the operator's own programs, their SSH agent,
+session bus, runtime directory and GnuPG home; and the names in the
+install's `sandbox.environment_passthrough`, read when the gateway starts.
+The secret store's key and provider keys are never among them.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 

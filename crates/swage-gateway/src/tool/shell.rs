@@ -38,11 +38,10 @@ pub enum ShellEnvironment {
     /// The process's own: inside a sandbox child, whose environment is
     /// already the constructed one the host gave it.
     Inherited,
-    /// The constructed environment (`swage_sandbox::constructed_environment`)
-    /// with the operator's pass-through names, wherever the tool runs in the
-    /// gateway or a device process, whose own environment holds what no
-    /// command is given.
-    Constructed { passthrough: Vec<String> },
+    /// The constructed environment (`swage_sandbox::constructed_environment`),
+    /// wherever the tool runs in the gateway or a device process, whose own
+    /// environment holds what no command is given.
+    Constructed,
 }
 
 #[async_trait]
@@ -115,11 +114,10 @@ impl Tool for ShellTool {
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
-        if let ShellEnvironment::Constructed { passthrough } = &self.environment {
+        if let ShellEnvironment::Constructed = self.environment {
             swage_sandbox::construct_environment(
                 &mut process,
-                passthrough,
-                swage_sandbox::CommandNetwork::Host,
+                swage_sandbox::CommandPlacement::Host,
             );
         }
         process
@@ -524,10 +522,9 @@ mod tests {
         let tool = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 1024 * 1024,
-            environment: ShellEnvironment::Constructed {
-                passthrough: vec!["SWAGE_TEST_PASSED_VARIABLE".into()],
-            },
+            environment: ShellEnvironment::Constructed,
         };
+        swage_sandbox::configure_environment_passthrough(vec!["SWAGE_TEST_PASSED_VARIABLE".into()]);
         let result = tool
             .execute(json!({"command": "env"}), &ctx())
             .await

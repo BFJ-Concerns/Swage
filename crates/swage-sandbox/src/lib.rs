@@ -69,7 +69,7 @@ pub fn governed_command(
     command.arg(SANDBOX_EXEC_FLAG).arg(program).args(args);
     // The constructed environment, the policy's own variables, the rules,
     // and what the caller adds — never the gateway's own variables.
-    construct_environment(&mut command, &[], CommandNetwork::Isolated);
+    construct_environment(&mut command, CommandPlacement::Sandboxed);
     command.envs(&config.environment);
     command.env(SANDBOX_CONFIG_ENV, config_json);
     if let Some(root) = program.parent() {
@@ -84,7 +84,8 @@ pub use egress::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
 };
 pub use environment::{
-    CommandNetwork, PROXY_VARIABLES, construct_environment, constructed_environment,
+    CommandPlacement, PROXY_VARIABLES, configure_environment_passthrough, construct_environment,
+    constructed_environment,
 };
 pub use fallback::FallbackSandbox;
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};

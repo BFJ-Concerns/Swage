@@ -4,10 +4,12 @@
 //! secret store's key, provider keys and whatever else the gateway was
 //! started with. It is built from nothing: the development settings named
 //! here, the operator's proxy where the command reaches the host's network,
-//! the variables the operator lists in `[sandbox] environment_passthrough`,
+//! the operator's session for the operator's own programs, the variables
+//! the install lists in `[sandbox] environment_passthrough`,
 //! and what the caller adds for the command itself.
 
 use std::ffi::OsString;
+use std::sync::RwLock;
 
 /// The gateway's variables every agent command takes: where programs,
 /// home, locale, terminal and the operator's tool caches and git
@@ -60,29 +62,63 @@ pub const PROXY_VARIABLES: &[&str] = &[
     "no_proxy",
 ];
 
-/// Where the command reaches the network: the host's network takes the
-/// operator's proxy, an isolated or proxied one does not.
+/// What the operator's own programs on the host — their git credential
+/// helpers and signing programs — also need: the agents and session bus a
+/// keyring or a signing key is reached through.
+const OPERATOR_SESSION_VARIABLES: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "GNUPGHOME",
+    "GPG_AGENT_INFO",
+];
+
+/// Where the command runs, which decides what it takes beyond the
+/// development settings and the pass-through names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandNetwork {
+pub enum CommandPlacement {
+    /// Inside the sandbox, whose policy names what else it is given.
+    Sandboxed,
+    /// On the host's network without the sandbox: the operator's proxy too.
     Host,
-    Isolated,
+    /// One of the operator's own programs the gateway runs on the host for
+    /// an agent's request: the proxy and the operator's session too.
+    OperatorProgram,
+}
+
+/// The install's pass-through names, `[sandbox] environment_passthrough`.
+static PASSTHROUGH: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Set the names every command is also given from the gateway's
+/// environment: the install's `[sandbox] environment_passthrough`, set once
+/// the gateway or a device has loaded its configuration.
+pub fn configure_environment_passthrough(names: Vec<String>) {
+    *PASSTHROUGH
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = names;
 }
 
 /// The gateway's variables a command started for an agent takes: the
-/// development settings, the proxy on the host's network, and the names in
-/// `passthrough`, each where the gateway has it set.
-pub fn constructed_environment(
-    passthrough: &[String],
-    network: CommandNetwork,
-) -> Vec<(OsString, OsString)> {
-    let proxy = match network {
-        CommandNetwork::Host => PROXY_VARIABLES,
-        CommandNetwork::Isolated => &[],
+/// development settings, what its placement adds, and the configured
+/// pass-through names, each where the gateway has it set.
+pub fn constructed_environment(placement: CommandPlacement) -> Vec<(OsString, OsString)> {
+    let proxy: &[&str] = match placement {
+        CommandPlacement::Sandboxed => &[],
+        CommandPlacement::Host | CommandPlacement::OperatorProgram => PROXY_VARIABLES,
     };
+    let session: &[&str] = match placement {
+        CommandPlacement::OperatorProgram => OPERATOR_SESSION_VARIABLES,
+        CommandPlacement::Sandboxed | CommandPlacement::Host => &[],
+    };
+    let passthrough = PASSTHROUGH
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
     let mut environment: Vec<(OsString, OsString)> = Vec::new();
     let names = DEVELOPMENT_VARIABLES
         .iter()
         .chain(proxy)
+        .chain(session)
         .copied()
         .chain(passthrough.iter().map(String::as_str));
     for name in names {
@@ -98,13 +134,9 @@ pub fn constructed_environment(
 
 /// Replace `command`'s inherited environment with the constructed one.
 /// What the caller sets afterwards is added to it.
-pub fn construct_environment(
-    command: &mut tokio::process::Command,
-    passthrough: &[String],
-    network: CommandNetwork,
-) {
+pub fn construct_environment(command: &mut tokio::process::Command, placement: CommandPlacement) {
     command.env_clear();
-    command.envs(constructed_environment(passthrough, network));
+    command.envs(constructed_environment(placement));
 }
 
 #[cfg(test)]
@@ -121,8 +153,9 @@ mod tests {
             std::env::set_var("SWAGE_TEST_UNNAMED_CREDENTIAL", "kept-out");
             std::env::set_var("SWAGE_TEST_LISTED", "listed");
         }
-        let environment =
-            constructed_environment(&["SWAGE_TEST_LISTED".to_owned()], CommandNetwork::Isolated);
+        configure_environment_passthrough(vec!["SWAGE_TEST_LISTED".to_owned()]);
+        let environment = constructed_environment(CommandPlacement::Sandboxed);
+        configure_environment_passthrough(Vec::new());
         unsafe {
             std::env::remove_var("SWAGE_TEST_UNNAMED_CREDENTIAL");
             std::env::remove_var("SWAGE_TEST_LISTED");

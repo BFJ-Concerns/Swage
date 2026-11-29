@@ -65,6 +65,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     };
 
+    // Every command started for an agent takes the install's pass-through
+    // names (`swage_sandbox::constructed_environment`).
+    swage_sandbox::configure_environment_passthrough(
+        config.sandbox.environment_passthrough.clone(),
+    );
+
     // Apply CLI overrides after loading the base config.
     if let Some(p) = port {
         config.server.port = p;
@@ -830,9 +836,7 @@ pub fn workspace_tools(config: &swage_config::ResolvedConfig) -> Vec<Arc<dyn cra
         Arc::new(ShellTool {
             timeout: Duration::from_secs(config.tools.shell_timeout_secs),
             max_output_bytes: max_output,
-            environment: ShellEnvironment::Constructed {
-                passthrough: config.sandbox.environment_passthrough.clone(),
-            },
+            environment: ShellEnvironment::Constructed,
         }),
         Arc::new(FileReadTool {
             max_output_bytes: max_output,
@@ -981,10 +985,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     } else {
         match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()) {
             Ok(runtime) if runtime.python_execute_available() => {
-                let runtime =
-                    Arc::new(runtime.with_environment_passthrough(
-                        config.sandbox.environment_passthrough.clone(),
-                    ));
+                let runtime = Arc::new(runtime);
                 match swage_python::WorkerPool::new(Arc::clone(&runtime)) {
                     Ok(pool) => {
                         all_tools.push(Arc::new(PythonExecuteTool::new(runtime, pool, storage)));
