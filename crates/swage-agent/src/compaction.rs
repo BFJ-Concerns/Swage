@@ -120,7 +120,12 @@ pub async fn compact_with_model(
     // Tier 1 — Summarise: condense the older half of the conversation via an
     // LLM call on the turn's model. Falls back gracefully if the provider
     // call fails or its reply cannot stand in for the messages.
-    let (messages, mut messages_removed) = try_summarise(messages, provider, focus, model).await;
+    let SummaryOutcome {
+        messages,
+        removed: mut messages_removed,
+        failure_reason,
+    } = try_summarise(messages, provider, focus, model).await;
+    let failure_reason = failure_reason.as_deref();
     let evaluation =
         exceeds_threshold_with_model(&messages, threshold, provider, model, native_breach).await;
     native_breach |= evaluation.native_breach;
@@ -134,6 +139,7 @@ pub async fn compact_with_model(
                 tokens_before,
                 tokens_after,
                 focus,
+                failure_reason,
             )),
         ));
     }
@@ -155,6 +161,7 @@ pub async fn compact_with_model(
                 tokens_before,
                 tokens_after,
                 focus,
+                failure_reason,
             )),
         ));
     }
@@ -176,6 +183,7 @@ pub async fn compact_with_model(
                 tokens_before,
                 tokens_after,
                 focus,
+                failure_reason,
             )),
         ));
     }
@@ -280,16 +288,16 @@ than 300 words; a conversation that settled little needs fewer.";
 /// summarised. The summary stands after the system messages that preceded
 /// the cut, where the messages it replaces stood.
 ///
-/// Returns the compacted list and the number of source messages it removed.
 /// A provider failure, or a reply that cannot stand in for the messages,
 /// returns the original list and zero removals so tier 2 can continue
-/// without attributing a list change that did not happen.
+/// without attributing a list change that did not happen, with the reason
+/// the summary was not used for the compaction record.
 async fn try_summarise(
     messages: Vec<ChatMessage>,
     provider: &dyn LlmProvider,
     focus: Option<&str>,
     model: Option<&str>,
-) -> (Vec<ChatMessage>, usize) {
+) -> SummaryOutcome {
     let conversation: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -297,7 +305,7 @@ async fn try_summarise(
         .map(|(index, _)| index)
         .collect();
     if conversation.len() < 2 {
-        return (messages, 0);
+        return SummaryOutcome::unchanged(messages, None);
     }
 
     // The cut falls between two conversation messages, never inside a tool
@@ -309,7 +317,7 @@ async fn try_summarise(
         .find(|&position| starts_round(position))
         .or_else(|| (half..conversation.len()).find(|&position| starts_round(position)))
     else {
-        return (messages, 0);
+        return SummaryOutcome::unchanged(messages, None);
     };
     let cut = conversation[kept_from];
     let (standing, summarised): (Vec<ChatMessage>, Vec<ChatMessage>) = messages[..cut]
@@ -343,20 +351,48 @@ async fn try_summarise(
         tool_definitions: vec![],
     };
 
-    match provider.complete(summarise_request).await {
-        Ok(response) if unusable_summary(&response).is_none() => {
-            let summary = ChatMessage::new(
-                Role::System,
-                format!("Summary of earlier conversation: {}", response.content),
+    let response = match provider.complete(summarise_request).await {
+        Ok(response) => response,
+        Err(error) => {
+            return SummaryOutcome::unchanged(
+                messages,
+                Some(format!("the summary could not be written: {error}")),
             );
-            let mut compacted = standing;
-            compacted.push(summary);
-            compacted.extend_from_slice(&messages[cut..]);
-            (compacted, summarised.len())
         }
-        // Summarisation failed or gave nothing usable — return unchanged so
-        // tier 2 can take over.
-        _ => (messages, 0),
+    };
+    if let Some(reason) = unusable_summary(&response) {
+        return SummaryOutcome::unchanged(messages, Some(reason.to_owned()));
+    }
+    let summary = ChatMessage::new(
+        Role::System,
+        format!("Summary of earlier conversation: {}", response.content),
+    );
+    let mut compacted = standing;
+    compacted.push(summary);
+    compacted.extend_from_slice(&messages[cut..]);
+    SummaryOutcome {
+        messages: compacted,
+        removed: summarised.len(),
+        failure_reason: None,
+    }
+}
+
+/// What the summarising tier left: the message list, how many source
+/// messages it replaced, and why it replaced none when it tried and could
+/// not.
+struct SummaryOutcome {
+    messages: Vec<ChatMessage>,
+    removed: usize,
+    failure_reason: Option<String>,
+}
+
+impl SummaryOutcome {
+    fn unchanged(messages: Vec<ChatMessage>, failure_reason: Option<String>) -> Self {
+        Self {
+            messages,
+            removed: 0,
+            failure_reason,
+        }
     }
 }
 
@@ -398,6 +434,7 @@ fn compaction_record(
     tokens_before: usize,
     tokens_after: usize,
     focus: Option<&str>,
+    failure_reason: Option<&str>,
 ) -> CompactionRecord {
     CompactionRecord {
         element: "agent_history".to_string(),
@@ -408,7 +445,7 @@ fn compaction_record(
         tokens_after,
         source_message_range: None,
         budget: None,
-        failure_reason: None,
+        failure_reason: failure_reason.map(str::to_owned),
         focus: focus.map(str::to_owned),
         diagnosis: None,
         calls: Vec::new(),
@@ -1155,7 +1192,7 @@ mod tests {
                         "summary",
                         try_summarise(messages.clone(), provider.as_ref(), None, None)
                             .await
-                            .0,
+                            .messages,
                     ),
                     (
                         "truncate",
@@ -1332,11 +1369,23 @@ mod tests {
     /// through to truncation and none of the reply is carried.
     #[tokio::test]
     async fn an_unusable_summary_falls_through_to_truncate() {
-        for (reply, finish_reason) in [
-            ("The user requires", FinishReason::Length),
-            ("I can't help with that.", FinishReason::Refusal),
-            ("I can't help with that.", FinishReason::ContentFilter),
-            ("  \n", FinishReason::Stop),
+        for (reply, finish_reason, reason) in [
+            (
+                "The user requires",
+                FinishReason::Length,
+                "the summary was cut short at its output limit",
+            ),
+            (
+                "I can't help with that.",
+                FinishReason::Refusal,
+                "the summariser refused to write it",
+            ),
+            (
+                "I can't help with that.",
+                FinishReason::ContentFilter,
+                "a content filter stopped the summary",
+            ),
+            ("  \n", FinishReason::Stop, "the summary came back empty"),
         ] {
             let messages = vec![
                 text_msg(Role::User, "m1"),
@@ -1361,11 +1410,9 @@ mod tests {
             .await
             .expect("compact should succeed via truncation fallback");
 
-            assert_eq!(
-                record.expect("an audit record").actual_strategy,
-                "truncation",
-                "{finish_reason:?}"
-            );
+            let record = record.expect("an audit record");
+            assert_eq!(record.actual_strategy, "truncation", "{finish_reason:?}");
+            assert_eq!(record.failure_reason.as_deref(), Some(reason));
             // The conversation holds no system message, so one in the
             // result could only be the reply taken as a summary.
             assert!(
@@ -1417,6 +1464,7 @@ mod tests {
         );
         let record = record.expect("an audit record");
         assert_eq!(record.actual_strategy, "summarisation");
+        assert!(record.failure_reason.is_none());
         assert_eq!(record.messages_removed, 2);
         let requests = provider.requests.lock().expect("request lock");
         assert_eq!(requests[0].model.as_deref(), Some("selected-model"));
@@ -1458,6 +1506,14 @@ mod tests {
         let record = record.expect("truncation should emit an audit record");
         assert_eq!(record.actual_strategy, "truncation");
         assert_eq!(record.messages_removed, 2);
+        assert!(
+            record
+                .failure_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("the summary could not be written: ")),
+            "{:?}",
+            record.failure_reason
+        );
 
         assert!(
             !exceeds_threshold_with_model(
