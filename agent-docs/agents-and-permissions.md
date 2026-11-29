@@ -459,6 +459,17 @@ The policy is built per turn in `build_sandbox_config`
 (`crates/swage-gateway/src/turn/dispatcher.rs`) and carried to the child as
 `SandboxPolicy` (`swage-protocol/src/hosting/sandbox.rs`).
 
+A running turn's policy follows the record
+(`crates/swage-gateway/src/turn/sandbox_policy.rs`). The turn derives it
+again at its first tool call after a change to the grants it is derived
+from; where it comes out different, the turn's next call runs in a sandbox
+started under the new policy, a Python worker takes the new policy at its
+next start, and a `sandbox_policy_changed` audit event on the turn carries
+the policy. Attaching or detaching a topic's folder, relinking it and
+changing its trust are such changes. A turn keeps the isolation it started
+at: a policy the sandbox cannot be started under again, or that cannot be
+recorded, fails the call.
+
 Git in the sandbox runs on the operator's own system and global
 configuration; command-scope configuration and repository selectors in
 the gateway's environment do not cross. Authentication goes through the

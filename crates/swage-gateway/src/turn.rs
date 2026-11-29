@@ -62,6 +62,7 @@ mod projection;
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
+mod sandbox_policy;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
@@ -98,6 +99,7 @@ use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,
 };
+pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
 use turn_release::{

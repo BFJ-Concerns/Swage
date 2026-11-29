@@ -1,10 +1,10 @@
+use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, HostLlmHandler, LeakDetector, Mutex,
     Path, PathBuf, RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool,
     ToolDispatcher, TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid,
     WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, build_gateway_advertisement_filter,
-    build_permission_config, load_trusted_workspace_policy, mpsc,
-    worker_placement_metadata_present,
+    build_permission_config, mpsc, worker_placement_metadata_present,
 };
 
 pub(super) type GatewayToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
@@ -125,13 +125,13 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
 }
 
 pub(super) struct TurnSandboxBuild {
-    sandbox: Option<Arc<dyn Sandbox>>,
-    isolation: ExecutionIsolation,
-    backend: SandboxBackend,
+    pub(super) sandbox: Option<Arc<dyn Sandbox>>,
+    pub(super) isolation: ExecutionIsolation,
+    pub(super) backend: SandboxBackend,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SandboxBackend {
+pub(super) enum SandboxBackend {
     None,
     Bubblewrap,
     Fallback,
@@ -1111,39 +1111,23 @@ pub(crate) fn apply_worker_placement_permission(
     policy.attachments.clear();
 }
 
+/// Start a sandbox under `policy` for a turn whose configuration has the
+/// sandbox on. The policy is the turn's own derivation
+/// (turn/sandbox_policy.rs), which calls this when the turn starts and
+/// again whenever the derivation changes; a turn whose sandbox is switched
+/// off starts none and never reaches this.
 pub(super) async fn build_turn_sandbox(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
-    agent_config: &AgentConfig,
-    workspace_policy: Option<&TrustedWorkspacePolicy>,
+    policy: &swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
-    credentials: Option<&crate::git_credential::CredentialServer>,
-    signer: Option<&crate::git_signer::SignerServer>,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
-    if let Some(directory) = &agent_config.tool_output_directory {
-        tokio::fs::create_dir_all(directory)
-            .await
-            .map_err(|error| swage_core::SandboxError::SpawnFailed {
-                message: format!(
-                    "failed to create tool output directory {}: {error}",
-                    directory.display()
-                ),
-            })?;
-    }
-
-    if !config.sandbox.enabled {
-        return Ok(TurnSandboxBuild {
-            sandbox: None,
-            isolation: ExecutionIsolation::SandboxDisabled,
-            backend: SandboxBackend::None,
-        });
-    }
     #[cfg(test)]
     if state.test_sandbox_enabled() {
-        let roots = PolicyRoots::from_environment(&state.config_root)?;
-        let config = build_sandbox_config(agent_config, workspace_policy, &roots, config)?;
         return Ok(TurnSandboxBuild {
-            sandbox: Some(Arc::new(PolicyEnforcingTestSandbox { config })),
+            sandbox: Some(Arc::new(PolicyEnforcingTestSandbox {
+                config: policy.clone(),
+            })),
             isolation: ExecutionIsolation::Isolated,
             backend: SandboxBackend::TestHarness,
         });
@@ -1172,11 +1156,8 @@ pub(super) async fn build_turn_sandbox(
     build_turn_sandbox_for_backend_selection(
         state,
         config,
-        agent_config,
-        workspace_policy,
+        policy.clone(),
         egress,
-        credentials,
-        signer,
         swage_sandbox::find_bwrap().is_ok(),
         true,
     )
@@ -1245,24 +1226,11 @@ impl Sandbox for PolicyEnforcingTestSandbox {
 async fn build_turn_sandbox_for_backend_selection(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
-    agent_config: &AgentConfig,
-    workspace_policy: Option<&TrustedWorkspacePolicy>,
+    sandbox_config: swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
-    credentials: Option<&crate::git_credential::CredentialServer>,
-    signer: Option<&crate::git_signer::SignerServer>,
     bubblewrap_available: bool,
     spawn_fallback: bool,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
-    let roots = PolicyRoots::from_environment(&state.config_root)?;
-    let mut sandbox_config = build_sandbox_config(agent_config, workspace_policy, &roots, config)?;
-
-    if let Some(credentials) = credentials {
-        credentials.configure(&mut sandbox_config)?;
-    }
-    if let Some(signer) = signer {
-        signer.configure(&mut sandbox_config)?;
-    }
-
     let provider = state.active_provider();
     let make_llm_handler = || {
         let provider = provider.clone();
@@ -1378,15 +1346,6 @@ pub(crate) async fn build_gateway_dispatcher(
         });
     }
 
-    let mut workspace_policy = match topic_id {
-        Some(id) => Some(
-            load_trusted_workspace_policy(&state.storage, id, active_workspace_attachment_id).await,
-        ),
-        None => None,
-    };
-    if let Some(policy) = workspace_policy.as_mut() {
-        apply_worker_placement_permission(policy, agent_config, session_metadata);
-    }
     let session_approval_grants = state
         .session_approval_grants
         .lock()
@@ -1450,86 +1409,61 @@ pub(crate) async fn build_gateway_dispatcher(
         turn_id,
         Some(agent_config.working_directory.clone()),
     )?;
-    // The operator's commit signing, forwarded to the host: present when
-    // the operator signs, as the workspace's git configuration says; a
-    // configuration that signs nothing leaves sandboxed git signing nothing.
-    let signer = match crate::git_signer::SigningConfig::from_host_git(
-        &agent_config.working_directory,
-    )
-    .await
-    {
-        Some(signing) => {
-            // What this turn's sandbox may write, so that the host never
-            // runs a signing program the sandbox could have replaced.
-            let writable = PolicyRoots::from_environment(&state.config_root)
-                .ok()
-                .and_then(|roots| {
-                    build_sandbox_config(agent_config, workspace_policy.as_ref(), &roots, config)
-                        .ok()
-                })
-                .map(|policy| policy.write_paths)
-                .unwrap_or_default();
-            Some(crate::git_signer::SignerServer::start(
-                state.storage.clone(),
+    // The turn's sandbox, and the policy its commands run under: derived
+    // from the record here and again whenever the record's grants change,
+    // so each tool call runs under the policy a turn starting at that call
+    // would be given (turn/sandbox_policy.rs).
+    let turn_sandbox = Arc::new(
+        // Boxed: the source owns the turn's whole configuration, which
+        // would otherwise sit in every future that builds a dispatcher.
+        Box::pin(TurnSandbox::start(
+            PolicySource {
+                state: state.clone(),
+                config: config.clone(),
+                agent_config: agent_config.clone(),
+                session_metadata: session_metadata.cloned(),
+                topic_id,
+                active_workspace_attachment_id,
                 session_id,
                 turn_id,
-                signing.refusing_programs_under(&writable),
-            )?)
-        }
-        None => None,
-    };
-    let sandbox_build = build_turn_sandbox(
-        state,
-        config,
-        agent_config,
-        workspace_policy.as_ref(),
-        egress.clone(),
-        Some(&credentials),
-        signer.as_deref(),
-    )
-    .await?;
-    tracing::debug!(backend = ?sandbox_build.backend, "selected turn sandbox backend");
+                credentials: Arc::clone(&credentials),
+            },
+            egress.clone(),
+        ))
+        .await?,
+    );
+    let isolation = turn_sandbox.isolation().clone();
+    tracing::debug!(backend = ?turn_sandbox.backend(), "selected turn sandbox backend");
     // Python runs under the turn's own policy wherever the turn is
     // sandboxed, and wherever Python must be although the turn's sandbox
     // degraded. A turn whose sandbox the person switched off runs Python on
     // the host as it runs the shell; so does a degraded turn where Python
     // need not be sandboxed.
-    let python_config = if config.tools.python_execute.enabled
-        && sandbox_build.isolation != ExecutionIsolation::SandboxDisabled
+    let python_sandbox = (config.tools.python_execute.enabled
+        && isolation != ExecutionIsolation::SandboxDisabled
         && (config.tools.python_execute.require_sandbox
-            || sandbox_build.backend == SandboxBackend::Bubblewrap)
-    {
-        let roots = PolicyRoots::from_environment(&state.config_root)?;
-        let mut policy =
-            build_sandbox_config(agent_config, workspace_policy.as_ref(), &roots, config)?;
-        credentials.configure(&mut policy)?;
-        if let Some(signer) = &signer {
-            signer.configure(&mut policy)?;
-        }
-        Some(policy)
-    } else {
-        None
-    };
+            || turn_sandbox.backend() == SandboxBackend::Bubblewrap))
+        .then(|| Arc::clone(&turn_sandbox));
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback).
-    let process_placement = Arc::new(match sandbox_build.backend {
-        SandboxBackend::Bubblewrap | SandboxBackend::Fallback => {
-            let roots = PolicyRoots::from_environment(&state.config_root)?;
-            let config =
-                build_sandbox_config(agent_config, workspace_policy.as_ref(), &roots, config)?;
-            if sandbox_build.backend == SandboxBackend::Bubblewrap {
-                crate::plugin::process::ProcessPlacement::sandboxed(config)
-            } else {
-                crate::plugin::process::ProcessPlacement::fallback(config)
+    // boundary (declared, disabled, or the permitted fallback). It is placed
+    // under the policy this build derived, and a later change does not
+    // reach it.
+    let process_placement = Arc::new(
+        match (turn_sandbox.backend(), turn_sandbox.policy().await?) {
+            (SandboxBackend::Bubblewrap, Some(policy)) => {
+                crate::plugin::process::ProcessPlacement::sandboxed(policy.reach().clone())
             }
-        }
-        SandboxBackend::None | SandboxBackend::TestHarness => {
-            crate::plugin::process::ProcessPlacement::plain()
-        }
-    });
-    let sandbox = sandbox_build.sandbox;
+            (SandboxBackend::Fallback, Some(policy)) => {
+                crate::plugin::process::ProcessPlacement::fallback(policy.reach().clone())
+            }
+            _ => crate::plugin::process::ProcessPlacement::plain(),
+        },
+    );
+    let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
+        .runs_tools()
+        .then(|| Arc::clone(&turn_sandbox) as Arc<dyn Sandbox>);
     let sandbox_guard = sandbox
         .as_ref()
         .map(|sandbox| SandboxGuard::new(sandbox.clone()));
@@ -1601,14 +1535,12 @@ pub(crate) async fn build_gateway_dispatcher(
     )));
     // A turn the person runs without the sandbox confines nothing, its
     // Python's network included.
-    let python_egress =
-        egress.filter(|_| sandbox_build.isolation != ExecutionIsolation::SandboxDisabled);
+    let python_egress = egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled);
     let python_execution = crate::tool_executor::PythonExecution {
-        sandbox: python_config,
+        sandbox: python_sandbox,
         egress: python_egress,
         dispatcher: Arc::new(nested_dispatcher),
         credentials,
-        signer,
     };
 
     let session_dispatcher = Arc::new(
@@ -1639,7 +1571,7 @@ pub(crate) async fn build_gateway_dispatcher(
             .with_process_placement(process_placement),
         )),
         sandbox_guard,
-        isolation: sandbox_build.isolation,
+        isolation,
     })
 }
 
@@ -2178,6 +2110,32 @@ mod tests {
         })
     }
 
+    /// What a turn with no topic and no session derives its policy from.
+    fn policy_source(
+        state: &AppState,
+        config: swage_config::ResolvedConfig,
+        agent_config: AgentConfig,
+    ) -> PolicySource {
+        let credentials = crate::git_credential::CredentialServer::start(
+            state.storage.clone(),
+            None,
+            None,
+            Some(agent_config.working_directory.clone()),
+        )
+        .unwrap();
+        PolicySource {
+            state: state.clone(),
+            config,
+            agent_config,
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+            credentials,
+        }
+    }
+
     fn codex_config() -> swage_config::ResolvedConfig {
         let mut config = swage_config::ResolvedConfig::default();
         config.providers.entries.insert(
@@ -2256,18 +2214,10 @@ mod tests {
                 .await
                 .unwrap();
 
-        let build = build_turn_sandbox(
-            &state,
-            &config,
-            &agent_config,
-            None,
-            test_egress(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        record_turn_isolation(&state, &build.isolation, turn_id)
+        let build = TurnSandbox::start(policy_source(&state, config, agent_config), test_egress())
+            .await
+            .unwrap();
+        record_turn_isolation(&state, build.isolation(), turn_id)
             .await
             .unwrap();
 
@@ -2277,7 +2227,7 @@ mod tests {
             Some(swage_storage::TurnIsolation::SandboxDisabled),
             "a sandbox switched off by configuration is recorded as that, not as degraded"
         );
-        assert_eq!(build.backend, SandboxBackend::None);
+        assert_eq!(build.backend(), SandboxBackend::None);
     }
 
     #[tokio::test]
@@ -2290,19 +2240,11 @@ mod tests {
         config.sandbox.enabled = false;
         assert!(!config.sandbox.allow_degraded_execution);
 
-        let build = build_turn_sandbox(
-            &state,
-            &config,
-            &agent_config,
-            None,
-            test_egress(),
-            None,
-            None,
-        )
-        .await
-        .expect("switching the sandbox off is the choice itself; no opt-in is needed");
+        let build = TurnSandbox::start(policy_source(&state, config, agent_config), test_egress())
+            .await
+            .expect("switching the sandbox off is the choice itself; no opt-in is needed");
 
-        assert_eq!(build.isolation, ExecutionIsolation::SandboxDisabled);
+        assert_eq!(build.isolation(), &ExecutionIsolation::SandboxDisabled);
     }
 
     #[tokio::test]
@@ -2318,14 +2260,18 @@ mod tests {
         // sandbox agent entrypoint. Backend construction and selection are the
         // behaviour under test; FallbackSandbox's real child process has its
         // own integration coverage in sandbox_entrypoint_integration.rs.
+        let policy = build_sandbox_config(
+            &agent_config,
+            None,
+            &PolicyRoots::from_environment(&state.config_root).unwrap(),
+            &config,
+        )
+        .unwrap();
         let build = build_turn_sandbox_for_backend_selection(
             &state,
             &config,
-            &agent_config,
-            None,
+            policy,
             test_egress(),
-            None,
-            None,
             false,
             false,
         )
