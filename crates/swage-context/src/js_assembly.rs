@@ -68,7 +68,9 @@ use crate::assembly::{
 };
 use crate::briefing::substitute_variables;
 use crate::element::ContextElement;
-use crate::report::{AssemblyError, AssemblyOutput, DeclaredOmission, ElementReport};
+use crate::report::{
+    AssemblyError, AssemblyOutput, DeclaredOmission, ElementReport, element_full_text,
+};
 use crate::tokeniser::Tokeniser;
 
 /// Separate limits on the heap and on buffer backing stores for an assembly.
@@ -258,14 +260,7 @@ fn compose(
             source: block.source.clone(),
             token_count: tokeniser.count_messages(&block.messages),
             preview: safe_metadata_preview(&block.name, &block.source),
-            full_text: Some(
-                block
-                    .messages
-                    .iter()
-                    .map(ChatMessage::text_content)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            ),
+            full_text: Some(element_full_text(&block.messages)),
             priority: block.priority,
             named_assembly: None,
         })

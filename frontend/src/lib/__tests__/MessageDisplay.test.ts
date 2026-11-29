@@ -392,7 +392,7 @@ describe("turn context inspector trigger", () => {
   });
 
   it("switches the shared inspector when two completed turns are opened in sequence", async () => {
-    vi.mocked(fetchTurnContext).mockImplementation(async (turnId) => ({
+    vi.mocked(fetchTurnContext).mockImplementation(async (turnId) => ({ report: {
       assembly_name: "balanced",
       elements: [],
       total_tokens: turnId === "turn-42" ? 12 : 24,
@@ -405,7 +405,7 @@ describe("turn context inspector trigger", () => {
       effective_tool_permissions: undefined,
       provider_visible: undefined,
       duration: { secs: 0, nanos: 1 },
-    }));
+    }, running: false }));
     const store = makeConversationStore([
       makeAssistantMessage(
         "First recorded response",

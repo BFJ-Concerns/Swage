@@ -16,6 +16,6 @@ provider: string, model_id: string,
 route_id: string,
 /**
  * Concrete provider-visible request for this attempt, omitted if secret
- * redaction could not be completed.
+ * redaction could not be completed when the attempt left.
  */
 request?: unknown, started_at_ms: number, ended_at_ms?: number | null, outcome: ProviderAttemptOutcome, error?: string | null, };
