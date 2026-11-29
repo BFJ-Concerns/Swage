@@ -673,23 +673,23 @@ pub struct ApprovalRecoveryCounts {
     /// Approvals that timed out and had the Interrupt policy applied (turn
     /// set to Interrupted — no further agent execution).
     pub interrupted_by_timeout: u64,
+    /// Questions still waiting for an answer when the gateway stopped,
+    /// with no timer or one that had not run out (turn set to Interrupted).
+    pub unanswered_at_restart: u64,
     /// Approvals cleaned up because their parent turn no longer exists
     /// (deleted during downtime).
     pub orphaned_cleaned: u64,
 }
 
-/// Apply the timeout policy to any approval requests that expired during downtime.
+/// Settle every question left open when the gateway stopped.
 ///
 /// Called during startup — before the server begins accepting connections.
-/// Three categories of pending approvals are handled:
-///
-/// 1. **Timeout elapsed + Reject policy**: mark the approval Expired and
-///    transition the turn back to `Processing` so the agent can resume with
-///    rejection feedback on the next turn.
-/// 2. **Timeout elapsed + Interrupt policy**: mark the approval Expired and
-///    transition the turn to `Interrupted`.
-/// 3. **Still within timeout**: leave as-is — they will be re-emitted to
-///    clients that connect later.
+/// A question is waited on by its turn's gate in the gateway process, so no
+/// question outlives a restart: each pending one is marked Expired, with a
+/// reason that says whether its timer had run out during the downtime or
+/// the gateway restarted before anyone answered it, and its turn is
+/// Interrupted. Left pending, it would be offered to a person whose answer
+/// nothing is waiting for.
 ///
 /// Also calls `cleanup_orphaned_approvals` to handle approvals whose turns
 /// were deleted while the gateway was offline.
@@ -708,20 +708,17 @@ pub async fn recover_expired_approvals(
     let now = chrono::Utc::now();
 
     for approval in pending {
-        if approval.timeout_at.is_none_or(|deadline| deadline > now) {
-            // Still waiting, with no timer or within it — leave for
-            // re-emission on connect.
-            continue;
-        }
+        let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
+        let reason = if timed_out {
+            "approval timed out during gateway downtime"
+        } else {
+            "the gateway restarted before the question was answered"
+        };
 
         // Attempt to mark the approval as Expired. Returns false if it was
         // already in a terminal state (e.g., decided just before shutdown).
         let updated = match storage
-            .update_approval_state(
-                approval.id,
-                ApprovalState::Expired,
-                Some("approval timed out during gateway downtime"),
-            )
+            .update_approval_state(approval.id, ApprovalState::Expired, Some(reason))
             .await
         {
             Ok(did_update) => did_update,
@@ -756,6 +753,8 @@ pub async fn recover_expired_approvals(
                 error = %e,
                 "failed to set turn to Interrupted after approval timeout"
             );
+        } else if !timed_out {
+            counts.unanswered_at_restart += 1;
         } else {
             match approval.timeout_policy {
                 ApprovalTimeoutPolicy::Reject => counts.rejected_by_timeout += 1,
@@ -2837,7 +2836,7 @@ mod tests {
     async fn seed_approval(
         storage: &swage_storage::SqliteStorage,
         thread_id: uuid::Uuid,
-        timeout_at: chrono::DateTime<chrono::Utc>,
+        timeout_at: Option<chrono::DateTime<chrono::Utc>>,
         timeout_policy: swage_core::ApprovalTimeoutPolicy,
     ) -> (uuid::Uuid, uuid::Uuid) {
         // Returns (turn_id, approval_id).
@@ -2868,7 +2867,7 @@ mod tests {
                 hook_name: None,
                 prompt: "Approve?".to_string(),
                 context: None,
-                timeout_at: Some(timeout_at),
+                timeout_at,
                 timeout_policy,
             })
             .await
@@ -2889,8 +2888,13 @@ mod tests {
 
         // Approval whose deadline was one hour ago.
         let past = chrono::Utc::now() - chrono::Duration::hours(1);
-        let (turn_id, approval_id) =
-            seed_approval(&storage, thread_id, past, ApprovalTimeoutPolicy::Reject).await;
+        let (turn_id, approval_id) = seed_approval(
+            &storage,
+            thread_id,
+            Some(past),
+            ApprovalTimeoutPolicy::Reject,
+        )
+        .await;
 
         let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
             .await
@@ -2920,8 +2924,13 @@ mod tests {
         let (storage, thread_id) = make_sqlite_with_thread().await;
 
         let past = chrono::Utc::now() - chrono::Duration::hours(1);
-        let (turn_id, approval_id) =
-            seed_approval(&storage, thread_id, past, ApprovalTimeoutPolicy::Interrupt).await;
+        let (turn_id, approval_id) = seed_approval(
+            &storage,
+            thread_id,
+            Some(past),
+            ApprovalTimeoutPolicy::Interrupt,
+        )
+        .await;
 
         let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
             .await
@@ -2937,40 +2946,42 @@ mod tests {
         assert_eq!(counts.interrupted_by_timeout, 1);
     }
 
-    /// An approval still within its timeout window must be left untouched.
+    /// A question still waiting when the gateway stopped — within its timer
+    /// or with none — has no gate left to answer: it is settled, saying the
+    /// gateway restarted, and its turn interrupted.
     #[tokio::test(flavor = "multi_thread")]
-    async fn non_expired_approval_is_left_pending() {
+    async fn a_question_left_waiting_is_settled_at_restart() {
         use swage_core::ApprovalTimeoutPolicy;
         use swage_storage::model::{ApprovalState, TurnState};
         use swage_storage::store::{ApprovalStore, TurnStore};
 
-        let (storage, thread_id) = make_sqlite_with_thread().await;
-
-        // Approval whose deadline is one hour in the future.
+        // One with an hour of its timer left, one with no timer.
         let future = chrono::Utc::now() + chrono::Duration::hours(1);
-        let (turn_id, approval_id) =
-            seed_approval(&storage, thread_id, future, ApprovalTimeoutPolicy::Reject).await;
+        for timeout_at in [Some(future), None] {
+            let (storage, thread_id) = make_sqlite_with_thread().await;
+            let (turn_id, approval_id) = seed_approval(
+                &storage,
+                thread_id,
+                timeout_at,
+                ApprovalTimeoutPolicy::Reject,
+            )
+            .await;
 
-        let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
-            .await
-            .expect("recovery should not fail");
+            let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+                .await
+                .expect("recovery should not fail");
 
-        let approval = storage.get_approval(approval_id).await.unwrap().unwrap();
-        assert_eq!(
-            approval.state,
-            ApprovalState::Pending,
-            "non-expired approval must remain Pending"
-        );
-
-        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
-        assert_eq!(
-            turn.state,
-            TurnState::AwaitingApproval,
-            "turn must remain in AwaitingApproval"
-        );
-
-        assert_eq!(counts.rejected_by_timeout, 0);
-        assert_eq!(counts.interrupted_by_timeout, 0);
+            let approval = storage.get_approval(approval_id).await.unwrap().unwrap();
+            assert_eq!(approval.state, ApprovalState::Expired);
+            assert_eq!(
+                approval.decision_reason.as_deref(),
+                Some("the gateway restarted before the question was answered")
+            );
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.state, TurnState::Interrupted);
+            assert_eq!(counts.unanswered_at_restart, 1);
+            assert_eq!(counts.rejected_by_timeout, 0);
+        }
     }
 
     /// Empty storage: recovery should succeed and return zero counts.

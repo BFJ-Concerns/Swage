@@ -63,9 +63,20 @@ pub(crate) async fn claim_approval_waiter(
     // sender wakes it only after the expiry row is durable.
     expire_approval(state, approval, if live { None } else { turn }).await?;
     drop(abandoned_waiter);
-    Err(ApiError::conflict(
-        "approval request expired; retry the operation".to_string(),
-    ))
+    Err(ApiError::conflict(if timed_out(approval) {
+        "approval request expired; retry the operation".to_string()
+    } else {
+        "nothing is waiting for an answer to this question any more".to_string()
+    }))
+}
+
+/// Whether the question's timer has run out. A question with no timer
+/// never times out; one settled as expired without that was abandoned —
+/// its turn ended, or the gateway restarted, while it was open.
+fn timed_out(approval: &ApprovalRequest) -> bool {
+    approval
+        .timeout_at
+        .is_some_and(|deadline| deadline <= chrono::Utc::now())
 }
 
 /// Put a claimed waiter back in its slot, so a later decision can claim it.
@@ -153,13 +164,20 @@ pub(crate) async fn expire_approval(
     turn: Option<swage_storage::Turn>,
 ) -> Result<(), ApiError> {
     use swage_storage::{ApprovalState, TurnState};
+    let (reason, tool_call_ending) = if timed_out(approval) {
+        (
+            "approval timed out",
+            "Tool call expired: approval timed out; retry the operation",
+        )
+    } else {
+        (
+            "nothing was waiting for this answer any more",
+            "Tool call expired: nothing was waiting for its approval any more; retry the operation",
+        )
+    };
     let expired = state
         .storage
-        .update_approval_state(
-            approval.id,
-            ApprovalState::Expired,
-            Some("approval timed out"),
-        )
+        .update_approval_state(approval.id, ApprovalState::Expired, Some(reason))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
     if !expired {
@@ -179,11 +197,7 @@ pub(crate) async fn expire_approval(
     {
         state
             .storage
-            .settle_started_tool_calls(
-                turn.id,
-                "Tool call expired: approval timed out; retry the operation",
-                "expired",
-            )
+            .settle_started_tool_calls(turn.id, tool_call_ending, "expired")
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
         state
