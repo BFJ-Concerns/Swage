@@ -256,30 +256,70 @@ pub(crate) fn closed_places(ctx: &dyn ToolContext, root: &Path) -> Vec<PathBuf> 
 }
 
 /// What a person is told a location holds before they allow it, where it
-/// is, holds or lies in a private place.
+/// is, holds or lies in private places: the data root, then every other
+/// private place it reaches, each named once by its outermost path.
 fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
-    let place = private
+    let reached: Vec<&PrivatePlace> = private
         .iter()
-        .find(|place| path.starts_with(&place.path) || place.path.starts_with(path))?;
-    let place_path = place.path.display();
-    let (is, contents) = if place.is_data_root {
-        (
-            "Swage's own data root",
-            "its database, its memory pages and its secret store",
-        )
-    } else {
-        (
-            "a private place",
-            "keys, credentials or session sockets that commands in the sandbox are never shown",
-        )
+        .filter(|place| path.starts_with(&place.path) || place.path.starts_with(path))
+        .collect();
+    let relation = |place: &Path| {
+        if path == place {
+            "This is"
+        } else if path.starts_with(place) {
+            "This is inside"
+        } else {
+            "This contains"
+        }
     };
-    Some(if path == place.path {
-        format!("This is {is}, which holds {contents}.")
-    } else if path.starts_with(&place.path) {
-        format!("This is inside {is} ({place_path}), which holds {contents}.")
-    } else {
-        format!("This contains {is} ({place_path}), which holds {contents}.")
-    })
+    let mut sentences = Vec::new();
+    if let Some(data_root) = reached.iter().find(|place| place.is_data_root) {
+        let relation = relation(&data_root.path);
+        sentences.push(if relation == "This is" {
+            "This is Swage's own data root, which holds its database, its memory pages and its secret store.".to_owned()
+        } else {
+            format!(
+                "{relation} Swage's own data root ({}), which holds its database, its memory pages and its secret store.",
+                data_root.path.display()
+            )
+        });
+    }
+    let others: Vec<&Path> = reached
+        .iter()
+        .filter(|place| !place.is_data_root)
+        .map(|place| place.path.as_path())
+        .collect();
+    let outermost: Vec<&Path> = others
+        .iter()
+        .copied()
+        .filter(|place| {
+            !others
+                .iter()
+                .any(|other| other != place && place.starts_with(other))
+        })
+        .collect();
+    const KEPT: &str =
+        "keys, credentials or session sockets that commands in the sandbox are never shown";
+    match outermost.as_slice() {
+        [] => {}
+        [place] if path == *place => {
+            sentences.push(format!("This is a private place, which holds {KEPT}."))
+        }
+        [place] => sentences.push(format!(
+            "{} a private place ({}), which holds {KEPT}.",
+            relation(place),
+            place.display()
+        )),
+        places => sentences.push(format!(
+            "This contains private places ({}), which hold {KEPT}.",
+            places
+                .iter()
+                .map(|place| place.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+    (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
 pub fn location_approval_error(
@@ -1565,6 +1605,34 @@ mod private_place_tests {
             storage as Arc<dyn swage_storage::Storage>,
         )
         .with_app_state(Some(state))
+    }
+
+    #[test]
+    fn a_location_that_contains_several_private_places_names_each() {
+        let place = |path: &str, is_data_root| PrivatePlace {
+            path: PathBuf::from(path),
+            is_data_root,
+        };
+        let private = [
+            place("/home/u/.ssh", false),
+            place("/home/u/.aws", false),
+            place("/home/u/.aws/credentials", false),
+            place("/home/u/.swage", true),
+        ];
+        let note = private_place_note(Path::new("/"), &private).unwrap();
+        assert_eq!(
+            note,
+            "This contains Swage's own data root (/home/u/.swage), which holds its database, \
+             its memory pages and its secret store. This contains private places \
+             (/home/u/.ssh, /home/u/.aws), which hold keys, credentials or session sockets \
+             that commands in the sandbox are never shown."
+        );
+        let inside = private_place_note(Path::new("/home/u/.ssh/config.d"), &private).unwrap();
+        assert!(
+            inside.starts_with("This is inside a private place (/home/u/.ssh)"),
+            "{inside}"
+        );
+        assert_eq!(private_place_note(Path::new("/srv"), &private), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
