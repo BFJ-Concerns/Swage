@@ -1,0 +1,204 @@
+//! Conversations, which the product also calls sessions: creating, listing,
+//! reading and deleting them (`/api/conversations`, `/api/sessions`,
+//! `/api/topics/{id}/sessions`), and their branches and threads
+//! (`/api/conversations/{id}/branches`, `/api/threads`).
+
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use swage_core::GatewayError;
+use swage_protocol::client::conversation::RecentSessionsResponse;
+
+use crate::{
+    error::{ApiError, Json, Path},
+    service::{
+        ConversationBranchListResponse, ConversationDetail, ConversationResponse,
+        ConversationService, ConversationSummary, ConversationThreadDetail,
+        CreateConversationBranchRequest,
+    },
+    state::AppState,
+};
+
+pub use swage_protocol::client::conversation::CreateConversationRequest;
+
+/// Top-level response body for the list-conversations endpoint.
+#[derive(Debug, Serialize)]
+pub struct ConversationListResponse {
+    pub conversations: Vec<ConversationSummary>,
+}
+
+/// `POST /api/conversations` — create a new conversation.
+///
+/// Returns 201 Created with the new conversation's metadata.
+pub async fn create_conversation(
+    State(state): State<AppState>,
+    payload: Option<Json<CreateConversationRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let config = state.active_config();
+    let svc = ConversationService::new(state.storage, state.topic_store)
+        .with_broadcast(state.broadcast)
+        .with_config(config, state.config_root);
+    let request = payload.map(|Json(request)| request).unwrap_or_default();
+    let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+/// `GET /api/conversations` — list all conversations.
+///
+/// Returns 200 with `{ conversations: [...] }`.
+pub async fn list_conversations(
+    State(state): State<AppState>,
+) -> Result<Json<ConversationListResponse>, ApiError> {
+    let config = state.active_config();
+    let svc = ConversationService::new(state.storage, state.topic_store)
+        .with_config(config, state.config_root);
+    let conversations = svc.list_conversations().await?;
+    Ok(Json(ConversationListResponse { conversations }))
+}
+
+/// Query parameters for the recent-sessions list.
+#[derive(Debug, Default, Deserialize)]
+pub struct RecentSessionsQuery {
+    /// Narrow to one topic's sessions; absent lists every scope.
+    pub topic_id: Option<Uuid>,
+    /// List the archived sessions instead of the live ones.
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// `GET /api/sessions` — the recent-sessions list across every scope.
+///
+/// Returns 200 with `{ entries: [...] }`, newest activity first, automated
+/// sessions grouped beneath their source.
+pub async fn list_recent_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<RecentSessionsQuery>,
+) -> Result<Json<RecentSessionsResponse>, ApiError> {
+    let response = crate::recent_sessions::list_recent_sessions(
+        &state,
+        swage_storage::SessionListing {
+            topic_id: query.topic_id,
+            archived: query.archived,
+            include_archived: false,
+        },
+    )
+    .await?;
+    Ok(Json(response))
+}
+
+/// `GET /api/conversations/:id` — get a conversation with full message history.
+///
+/// Returns 200 with the conversation detail, or 404 if not found.
+pub async fn get_conversation(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ConversationDetail>, ApiError> {
+    let svc = ConversationService::new(state.storage, state.topic_store);
+    let detail = svc.get_conversation(id).await?;
+    Ok(Json(detail))
+}
+
+/// `GET /api/topics/:topic_id/sessions` — list sessions for a topic.
+///
+/// Returns 200 with `{ conversations: [...] }`, or 404 if the topic is not found.
+pub async fn list_topic_sessions(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+) -> Result<Json<ConversationListResponse>, ApiError> {
+    let svc = ConversationService::new(state.storage, state.topic_store);
+    let conversations = svc.list_sessions_by_topic(topic_id).await?;
+    Ok(Json(ConversationListResponse { conversations }))
+}
+
+/// `POST /api/topics/:topic_id/sessions` — create a session in a topic.
+///
+/// Returns 201 Created with the new session's metadata, or 404 if the topic is not found.
+pub async fn create_topic_session(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+    payload: Option<Json<CreateConversationRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let config = state.active_config();
+    let svc = ConversationService::new(state.storage, state.topic_store)
+        .with_broadcast(state.broadcast)
+        .with_config(config, state.config_root);
+    let request = payload.map(|Json(request)| request).unwrap_or_default();
+    let resp = svc
+        .create_session_in_topic_from_request(topic_id, request)
+        .await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+/// `DELETE /api/conversations/:id` — delete a conversation.
+///
+/// Returns 204 No Content on success, or 404 if not found.
+pub async fn delete_conversation(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    // The session's processes stop while the session row still exists, so
+    // each stop is recorded against it; then the row goes.
+    if state
+        .storage
+        .get_session(id)
+        .await
+        .map_err(GatewayError::from)?
+        .is_some()
+    {
+        state.plugins.stop_session(id).await;
+    }
+    let svc =
+        ConversationService::new(state.storage, state.topic_store).with_broadcast(state.broadcast);
+    svc.delete_conversation(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/conversations/:id/branches` — create a branch thread.
+pub async fn create_conversation_branch(
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+    Json(req): Json<CreateConversationBranchRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let svc = ConversationService::new(state.storage, state.topic_store);
+    let resp = svc.create_branch(session_id, req).await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+/// `GET /api/conversations/:id/branches` — list branches in a conversation.
+pub async fn list_conversation_branches(
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<ConversationBranchListResponse>, ApiError> {
+    let svc = ConversationService::new(state.storage, state.topic_store);
+    let resp = svc.list_branches(session_id).await?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/threads/:id/abandon` — set a branch aside; it takes no further
+/// turns and keeps its history and lineage.
+pub async fn abandon_thread(
+    State(state): State<AppState>,
+    Path(thread_id): Path<Uuid>,
+) -> Result<Json<ConversationThreadDetail>, ApiError> {
+    let svc = ConversationService::new(state.storage, state.topic_store);
+    let resp = svc.abandon_thread(thread_id).await?;
+    Ok(Json(resp))
+}
+
+/// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
+pub async fn get_thread_detail(
+    State(state): State<AppState>,
+    Path(thread_id): Path<Uuid>,
+) -> Result<Json<ConversationThreadDetail>, ApiError> {
+    let svc = ConversationService::new(state.storage, state.topic_store);
+    let resp = svc.get_thread_detail(thread_id).await?;
+    Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod tests;

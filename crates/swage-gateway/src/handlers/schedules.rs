@@ -1,0 +1,91 @@
+//! Schedules (`/api/schedules`): creating, editing, pausing, resuming,
+//! triggering and deleting them, and reading their runs.
+
+use axum::{extract::State, http::StatusCode};
+use uuid::Uuid;
+
+use swage_protocol::client::schedule as schedule_wire;
+
+use crate::{
+    error::{ApiError, Json, Path},
+    state::AppState,
+};
+
+/// `POST /api/schedules` — create a durable schedule.
+pub async fn create_schedule(
+    State(state): State<AppState>,
+    Json(req): Json<schedule_wire::CreateScheduleRequest>,
+) -> Result<(StatusCode, Json<schedule_wire::Schedule>), ApiError> {
+    // Creation over the HTTP surface is a person's action.
+    let response =
+        crate::schedule::create_schedule(&state, req, schedule_wire::ScheduleCreator::User).await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// `GET /api/schedules` — list all configured schedules.
+pub async fn list_schedules(
+    State(state): State<AppState>,
+) -> Result<Json<schedule_wire::ScheduleListResponse>, ApiError> {
+    Ok(Json(crate::schedule::list_schedules(&state).await?))
+}
+
+/// `PUT /api/schedules/:id` — edit an existing schedule.
+pub async fn update_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<schedule_wire::UpdateScheduleRequest>,
+) -> Result<Json<schedule_wire::Schedule>, ApiError> {
+    Ok(Json(
+        crate::schedule::update_schedule(&state, id, req).await?,
+    ))
+}
+
+/// `POST /api/schedules/:id/pause` — pause a schedule.
+pub async fn pause_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<schedule_wire::Schedule>, ApiError> {
+    Ok(Json(crate::schedule::pause_schedule(&state, id).await?))
+}
+
+/// `POST /api/schedules/:id/resume` — resume a paused schedule.
+pub async fn resume_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<schedule_wire::Schedule>, ApiError> {
+    Ok(Json(crate::schedule::resume_schedule(&state, id).await?))
+}
+
+/// `POST /api/schedules/:id/trigger` — fire a schedule immediately.
+///
+/// The response carries the recorded run in its terminal state; a failed
+/// or skipped run is reported through the record, not as an HTTP error.
+pub async fn trigger_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<schedule_wire::TriggerScheduleResponse>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(crate::schedule::trigger_schedule(&state, id).await?),
+    ))
+}
+
+/// `GET /api/schedules/:id/runs` — list recorded runs for a schedule.
+pub async fn list_schedule_runs(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<schedule_wire::ScheduleRunListResponse>, ApiError> {
+    Ok(Json(crate::schedule::list_schedule_runs(&state, id).await?))
+}
+
+/// `DELETE /api/schedules/:id` — delete a schedule and its recorded runs.
+pub async fn delete_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    if crate::schedule::delete_schedule(&state, id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("schedule", id))
+    }
+}
