@@ -7183,6 +7183,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "provider_stop_reason": {
+            "description": "The provider's own words on why a summary call's reply stopped, when\nit gave any (a filter's explanation, a blocked prompt's reason),\nmasked of every registered secret value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "report": {
             "description": "What a reader reported. A synthesis's output is in\n`CompactionRecord.diagnosis.synthesis`; summaries are carried in the\nsuccessor's conversation context.",
             "type": [

@@ -364,6 +364,7 @@
                     <li>
                       {call.stage} · {call.model} · {call.input_tokens} in, {call.output_tokens} out
                       {#if call.failure_reason}<div class="error">{call.failure_reason}</div>{/if}
+                      {#if call.provider_stop_reason}<div>Provider said: {call.provider_stop_reason}</div>{/if}
                       {#if call.request != null}
                         <details>
                           <summary>{call.stage} request</summary>

@@ -235,6 +235,81 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     );
 }
 
+/// A succession call's request, reply and the provider's stated stop reason
+/// are masked of registered secret values, and left out when the secrets
+/// cannot be read.
+#[tokio::test]
+async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
+    use swage_protocol::client::context::{
+        AssemblyReport, CompactionRecord, SuccessionCall, SuccessionStage,
+    };
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "sk-stop-reason-secret";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Stop reason test secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("stop-reason-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    let report = || {
+        let mut report = AssemblyReport::default();
+        report.compaction_applied.push(CompactionRecord {
+            element: "history".into(),
+            requested_strategy: "succession".into(),
+            actual_strategy: "none".into(),
+            messages_removed: 0,
+            tokens_before: 0,
+            tokens_after: 0,
+            source_message_range: None,
+            budget: None,
+            failure_reason: None,
+            focus: None,
+            calls: vec![SuccessionCall {
+                stage: SuccessionStage::Summary,
+                model: "m".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cost: None,
+                report: None,
+                failure_reason: Some("filtered".into()),
+                request: Some(serde_json::json!({ "messages": [{ "content": secret }] })),
+                response: Some(format!("echo {secret}")),
+                provider_stop_reason: Some(format!("blocked because of {secret}")),
+            }],
+            diagnosis: None,
+        });
+        report
+    };
+
+    let mut masked = report();
+    redact_report_texts(&state, &mut masked).await;
+    let call = &masked.compaction_applied[0].calls[0];
+    assert_eq!(
+        call.provider_stop_reason.as_deref(),
+        Some("blocked because of [REDACTED_SECRET]")
+    );
+    assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
+
+    storage.fail_secret_reads();
+    let mut omitted = report();
+    redact_report_texts(&state, &mut omitted).await;
+    let call = &omitted.compaction_applied[0].calls[0];
+    assert_eq!(call.provider_stop_reason, None);
+    assert_eq!(call.response, None);
+    assert_eq!(call.request, None);
+}
+
 /// The request an attempt was recorded with when it left stays in the record
 /// when its settlement cannot be redacted: the failure is named beside it,
 /// and the redacted request already held is not replaced with nothing.

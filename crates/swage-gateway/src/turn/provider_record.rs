@@ -400,9 +400,9 @@ pub(super) fn record_effective_model_snapshot(
 }
 
 /// Mask every registered secret value in the texts an assembly report
-/// carries: each element's full text and each succession call's request and
-/// reply. When the secrets cannot be read, those texts are left out and a
-/// warning says so.
+/// carries: each element's full text and each succession call's request,
+/// reply and the provider's stated stop reason. When the secrets cannot be
+/// read, those texts are left out and a warning says so.
 pub(crate) async fn redact_report_texts(
     state: &AppState,
     report: &mut swage_protocol::client::context::AssemblyReport,
@@ -436,13 +436,17 @@ pub(crate) async fn redact_report_texts(
                 if let Some(request) = &mut call.request {
                     mask_json_strings(request, secrets);
                 }
-                if let Some(response) = &mut call.response {
-                    mask_text(response, secrets);
+                for text in [&mut call.response, &mut call.provider_stop_reason]
+                    .into_iter()
+                    .flatten()
+                {
+                    mask_text(text, secrets);
                 }
             }
             None => {
                 call.request = None;
                 call.response = None;
+                call.provider_stop_reason = None;
             }
         }
     }

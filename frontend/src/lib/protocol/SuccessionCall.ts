@@ -30,4 +30,10 @@ request?: unknown,
  * words or a cut reply included — masked of every registered secret
  * value.
  */
-response?: string | null, };
+response?: string | null,
+/**
+ * The provider's own words on why a summary call's reply stopped, when
+ * it gave any (a filter's explanation, a blocked prompt's reason),
+ * masked of every registered secret value.
+ */
+provider_stop_reason?: string | null, };

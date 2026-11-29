@@ -195,6 +195,7 @@ impl PluginHost for CompletionRecorder {
                     failure_reason: Some(error.message.clone()),
                     request: None,
                     response: None,
+                    provider_stop_reason: None,
                 },
                 fails_pass: None,
             },
@@ -247,14 +248,13 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
             output_tokens: tokens("output_tokens"),
             cost: reply.get("cost").and_then(Value::as_f64),
             report: None,
-            failure_reason: unusable.as_ref().map(|unusable| {
-                succession::summary_failure_reason(
-                    unusable,
-                    reply.get("provider_stop_reason").and_then(Value::as_str),
-                )
-            }),
+            failure_reason: unusable.as_ref().map(ToString::to_string),
             request: None,
             response: content.map(str::to_owned),
+            provider_stop_reason: reply
+                .get("provider_stop_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         },
         fails_pass: unusable.filter(|unusable| !matches!(unusable, SuccessionError::EmptySummary)),
     }
@@ -1311,6 +1311,7 @@ mod tests {
                     "model": "m",
                 })),
                 response: Some("the gist".into()),
+                provider_stop_reason: None,
             }],
             "the plugin's completion is the pass's summary call"
         );
@@ -1351,10 +1352,7 @@ mod tests {
                 "content_filter",
                 Some("Provider safety rule: summary blocked."),
                 SuccessionError::SummaryFiltered,
-                format!(
-                    "{}; the provider said: Provider safety rule: summary blocked.",
-                    SuccessionError::SummaryFiltered
-                ),
+                SuccessionError::SummaryFiltered.to_string(),
             ),
         ] {
             let host = Arc::new(SummarisingHost {
@@ -1375,6 +1373,7 @@ mod tests {
                 .expect_err("a withheld summary fails the pass");
             assert_eq!(error.to_string(), expected.to_string());
             assert_eq!(calls[0].failure_reason.as_deref(), Some(recorded.as_str()));
+            assert_eq!(calls[0].provider_stop_reason.as_deref(), stop_reason);
             assert_eq!(calls[0].response.as_deref(), Some("the gist"));
             assert_eq!(calls[0].request.as_ref().unwrap()["model"], "m");
         }

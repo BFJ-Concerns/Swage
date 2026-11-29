@@ -268,16 +268,11 @@ async fn complete_summary(
     call.request = Some(recorded_request);
     let unusable = response.as_ref().ok().and_then(|response| {
         call.response = Some(response.content.clone());
+        call.provider_stop_reason = response.provider_stop_reason.clone();
         unusable_summary(&response.finish_reason, &response.content)
     });
     if let Some(unusable) = &unusable {
-        call.failure_reason = Some(summary_failure_reason(
-            unusable,
-            response
-                .as_ref()
-                .ok()
-                .and_then(|response| response.provider_stop_reason.as_deref()),
-        ));
+        call.failure_reason = Some(unusable.to_string());
     }
     calls.push(call);
     let response = response?;
@@ -302,18 +297,6 @@ pub fn unusable_summary(
         swage_core::FinishReason::ContentFilter => Some(SuccessionError::SummaryFiltered),
         _ if content.trim().is_empty() => Some(SuccessionError::EmptySummary),
         _ => None,
-    }
-}
-
-/// Why a summary call failed, as the record keeps it: the pass's reason,
-/// then the provider's own words on why it stopped, when it gave any.
-pub fn summary_failure_reason(
-    unusable: &SuccessionError,
-    provider_stop_reason: Option<&str>,
-) -> String {
-    match provider_stop_reason {
-        Some(reason) => format!("{unusable}; the provider said: {reason}"),
-        None => unusable.to_string(),
     }
 }
 
@@ -360,6 +343,7 @@ pub fn recorded_call(
             failure_reason: None,
             request: None,
             response: None,
+            provider_stop_reason: None,
         },
         Err(error) => SuccessionCall {
             stage,
@@ -371,6 +355,7 @@ pub fn recorded_call(
             failure_reason: Some(error.to_string()),
             request: None,
             response: None,
+            provider_stop_reason: None,
         },
     }
 }
@@ -868,10 +853,7 @@ mod tests {
                 FinishReason::ContentFilter,
                 Some("Provider safety rule: summary blocked."),
                 SuccessionError::SummaryFiltered,
-                format!(
-                    "{}; the provider said: Provider safety rule: summary blocked.",
-                    SuccessionError::SummaryFiltered
-                ),
+                SuccessionError::SummaryFiltered.to_string(),
             ),
         ] {
             let provider = RecordingProvider {
@@ -898,6 +880,7 @@ mod tests {
             .expect_err("a refusal's words are not notes on the conversation");
             assert_eq!(error.to_string(), expected.to_string());
             assert_eq!(calls[0].failure_reason.as_deref(), Some(recorded.as_str()));
+            assert_eq!(calls[0].provider_stop_reason.as_deref(), stop_reason);
             assert_eq!(
                 calls[0].response.as_deref(),
                 Some("I can't help with that.")

@@ -1962,6 +1962,7 @@ mod tests {
             failure_reason: None,
             request: None,
             response: None,
+            provider_stop_reason: None,
         };
         let reader = call(SuccessionStage::Reader, "reader-model", Some(reply));
         assert_eq!(

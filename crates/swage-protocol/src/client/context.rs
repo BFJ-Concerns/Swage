@@ -188,6 +188,12 @@ pub struct SuccessionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub response: Option<String>,
+    /// The provider's own words on why a summary call's reply stopped, when
+    /// it gave any (a filter's explanation, a blocked prompt's reason),
+    /// masked of every registered secret value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub provider_stop_reason: Option<String>,
 }
 
 /// Which part of succession a model call was.

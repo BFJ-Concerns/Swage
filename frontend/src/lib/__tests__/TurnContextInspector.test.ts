@@ -373,7 +373,8 @@ it("opens a succession summary's request and reply, with why it failed", async (
       calls: [{ stage: "summary" as const, model: "summary-model", input_tokens: 800, output_tokens: 6,
         failure_reason: "the summarising provider refused to write the summary",
         request: { messages: [{ role: "user", content: "Summarise the older turns" }], model: "summary-model" },
-        response: "I can't help with that." }],
+        response: "I can't help with that.",
+        provider_stop_reason: "Provider policy: summaries withheld." }],
     }],
   }, running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "summary", onClose: () => {} } });
@@ -384,6 +385,7 @@ it("opens a succession summary's request and reply, with why it failed", async (
   expect(calls).toContain("the summarising provider refused to write the summary");
   expect(calls).toContain("Summarise the older turns");
   expect(calls).toContain("I can't help with that.");
+  expect(calls).toContain("Provider said: Provider policy: summaries withheld.");
 });
 
 it("fetches a running turn's record again until the turn ends", async () => {
