@@ -3816,6 +3816,19 @@
       },
       "type": "object"
     },
+    "ProviderAttemptDestination": {
+      "description": "Where a provider attempt was sent.",
+      "properties": {
+        "url": {
+          "description": "The URL the attempt requested, without any credentials it carried or\nits fragment, which is never sent. A query is part of the destination\nand stays. Registered secret values in it are masked before the\nrecord is kept, as they are in the attempt's request.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
     "ProviderAttemptOutcome": {
       "enum": [
         "outstanding",
@@ -3832,6 +3845,17 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "destination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderAttemptDestination"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where this attempt was sent, absent when the adapter that opened it\ncannot say. The destination is stated here and never inside\n`request`, whose shape is the provider's own."
         },
         "ended_at_ms": {
           "format": "uint64",
