@@ -495,14 +495,6 @@ pub trait OrientationCardStore: Send + Sync {
 
 #[async_trait]
 pub trait SecretStore: AuditStore + Send + Sync {
-    /// Commit managed credential creations, rotations and their audit events together.
-    /// A failure leaves all records, material and audit events unchanged.
-    async fn write_credentials_with_audit(
-        &self,
-        creations: Vec<NewSecretRecord>,
-        rotations: Vec<(Uuid, String)>,
-        events: Vec<NewAuditEvent>,
-    ) -> Result<(), StorageError>;
     async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
@@ -2465,15 +2457,6 @@ mod tests {
             &self,
             _: Vec<String>,
         ) -> Result<std::collections::HashSet<String>, StorageError> {
-            unimplemented!()
-        }
-
-        async fn write_credentials_with_audit(
-            &self,
-            _: Vec<NewSecretRecord>,
-            _: Vec<(Uuid, String)>,
-            _: Vec<NewAuditEvent>,
-        ) -> Result<(), StorageError> {
             unimplemented!()
         }
 

@@ -100,24 +100,11 @@ struct BackendValue {
     observed_at: Option<DateTime<Utc>>,
 }
 
-/// Credential changes prepared without writing storage or audit events.
-#[derive(Default)]
-pub(crate) struct PreparedCredentialWrites {
-    creations: Vec<NewSecretRecord>,
-    rotations: Vec<(Uuid, String)>,
-    events: Vec<NewAuditEvent>,
-}
-
-impl PreparedCredentialWrites {
-    pub(crate) fn pending_rotation(&self, id: Uuid) -> Option<&str> {
-        self.rotations
-            .iter()
-            .find(|(pending_id, _)| *pending_id == id)
-            .map(|(_, value)| value.as_str())
-    }
-}
-
-fn prepare_secret_creation(request: CreateSecretRequest) -> Result<NewSecretRecord, GatewayError> {
+/// Validate a creation and fix the new secret's identity without writing
+/// anything, so a caller can name its reference before the secret exists.
+pub(crate) fn prepare_secret_creation(
+    request: CreateSecretRequest,
+) -> Result<NewSecretRecord, GatewayError> {
     validate_secret_request(&request)?;
     Ok(NewSecretRecord {
         id: Uuid::new_v4(),
@@ -131,6 +118,11 @@ fn prepare_secret_creation(request: CreateSecretRequest) -> Result<NewSecretReco
         metadata: request.metadata.unwrap_or_else(|| json!({})),
         value: request.value,
     })
+}
+
+/// The reference a prepared secret has once it is created.
+pub(crate) fn prepared_secret_reference(record: &NewSecretRecord) -> String {
+    SecretAuditSubject::from(record).reference
 }
 
 struct SecretAuditSubject<'a> {
@@ -213,7 +205,16 @@ impl SecretManager {
         &self,
         request: CreateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
-        let prepared = prepare_secret_creation(request.clone())?;
+        self.create_prepared(prepare_secret_creation(request)?)
+            .await
+    }
+
+    /// Create a secret prepared by [`prepare_secret_creation`] and record it.
+    pub(crate) async fn create_prepared(
+        &self,
+        prepared: NewSecretRecord,
+    ) -> Result<SecretResponse, GatewayError> {
+        let value = prepared.value.clone();
         let record = self
             .storage
             .create_secret(prepared)
@@ -224,49 +225,7 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
-        Ok(secret_response(record, request.value))
-    }
-
-    pub(crate) fn prepare_creation(
-        &self,
-        writes: &mut PreparedCredentialWrites,
-        request: CreateSecretRequest,
-    ) -> Result<String, GatewayError> {
-        let record = prepare_secret_creation(request)?;
-        let subject = SecretAuditSubject::from(&record);
-        let reference = subject.reference.clone();
-        writes.events.push(created_secret_event(subject));
-        writes.creations.push(record);
-        Ok(reference)
-    }
-
-    pub(crate) async fn prepare_rotation(
-        &self,
-        writes: &mut PreparedCredentialWrites,
-        id: Uuid,
-        value: String,
-    ) -> Result<String, GatewayError> {
-        let record = self.required_secret(id).await?;
-        // Atomic managed rotations update only material and the timestamp;
-        // the existing external reference and metadata remain intact.
-        writes
-            .events
-            .push(rotated_secret_event(SecretAuditSubject::from(&record)));
-        writes.rotations.push((id, value));
-        Ok(record.reference)
-    }
-
-    pub(crate) async fn commit_credentials(
-        &self,
-        mut writes: PreparedCredentialWrites,
-        event: NewAuditEvent,
-    ) -> Result<(), StorageError> {
-        writes.events.push(event);
-        self.storage
-            .write_credentials_with_audit(writes.creations, writes.rotations, writes.events)
-            .await?;
-        self.refresh_registered_values().await;
-        Ok(())
+        Ok(secret_response(record, value))
     }
 
     pub async fn generate_secret(
