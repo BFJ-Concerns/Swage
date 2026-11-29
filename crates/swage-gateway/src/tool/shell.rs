@@ -136,7 +136,21 @@ impl Tool for ShellTool {
             name: self.name().to_owned(),
             message: format!("Failed to spawn command: {e}"),
         })?;
-        let mut process_group = ShellProcessGroup::new(&child);
+        let mut process_group = match ShellProcessGroup::new(&child) {
+            Ok(group) => group,
+            Err(error) => {
+                // The command is not let run without its watcher; the shell
+                // is unreaped, so its group id is still its own.
+                if let Some(id) = child.id() {
+                    unsafe { libc::kill(-(id as libc::pid_t), libc::SIGKILL) };
+                }
+                let _ = child.wait().await;
+                return Err(ToolError::ExecutionFailed {
+                    name: self.name().to_owned(),
+                    message: format!("Failed to start the command's watcher: {error}"),
+                });
+            }
+        };
 
         // Take the piped stdout/stderr handles before starting the wait.
         let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
@@ -447,17 +461,41 @@ where
 
 /// The shell is its group's leader. A live child keeps its pid reserved until
 /// reaped, so signalling that group from Drop cannot target a reused pid.
+///
+/// Drop runs only while the gateway does, so each group also has a watcher:
+/// a separate `sh`, outside the group, reading a pipe whose write end only
+/// the gateway holds. Settling the group writes a line and the watcher exits;
+/// a gateway that dies without settling it closes the pipe, and the watcher
+/// kills the group, so the command's whole tree ends with the gateway.
 struct ShellProcessGroup {
     id: libc::pid_t,
     armed: bool,
+    watcher: Option<std::io::PipeWriter>,
 }
 
 impl ShellProcessGroup {
-    fn new(child: &Child) -> Self {
-        Self {
-            id: child.id().expect("a spawned shell has a process id") as libc::pid_t,
+    fn new(child: &Child) -> io::Result<Self> {
+        let id = child.id().expect("a spawned shell has a process id") as libc::pid_t;
+        let (reader, writer) = std::io::pipe()?;
+        let mut watcher = Command::new("sh");
+        watcher
+            .arg("-c")
+            .arg(r#"IFS= read -r settled || kill -s KILL -- "-$1""#)
+            .arg("sh")
+            .arg(id.to_string())
+            .env_clear()
+            .current_dir("/")
+            .stdin(std::process::Stdio::from(reader))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // Its own group, so a command signalling its group leaves it be.
+        watcher.as_std_mut().process_group(0);
+        watcher.spawn()?;
+        Ok(Self {
+            id,
             armed: true,
-        }
+            watcher: Some(writer),
+        })
     }
 
     fn stop(&mut self) {
@@ -466,10 +504,19 @@ impl ShellProcessGroup {
             unsafe { libc::kill(-self.id, libc::SIGKILL) };
             self.armed = false;
         }
+        self.settle_watcher();
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+        self.settle_watcher();
+    }
+
+    fn settle_watcher(&mut self) {
+        if let Some(mut watcher) = self.watcher.take() {
+            use std::io::Write as _;
+            let _ = watcher.write_all(b"settled\n");
+        }
     }
 }
 
@@ -507,6 +554,44 @@ mod tests {
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    fn spawn_group_leader(command: &str) -> Child {
+        let mut process = Command::new("sh");
+        process.arg("-c").arg(command).kill_on_drop(true);
+        process.as_std_mut().process_group(0);
+        process.spawn().unwrap()
+    }
+
+    /// A gateway that dies closes its end of the watcher's pipe without a
+    /// word: the watcher then ends the command's group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_ends_when_its_watcher_loses_the_gateway() {
+        let mut child = spawn_group_leader("sleep 300");
+        let mut group = ShellProcessGroup::new(&child).unwrap();
+        group.armed = false;
+        drop(group.watcher.take());
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the watcher ended the command")
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settled_command_is_left_to_its_watcher_alone() {
+        let mut child = spawn_group_leader("sleep 300");
+        let mut group = ShellProcessGroup::new(&child).unwrap();
+        group.disarm();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "a settled command was killed"
+        );
+        child.kill().await.unwrap();
     }
 
     /// A command the gateway runs is given the constructed environment: the
