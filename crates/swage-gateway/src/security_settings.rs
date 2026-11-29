@@ -19,7 +19,10 @@
 //! the approval prompts, a list the person can lengthen past the shipped
 //! default — tightened. The approval prompts' direction comes from the tools
 //! a turn would ask about before and after, bundles expanded. A write that
-//! changes nothing records nothing. This record is the one a relaxation
+//! changes nothing records nothing. A scope's file can also be edited by
+//! hand: each turn compares the scopes it runs under with the reading last
+//! recorded for them and records a difference once, the same kind of record
+//! with the file as its source. These records are the ones a relaxation
 //! leaves: a turn run under it records only its own isolation. A write takes
 //! effect for the next turn: the install's active configuration is updated
 //! in place, and a topic's file is read by every turn that runs under it.
@@ -95,6 +98,112 @@ pub async fn save_security_settings(
     )
     .await?;
     Ok(current)
+}
+
+/// Record, once, what a turn's scopes relax that the audit trail does not
+/// yet say: a check relaxed or restored by editing a `config.toml` by hand
+/// rather than through a save here. The install is compared always, and the
+/// turn's topic when it has one of its own; each scope only on the checks it
+/// relaxes itself, so a topic inheriting the install's relaxation adds no
+/// record of it. A scope whose reading matches its last record, or that has
+/// no record and relaxes nothing, records nothing.
+pub(crate) async fn record_relaxations_set_in_files(
+    state: &AppState,
+    topic_id: Option<uuid::Uuid>,
+) -> Result<(), swage_core::GatewayError> {
+    let mut scopes = vec![SettingsScope::Install];
+    if let Some(topic_id) = topic_id {
+        let topic = state.topic_store.get(topic_id).await?;
+        if topic.is_some_and(|topic| !topic.is_general) {
+            scopes.push(SettingsScope::Topic { topic_id });
+        }
+    }
+    let gateway_error = |error: ApiError| swage_core::GatewayError::ConfigError(error.to_string());
+    let _config_update = state.config_updates.lock().await;
+    for scope in scopes {
+        let resolved = ResolvedScope::resolve(state, &scope)
+            .await
+            .map_err(gateway_error)?;
+        let current = resolved.read(state).await.map_err(gateway_error)?;
+        let entity_id = resolved.entity_id();
+        let last = state
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("security_settings".into()),
+                entity_id: Some(entity_id.clone()),
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .next()
+            .map(|event| event.metadata["new_state"].clone());
+        let scope_value = serde_json::to_value(&scope)
+            .map_err(snapshot_error)
+            .map_err(gateway_error)?;
+        let own = |relaxed: &serde_json::Value| -> Vec<serde_json::Value> {
+            relaxed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["relaxed_by"] == scope_value)
+                .cloned()
+                .collect()
+        };
+        let current_value = serde_json::to_value(&current)
+            .map_err(snapshot_error)
+            .map_err(gateway_error)?;
+        let now = own(&current_value["relaxed"]);
+        let before = last
+            .as_ref()
+            .map_or_else(Vec::new, |state| own(&state["relaxed"]));
+        if now == before {
+            continue;
+        }
+        record_config_change(
+            state,
+            ConfigChange {
+                entity_kind: "security_settings",
+                entity_id: &entity_id,
+                action: "read_security_settings_file",
+                source: "config_file",
+                session_id: None,
+                summary: &format!(
+                    "security settings found in the configuration file for {}: {}",
+                    resolved.describe(),
+                    describe_drift(&before, &now)
+                ),
+                prior_state: last,
+                new_state: Some(current_value),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Which way each check moved between two lists of a scope's own
+/// relaxations, as recorded entries.
+fn describe_drift(before: &[serde_json::Value], after: &[serde_json::Value]) -> String {
+    let changes: Vec<String> = [
+        SecurityCheck::Sandbox,
+        SecurityCheck::ApprovalPrompts,
+        SecurityCheck::AccessGate,
+    ]
+    .into_iter()
+    .filter_map(|check| {
+        let check_value = serde_json::to_value(check).expect("a check serialises as its name");
+        let find = |entries: &[serde_json::Value]| {
+            entries
+                .iter()
+                .find(|entry| entry["check"] == check_value)
+                .cloned()
+        };
+        let movement = relaxation_movement(find(before), find(after), || None)?;
+        Some(format!("{} {movement}", check_name(check)))
+    })
+    .collect();
+    changes.join(", ")
 }
 
 /// A scope with its configuration file and location resolved.
@@ -381,12 +490,7 @@ fn describe_change(
                 }
             }
         };
-        let name = match check {
-            SecurityCheck::Sandbox => "sandbox",
-            SecurityCheck::ApprovalPrompts => "approval prompts",
-            SecurityCheck::AccessGate => "access gate",
-        };
-        Some(format!("{name} {movement}"))
+        Some(format!("{} {movement}", check_name(check)))
     })
     .collect();
     if changes.is_empty() {
@@ -395,13 +499,22 @@ fn describe_change(
     changes.join(", ")
 }
 
+/// A check as a record's summary names it.
+fn check_name(check: SecurityCheck) -> &'static str {
+    match check {
+        SecurityCheck::Sandbox => "sandbox",
+        SecurityCheck::ApprovalPrompts => "approval prompts",
+        SecurityCheck::AccessGate => "access gate",
+    }
+}
+
 /// How a check that is either on or relaxed moved between two readings of
 /// its relaxation; `order` compares the two relaxed states, `Less` where the
 /// current one lets more through, and is asked only when both are relaxed
 /// and differ.
-fn relaxation_movement(
-    before: Option<RelaxedCheck>,
-    after: Option<RelaxedCheck>,
+fn relaxation_movement<T: PartialEq>(
+    before: Option<T>,
+    after: Option<T>,
     order: impl FnOnce() -> Option<std::cmp::Ordering>,
 ) -> Option<&'static str> {
     use std::cmp::Ordering;
@@ -1182,6 +1295,72 @@ mod tests {
         .expect("clear");
         assert_eq!(opened.effective.sandbox_network, SandboxNetwork::Open);
         assert_eq!(state.active_config().sandbox.network, SandboxNetwork::Open);
+    }
+
+    async fn security_summaries(storage: &SqliteStorage) -> Vec<String> {
+        let mut changes = storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("security_settings".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit read");
+        changes.sort_by_key(|event| event.created_at);
+        changes.into_iter().map(|event| event.summary).collect()
+    }
+
+    /// A topic's file edited by hand is recorded once when a turn first runs
+    /// under it, and its undoing once; a relaxation made by a save, or
+    /// inherited from the install, is not recorded again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relaxation_written_into_a_file_is_recorded_once() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .expect("topic");
+        record_relaxations_set_in_files(&state, Some(topic.id))
+            .await
+            .expect("reconcile");
+        assert!(security_summaries(&storage).await.is_empty());
+
+        let topic_config = topic.location().data_dir(root.path()).join("config.toml");
+        std::fs::create_dir_all(topic_config.parent().unwrap()).unwrap();
+        std::fs::write(&topic_config, "[sandbox]\nenabled = false\n").unwrap();
+        for _ in 0..2 {
+            record_relaxations_set_in_files(&state, Some(topic.id))
+                .await
+                .expect("reconcile");
+        }
+        std::fs::write(&topic_config, "").unwrap();
+        record_relaxations_set_in_files(&state, Some(topic.id))
+            .await
+            .expect("reconcile");
+
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"sandbox_enabled": false})).unwrap(),
+        )
+        .await
+        .expect("install save");
+        record_relaxations_set_in_files(&state, Some(topic.id))
+            .await
+            .expect("reconcile");
+
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings found in the configuration file for topic Orchard: sandbox relaxed",
+                "security settings found in the configuration file for topic Orchard: sandbox restored",
+                "security settings saved for the install: sandbox relaxed",
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

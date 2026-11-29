@@ -15,7 +15,7 @@ use super::{
     AgentConfig, AppState, CancellationToken, ExecutionIsolation, GatewayDispatcherBuild,
     GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
-    build_gateway_dispatcher, mpsc, record_degraded_execution,
+    build_gateway_dispatcher, mpsc, record_build_audit, record_degraded_execution,
     record_failed_turn_and_release_on_error, record_terminal_state_and_release,
     record_turn_isolation, release_active_turn, request_sandbox_degradation_approval,
     shutdown_sandbox_guard,
@@ -258,12 +258,13 @@ pub(super) async fn settle_turn_dispatcher(
             )));
         }
     };
-    if let Err(error) = record_degraded_execution(
+    if let Err(error) = record_build_audit(
         state,
         &dispatcher_build.isolation,
         execution_context,
         Some(session_id),
         Some(prepared_turn_id),
+        Some(topic_id),
     )
     .await
     {

@@ -1643,6 +1643,21 @@ pub(crate) async fn build_gateway_dispatcher(
     })
 }
 
+/// The audit a build leaves before anything runs in it: a degraded
+/// sandbox's event, and any relaxation the configuration files of the scopes
+/// it runs under hold that the trail does not yet record.
+pub(crate) async fn record_build_audit(
+    state: &AppState,
+    isolation: &ExecutionIsolation,
+    execution_context: &'static str,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+    topic_id: Option<Uuid>,
+) -> Result<(), swage_core::GatewayError> {
+    record_degraded_execution(state, isolation, execution_context, session_id, turn_id).await?;
+    crate::security_settings::record_relaxations_set_in_files(state, topic_id).await
+}
+
 /// Record in the audit trail that a build's tools run without the sandbox
 /// they were meant to have: `execution_isolation_degraded` with its reason.
 /// A sandboxed build records nothing here, and neither does one whose
@@ -1772,6 +1787,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
 ) -> Result<GatewayDispatcherBuild, swage_core::GatewayError> {
     let session_id = request.session_id;
     let turn_id = request.turn_id;
+    let topic_id = request.topic_id;
     // A build made on a turn's behalf takes the revision serving now: it
     // has no turn snapshot of its own to read.
     let request = match request.call_hook {
@@ -1801,12 +1817,13 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     // delegated child, the sender's — so no turn row is stamped here: a turn's
     // own boundary is written where its dispatcher settles for it
     // (dispatcher_settlement.rs), never from a build made on its behalf.
-    record_degraded_execution(
+    record_build_audit(
         state,
         &build.isolation,
         execution_context,
         session_id,
         turn_id,
+        topic_id,
     )
     .await?;
     Ok(build)
