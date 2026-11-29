@@ -171,6 +171,12 @@ pub(super) async fn complete_workflow_call_entry(
         tokio::select! {
             () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
             () = cancellation.cancelled() => {
+                // The gateway stopping halts the child as it halts the
+                // parent, and both resume at the next start: the child is
+                // not the parent's to cancel then.
+                if state.workflow_shutdown.is_cancelled() {
+                    return Err("WorkflowCancelledError: the gateway is stopping".into());
+                }
                 if let Some(token) = state.active_workflow_runs.lock().await.get(&child.id) {
                     token.cancel();
                 }

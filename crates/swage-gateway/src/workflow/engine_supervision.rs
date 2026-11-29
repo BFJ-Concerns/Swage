@@ -94,9 +94,10 @@ pub(super) async fn launch_existing_run(
     // halt; the park guard admits no in-flight work or armed timers, so a
     // park fires the halt with nothing else alive to cancel, while a real
     // run cancellation still reaches every in-flight call through the same
-    // token.
+    // token. The gateway's shutdown halts it too, synchronously, being its
+    // parent: see `AppState::workflow_shutdown`.
     let park = CancellationToken::new();
-    let halt = CancellationToken::new();
+    let halt = state.workflow_shutdown.child_token();
     {
         let cancellation = cancellation.clone();
         let park = park.clone();
@@ -204,6 +205,7 @@ pub(super) async fn launch_existing_run(
     let terminal_budget_state_owner = state.clone();
     let run_id = record.id;
     let broadcast = state.broadcast.clone();
+    let shutdown = state.workflow_shutdown.clone();
     tokio::spawn(async move {
         let engine_result = result_rx.await;
         // The engine drops its host sender before producing the result. Drain the
@@ -227,6 +229,19 @@ pub(super) async fn launch_existing_run(
                 })
                 .await;
             let _ = broadcast.send(ServerEvent::WorkflowRunUpdated { run_id });
+            remove_active_workflow_generation(&active, run_id, &cancellation).await;
+            return;
+        }
+        // A run the gateway's shutdown halted has not ended: it stays
+        // `running`, its in-flight entries `started`, and the next start
+        // marks it interrupted and resumes it from the journal, as it would
+        // after a hard stop. A person's Stop, or an engine that had already
+        // returned, still settles below.
+        if shutdown.is_cancelled()
+            && !cancellation.is_cancelled()
+            && !matches!(engine_result, Ok(Ok(_)))
+        {
+            tracing::info!(%run_id, "workflow run left to resume after the gateway stopped");
             remove_active_workflow_generation(&active, run_id, &cancellation).await;
             return;
         }

@@ -16,13 +16,14 @@ use super::{launch_existing_run, remove_active_workflow_generation};
 use crate::error::{Json, Path};
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
+use crate::workflow::resumption::resume_owed_workflow_runs;
 use crate::workflow::run_event::post_operator_run_event;
 use crate::workflow::staged_pauses::workflow_cleanup_test_hook;
 use crate::workflow::start::start_inline_run;
 use crate::workflow::test_support::{
-    ScriptedGateProvider, event_gate_fixture, wait_for_active_workflow_run_release,
-    wait_for_run_state, wait_for_run_state_in, wait_for_terminal, wait_for_workflow_thread_exit,
-    workflow_test_state,
+    GatedRoundProvider, ScriptedGateProvider, event_gate_fixture, scripted_state,
+    scripted_text_output, wait_for_active_workflow_run_release, wait_for_run_state,
+    wait_for_run_state_in, wait_for_terminal, wait_for_workflow_thread_exit, workflow_test_state,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -303,4 +304,72 @@ async fn run_start_and_completion_reach_the_signal_channel() {
     .expect("the run's completion is signalled");
     assert!(signalled_start, "the run's start is signalled");
     assert_ne!(completed.state, WorkflowRunState::Running);
+}
+
+/// A gateway stopped gracefully while a worker is mid-call leaves the run as
+/// a hard stop would: still `running`, the call's entry `started`, and the
+/// next start resumes it from the journal and finishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_the_gateway_stops_under_resumes_at_the_next_start() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let round_opened = Arc::new(tokio::sync::Notify::new());
+    let stopping = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(GatedRoundProvider {
+            round_opened: round_opened.clone(),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let Json(started) = start_inline_run(
+        State(stopping.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: "const answer = await agent('work'); return { answer };".into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("launch");
+    round_opened.notified().await;
+
+    crate::shutdown::shutdown_active_turns(&stopping).await;
+    wait_for_active_workflow_run_release(&stopping, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("read run")
+        .expect("run");
+    assert_eq!(run.state, "running", "{:?}", run.error_message);
+    let journal = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+    let call = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call")
+        .expect("the worker's call is journalled");
+    assert_eq!(call.status, "started", "{:?}", call.error_message);
+
+    // The next start: the run reads interrupted, and the wake pass resumes it.
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .expect("mark the run interrupted");
+    let (restarted, _) = scripted_state(&storage, vec![scripted_text_output("finished")]);
+    assert_eq!(resume_owed_workflow_runs(&restarted).await, 1);
+    let run = wait_for_run_state(&storage, started.id, "completed").await;
+    assert!(
+        run.final_output
+            .as_ref()
+            .is_some_and(|output| output.to_string().contains("finished")),
+        "{:?}",
+        run.final_output
+    );
 }
