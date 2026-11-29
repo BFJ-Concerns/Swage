@@ -506,7 +506,7 @@ impl PluginSlot {
                     preview: element.report_preview().or_else(|| {
                         swage_context::assembly::safe_metadata_preview(element.name(), &source)
                     }),
-                    full_text: Some(message_text(&messages)),
+                    full_text: Some(swage_context::report::element_full_text(&messages)),
                     named_assembly: None,
                 };
                 swage_protocol::plugin::ContextProgramElement {
@@ -594,7 +594,8 @@ impl PluginSlot {
                     supplied.iter_mut().find(|(_, rendered)| *rendered == input)
                 {
                     element.token_count = tokeniser.count_messages(&compaction.output);
-                    element.full_text = Some(message_text(&compaction.output));
+                    element.full_text =
+                        Some(swage_context::report::element_full_text(&compaction.output));
                 }
                 report.compaction_applied.push(compaction.record.clone());
             }
@@ -682,15 +683,6 @@ fn message_values(messages: &[ChatMessage]) -> Vec<Value> {
         .iter()
         .map(|message| serde_json::to_value(message).expect("message"))
         .collect()
-}
-
-/// An element's messages as the inspector shows its text.
-fn message_text(messages: &[ChatMessage]) -> String {
-    messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 /// Whether `run` appears in `messages` as one unbroken stretch.
@@ -1717,6 +1709,50 @@ mod tests {
             output.report.elements[0].full_text.as_deref(),
             Some("old question\n\nold answer\n\nrecent question\n\nrecent answer")
         );
+    }
+
+    /// A tool round carries its call and result as replay, not as ordinary
+    /// content: a composed turn's element text shows them as the model
+    /// context renders them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_composed_elements_text_carries_the_tool_round_it_replays() {
+        let composer = context_report_slot(
+            r#"swage.provide.slot("context_program", async (input) => {
+                return { messages: input.elements[0].messages };
+            });"#,
+        )
+        .await;
+        let mut history = vec![ChatMessage::new(Role::User, "find it")];
+        history.extend(swage_core::build_tool_round_messages(
+            &[swage_core::ToolCall {
+                call_id: "call_1".into(),
+                name: "search".into(),
+                arguments: json!({ "query": "it" }),
+            }],
+            &[swage_core::ToolResult {
+                call_id: "call_1".into(),
+                content: "found it".into(),
+                is_error: false,
+            }],
+            "Looking.",
+        ));
+        let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o");
+        let output = composer
+            .context_program(
+                &[Box::new(History(history))],
+                &Default::default(),
+                &tokeniser,
+                "default",
+                &Default::default(),
+                || panic!("no named assembly requested"),
+            )
+            .unwrap();
+        let text = output.report.elements[0]
+            .full_text
+            .as_deref()
+            .expect("the element's text is recorded");
+        assert!(text.contains("name=search"), "{text}");
+        assert!(text.contains("found it"), "{text}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
