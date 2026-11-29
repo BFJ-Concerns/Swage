@@ -80,9 +80,15 @@ fn spawn_person_turn(
     let state = state.clone();
     tokio::spawn(async move {
         let queued_copy = input.clone();
-        // A session with queued input takes the message behind it, as a busy
-        // one does.
-        let result = match crate::turn_queue::has_queued_input(&state, session_id).await {
+        // The session owns the running turn. Its queue holds this message
+        // for the selected thread, including a sibling of the running one.
+        let running = state.active_turns.lock().await.contains_key(&session_id);
+        let must_queue = if running {
+            Ok(true)
+        } else {
+            crate::turn_queue::has_queued_input(&state, session_id).await
+        };
+        let result = match must_queue {
             Ok(true) => Err(GatewayError::TurnInProgress { session_id }),
             Ok(false) => {
                 turn::process_person_turn(&state, session_id, thread_id, input, subscription).await

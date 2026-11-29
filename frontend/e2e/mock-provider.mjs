@@ -7,9 +7,13 @@ function event(response, type, data) {
   response.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-async function textResponse(response, chunks, pause = 30, stopReason = "end_turn") {
+function startTextResponse(response) {
   event(response, "message_start", { type: "message_start", message: { usage: { input_tokens: 4, output_tokens: 0 } } });
   event(response, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+}
+
+async function textResponse(response, chunks, pause = 30, stopReason = "end_turn") {
+  startTextResponse(response);
   for (const text of chunks) {
     event(response, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
     await delay(pause);
@@ -87,6 +91,9 @@ async function handle(request, response) {
     await textResponse(response, ["The turn began. ", "The off-screen turn finished."], 2_500);
   } else if (lastText === "hold for the batch") {
     await textResponse(response, ["Holding the current request."], 5000);
+  } else if (lastText === "keep the main thread running") {
+    startTextResponse(response);
+    event(response, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "The main thread is still working." } });
   } else if (lastText === "limit this turn") {
     await textResponse(response, ["Partial response at the output limit."], 30, "max_tokens");
   } else if (lastText === "refuse this turn") {
