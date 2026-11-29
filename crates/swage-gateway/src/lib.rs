@@ -77,6 +77,7 @@ pub mod provider_credential_exposure;
 pub mod recent_sessions;
 pub mod record_durability;
 pub mod request_judge;
+pub mod same_origin;
 pub mod schedule;
 pub mod secret;
 pub mod security_settings;

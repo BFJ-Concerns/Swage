@@ -61,6 +61,16 @@ unpaired so the page can ask to pair. A device's link
 itself with its registered shared token, and the gateway refuses the link
 without it.
 
+Whatever the binding, a page on another site cannot drive the gateway.
+A browser marks a page's request with the page's `Origin`; a WebSocket, or
+a request that changes anything, whose `Origin` is not the address the
+request was sent to (its `Host`, or the `X-Forwarded-Host` a proxy adds) is
+refused. The gateway's own page, the desktop app, another machine's name
+for the gateway, a proxy that keeps `Host` or sets `X-Forwarded-Host`, and
+the frontend's development server all send their own address and are
+served; the command line, devices and channels send no `Origin` and are
+served as before.
+
 The gateway generates the token on its first start, in `gateway-token` in
 the data root, readable only by its owner. A client gets it by pairing
 once:

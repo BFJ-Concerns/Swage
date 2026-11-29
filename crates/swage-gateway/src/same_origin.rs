@@ -1,0 +1,185 @@
+//! Refusing a page from another site.
+//!
+//! A browser lets any page open a WebSocket to any address and send a
+//! request that needs no preflight — a form post, an upload, a bodiless
+//! `POST` — to the gateway, and on loopback the gateway asks for no token.
+//! What the browser always adds to such a request is the `Origin` of the
+//! page that made it. So a WebSocket upgrade, or a request that can change
+//! something (any method but `GET`, `HEAD` and `OPTIONS`), whose `Origin`
+//! is not the address the request was sent to is refused.
+//!
+//! The address the request was sent to is its `Host` — or, behind a proxy
+//! that rewrites `Host`, the `X-Forwarded-Host` the proxy adds. That one
+//! comparison serves the page the gateway serves, the desktop shell (which
+//! loads the gateway's own address), a gateway reached by another machine's
+//! name or through a proxy, and the frontend's development server, which
+//! forwards the page's requests with its own `Host`. A request with no
+//! `Origin` — the command-line client, a device, a channel, a script — is
+//! not a page's and is served as before.
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, Method, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::error::ApiError;
+
+/// The header a proxy adds naming the address a client asked for.
+const FORWARDED_HOST: &str = "x-forwarded-host";
+
+/// Refuse a WebSocket upgrade or a changing request a page on another site
+/// made; serve everything else.
+pub async fn same_origin_middleware(request: Request<Body>, next: Next) -> Response {
+    match refusal(&request) {
+        Some(refusal) => refusal.into_response(),
+        None => next.run(request).await,
+    }
+}
+
+fn refusal(request: &Request<Body>) -> Option<ApiError> {
+    let headers = request.headers();
+    let origin = headers.get(header::ORIGIN)?.to_str().unwrap_or("null");
+    if !can_change_anything(request.method(), headers) {
+        return None;
+    }
+    let origin_host = origin_authority(origin);
+    let addressed = addressed_hosts(request);
+    if origin_host.is_some_and(|origin| addressed.iter().any(|host| host == &origin)) {
+        return None;
+    }
+    tracing::warn!(
+        origin,
+        path = request.uri().path(),
+        "refused a request a page on another site made"
+    );
+    Some(ApiError::forbidden(format!(
+        "refused: this request came from a page at {origin}, which is not this gateway's address"
+    )))
+}
+
+/// A WebSocket upgrade, or a method other than the reading ones.
+fn can_change_anything(method: &Method, headers: &HeaderMap) -> bool {
+    let upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    upgrade || !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// The `host[:port]` of a serialised origin, lower-cased; `None` for an
+/// opaque origin (`null`) or one that is not `scheme://authority`.
+fn origin_authority(origin: &str) -> Option<String> {
+    let (_, rest) = origin.split_once("://")?;
+    let authority = rest.trim_end_matches('/');
+    (!authority.is_empty() && !authority.contains('/')).then(|| authority.to_ascii_lowercase())
+}
+
+/// The addresses the request was sent to: its `Host` (or the request
+/// target's authority, as HTTP/2 carries it) and a proxy's
+/// `X-Forwarded-Host`, each lower-cased.
+fn addressed_hosts(request: &Request<Body>) -> Vec<String> {
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .uri()
+                .authority()
+                .map(|authority| authority.to_string())
+        });
+    let forwarded = headers
+        .get(FORWARDED_HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().to_owned());
+    host.into_iter()
+        .chain(forwarded)
+        .map(|host| host.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::routing::{get, post};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn router() -> Router {
+        Router::new()
+            .route("/api/change", post(|| async { "changed" }))
+            .route("/api/read", get(|| async { "read" }))
+            .layer(axum::middleware::from_fn(same_origin_middleware))
+    }
+
+    async fn status(method: &str, path: &str, headers: &[(&str, &str)]) -> u16 {
+        let mut builder = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        router()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    /// A page on another port of the same machine cannot change anything or
+    /// open a socket; nor can a page whose origin is opaque.
+    #[tokio::test]
+    async fn a_page_from_another_site_is_refused() {
+        let other = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "http://127.0.0.1:8000"),
+        ];
+        assert_eq!(status("POST", "/api/change", &other).await, 403);
+        let socket = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "http://127.0.0.1:8000"),
+            ("upgrade", "websocket"),
+        ];
+        assert_eq!(status("GET", "/api/read", &socket).await, 403);
+        let opaque = [("host", "127.0.0.1:3000"), ("origin", "null")];
+        assert_eq!(status("POST", "/api/change", &opaque).await, 403);
+    }
+
+    /// Every way in that is the gateway's own address is served: the page
+    /// it serves, another machine's name for it, a proxy that rewrites
+    /// `Host`, the development server's forwarding, and a client that sends
+    /// no `Origin` at all.
+    #[tokio::test]
+    async fn the_gateways_own_pages_and_clients_without_an_origin_are_served() {
+        let own = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "http://127.0.0.1:3000"),
+        ];
+        assert_eq!(status("POST", "/api/change", &own).await, 200);
+        let named = [("host", "Box.lan:3000"), ("origin", "http://box.lan:3000")];
+        assert_eq!(status("POST", "/api/change", &named).await, 200);
+        let proxied = [
+            ("host", "127.0.0.1:3000"),
+            ("x-forwarded-host", "swage.example"),
+            ("origin", "https://swage.example"),
+        ];
+        assert_eq!(status("POST", "/api/change", &proxied).await, 200);
+        let development = [
+            ("host", "localhost:5173"),
+            ("origin", "http://localhost:5173"),
+        ];
+        assert_eq!(status("POST", "/api/change", &development).await, 200);
+        assert_eq!(
+            status("POST", "/api/change", &[("host", "127.0.0.1:3000")]).await,
+            200
+        );
+        let reading = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "http://127.0.0.1:8000"),
+        ];
+        assert_eq!(status("GET", "/api/read", &reading).await, 200);
+    }
+}

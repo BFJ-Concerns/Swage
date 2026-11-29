@@ -49,10 +49,11 @@ export default defineConfig({
     proxy: {
       // Proxy API and WebSocket requests to the gateway during development.
       // SWAGE_GATEWAY_URL points the dev UI at a gateway on a non-default
-      // port (isolated development instances).
+      // port (isolated development instances). The page's own Host is
+      // kept, so the gateway sees the page's requests addressed to the
+      // origin they came from and serves them.
       "/api": {
         target: process.env.SWAGE_GATEWAY_URL ?? "http://127.0.0.1:3000",
-        changeOrigin: true,
         ws: true,
       },
     },

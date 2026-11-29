@@ -545,6 +545,11 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             crate::access_gate::access_gate_middleware,
         ))
+        // Refuse a socket, or a request that changes anything, made by a page
+        // on another site (crate::same_origin).
+        .layer(middleware::from_fn(
+            crate::same_origin::same_origin_middleware,
+        ))
         // Emit a tracing span for every inbound request.
         .layer(TraceLayer::new_for_http())
         // Assign a UUID request_id to each request; the ID is inherited by all
