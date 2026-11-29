@@ -255,6 +255,27 @@ fn detects_password_written_as_json_inside_a_serialised_result() {
 }
 
 #[test]
+fn a_quoted_password_with_punctuation_is_redacted_whole() {
+    let detector = LeakDetector::default();
+    for (input, expected) in [
+        (
+            r#"{"password": "example!credential-for-testing"}"#,
+            r#"{"password": "[REDACTED:high_entropy]"}"#,
+        ),
+        (
+            r#"{"output":"{\"password\": \"example!credential-for-testing\"}\n"}"#,
+            r#"{"output":"{\"password\": \"[REDACTED:high_entropy]\"}\n"}"#,
+        ),
+        (
+            "password = 'pa ss!wd'",
+            "password = '[REDACTED:high_entropy]'",
+        ),
+    ] {
+        assert_eq!(detector.scan(input), expected, "{input}");
+    }
+}
+
+#[test]
 fn detects_secret_with_colon() {
     let detector = LeakDetector::default();
     let input = "SECRET: abcdefghijklmnop1234";

@@ -30,15 +30,15 @@ pub struct LeakPattern {
     pub redaction_label: String,
 }
 
-/// A compiled regex pattern paired with its redaction label and optional
-/// capture group index for partial redaction.
+/// A compiled regex pattern paired with its redaction label and what of a
+/// match it redacts.
 struct CompiledRegex {
     regex: Regex,
     redaction_label: String,
-    /// When set, only the specified capture group is redacted rather than
-    /// the full match. Used for patterns like high-entropy credential
-    /// values where the keyword context should be preserved.
-    redact_group: Option<usize>,
+    /// When set, only the pattern's capture groups that took part in a
+    /// match are redacted rather than the full match. Used for credential
+    /// values written beside a keyword, where the keyword stays visible.
+    redact_captures: bool,
 }
 
 /// Credential leak detector with Aho-Corasick and regex pattern matching.
@@ -83,26 +83,30 @@ impl LeakDetector {
                     regex_patterns.push(CompiledRegex {
                         regex,
                         redaction_label: pattern.redaction_label,
-                        redact_group: None,
+                        redact_captures: false,
                     });
                 }
             }
         }
 
-        // Add the high-entropy credential context pattern separately,
-        // since it needs group-based redaction (group 2 = the value).
-        // Consume reference prefixes without a value capture so they are
-        // not mistaken for a `secret:` credential assignment. The name may
-        // be quoted, as a JSON or YAML key is: `"password": "…"`, and the
-        // quotes escaped, as they are in a tool result serialised as JSON.
-        let high_entropy_regex = Regex::new(
-            r#"(?i)secret://|(password|secret|token|api_key)(?:\\?["'])?\s*[=:]\s*(?:\\?["'])?([A-Za-z0-9+/=_\-]{16,})"#,
-        )
+        // Add the credential-value pattern separately, since it redacts
+        // the value and keeps the keyword. Consume reference prefixes
+        // without a value capture so they are not mistaken for a `secret:`
+        // credential assignment. The name may be quoted, as a JSON or YAML
+        // key is: `"password": "…"`, and the quotes escaped, as they are in
+        // a tool result serialised as JSON. A quoted value is redacted whole
+        // up to its closing quote, whatever it holds; an unquoted one only
+        // where it is a long run of token characters, so prose such as
+        // `token: none` stays readable.
+        let high_entropy_regex = Regex::new(concat!(
+            r#"(?i)secret://|(?:password|secret|token|api_key)(?:\\?["'])?\s*[=:]\s*"#,
+            r#"(?:\\?"([^"\\]+)\\?"|'([^'\\]+)'|([A-Za-z0-9+/=_\-]{16,}))"#,
+        ))
         .expect("built-in high_entropy regex is valid");
         regex_patterns.push(CompiledRegex {
             regex: high_entropy_regex,
             redaction_label: "high_entropy".into(),
-            redact_group: Some(2),
+            redact_captures: true,
         });
 
         let literal_automaton = if literal_strings.is_empty() {
@@ -145,10 +149,10 @@ impl LeakDetector {
 
         // Regex matches
         for compiled in &self.regex_patterns {
-            if let Some(redact_group) = compiled.redact_group {
-                // Redact only the specified capture group
+            if compiled.redact_captures {
+                // Redact only the capture groups that took part
                 for caps in compiled.regex.captures_iter(text) {
-                    if let Some(group_match) = caps.get(redact_group) {
+                    for group_match in caps.iter().skip(1).flatten() {
                         redactions.push((
                             group_match.start(),
                             group_match.end(),
