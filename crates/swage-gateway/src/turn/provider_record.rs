@@ -88,7 +88,9 @@ pub(crate) async fn apply_provider_snapshot_event(
                     Ok(request) => Some(request),
                     Err(_) => {
                         append_provider_visible_capture_error(report_json, record.round);
-                        None
+                        // A settlement carries the request its attempt left
+                        // with: what was redacted when it left still stands.
+                        recorded_attempt_request(report_json, &record.id)
                     }
                 };
                 let requests = provider_visible_array(report_json, "requests");
@@ -172,6 +174,19 @@ pub(crate) async fn apply_provider_snapshot_event(
         }
         _ => unreachable!("non-provider event returned above"),
     }
+}
+
+/// The redacted request already recorded for attempt `id`, if any.
+fn recorded_attempt_request(
+    report_json: &serde_json::Value,
+    id: &str,
+) -> Option<serde_json::Value> {
+    report_json["provider_attempts"]
+        .as_array()?
+        .iter()
+        .find(|attempt| attempt["id"] == id)
+        .map(|attempt| attempt["request"].clone())
+        .filter(|request| !request.is_null())
 }
 
 pub(super) async fn known_secret_values(
@@ -384,7 +399,11 @@ pub(super) fn record_effective_model_snapshot(
     });
 }
 
-pub(crate) async fn redact_element_texts(
+/// Mask every registered secret value in the texts an assembly report
+/// carries: each element's full text and each succession call's request,
+/// reply and the provider's stated stop reason. When the secrets cannot be
+/// read, those texts are left out and a warning says so.
+pub(crate) async fn redact_report_texts(
     state: &AppState,
     report: &mut swage_protocol::client::context::AssemblyReport,
 ) {
@@ -405,13 +424,36 @@ pub(crate) async fn redact_element_texts(
             }
         }
     }
-    match known_secret_values(state).await {
-        Ok(secrets) => visit(&mut report.elements, Some(&secrets)),
-        Err(_) => {
-            visit(&mut report.elements, None);
-            report.warnings.push(
-                "Element text capture omitted because secret redaction was unavailable".into(),
-            );
+    let secrets = known_secret_values(state).await.ok();
+    visit(&mut report.elements, secrets.as_deref());
+    for call in report
+        .compaction_applied
+        .iter_mut()
+        .flat_map(|record| record.calls.iter_mut())
+    {
+        match &secrets {
+            Some(secrets) => {
+                if let Some(request) = &mut call.request {
+                    mask_json_strings(request, secrets);
+                }
+                for text in [&mut call.response, &mut call.provider_stop_reason]
+                    .into_iter()
+                    .flatten()
+                {
+                    mask_text(text, secrets);
+                }
+            }
+            None => {
+                call.request = None;
+                call.response = None;
+                call.provider_stop_reason = None;
+            }
         }
+    }
+    if secrets.is_none() {
+        report.warnings.push(
+            "Element and succession text capture omitted because secret redaction was unavailable"
+                .into(),
+        );
     }
 }

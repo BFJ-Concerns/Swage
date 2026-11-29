@@ -9,7 +9,7 @@
   import ProviderModelManagement from "./ProviderModelManagement.svelte";
 
   interface Props {
-    secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string;
+    secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
     models: [string, ModelSettings][]; defaultModel: string; saved: boolean;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
@@ -20,7 +20,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
   let baseUrlDraft = $state("");
@@ -53,8 +53,8 @@
   const canPasteCredential = $derived(!provider.api_key_secret_ref || selectedSecret?.backend_kind === "managed");
   const credentialGuidance = $derived(canPasteCredential
     ? "Paste a new value to store or rotate this provider's credential."
-    : selectedSecret?.backend_kind === "env" ? "Update this credential in its environment variable."
-    : selectedSecret?.backend_kind === "file" ? "Update this credential in its source file."
+    : selectedSecret?.backend_kind === "env" ? selectedSecret.external_reference ? `Update this credential in the environment variable ${selectedSecret.external_reference}.` : "Update this credential in its environment variable."
+    : selectedSecret?.backend_kind === "file" ? selectedSecret.external_reference ? `Update this credential in the file ${selectedSecret.external_reference}.` : "Update this credential in its source file."
     : "Credential source unavailable. Choose another credential or clear the selection to store a new key.");
   function selectSecret(event: Event): void {
     provider.api_key_secret_ref = (event.currentTarget as HTMLSelectElement).value || null;
@@ -64,7 +64,7 @@
   const codexUsable = $derived(provider.protocol !== "codex" || signInState?.status === "signed_in");
 </script>
 
-<section class="provider-section" aria-label={`Provider ${id}`}>
+<section class="provider-section" aria-label={`Provider ${id}`} data-provider-id={id}>
   <div class="provider-head">
     <button type="button" class="provider-collapse" aria-expanded={!collapsed} aria-label={`Provider ${displayName} — ${collapsed ? "expand" : "collapse"}`} onclick={() => collapsed = !collapsed}>
       <span class="chevron" aria-hidden="true">{collapsed ? "▸" : "▾"}</span>
@@ -83,9 +83,9 @@
             {#if provider.api_key_secret_ref && !secrets.some((secret) => secret.reference === provider.api_key_secret_ref)}<option value={provider.api_key_secret_ref}>Current credential</option>{/if}
             {#each secrets.filter((secret) => secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id)) as secret (secret.id)}<option value={secret.reference}>{secret.name}</option>{/each}
           </select>
-          {#if secretsError}<p role="status">{secretsError}</p>{/if}
+          {#if secretsError}<p role="status">{secretsError} <button type="button" class="opt" onclick={onretrysecrets}>Retry</button></p>{/if}
         </div></div>
-        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.api_key"]}<small>{credentialGuidance}</small></div><div class="val key-val"><input aria-label={`${SETTINGS_LABELS["providers.*.api_key"]} for ${displayName}`} type="password" class="text" disabled={!canPasteCredential} bind:value={provider.api_key} placeholder={provider.api_key_secret_ref ? credentialSource : provider.api_key_env ? "Resolved from environment" : "Paste to store"} autocomplete="off" /><span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving credential" : "Credential not saved" : credentialSource}</span></div></div>
+        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.api_key"]}<small>{credentialGuidance}</small></div><div class="val key-val"><input aria-label={`${SETTINGS_LABELS["providers.*.api_key"]} for ${displayName}`} type="password" class="text" disabled={!canPasteCredential} bind:value={provider.api_key} placeholder={provider.api_key_secret_ref ? credentialSource : provider.api_key_env ? `Resolved from ${provider.api_key_env}` : "Paste to store"} autocomplete="off" /><span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving credential" : "Credential not saved" : credentialSource}</span></div></div>
         <div class="field">
           <div class="key">
             <label for={`provider-${id}-plaintext`}>{SETTINGS_LABELS["providers.*.plaintext_credentials"]}</label>

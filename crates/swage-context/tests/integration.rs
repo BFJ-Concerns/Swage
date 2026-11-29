@@ -25,6 +25,48 @@ use tempfile::TempDir;
 // identical to what the current gateway path produces (system message
 // from instructions, then history in order).
 
+// The inspector's full text of an element is what that element put in front
+// of the model: a history holding a tool round shows the call and its result,
+// not only the assistant's prose around them.
+#[test]
+fn an_elements_full_text_carries_the_tool_round_it_replays() {
+    let mut history = vec![swage_core::ChatMessage::new(
+        swage_core::Role::User,
+        "Find it.",
+    )];
+    history.extend(swage_core::build_tool_round_messages(
+        &[swage_core::ToolCall {
+            call_id: "call_1".into(),
+            name: "search".into(),
+            arguments: serde_json::json!({ "query": "swage" }),
+        }],
+        &[swage_core::ToolResult {
+            call_id: "call_1".into(),
+            content: "found it".into(),
+            is_error: false,
+        }],
+        "Looking.",
+    ));
+    let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("claude-sonnet-4-20250514");
+    let elements: Vec<Box<dyn swage_context::element::ContextElement>> = vec![Box::new(
+        swage_context::history::HistoryElement::new(history),
+    )];
+
+    let output = swage_context::assembly::default_assembly(
+        &elements,
+        &swage_config::ContextConfig::default(),
+        &tokeniser,
+    );
+
+    let text = output.report.elements[0]
+        .full_text
+        .as_deref()
+        .expect("the history element records its text");
+    assert!(text.contains("Looking."), "{text}");
+    assert!(text.contains("name=search"), "{text}");
+    assert!(text.contains("found it"), "{text}");
+}
+
 #[test]
 fn default_assembly_preserves_legacy_prompt_shape() {
     // Set up: create prompt rules at two hierarchy levels with different priorities

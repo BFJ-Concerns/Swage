@@ -459,6 +459,65 @@ test("keeps concurrent browser-suite stacks isolated during teardown", async ({ 
   }
 });
 
+test("branches from a running request without inheriting its activity", async ({ page, context }) => {
+  await send(page, "keep the main thread running");
+  await expect(page.getByLabel("Assistant message")).toContainText("The main thread is still working.");
+
+  // A second tab reads the recorded request while the first holds the stream.
+  const branchPage = await context.newPage();
+  await branchPage.goto(page.url());
+  const request = branchPage.getByLabel("Your message");
+  await request.getByRole("button", { name: "Branch from this message" }).click();
+  const threads = branchPage.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branch = await threads.inputValue();
+  await expect(request).toContainText("keep the main thread running");
+  await expect(branchPage.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(page.getByText("Response cancelled")).toBeVisible();
+  await threads.selectOption({ label: "Main thread" });
+  await expect(branchPage.getByText("Response cancelled")).toBeVisible();
+  await threads.selectOption(branch);
+  await expect(branchPage.getByRole("button", { name: "Abandon branch" })).toBeVisible();
+  await expect(branchPage.getByLabel("Assistant message")).toHaveCount(0);
+  await expect(branchPage.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+});
+
+test("queues a message on a sibling thread and lets Stop reach the running turn", async ({ page }) => {
+  await send(page, "Make an earlier branch point");
+  await expect(page.getByLabel("Assistant message")).toContainText("Streamed response reached the browser.");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByLabel("Your message").getByRole("button", { name: "Branch from this message" }).click();
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branch = await threads.inputValue();
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page.getByLabel("Assistant message")).toContainText("Streamed response reached the browser.");
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill("keep the main thread running");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const mainReply = page.getByLabel("Assistant message").filter({ hasText: "The main thread is still working." });
+  await expect(mainReply).toBeVisible();
+
+  await threads.selectOption(branch);
+  await expect(mainReply).toHaveCount(0);
+  await composer.fill("Reply in the sibling");
+  await composer.press("Enter");
+  const queued = page.getByLabel("Queued message").getByText("Reply in the sibling", { exact: true });
+  await expect(queued).toBeVisible();
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(mainReply).toBeVisible();
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(mainReply).toContainText("Response cancelled");
+
+  await threads.selectOption(branch);
+  await expect(queued).toBeVisible();
+  await expect(mainReply).toHaveCount(0);
+});
+
 test("reconnects mid-stream and restores the completed conversation", async ({ page }) => {
   await page.addInitScript(() => {
     const NativeWebSocket = window.WebSocket;

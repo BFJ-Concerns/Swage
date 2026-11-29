@@ -897,6 +897,16 @@ describe("AppLayout shell navigation", () => {
     },
   );
 
+  it.each(["providers", "generation", "agents", "commands", "skills", "security", "automation", "voice", "channels", "memory", "plugins", "turn-graph", "devices", "recovery", "display", "account"])(
+    "reaches the %s settings page from the Settings navigation", (page) => {
+      const onNavigate = vi.fn();
+      component = mountLayout({ onNavigate, routePath: "/settings/providers" });
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Settings sections"] button'));
+      for (const button of buttons) flushSync(() => button.click());
+      expect(onNavigate).toHaveBeenCalledWith(`/settings/${page}`);
+    },
+  );
+
   it("opens Channels from the Settings navigation", () => {
     const onNavigate = vi.fn();
     component = mountLayout({ onNavigate, routePath: "/settings/providers" });

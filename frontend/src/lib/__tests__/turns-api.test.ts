@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("fetchTurnContext", () => {
-  it("sends GET /api/turns/{id}/context and returns the report", async () => {
+  it("sends GET /api/turns/{id}/context and returns the report and whether the turn runs", async () => {
     const report = {
       assembly_name: "default",
       elements: [
@@ -39,14 +39,15 @@ describe("fetchTurnContext", () => {
       duration: { secs: 0, nanos: 2_000_000 },
     };
     vi.mocked(fetch).mockResolvedValueOnce(
-      mockResponse({ turn_id: "t-1", report }),
+      mockResponse({ turn_id: "t-1", report, running: true }),
     );
 
     const loaded = await fetchTurnContext("t-1");
 
     expect(fetch).toHaveBeenCalledWith("/api/turns/t-1/context", { method: "GET" });
-    expect(loaded?.assembly_name).toBe("default");
-    expect(loaded?.elements[0].name).toBe("orientation");
+    expect(loaded?.report.assembly_name).toBe("default");
+    expect(loaded?.report.elements[0].name).toBe("orientation");
+    expect(loaded?.running).toBe(true);
   });
 
   it("returns null for a turn with no recorded report", async () => {

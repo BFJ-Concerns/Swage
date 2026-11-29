@@ -23,12 +23,23 @@ use swage_core::{
 
 use crate::openai::{model_effort_capability, openai_reasoning_effort};
 
-use crate::http::{HttpClient, SseEvent};
+use crate::http::{HttpClient, SseEvent, recorded_endpoint};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
 /// Enumerated divergences from the native GPT harness's Responses request,
 /// recorded in the provider snapshot so every capture comparison reads them
 /// beside the body. Each entry names its permitted category.
+const RESPONSES_PATH: &str = "/responses";
+
+/// What a response's output items carried: the reply's text, the function
+/// calls asked for, and whether the model refused.
+#[derive(Debug, Default)]
+struct ResponseOutput {
+    text: String,
+    calls: Vec<ToolCall>,
+    refused: bool,
+}
+
 const RESPONSES_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
     (
         "vendor_dynamic_context",
@@ -452,28 +463,57 @@ impl ResponsesProvider {
     /// items. Unknown item kinds pass through harmlessly; a malformed
     /// function_call item is an error — silently dropping a call would turn
     /// a tool turn into an ordinary completion, and substituting arguments
-    /// would execute a tool with a payload the model never emitted.
-    fn extract_output(items: &[Value]) -> Result<(String, Vec<ToolCall>), String> {
-        let mut text = String::new();
-        let mut calls = Vec::new();
+    /// would execute a tool with a payload the model never emitted. A
+    /// `refusal` content part is the model declining: its words are the
+    /// reply's text and the response is a refusal, whatever its status.
+    fn extract_output(items: &[Value]) -> Result<ResponseOutput, String> {
+        let mut output = ResponseOutput::default();
         for item in items {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
-                            if part.get("type").and_then(Value::as_str) == Some("output_text")
-                                && let Some(part_text) = part.get("text").and_then(Value::as_str)
-                            {
-                                text.push_str(part_text);
+                            match part.get("type").and_then(Value::as_str) {
+                                Some("output_text") => {
+                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                        output.text.push_str(text);
+                                    }
+                                }
+                                Some("refusal") => {
+                                    output.refused = true;
+                                    if let Some(text) = part.get("refusal").and_then(Value::as_str)
+                                    {
+                                        output.text.push_str(text);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
-                Some("function_call") => calls.push(Self::parse_function_call_item(item)?),
+                Some("function_call") => output.calls.push(Self::parse_function_call_item(item)?),
                 _ => {}
             }
         }
-        Ok((text, calls))
+        Ok(output)
+    }
+
+    /// Whether a response's output carries a refusal content part.
+    fn output_refused(response: &Value) -> bool {
+        response
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str) == Some("refusal")
+                            })
+                        })
+                })
+            })
     }
 
     fn parse_function_call_item(item: &Value) -> Result<ToolCall, String> {
@@ -505,9 +545,13 @@ impl ResponsesProvider {
         status: Option<&str>,
         incomplete_reason: Option<&str>,
         has_tool_calls: bool,
+        refused: bool,
     ) -> FinishReason {
         if has_tool_calls {
             return FinishReason::ToolUse;
+        }
+        if refused {
+            return FinishReason::Refusal;
         }
         match (status, incomplete_reason) {
             (Some("completed"), _) => FinishReason::Stop,
@@ -528,19 +572,23 @@ impl ResponsesProvider {
             return Vec::new();
         };
         match kind {
-            "response.output_text.delta" => match serde_json::from_str::<Value>(&event.data) {
-                Ok(payload) => payload
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .filter(|delta| !delta.is_empty())
-                    .map(|delta| {
-                        vec![StreamChunk::Delta {
-                            content: delta.to_string(),
-                        }]
-                    })
-                    .unwrap_or_default(),
-                Err(error) => vec![Self::parse_error(error)],
-            },
+            // A refusal's words stream as their own deltas; they are the
+            // reply's text, and the completed response marks the refusal.
+            "response.output_text.delta" | "response.refusal.delta" => {
+                match serde_json::from_str::<Value>(&event.data) {
+                    Ok(payload) => payload
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|delta| !delta.is_empty())
+                        .map(|delta| {
+                            vec![StreamChunk::Delta {
+                                content: delta.to_string(),
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    Err(error) => vec![Self::parse_error(error)],
+                }
+            }
             "response.reasoning_summary_text.delta" => {
                 match serde_json::from_str::<Value>(&event.data) {
                     Ok(payload) => payload
@@ -618,6 +666,7 @@ impl ResponsesProvider {
                         status,
                         incomplete_reason,
                         *saw_tool_call,
+                        Self::output_refused(&response),
                     )),
                 });
                 chunks
@@ -663,6 +712,7 @@ impl LlmProvider for ResponsesProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "responses",
+            "endpoint": recorded_endpoint(&self.config.base_url, RESPONSES_PATH),
             "stream": stream,
             "body": self.build_request(request, stream),
             "divergences": RESPONSES_REQUEST_DIVERGENCES,
@@ -676,12 +726,12 @@ impl LlmProvider for ResponsesProvider {
         let body = self.build_request(&request, false);
         let client = self.make_http_client();
 
-        let response: ResponsesResponse = client.post_json("/responses", &body).await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
 
-        let (content, calls) =
+        let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
         let usage = response.usage.unwrap_or(ResponsesUsage {
             input_tokens: 0,
@@ -689,7 +739,6 @@ impl LlmProvider for ResponsesProvider {
         });
 
         Ok(CompletionResponse {
-            content,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             finish_reason: Self::finish_reason(
@@ -698,8 +747,11 @@ impl LlmProvider for ResponsesProvider {
                     .incomplete_details
                     .as_ref()
                     .and_then(|details| details.reason.as_deref()),
-                !calls.is_empty(),
+                !output.calls.is_empty(),
+                output.refused,
             ),
+            content: output.text,
+            provider_stop_reason: None,
             cost: None,
         })
     }
@@ -711,12 +763,12 @@ impl LlmProvider for ResponsesProvider {
         let body = self.build_tool_request(&request, false);
         let client = self.make_http_client();
 
-        let response: ResponsesResponse = client.post_json("/responses", &body).await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
 
-        let (content, tool_calls) =
+        let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
         let usage = response.usage.unwrap_or(ResponsesUsage {
             input_tokens: 0,
@@ -724,7 +776,6 @@ impl LlmProvider for ResponsesProvider {
         });
 
         Ok(ToolCompletionResponse {
-            content,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             finish_reason: Self::finish_reason(
@@ -733,10 +784,12 @@ impl LlmProvider for ResponsesProvider {
                     .incomplete_details
                     .as_ref()
                     .and_then(|details| details.reason.as_deref()),
-                !tool_calls.is_empty(),
+                !output.calls.is_empty(),
+                output.refused,
             ),
             cost: None,
-            tool_calls,
+            content: output.text,
+            tool_calls: output.calls,
         })
     }
 
@@ -749,7 +802,7 @@ impl LlmProvider for ResponsesProvider {
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client
-                .post_stream("/responses", &body, HeaderMap::new())
+                .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
                 .await
             {
                 Ok(s) => s,
@@ -1037,6 +1090,7 @@ mod tests {
         let snapshot = provider.provider_request_snapshot(&empty_completion_request(), true);
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "responses");
+        assert_eq!(snapshot["endpoint"], "http://localhost/responses");
         assert_eq!(snapshot["stream"], true);
         let register = serde_json::to_string(&snapshot["divergences"]).unwrap();
         // The register pins each omission from the native shape and its
@@ -1078,11 +1132,11 @@ mod tests {
             }),
             serde_json::json!({ "type": "web_search_call", "status": "completed" }),
         ];
-        let (text, calls) = ResponsesProvider::extract_output(&items).expect("valid output");
-        assert_eq!(text, "Hello world");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].call_id, "call_1");
-        assert_eq!(calls[0].arguments["query"], "rust");
+        let output = ResponsesProvider::extract_output(&items).expect("valid output");
+        assert_eq!(output.text, "Hello world");
+        assert_eq!(output.calls.len(), 1);
+        assert_eq!(output.calls[0].call_id, "call_1");
+        assert_eq!(output.calls[0].arguments["query"], "rust");
     }
 
     #[test]
@@ -1116,25 +1170,77 @@ mod tests {
     #[test]
     fn finish_reason_maps_status_and_tool_calls() {
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("completed"), None, false),
+            ResponsesProvider::finish_reason(Some("completed"), None, false, false),
             FinishReason::Stop
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("incomplete"), Some("max_output_tokens"), false),
+            ResponsesProvider::finish_reason(
+                Some("incomplete"),
+                Some("max_output_tokens"),
+                false,
+                false
+            ),
             FinishReason::Length
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("incomplete"), Some("content_filter"), false),
+            ResponsesProvider::finish_reason(
+                Some("incomplete"),
+                Some("content_filter"),
+                false,
+                false
+            ),
             FinishReason::ContentFilter
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(Some("completed"), None, true),
+            ResponsesProvider::finish_reason(Some("completed"), None, true, false),
             FinishReason::ToolUse
         );
         assert_eq!(
-            ResponsesProvider::finish_reason(None, None, false),
+            ResponsesProvider::finish_reason(None, None, false, false),
             FinishReason::Unknown
         );
+        assert_eq!(
+            ResponsesProvider::finish_reason(Some("completed"), None, false, true),
+            FinishReason::Refusal
+        );
+    }
+
+    /// A completed response whose message is a refusal content part is a
+    /// refusal, with the refusal's words as its text — whole and streamed.
+    #[test]
+    fn a_refusal_content_part_is_a_refusal_carrying_its_words() {
+        let output = serde_json::json!([{ "type": "message", "role": "assistant",
+            "content": [{ "type": "refusal", "refusal": "Provider policy: no." }] }]);
+        let extracted =
+            ResponsesProvider::extract_output(output.as_array().unwrap()).expect("valid output");
+        assert_eq!(extracted.text, "Provider policy: no.");
+        assert!(extracted.refused);
+
+        let mut saw = false;
+        let delta = ResponsesProvider::parse_stream_event_chunks(
+            &event(
+                "response.refusal.delta",
+                r#"{"delta":"Provider policy: no."}"#,
+            ),
+            &mut saw,
+        );
+        assert!(
+            matches!(&delta[..], [StreamChunk::Delta { content }] if content == "Provider policy: no.")
+        );
+        let completed = ResponsesProvider::parse_stream_event_chunks(
+            &event(
+                "response.completed",
+                &serde_json::json!({ "response": { "status": "completed", "output": output } })
+                    .to_string(),
+            ),
+            &mut saw,
+        );
+        assert!(matches!(
+            completed.last(),
+            Some(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Refusal)
+            })
+        ));
     }
 
     // --- Streaming event parsing ---
@@ -1362,10 +1468,9 @@ mod tests {
             "usage": { "input_tokens": 10, "output_tokens": 5 }
         }"#;
         let response: ResponsesResponse = serde_json::from_str(json).unwrap();
-        let (text, calls) =
-            ResponsesProvider::extract_output(&response.output).expect("valid output");
-        assert_eq!(text, "Hello!");
-        assert!(calls.is_empty());
+        let output = ResponsesProvider::extract_output(&response.output).expect("valid output");
+        assert_eq!(output.text, "Hello!");
+        assert!(output.calls.is_empty());
         assert_eq!(response.usage.unwrap().input_tokens, 10);
     }
 

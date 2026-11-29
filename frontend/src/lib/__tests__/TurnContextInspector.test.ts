@@ -20,7 +20,7 @@ afterEach(() => {
 
 describe("TurnContextInspector", () => {
   it("labels per-element token counts as non-additive estimates", async () => {
-    vi.mocked(fetchTurnContext).mockResolvedValue({
+    vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "default",
       elements: [
         {
@@ -44,7 +44,7 @@ describe("TurnContextInspector", () => {
       effective_tool_permissions: undefined,
       provider_visible: undefined,
       duration: { secs: 0, nanos: 2_000_000 },
-    });
+    }, running: false });
 
     component = mount(TurnContextInspector, {
       target: document.body,
@@ -65,7 +65,7 @@ describe("TurnContextInspector", () => {
   });
 
   it("names the turn-graph revision the turn ran under and what served each slot", async () => {
-    vi.mocked(fetchTurnContext).mockResolvedValue({
+    vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "default",
       elements: [],
       total_tokens: 10,
@@ -93,7 +93,7 @@ describe("TurnContextInspector", () => {
         branches: ["trial"],
       },
       duration: { secs: 0, nanos: 1_000_000 },
-    });
+    }, running: false });
 
     component = mount(TurnContextInspector, {
       target: document.body,
@@ -112,7 +112,7 @@ describe("TurnContextInspector", () => {
   });
 
   it("says when the succession step did not run this turn", async () => {
-    vi.mocked(fetchTurnContext).mockResolvedValue({
+    vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "default",
       elements: [],
       total_tokens: 10,
@@ -137,7 +137,7 @@ describe("TurnContextInspector", () => {
         branches: [],
       },
       duration: { secs: 0, nanos: 1_000_000 },
-    });
+    }, running: false });
 
     component = mount(TurnContextInspector, {
       target: document.body,
@@ -155,7 +155,7 @@ describe("TurnContextInspector", () => {
   });
 
   it("says when the revision removed the succession step", async () => {
-    vi.mocked(fetchTurnContext).mockResolvedValue({
+    vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "default",
       elements: [],
       total_tokens: 10,
@@ -175,7 +175,7 @@ describe("TurnContextInspector", () => {
         branches: [],
       },
       duration: { secs: 0, nanos: 1_000_000 },
-    });
+    }, running: false });
 
     component = mount(TurnContextInspector, {
       target: document.body,
@@ -189,7 +189,7 @@ describe("TurnContextInspector", () => {
   });
 
   it("names each declared omission and the reason given for it", async () => {
-    vi.mocked(fetchTurnContext).mockResolvedValue({
+    vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "focus",
       elements: [
         {
@@ -218,7 +218,7 @@ describe("TurnContextInspector", () => {
       effective_tool_permissions: undefined,
       provider_visible: undefined,
       duration: { secs: 0, nanos: 1_000_000 },
-    });
+    }, running: false });
 
     component = mount(TurnContextInspector, {
       target: document.body,
@@ -263,7 +263,7 @@ it.each([
   ["request divergences", ["Request divergences", "protocol_difference", "Uses Chat Completions"]],
   ["recorded provider attempts", ["attempt 1: failed", "1970-01-01T00:00:01.000Z", "1970-01-01T00:00:02.000Z", "Recorded temporary failure"]],
 ])("opens the %s from the recorded report", async (_label, expected) => {
-  vi.mocked(fetchTurnContext).mockResolvedValue(recordedRequest());
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: recordedRequest(), running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "recorded-turn", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector("table.elements")).not.toBeNull());
   for (const summary of document.querySelectorAll("summary")) (summary as HTMLElement).click();
@@ -271,7 +271,7 @@ it.each([
 });
 
 it("keeps assignment metadata out of an opened provider request", async () => {
-  vi.mocked(fetchTurnContext).mockResolvedValue(recordedRequest());
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: recordedRequest(), running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "recorded-turn", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector("details summary")).not.toBeNull());
   (document.querySelector("details summary") as HTMLElement).click();
@@ -291,7 +291,7 @@ function failoverReport() {
 }
 
 it("distinguishes providers and routes for attempts with the same local number", async () => {
-  vi.mocked(fetchTurnContext).mockResolvedValue(failoverReport());
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: failoverReport(), running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "failover", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector("table.elements")).not.toBeNull());
   const attempts = document.querySelector('[aria-label="Provider attempts"]');
@@ -304,13 +304,13 @@ it("opens the serving attempt's full request and retains failed requests beside 
   const report = failoverReport();
   const primary = { provider: "openai", body: { model: "primary-model", messages: [{ role: "user", content: "Primary wire body" }] } };
   const secondary = { provider: "anthropic", body: { model: "secondary-model", messages: [{ role: "user", content: "Secondary wire body" }] } };
-  vi.mocked(fetchTurnContext).mockResolvedValue({ ...report,
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,
     provider_visible: { ...report.provider_visible, requests: [
       { round: 1, attempt_id: "primary-attempt", request: primary },
       { round: 1, attempt_id: "secondary-attempt", request: secondary },
     ] },
     provider_attempts: report.provider_attempts.map((attempt, index) => ({ ...attempt, request: index === 0 ? primary : secondary })),
-  });
+  }, running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "failover", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector("table.elements")).not.toBeNull());
   const fullRequests = [...document.querySelectorAll('[aria-label="Provider requests"] details')];
@@ -320,4 +320,99 @@ it("opens the serving attempt's full request and retains failed requests beside 
   const attempts = document.querySelectorAll('[aria-label="Provider attempts"] li');
   expect(attempts[0]?.querySelector("details")?.textContent).toContain("Primary wire body");
   expect(attempts[1]?.querySelector("details")?.textContent).toContain("Secondary wire body");
+});
+
+it("names the model selected and the attempt that served it after failover", async () => {
+  const report = failoverReport();
+  const secondary = { provider: "anthropic", endpoint: "https://proxy.example/v1/messages?beta=true", body: {} };
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,
+    provider_attempts: report.provider_attempts.map((attempt, index) => index === 1 ? { ...attempt, request: secondary } : attempt),
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "failover", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
+  const effective = document.querySelector('[aria-label="Effective request"]')!.textContent!;
+  expect(effective).toContain("Selected model: serving-model");
+  expect(effective).toContain("Served by: anthropic · secondary-model · route 1");
+  expect(effective).toContain("Endpoint: https://proxy.example/v1/messages?beta=true");
+});
+
+it("labels a request prepared before its round as not yet sent, and an attempt's as sent", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: recordedRequest(), running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "prepared", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Provider requests"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Provider requests"] summary')?.textContent).toContain("Prepared request, not yet sent");
+  unmount(component);
+
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_visible: { ...report.provider_visible,
+    requests: [{ ...report.provider_visible.requests[0], attempt_id: "recorded-attempt" }] } }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "sent", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Provider requests"] summary')?.textContent).toContain("Sent request"));
+});
+
+it("shows the tool permissions and workspace root the turn ran with", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    effective_tool_permissions: { allow: ["file_read", "shell"], deny: ["web_fetch"], require_approval: ["shell", { tool: "file_write", timeout: 30 }] },
+    tool_scope: { effective_root: "/srv/topics/example" },
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Tool settings"]')).not.toBeNull());
+  const tools = document.querySelector('[aria-label="Tool settings"]')!.textContent!;
+  expect(tools).toContain("Allowed: file_read, shell");
+  expect(tools).toContain("Denied: web_fetch");
+  expect(tools).toContain("Need approval: shell, file_write");
+  expect(tools).toContain("Workspace root: /srv/topics/example");
+});
+
+it("opens a succession summary's request and reply, with why it failed", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    compaction_applied: [{
+      element: "history", requested_strategy: "succession", actual_strategy: "succession",
+      messages_removed: 0, tokens_before: 900, tokens_after: 900, source_message_range: null, budget: null,
+      failure_reason: "the summarising provider refused to write the summary",
+      calls: [{ stage: "summary" as const, model: "summary-model", input_tokens: 800, output_tokens: 6,
+        failure_reason: "the summarising provider refused to write the summary",
+        request: { messages: [{ role: "user", content: "Summarise the older turns" }], model: "summary-model" },
+        response: "I can't help with that.",
+        provider_stop_reason: "Provider policy: summaries withheld." }],
+    }],
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "summary", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector(".calls")).not.toBeNull());
+  for (const summary of document.querySelectorAll(".calls summary")) (summary as HTMLElement).click();
+  const calls = document.querySelector(".calls")!.textContent!;
+  expect(calls).toContain("summary · summary-model");
+  expect(calls).toContain("the summarising provider refused to write the summary");
+  expect(calls).toContain("Summarise the older turns");
+  expect(calls).toContain("I can't help with that.");
+  expect(calls).toContain("Provider said: Provider policy: summaries withheld.");
+});
+
+it("fetches a running turn's record again until the turn ends, and once after", async () => {
+  vi.useFakeTimers();
+  try {
+    const report = recordedRequest();
+    const later = { ...report, provider_attempts: [...report.provider_attempts,
+      { id: "second-attempt", round: 1, attempt: 2, started_at_ms: 3000, ended_at_ms: 4000, outcome: "succeeded" as const, error: null, provider: "openai", model_id: "serving-model", route_id: "direct" }] };
+    const settled = { ...later, provider_attempts: later.provider_attempts.map((attempt) => ({ ...attempt, error: attempt.error ?? "settled" })) };
+    vi.mocked(fetchTurnContext)
+      .mockResolvedValueOnce({ report, running: true })
+      .mockResolvedValueOnce({ report: later, running: false })
+      .mockResolvedValueOnce({ report: settled, running: false });
+    component = mount(TurnContextInspector, { target: document.body, props: { turnId: "running", onClose: () => {} } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelectorAll('[aria-label="Provider attempts"] li')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.querySelectorAll('[aria-label="Provider attempts"] li')).toHaveLength(2);
+
+    // The record written after the turn ended is fetched once more.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.querySelector('[aria-label="Provider attempts"]')?.textContent).toContain("settled");
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchTurnContext).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });

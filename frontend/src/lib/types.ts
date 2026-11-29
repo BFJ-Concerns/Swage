@@ -88,9 +88,8 @@ export type SettingsResponse = Omit<
 };
 export type SettingsPayload = Omit<
   WireSaveSettingsRequest,
-  "providers" | "models" | "generation_presets"
+  "models" | "generation_presets"
 > & {
-  providers: Record<string, ProviderSettings>;
   models: Record<string, ModelSettings>;
   generation_presets: Record<string, GenerationPresetConfig>;
 };

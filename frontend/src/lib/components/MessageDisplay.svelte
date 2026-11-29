@@ -259,6 +259,13 @@
       messages.at(-1)?.origin === "platform" && messages.at(-1)?.turn_state === "refused"),
   );
   const liveInterruption = $derived(turnError?.code === "gateway_shutdown" || turnError?.code === "approval_timeout");
+  // The failure names the provider that served the turn; its settings link
+  // opens Providers with that provider in view.
+  function providerSettingsLink(detail: string): string {
+    const provider = detail.match(/(?:^|: )provider '([^']+)' at \S+: /)?.[1];
+    return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
+  }
+
   function errorSummary(detail: string, model?: string | null, interrupted = false): string {
     if (interrupted) return detail;
     // The diagnostic identifies the model that sent the request. The
@@ -625,7 +632,7 @@
         {#if request !== null}
           <button class="branch-link" disabled={isStreaming} onclick={() => retry(request)}>Retry</button>
         {/if}
-        <a href="/settings/providers">Provider settings</a>
+        <a href={providerSettingsLink(detail)}>Provider settings</a>
       </div>
       <details><summary>Technical details</summary><pre>{detail}</pre></details>
     </div>
