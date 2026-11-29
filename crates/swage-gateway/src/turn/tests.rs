@@ -604,6 +604,111 @@ async fn a_revision_without_the_succession_step_runs_no_succession() {
     );
 }
 
+/// A message a plugin refuses is never recorded, so the conversation keeps
+/// an account of the refusal in its place, carrying the turn's failure and
+/// why — what a reload shows is what the open view was told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(provider_witness_chunks())),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let package = root.path().join("refuser");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        "name = \"refuser\"\nversion = \"1\"\ndescription = \"Refuses.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"veto\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"swage.provide.hook("message_inbound", () => ({ action: "veto", reason: "not this one" }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("refuser", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    graph.steps.retain(|step| step.slot != TurnSlot::Succession);
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks.push(HookAttachment {
+        point: HookPoint::MessageInbound,
+        plugin: "refuser".into(),
+        mode: HookMode::Veto,
+    });
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let refusal = process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("the refused text"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("the plugin refuses the message");
+
+    let detail = crate::service::ConversationService::new(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+    )
+    .get_conversation(session.id)
+    .await
+    .unwrap();
+    let [account] = detail.messages.as_slice() else {
+        panic!("one account and no refused text: {:?}", detail.messages);
+    };
+    assert_eq!(account.origin, swage_storage::MessageOrigin::Platform);
+    assert_eq!(
+        account.turn_state,
+        Some(swage_protocol::client::conversation::TurnState::Failed)
+    );
+    assert_eq!(
+        account.failure_message.as_deref(),
+        Some(refusal.to_string().as_str()),
+        "a reload shows the error the open view was sent"
+    );
+    assert!(refusal.to_string().contains("refuser: not this one"));
+    assert!(state.active_turns.lock().await.is_empty());
+}
+
 #[tokio::test]
 async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elements() {
     let storage = Arc::new(MockStorage::new());
@@ -3431,6 +3536,7 @@ impl SessionStore for MockStorage {
                     latest_turn,
                     last_activity: latest.map_or(session.created_at, |message| message.created_at),
                     latest_message: latest.map(|message| message.content.clone()),
+                    opening_message: None,
                     has_interrupted_turn,
                     session: session.clone(),
                 }
@@ -23491,6 +23597,83 @@ async fn approval_scope_deadline_race(
 }
 
 #[tokio::test]
+async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pending() {
+    use crate::error::{Json, Path};
+    use axum::extract::State;
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(MockProvider::new(vec![])),
+        storage.clone(),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::AwaitingApproval,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let approval = storage
+        .create_approval(NewApprovalRequest {
+            turn_id: turn.id,
+            agent_id: "gateway".into(),
+            kind: swage_storage::ApprovalKind::Tool,
+            tool_name: Some("shell".into()),
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow shell?".into(),
+            context: None,
+            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+        })
+        .await
+        .unwrap();
+    let (sender, _receiver) = tokio::sync::oneshot::channel();
+    state
+        .approval_channels
+        .lock()
+        .unwrap()
+        .insert(approval.id, sender.into());
+
+    let Err(refused) = crate::handlers::decide_approval(
+        State(state.clone()),
+        Path(approval.id),
+        Json(crate::handlers::ApprovalDecisionRequest {
+            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+            scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
+            reason: None,
+        }),
+    )
+    .await
+    else {
+        panic!("a topic approval in a general session was accepted");
+    };
+    assert!(
+        refused.message().contains("no topic"),
+        "{}",
+        refused.message()
+    );
+    assert_eq!(
+        storage
+            .get_approval(approval.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+    assert!(state.session_approval_grants.lock().unwrap().is_empty());
+    assert!(!root.path().join("general").join("config.toml").exists());
+}
+
+#[tokio::test]
 async fn approval_scope_deadline_race_refuses_rest_session_grant() {
     tokio::time::timeout(
         Duration::from_secs(20),
@@ -24263,6 +24446,7 @@ async fn settlement_preflight_refusal_agrees_in_record_event_and_model_result() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result() {
+    let refusal = "offset_bytes must be within the file";
     let (storage, turn, events, requests) = operation_outcome_turn(vec![
         (
             "write-text",
@@ -24282,10 +24466,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
         .find(|call| call.call_id == "reject-offset")
         .unwrap();
     assert!(
-        call.result
-            .as_deref()
-            .unwrap()
-            .contains("valid UTF-8 byte boundary"),
+        call.result.as_deref().unwrap().contains(refusal),
         "expected a rejection based on the file length: {call:?}"
     );
     let expected = swage_protocol::client::conversation::ToolExecution {
@@ -24307,7 +24488,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
     assert!(requests.last().unwrap().messages.iter()
         .flat_map(|message| message.tool_replay().unwrap_or_default())
         .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true }
-            if call_id == "reject-offset" && content.contains("valid UTF-8 byte boundary"))),
+            if call_id == "reject-offset" && content.contains(refusal))),
         "the next provider request must carry the file reader's rejection");
 }
 

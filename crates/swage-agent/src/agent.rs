@@ -412,111 +412,6 @@ mod approval_tests {
         (agent, execution)
     }
 
-    /// Hold the real retry wrapper's first attempt chunk across cancellation,
-    /// modelling a queued receiver that has not delivered it to the agent yet.
-    struct QueuedAttemptCancellationProvider {
-        cancel: Option<tokio_util::sync::CancellationToken>,
-        polled: Arc<AtomicBool>,
-    }
-
-    #[async_trait::async_trait]
-    impl LlmProvider for QueuedAttemptCancellationProvider {
-        fn model_id(&self) -> &str {
-            "queued-attempt"
-        }
-        async fn complete(
-            &self,
-            _: CompletionRequest,
-        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
-            unreachable!()
-        }
-        async fn complete_with_tools(
-            &self,
-            _: swage_core::ToolCompletionRequest,
-        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
-            unreachable!()
-        }
-        fn stream(
-            &self,
-            request: CompletionRequest,
-        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-            let Some(cancel) = self.cancel.clone() else {
-                let polled = self.polled.clone();
-                return Box::pin(futures::stream::poll_fn(move |_| {
-                    polled.store(true, Ordering::SeqCst);
-                    std::task::Poll::Pending
-                }));
-            };
-            let retry = swage_provider::retry::RetryProvider::new(
-                Self {
-                    cancel: None,
-                    polled: self.polled.clone(),
-                },
-                swage_provider::retry::RetryConfig::default(),
-            );
-            let mut stream = retry.stream(request);
-            let mut queued = None;
-            Box::pin(futures::stream::poll_fn(move |cx| {
-                if let Some(chunk) = queued.take() {
-                    return std::task::Poll::Ready(Some(chunk));
-                }
-                match stream.as_mut().poll_next(cx) {
-                    std::task::Poll::Ready(Some(chunk @ StreamChunk::ProviderAttempt(_)))
-                        if !cancel.is_cancelled() =>
-                    {
-                        queued = Some(chunk);
-                        cancel.cancel();
-                        std::task::Poll::Pending
-                    }
-                    other => other,
-                }
-            }))
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancellation_preserves_a_queued_initial_attempt() {
-        let (mut agent, execution) = approval_fixture(Arc::new(|_, _| {
-            crate::approval::ApprovalChannelRegistration::default()
-        }))
-        .await;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let polled = Arc::new(AtomicBool::new(false));
-        agent.provider = Arc::new(QueuedAttemptCancellationProvider {
-            cancel: Some(cancel.clone()),
-            polled: polled.clone(),
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let request = serde_json::from_value(serde_json::json!({ "messages": [] })).unwrap();
-        let result = agent
-            .consume_provider_stream(
-                request, &execution, &tx, &cancel, "", &mut 0, &mut 0, &mut false, false, 3,
-            )
-            .await;
-        assert!(matches!(result, Err(AgentError::Cancelled)));
-        assert!(
-            polled.load(Ordering::SeqCst),
-            "the concrete provider was polled before cancellation"
-        );
-        let attempts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|event| match event {
-                AgentEvent::ProviderAttempt { record, .. } => Some(record),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            attempts.len(),
-            1,
-            "cancellation must preserve the queued initial attempt as interrupted"
-        );
-        assert_eq!(
-            attempts[0].outcome,
-            swage_core::ProviderAttemptOutcome::Interrupted
-        );
-        assert_eq!(attempts[0].round, 3);
-        assert!(attempts[0].ended_at_ms.unwrap() >= attempts[0].started_at_ms);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_gate_does_not_resume_after_losing_the_storage_update() {
         let registered = Arc::new(Mutex::new(None));
@@ -914,6 +809,206 @@ mod approval_tests {
             feedback, "The user denied this tool call. It did not run, and no approval is pending.",
             "the denial must read as final and carry no UI reason string"
         );
+    }
+
+    struct DelegateThenWait(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DelegateThenWait {
+        fn model_id(&self) -> &str {
+            "delegate-then-wait"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            unreachable!()
+        }
+        async fn complete_with_tools(
+            &self,
+            _: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            unreachable!()
+        }
+        fn stream(
+            &self,
+            _: CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            if self.0.swap(true, Ordering::SeqCst) {
+                return Box::pin(futures::stream::pending());
+            }
+            Box::pin(futures::stream::iter([
+                StreamChunk::ToolUse {
+                    call_id: "call-worker".into(),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({"target_agent": "worker", "task": "survey"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::ToolUse),
+                },
+            ]))
+        }
+    }
+
+    /// A waited child that answers with the error it ended on.
+    struct ErroredDelegation(String);
+
+    #[async_trait::async_trait]
+    impl crate::delegation::DelegationHandler for ErroredDelegation {
+        async fn handle_delegation(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<Value>,
+            _: Option<String>,
+            _: Option<swage_protocol::client::workflow::WorkerIsolation>,
+            _: Option<Vec<String>>,
+            _: Option<&str>,
+            _: swage_core::DispatchContextComposition,
+            _: &str,
+            _: &str,
+            _: Uuid,
+            _: Uuid,
+            _: tokio_util::sync::CancellationToken,
+            _: swage_core::DelegateCompletionMode,
+        ) -> Result<crate::delegation::DelegationOutcome, AgentError> {
+            Ok(crate::delegation::DelegationOutcome::Completed(
+                serde_json::json!({ "error": self.0 }),
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waited_child_that_was_stopped_or_failed_is_not_a_successful_call() {
+        use swage_protocol::client::conversation::{
+            ToolCompletion, ToolExecution, ToolExecutionStage, ToolOutcome,
+        };
+        use swage_storage::store::ToolCallStore;
+        let stopped = AgentError::Cancelled.to_string();
+        for (child_error, expected_status, expected_execution) in [
+            (
+                stopped.as_str(),
+                "cancelled",
+                ToolExecution {
+                    outcome: ToolOutcome::Cancelled,
+                    stage: ToolExecutionStage::Finished,
+                    completion: ToolCompletion::Confirmed,
+                },
+            ),
+            ("child failed", "error", ToolExecution::failed()),
+        ] {
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let topic = storage.general_scope().await.unwrap();
+            let session = storage
+                .create_session(swage_storage::fixtures::new_session(topic.id))
+                .await
+                .unwrap();
+            let thread = ThreadStore::create(
+                &*storage,
+                NewThread {
+                    session_id: session.id,
+                    agent_id: "agent".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let turn = storage
+                .create_turn(NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "agent".into(),
+                    state: TurnState::Pending,
+                    user_input: Some("survey".into()),
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap();
+            let mut registry = swage_tool::registry::ToolRegistry::new();
+            registry
+                .register_builtin(Arc::new(swage_tool::delegate::DelegateTool))
+                .unwrap();
+            let agent = Agent {
+                config: AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]),
+                provider: Arc::new(DelegateThenWait(AtomicBool::new(false))),
+                storage: storage.clone(),
+                tool_dispatcher: Some(ToolDispatcher::new(
+                    Arc::new(registry),
+                    swage_tool::permission::PermissionConfig {
+                        allow: vec!["*".into()],
+                        deny: vec![],
+                        bundles: std::collections::HashMap::new(),
+                        require_approval: vec![],
+                    },
+                    Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+                    swage_tool::rate_limit::RateLimitConfig::default(),
+                    Arc::new(LeakDetector::default()),
+                    false,
+                )),
+                hook_registry: None,
+                leak_detector: None,
+                approval_registrar: None,
+                request_judge: None,
+                delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
+                context_transfer_config: swage_config::ContextTransferConfig::default(),
+            };
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let running = agent.process_turn_streaming(
+                TurnRequest {
+                    execution: TurnExecutionContext {
+                        session_id: session.id,
+                        thread_id: thread.id,
+                        turn_id: turn.id,
+                        topic_id: Some(topic.id),
+                    },
+                    user_message: "survey".into(),
+                    assembled_context: vec![ChatMessage::new(Role::User, "survey")],
+                    parent_turn_id: None,
+                    existing_turn_id: Some(turn.id),
+                    cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    compaction_focus: None,
+                    effort: None,
+                },
+                event_tx,
+            );
+            let inspect = async {
+                let mut delegation_succeeded = None;
+                while let Some(event) = event_rx.recv().await {
+                    match event {
+                        AgentEvent::DelegationCompleted { success, .. } => {
+                            delegation_succeeded = Some(success);
+                        }
+                        AgentEvent::ToolEnd {
+                            status, execution, ..
+                        } => {
+                            assert_eq!(delegation_succeeded, Some(false), "{child_error}");
+                            assert_eq!(status, expected_status, "{child_error}");
+                            assert_eq!(execution, Some(expected_execution), "{child_error}");
+                            let call = storage
+                                .get_tool_call_by_turn_and_call_id(turn.id, "call-worker")
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(call.status.as_deref(), Some(expected_status));
+                            assert_eq!(call.execution, Some(expected_execution));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("tool result was not emitted");
+            };
+            Box::pin(tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                async {
+                    tokio::select! {
+                        () = inspect => {},
+                        result = running => panic!("turn ended before its tool result: {result:?}"),
+                    }
+                },
+            ))
+            .await
+            .expect("the delegation settles");
+        }
     }
 
     struct EchoTool;
@@ -2142,7 +2237,7 @@ impl Agent {
                         origin: swage_storage::MessageOrigin::Platform,
                         delivered: true,
                         content: format!(
-                            "Response incomplete: {} ({reason}).",
+                            "{STOPPED_EARLY_ACCOUNT_PREFIX} {} ({reason}).",
                             if reason == "content_filter" {
                                 "the provider's content filter stopped the response"
                             } else {
@@ -2228,7 +2323,7 @@ impl Agent {
         collect_tool_calls: bool,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
-        use futures::{FutureExt, StreamExt};
+        use futures::StreamExt;
 
         let request_snapshot = self.provider.provider_request_snapshot(&request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
@@ -2244,31 +2339,10 @@ impl Agent {
         let mut incomplete_reason = None;
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
 
-        let mut stream_polled = false;
         loop {
             tokio::select! {
-                // Cancellation is read first: once the token is cancelled,
-                // a chunk the provider already queued is drained below as
-                // the cancellation's own diagnostics, never taken through
-                // the ordinary path — which would record an attempt as
-                // outstanding and then again as interrupted.
                 biased;
                 _ = cancel_token.cancelled() => {
-                    // A retry may already have queued its initial attempt
-                    // without delivering it to this consumer. Preserve ready
-                    // diagnostics before dropping the stream; never start an
-                    // unpolled stream or wait for more provider output here.
-                    if stream_polled {
-                        while let Some(Some(chunk)) = stream.next().now_or_never() {
-                            if let StreamChunk::ProviderAttempt(mut record) = chunk {
-                                record.round = round;
-                                active_attempt = record.ended_at_ms.is_none().then(|| record.clone());
-                                if record.ended_at_ms.is_some() {
-                                    let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
-                                }
-                            }
-                        }
-                    }
                     if let Some(mut record) = active_attempt.take() {
                         record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
@@ -2289,10 +2363,7 @@ impl Agent {
                     });
                     return Err(AgentError::Cancelled);
                 }
-                chunk = futures::future::poll_fn(|cx| {
-                    stream_polled = true;
-                    stream.as_mut().poll_next(cx)
-                }) => {
+                chunk = stream.next() => {
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
@@ -2610,6 +2681,11 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
 /// Producers that put structured guidance in errors must fit it within this
 /// budget themselves, so compaction never silently changes its meaning.
 pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
+
+/// How the account a reply cut short leaves on its thread begins. The reply
+/// itself is marked incomplete, so the account says only why it stopped;
+/// recovery finds the account by this opening.
+pub const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
 
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
@@ -3414,14 +3490,42 @@ impl Agent {
                             .get("incomplete_reason")
                             .and_then(|v| v.as_str())
                             .map(str::to_owned);
+                        // A child that ended in error answers with `error`
+                        // in place of a response; one stopped answers with
+                        // the cancellation's own error.
+                        let child_error = result.get("error").and_then(Value::as_str);
                         let _ = event_tx.send(AgentEvent::DelegationCompleted {
                             incomplete_reason: incomplete_reason.clone(),
                             target_agent_id: target_agent_id.clone(),
-                            success: incomplete_reason.is_none(),
+                            success: incomplete_reason.is_none() && child_error.is_none(),
                         });
                         let result_str = serde_json::to_string(&result).unwrap_or_default();
-                        let mut delivered: ToolDispatchResult =
-                            (result_str, false, "success".to_string()).into();
+                        let mut delivered: ToolDispatchResult = match child_error {
+                            None => (result_str, false, "success".to_string()).into(),
+                            Some(error) if error == AgentError::Cancelled.to_string() => {
+                                let mut cancelled: ToolDispatchResult = (
+                                    result_str,
+                                    true,
+                                    swage_storage::store::CANCELLED_TOOL_STATUS.to_string(),
+                                )
+                                    .into();
+                                cancelled.execution =
+                                    swage_protocol::client::conversation::ToolExecution {
+                                        outcome:
+                                            swage_protocol::client::conversation::ToolOutcome::Cancelled,
+                                        stage: swage_protocol::client::conversation::ToolExecutionStage::Finished,
+                                        completion: swage_protocol::client::conversation::ToolCompletion::Confirmed,
+                                    };
+                                cancelled
+                            }
+                            Some(_) => {
+                                let mut failed: ToolDispatchResult =
+                                    (result_str, true, "error".to_string()).into();
+                                failed.execution =
+                                    swage_protocol::client::conversation::ToolExecution::failed();
+                                failed
+                            }
+                        };
                         delivered.delivered = true;
                         Ok(delivered)
                     }
@@ -3958,15 +4062,9 @@ impl Agent {
         }
     }
 
-    /// Scan text for credential leaks and return the redacted version.
-    ///
-    /// When no leak detector is configured, the text passes through unchanged.
-    /// If the detector panics (shouldn't happen, but defensive), we fail-open:
-    /// log a warning and return the original text.
-    /// Text as the model and the record may see it: every registered secret
-    /// value masked, and credential-shaped text the leak detector finds
-    /// redacted. Registered values are masked first, so a tool result's
-    /// shortened preview is cut from text that no longer holds them.
+    /// Mask registered secret values before scanning for credential patterns.
+    /// If scanning is disabled or panics, return the text with registered
+    /// values masked.
     pub(crate) fn scan_output(&self, text: &str) -> String {
         let mut text = text.to_owned();
         self.storage.registered_secret_values().mask(&mut text);
@@ -3975,11 +4073,12 @@ impl Agent {
             None => return text,
         };
 
-        // Fail-open: catch any panic from the scanning pipeline.
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detector.scan(&text))) {
             Ok(redacted) => redacted,
             Err(_) => {
-                tracing::warn!("leak detector panicked during scan — returning original text");
+                tracing::warn!(
+                    "leak detector panicked during scan — returning registered-secret-masked text"
+                );
                 text
             }
         }
