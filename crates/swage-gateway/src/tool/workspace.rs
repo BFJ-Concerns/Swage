@@ -329,9 +329,16 @@ pub fn location_approval_error(
     access: LocationAccess,
     directory_target: bool,
 ) -> ToolError {
+    let private = private_places(ctx);
     let path = approval_root_for_request(ctx, requested, directory_target)
         .unwrap_or_else(|| PathBuf::from(requested));
-    let holds = private_place_note(&path, &private_places(ctx));
+    // A private place the directory asked about would not open — a masked
+    // file such as `~/.netrc` beside it — is asked about itself, so that
+    // allowing the question opens what was asked for.
+    let path = resolve_request(ctx, requested)
+        .and_then(|target| closed_place_holding(&target, &path, &private))
+        .unwrap_or(path);
+    let holds = private_place_note(&path, &private);
     let Some(path) = path.to_str() else {
         return ToolError::ExecutionFailed {
             name: tool_name.to_string(),
@@ -859,6 +866,12 @@ fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
     for path in ctx.allowed_paths() {
         let root = if !path.exists() {
             resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy())?
+        } else if path.is_file() {
+            // A single file allowed on its own, such as a masked one the
+            // person was asked about.
+            path.canonicalize().map_err(|error| {
+                format!("Granted file is unavailable: {}: {error}", path.display())
+            })?
         } else {
             canonical_existing_root(path)?
         };
@@ -959,11 +972,8 @@ fn sanitise_path_segment(value: &str) -> String {
     }
 }
 
-fn approval_root_for_request(
-    ctx: &dyn ToolContext,
-    requested: &str,
-    directory_target: bool,
-) -> Option<PathBuf> {
+/// The path a tool asked for, absolute and with every link followed.
+fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
     let raw = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
     } else {
@@ -971,7 +981,24 @@ fn approval_root_for_request(
             .ok()?
             .join(requested)
     };
-    let resolved = resolve_existing_prefix(&normalise_path(&raw), requested).ok()?;
+    resolve_existing_prefix(&normalise_path(&raw), requested).ok()
+}
+
+/// The private place holding `target` that a grant of `root` would not
+/// open, if there is one.
+fn closed_place_holding(target: &Path, root: &Path, private: &[PrivatePlace]) -> Option<PathBuf> {
+    private
+        .iter()
+        .find(|place| target.starts_with(&place.path) && !root.starts_with(&place.path))
+        .map(|place| place.path.clone())
+}
+
+fn approval_root_for_request(
+    ctx: &dyn ToolContext,
+    requested: &str,
+    directory_target: bool,
+) -> Option<PathBuf> {
+    let resolved = resolve_request(ctx, requested)?;
     // Missing parents are part of the requested location, not a reason to
     // grant access to a broader existing ancestor.
     if resolved.is_dir() || (directory_target && !resolved.exists()) {
@@ -1605,6 +1632,36 @@ mod private_place_tests {
             storage as Arc<dyn swage_storage::Storage>,
         )
         .with_app_state(Some(state))
+    }
+
+    /// A masked file is asked about itself, and allowing it opens it,
+    /// where allowing the directory beside it would not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_masked_file_is_asked_about_and_opened_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        std::fs::write(dir.join(".netrc"), "machine example").unwrap();
+        let netrc = dir.join(".netrc");
+        let private = [PrivatePlace {
+            path: netrc.clone(),
+            is_data_root: false,
+        }];
+        assert_eq!(
+            closed_place_holding(&netrc, &dir, &private),
+            Some(netrc.clone())
+        );
+        assert_eq!(closed_place_holding(&netrc, &netrc, &private), None);
+        assert!(hidden_from(&dir, &netrc, &private));
+        assert!(!hidden_from(&netrc, &netrc, &private));
+
+        // A file granted on its own is a root the file tools read through.
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.join("ws");
+        std::fs::create_dir(&ctx.working_directory).unwrap();
+        ctx.allowed_paths = vec![netrc.clone()];
+        let resolved = resolve_context_path(&ctx, netrc.to_str().unwrap()).unwrap();
+        assert_eq!(resolved.path, netrc);
+        assert!(resolve_context_path(&ctx, dir.join("other").to_str().unwrap()).is_err());
     }
 
     #[test]
