@@ -325,6 +325,28 @@ async fn create_curator_session(
     Ok(session.id)
 }
 
+/// The configuration a curator session's turns run under: the running
+/// configuration with its topic's and the curator's layers over it.
+async fn curator_session_config(
+    state: &AppState,
+    curator_session_id: Uuid,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    let session = state.storage.get_session(curator_session_id).await?.ok_or(
+        GatewayError::ConversationNotFound {
+            id: curator_session_id,
+        },
+    )?;
+    let topic =
+        state
+            .topic_store
+            .get(session.topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound {
+                id: session.topic_id,
+            })?;
+    crate::turn::load_session_config(state, &topic.location(), MEMORY_CURATOR_AGENT_ID)
+}
+
 /// Run one curator turn over a brief in a curator session; the entries its
 /// `memory_write` calls recorded are read from the turn's tool calls.
 async fn run_curator_turn(
@@ -339,9 +361,12 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
+    // The curator's session belongs to the conversation's topic, so the
+    // draw follows that topic's experimentation switches and pins.
+    let config = curator_session_config(state, curator_session_id).await?;
     crate::experimentation::select_session_variant(
         state,
-        &state.active_config().experimentation,
+        &config.experimentation,
         crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
         &[],
         "default",
@@ -994,6 +1019,54 @@ mod tests {
             "{memory}"
         );
         assert!(!memory.contains(swage_context::memory::READ_ROUTE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_that_switches_experimentation_off_keeps_its_curator_out_of_the_draw() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![vec![
+                StreamChunk::Delta {
+                    content: "Nothing to keep".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]],
+            root.path(),
+        )
+        .await;
+        let topic = swage_storage::TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "Opted out".into(),
+                slug: "opted-out".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let topic_dir = topic.location().data_dir(root.path());
+        std::fs::create_dir_all(&topic_dir).unwrap();
+        std::fs::write(
+            topic_dir.join("config.toml"),
+            "[experimentation]\nenabled = false\n",
+        )
+        .unwrap();
+        let session_id = create_curator_session(&state, topic.id, None)
+            .await
+            .unwrap();
+        run_curator_turn(&state, session_id, "Brief".into())
+            .await
+            .unwrap();
+        let events = storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap();
+        let draw = events
+            .iter()
+            .find(|e| e.entity_id == crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT)
+            .expect("the curator prompt's selection is recorded");
+        assert_eq!(draw.metadata["reason"], json!("disabled"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

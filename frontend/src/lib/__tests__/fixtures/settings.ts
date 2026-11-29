@@ -38,6 +38,7 @@ export function emptySettings(): SettingsResponse {
       allow_degraded_execution: false,
       network: "open",
       egress_hosts: [],
+      environment_passthrough: [],
     },
     context: {
       assembly: "default",

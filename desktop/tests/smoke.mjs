@@ -88,12 +88,20 @@ function createMockGateway() {
     }
   }
 
+  const pageToken = "smoke-page-token";
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
 
     if (request.method === "GET" && pathname === "/api/health") {
       writeJson(response, 200, { status: "ok" });
+      return;
+    }
+
+    // The page reads this run's token before it opens a socket, and shows it
+    // on the socket's address, as the gateway asks.
+    if (request.method === "GET" && pathname === "/api/page-token") {
+      writeJson(response, 200, { page_token: pageToken });
       return;
     }
 
@@ -272,7 +280,7 @@ function createMockGateway() {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const match = url.pathname.match(/^\/api\/conversations\/([^/]+)\/ws$/);
 
-    if (!match) {
+    if (!match || url.searchParams.get("page_token") !== pageToken) {
       socket.destroy();
       return;
     }

@@ -8,6 +8,8 @@ import { createStreamingStore } from "../stores/streaming";
 import { createWebSocketClient } from "../api/websocket";
 import { getConversation, listBranches } from "../api/conversations";
 
+vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
+
 vi.mock("../api/conversations", () => ({ getConversation: vi.fn(), listBranches: vi.fn() }));
 vi.mock("../api/turns", () => ({ fetchTurnContext: vi.fn() }));
 

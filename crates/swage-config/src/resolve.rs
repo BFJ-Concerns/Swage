@@ -183,8 +183,12 @@ fn resolve_layers(
         ),
         None => (String::new(), Vec::new(), Vec::new()),
     };
-    for (_, directory) in layers {
-        if let Some(partial) = try_load_file(&directory.join("config.toml"), &mut problems) {
+    for (level, directory) in layers {
+        let path = directory.join("config.toml");
+        if let Some(partial) = try_load_file(&path, &mut problems) {
+            if *level != HierarchyLevel::Global {
+                problems.extend(install_only_problems(&partial, &path));
+            }
             has_layer_config = true;
             config_chain.push(partial);
         }
@@ -228,6 +232,46 @@ fn resolve_layers(
     resolved.instruction_sources.extend(layer_sources);
 
     Ok(resolved)
+}
+
+/// A setting a topic's or an agent's file cannot hold, because the gateway
+/// reads it once for the whole install.
+struct InstallOnlySetting {
+    /// Its dotted path in `config.toml`.
+    field: &'static str,
+    /// Why it is the install's alone, for the person who set it.
+    why: &'static str,
+    /// Whether a file's configuration sets it.
+    is_set: fn(&PartialConfig) -> bool,
+}
+
+const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
+    field: "sandbox.environment_passthrough",
+    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
+    is_set: |partial| {
+        partial
+            .sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+    },
+}];
+
+/// A problem for each install-only setting a topic's or an agent's file sets.
+fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
+    INSTALL_ONLY_SETTINGS
+        .iter()
+        .filter(|setting| (setting.is_set)(partial))
+        .map(|setting| ConfigProblem {
+            file_path: path.to_path_buf(),
+            field_path: Some(setting.field.to_owned()),
+            kind: ConfigProblemKind::SemanticError {
+                message: format!(
+                    "{} is set in the install's own config.toml only: {}",
+                    setting.field, setting.why
+                ),
+            },
+        })
+        .collect()
 }
 
 /// Apply a programmatic overlay (e.g. a task definition) to a resolved config.
@@ -732,6 +776,40 @@ api_key = "x"
                 .problems
                 .iter()
                 .any(|problem| { problem.field_path.as_deref() == Some("models.default") })
+        );
+    }
+
+    #[test]
+    fn a_scope_file_cannot_set_an_install_only_setting() {
+        let passthrough = "[sandbox]\nenvironment_passthrough = [\"EXAMPLE_TOKEN\"]\n";
+        for (topic_toml, agent_toml, offending) in [
+            (Some(passthrough), None, "topics/proj/config.toml"),
+            (None, Some(passthrough), "agents/bot/config.toml"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            build_fixture(tmp.path(), None, "proj", topic_toml, "bot", agent_toml);
+            let error = overlay_scope_layers(
+                ResolvedConfig::default(),
+                tmp.path(),
+                &ScopeLocation::topic("proj"),
+                "bot",
+            )
+            .expect_err("the setting is the install's alone");
+            assert!(
+                error.problems.iter().any(|problem| {
+                    problem.file_path.ends_with(offending)
+                        && problem.field_path.as_deref() == Some("sandbox.environment_passthrough")
+                }),
+                "the problem names the file and the setting: {error:?}"
+            );
+        }
+
+        let tmp = TempDir::new().unwrap();
+        build_fixture(tmp.path(), Some(passthrough), "proj", None, "bot", None);
+        let running = load_running_config_from(tmp.path()).expect("the install's file holds it");
+        assert_eq!(
+            running.sandbox.environment_passthrough,
+            vec!["EXAMPLE_TOKEN"]
         );
     }
 

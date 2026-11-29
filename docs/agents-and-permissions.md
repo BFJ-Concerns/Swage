@@ -542,6 +542,27 @@ config options govern sandbox behaviour:
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
 | `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge |
+| `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
+
+A command an agent runs never inherits the gateway's own environment,
+sandboxed or not. It is given the program path, home, user, shell, locale,
+terminal, time zone and temporary directory; the XDG, Cargo, Rust, Go, uv
+and npm locations; the git configuration selectors; your SSH agent, so
+`git push` over SSH works with the sandbox on or off; and, where it reaches
+the host's network, the proxy variables. Any other variable the gateway was
+started with, the secret store's key and provider keys included, stays with
+the gateway. The programs of yours the gateway runs on a sandboxed
+command's behalf — your git credential helpers and signing program — also
+get your session bus, runtime directory and GnuPG home. The
+driven browser gets the same environment as a command. To give all of them
+another variable, name it in `environment_passthrough`, in the install's
+`config.toml`; the list is read once, when the gateway starts, and a
+topic's or an agent's `config.toml` that sets it fails to load.
+
+```toml
+[sandbox]
+environment_passthrough = ["JAVA_HOME", "PIP_INDEX_URL"]
+```
 
 With sandboxing disabled, local gateway turns, Python included, run without
 sandbox isolation and record that the sandbox was switched off

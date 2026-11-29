@@ -195,6 +195,10 @@ impl LlmProvider for RetryProvider {
         self.inner.provider_request_destination(request, stream)
     }
 
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        self.inner.sends_requests(request)
+    }
+
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
         self.inner.effort_capability(model)
     }
@@ -289,6 +293,9 @@ impl LlmProvider for RetryProvider {
         let config = self.config.clone();
         let provider = inner.model_id().to_string();
         spawn_stream_forwarder(move |tx| async move {
+            // A provider that sends nothing answers with its reason, which no
+            // retry changes.
+            let sends = inner.sends_requests(&request);
             let mut attempt = 0u32;
             let mut active_retry: Option<u32> = None;
             let mut resent_at_learned_limit = false;
@@ -338,9 +345,11 @@ impl LlmProvider for RetryProvider {
                     match &chunk {
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderAnomaly { message } => {
-                            settle_attempt(&tx, &mut attempt_record, Some(message.clone()));
+                            settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
                         }
-                        StreamChunk::Done { .. } => settle_attempt(&tx, &mut attempt_record, None),
+                        StreamChunk::Done { .. } => {
+                            settle_attempt(&tx, &mut attempt_record, sends, None)
+                        }
                         _ => {}
                     }
                     match chunk {
@@ -403,7 +412,7 @@ impl LlmProvider for RetryProvider {
                 }
 
                 let Some((message, is_anomaly)) = retryable_error else {
-                    settle_attempt(&tx, &mut attempt_record, None);
+                    settle_attempt(&tx, &mut attempt_record, sends, None);
                     if let Some(retry_attempt) = active_retry.take()
                         && tx
                             .send(StreamChunk::ProviderRetrySettled {
@@ -435,6 +444,7 @@ impl LlmProvider for RetryProvider {
                 }
 
                 if attempt >= config.max_retries
+                    || !sends
                     || (!is_anomaly && is_permanent_stream_error(&message))
                 {
                     if let Some(retry_attempt) = active_retry.take()
@@ -499,13 +509,16 @@ fn now_ms() -> u64 {
 fn settle_attempt(
     tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     record: &mut ProviderAttemptRecord,
+    sent: bool,
     error: Option<String>,
 ) {
     if record.ended_at_ms.is_some() {
         return;
     }
     record.ended_at_ms = Some(now_ms());
-    record.outcome = if error.is_some() {
+    record.outcome = if !sent {
+        ProviderAttemptOutcome::NotSent
+    } else if error.is_some() {
         ProviderAttemptOutcome::Failed
     } else {
         ProviderAttemptOutcome::Succeeded
@@ -728,6 +741,42 @@ mod tests {
                 "{adapter}: permanent rejection must preserve the error without retry events"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_sends_nothing_is_recorded_as_not_sent_and_not_retried() {
+        let reason = "provider 'remote' refuses to send its credential in plaintext";
+        let retry = RetryProvider::new(
+            crate::UnsupportedLlmProvider::for_model(reason, "remote-model"),
+            zero_backoff(),
+        );
+        let chunks: Vec<StreamChunk> = tokio::time::timeout(
+            Duration::from_secs(5),
+            retry.stream(completion_req()).collect(),
+        )
+        .await
+        .expect("the refusal must terminate the stream");
+
+        let attempts: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) => Some(record),
+                _ => None,
+            })
+            .collect();
+        let settled = attempts.last().expect("the attempt is recorded");
+        assert!(
+            attempts.iter().all(|record| record.id == settled.id),
+            "a refusal must not be retried: {attempts:?}"
+        );
+        assert_eq!(settled.outcome, ProviderAttemptOutcome::NotSent);
+        assert_eq!(settled.error.as_deref(), Some(reason));
+        assert_eq!(
+            chunks.last(),
+            Some(&StreamChunk::Error {
+                message: reason.to_owned()
+            })
+        );
     }
 
     #[tokio::test]

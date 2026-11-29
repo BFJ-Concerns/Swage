@@ -380,7 +380,7 @@ fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
     std::fs::write(path, body)
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut rng = rand::rng();
     (0..bytes)
         .map(|_| format!("{:02x}", rng.random::<u8>()))
@@ -394,7 +394,7 @@ fn pairing_code() -> String {
     format!("{:04}-{:04}", number / 10_000, number % 10_000)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
