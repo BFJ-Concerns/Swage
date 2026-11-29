@@ -11,10 +11,8 @@
 //! not a derived diff: a reader maps the event to the setting that changed
 //! by comparing the two states under a named action.
 //!
-//! Transactional stores use `config_change_event` to commit the mutation
-//! and its record together. For other stores, they are separate writes, so
-//! a crash or storage failure between them can leave an applied change
-//! without its record. That window is not silently accepted: a recording failure turns
+//! The mutation and its record are separate writes, so a crash or storage
+//! failure between them can leave an applied change without its record. That window is not silently accepted: a recording failure turns
 //! the whole operation into an error naming the applied-but-unrecorded
 //! state, so no caller ever reports a recorded change that is not one.
 
@@ -68,8 +66,7 @@ pub async fn record_config_change(
         })
 }
 
-/// Build the configuration-change event for a store that commits it with its mutation.
-pub(crate) fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
+fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
     swage_storage::NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         session_id: change.session_id,

@@ -1,8 +1,13 @@
+<script module lang="ts">
+  /** A field whose value the Settings page refuses to send. */
+  export type RefusedField = "archive_after_days" | "max_delegation_depth" | "curator_idle_minutes" | "search";
+</script>
+
 <script lang="ts">
   import { SETTINGS_LABELS } from "../../settings-labels";
   import type { SettingsResponse } from "../../types";
-  interface Props { archiveDelayError?: string | null; settings: SettingsResponse; onValidation?: (bundlesInvalid: boolean) => void; onNavigate?: (path: string) => void; }
-  let { archiveDelayError = null, settings = $bindable(), onValidation, onNavigate }: Props = $props();
+  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; onNavigate?: (path: string) => void; }
+  let { refusals = {}, settings = $bindable(), onNavigate }: Props = $props();
   const BUNDLES_SHAPE_MESSAGE = "Tool bundles must be a JSON object of string arrays.";
   const id = $props.id();
   let bundlesError = $state<string | null>(null);
@@ -10,13 +15,15 @@
   function changed(): void { settings = { ...settings }; }
   function lines(values: string[]): string { return values.join("\n"); }
   function parseLines(value: string): string[] { return value.split("\n").map((line) => line.trim()).filter(Boolean); }
+  // A bundles draft reaches the settings only once it parses; until then the
+  // editor keeps it and says where it fails.
   function updateBundles(value: string): void {
     try {
       const parsed = JSON.parse(value) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(BUNDLES_SHAPE_MESSAGE);
       const bundles: Record<string, string[]> = {};
       for (const [name, tools] of Object.entries(parsed)) { if (!Array.isArray(tools) || tools.some((tool) => typeof tool !== "string")) throw new Error(BUNDLES_SHAPE_MESSAGE); bundles[name] = tools; }
-      settings.tool_permissions.bundles = bundles; bundlesError = null; invalidBundlesDraft = null; changed(); onValidation?.(false);
+      settings.tool_permissions.bundles = bundles; bundlesError = null; invalidBundlesDraft = null; changed();
     } catch (error) {
       invalidBundlesDraft = value;
       const message = error instanceof Error ? error.message : "";
@@ -33,17 +40,15 @@
       bundlesError = error instanceof SyntaxError
         ? `Tool bundles: invalid JSON${suffix}. Use an object mapping bundle names to arrays of tool names.`
         : `Tool bundles: ${message || "Use an object mapping bundle names to arrays of tool names."}`;
-      onValidation?.(true);
     }
   }
-
 </script>
 
 <div class="field"><div class="key">{SETTINGS_LABELS["judge.model"]}<small>The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.</small></div><div class="val"><input type="text" class="text" aria-label={SETTINGS_LABELS["judge.model"]} bind:value={settings.judge.model} oninput={changed} placeholder="none"/></div></div>
 <div class="field"><div class="key">{SETTINGS_LABELS["attachments.accepted_schemes"]}<small>Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.</small></div><div class="val"><textarea class="text" rows="3" aria-label="Accepted image reference schemes" value={lines(settings.attachments.accepted_schemes)} oninput={(event) => { settings.attachments.accepted_schemes = parseLines(event.currentTarget.value); changed(); }}></textarea></div></div>
-<div class="field"><div class="key">{SETTINGS_LABELS["memory.curator_idle_minutes"]}<small>Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.</small></div><div class="val"><input type="number" class="text small" aria-label="Curate memory after idle minutes" bind:value={settings.memory.curator_idle_minutes} oninput={changed} min="1" max="10080" placeholder="10"/></div></div>
-<div class="field"><div class="key">Delegation depth<small>Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.</small></div><div class="val"><input type="number" class="text small" aria-label="Maximum delegation depth" bind:value={settings.sessions.max_delegation_depth} oninput={changed} min="1" step="1" placeholder="4"/></div></div>
-<div class="field"><div class="key">{SETTINGS_LABELS["sessions.archive_after_days"]}<small id="archive-delay-hint">Minimum: 1 day. Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.</small></div><div class="val"><input type="number" class="text small" aria-label="Archive sessions after days" aria-invalid={archiveDelayError ? "true" : undefined} aria-describedby={archiveDelayError ? "archive-delay-hint archive-delay-error" : "archive-delay-hint"} bind:value={settings.sessions.archive_after_days} oninput={changed} min="1" max="3650" placeholder="7"/>{#if archiveDelayError}<small id="archive-delay-error" role="alert">{archiveDelayError}</small>{/if}</div></div>
+<div class="field"><div class="key">{SETTINGS_LABELS["memory.curator_idle_minutes"]}<small>Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.</small></div><div class="val"><input type="number" class="text small" aria-label="Curate memory after idle minutes" aria-invalid={refusals.curator_idle_minutes ? "true" : undefined} aria-describedby={refusals.curator_idle_minutes ? `${id}-curator-error` : undefined} bind:value={settings.memory.curator_idle_minutes} oninput={changed} min="1" max="10080" placeholder="10"/>{#if refusals.curator_idle_minutes}<small id={`${id}-curator-error`} role="alert">{refusals.curator_idle_minutes}</small>{/if}</div></div>
+<div class="field"><div class="key">Delegation depth<small>Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.</small></div><div class="val"><input type="number" class="text small" aria-label="Maximum delegation depth" aria-invalid={refusals.max_delegation_depth ? "true" : undefined} aria-describedby={refusals.max_delegation_depth ? `${id}-depth-error` : undefined} bind:value={settings.sessions.max_delegation_depth} oninput={changed} min="1" step="1" placeholder="4"/>{#if refusals.max_delegation_depth}<small id={`${id}-depth-error`} role="alert">{refusals.max_delegation_depth}</small>{/if}</div></div>
+<div class="field"><div class="key">{SETTINGS_LABELS["sessions.archive_after_days"]}<small id="archive-delay-hint">Minimum: 1 day. Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.</small></div><div class="val"><input type="number" class="text small" aria-label="Archive sessions after days" aria-invalid={refusals.archive_after_days ? "true" : undefined} aria-describedby={refusals.archive_after_days ? "archive-delay-hint archive-delay-error" : "archive-delay-hint"} bind:value={settings.sessions.archive_after_days} oninput={changed} min="1" max="3650" placeholder="7"/>{#if refusals.archive_after_days}<small id="archive-delay-error" role="alert">{refusals.archive_after_days}</small>{/if}</div></div>
 <div class="field"><div class="key">{SETTINGS_LABELS["tool_runtime.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
   <label><input type="checkbox" aria-label="Enable web search" checked={settings.tool_runtime.search != null} onchange={(event) => {
     settings.tool_runtime.search = event.currentTarget.checked ? { provider_type: "searxng", base_url: "" } : null;

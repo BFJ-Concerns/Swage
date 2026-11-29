@@ -79,13 +79,19 @@ pub(crate) async fn process_person_turn(
     .await?;
     let turn = state
         .storage
-        .create_turn(swage_storage::model::NewTurn {
-            thread_id: thread.id,
-            agent_id: session.agent_id,
-            state: swage_storage::TurnState::Pending,
-            user_input: Some(input.text.clone()),
-            parent_turn_id: None,
-        })
+        .create_attributed_turn(
+            swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id,
+                state: swage_storage::TurnState::Pending,
+                user_input: Some(input.text.clone()),
+                parent_turn_id: None,
+            },
+            swage_storage::model::TurnAttribution {
+                attended: true,
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|error| super::map_turn_creation_error(error, session_id))?;
     let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;

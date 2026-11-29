@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
   import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
@@ -11,6 +11,8 @@
   interface Props {
     settings: SettingsResponse;
     savedProviderIds: Set<string>;
+    // A provider to bring into view and select when the page opens.
+    focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
   }
@@ -18,6 +20,7 @@
   let {
     settings = $bindable(),
     savedProviderIds,
+    focusProvider = null,
     isPersisting,
     error = $bindable(),
   }: Props = $props();
@@ -55,7 +58,7 @@
       secrets = response.secrets.filter((secret) => secret.material_kind === "provider_key" && secret.status === "active").sort((a, b) => a.name.localeCompare(b.name));
       secretsError = "";
     } catch {
-      if (request === secretsRequest) secretsError = "Could not load stored credentials. Reload to try again, or paste a key.";
+      if (request === secretsRequest) secretsError = "Could not load stored credentials, so a stored key cannot be replaced until they load.";
     }
   }
 
@@ -84,9 +87,14 @@
 
 
   onMount(() => {
-    selectedProvider = settings.default_provider || providerIds[0] || "";
+    const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
+    selectedProvider = focused || settings.default_provider || providerIds[0] || "";
     if (selectedProvider) void loadModels();
     if (selectedProvider) void loadSignInState(selectedProvider);
+    if (focused) {
+      void tick().then(() => Array.from(document.querySelectorAll<HTMLElement>("[data-provider-id]"))
+        .find((section) => section.dataset.providerId === focused)?.scrollIntoView?.({ block: "start" }));
+    }
   });
 
   onDestroy(() => {
@@ -356,7 +364,7 @@
 {#each providerIds as id, ix (id)}
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
-    {secrets} {secretsError} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
+    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
     defaultModel={settings.default_model} saved={savedProviderIds.has(id)} signInState={signInByProvider[id]}
     {deviceCode} selected={selectedProvider === id} query={modelQuery} {discoveredModels} {addedModelIds} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
