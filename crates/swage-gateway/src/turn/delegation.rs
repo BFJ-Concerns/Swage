@@ -2160,7 +2160,8 @@ mod settlement_tests {
             .create_approval(swage_storage::NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".into(),
-                kind: swage_storage::ApprovalKind::Hook,
+                subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
+                offered: vec![swage_protocol::client::question::AnswerScope::Session],
                 tool_name: None,
                 tool_arguments: None,
                 hook_name: None,

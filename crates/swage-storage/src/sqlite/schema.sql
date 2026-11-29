@@ -387,7 +387,11 @@ CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
     turn_id         TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     agent_id        TEXT NOT NULL,
-    kind            TEXT NOT NULL,
+    -- What the person is asked to allow, and the scopes an allowing answer
+    -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
+    -- (swage-protocol, client/question.rs).
+    subject         TEXT NOT NULL,
+    offered         TEXT NOT NULL,
     tool_name       TEXT,
     tool_arguments  TEXT,
     hook_name       TEXT,
@@ -432,15 +436,27 @@ CREATE INDEX idx_agent_messages_sender
 CREATE INDEX idx_turns_parent_turn_id
         ON turns(parent_turn_id);
 
-CREATE TABLE approval_memory (
-    session_id           TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    tool_name            TEXT NOT NULL,
-    request_fingerprint  TEXT NOT NULL,
-    created_at           TEXT NOT NULL,
-    PRIMARY KEY (session_id, tool_name, request_fingerprint)
+-- Every allowing answer the person asked to be remembered, of every kind of
+-- question: the one place a remembered answer is kept. `subject` is the
+-- QuestionSubject it allows, as JSON. The sessions it applies to are one
+-- session (`session_id` set), the sessions of one topic (`topic_id` set), or
+-- every session (neither set); the row goes with its session or its topic.
+CREATE TABLE remembered_answers (
+    id           TEXT NOT NULL PRIMARY KEY,
+    subject      TEXT NOT NULL,
+    session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    topic_id     TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    approval_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
+    created_at   TEXT NOT NULL,
+    CHECK (session_id IS NULL OR topic_id IS NULL)
 );
 
-CREATE INDEX idx_approval_memory_session_id ON approval_memory(session_id);
+CREATE UNIQUE INDEX idx_remembered_answers_identity
+        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''));
+
+CREATE INDEX idx_remembered_answers_session_id ON remembered_answers(session_id);
+
+CREATE INDEX idx_remembered_answers_topic_id ON remembered_answers(topic_id);
 
 CREATE TABLE thread_branches (
     child_thread_id          TEXT NOT NULL PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -498,8 +514,45 @@ CREATE TRIGGER trg_approval_state_audit
                 'from_state', OLD.state,
                 'to_state', NEW.state,
                 'turn_id', NEW.turn_id,
-                'kind', NEW.kind,
+                'kind', json_extract(NEW.subject, '$.kind'),
+                'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_remembered_answer_audit
+    AFTER INSERT ON remembered_answers
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            COALESCE(
+                NEW.session_id,
+                (
+                    SELECT th.session_id
+                    FROM approval_requests a
+                    INNER JOIN turns t ON t.id = a.turn_id
+                    INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE a.id = NEW.approval_id
+                )
+            ),
+            'remembered_answer',
+            NEW.id,
+            'answer_remembered',
+            'answer remembered for ' || CASE
+                WHEN NEW.session_id IS NOT NULL THEN 'this session'
+                WHEN NEW.topic_id IS NOT NULL THEN 'this topic'
+                ELSE 'every session'
+            END,
+            json_object(
+                'kind', json_extract(NEW.subject, '$.kind'),
+                'subject', json(NEW.subject),
+                'session_id', NEW.session_id,
+                'topic_id', NEW.topic_id,
+                'approval_id', NEW.approval_id
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
         );

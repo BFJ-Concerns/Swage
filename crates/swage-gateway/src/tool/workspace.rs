@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
@@ -200,7 +201,7 @@ pub fn location_approval_error(
     tool_name: &str,
     ctx: &dyn ToolContext,
     requested: &str,
-    access: &str,
+    access: LocationAccess,
     directory_target: bool,
 ) -> ToolError {
     let path = approval_root_for_request(ctx, requested, directory_target)
@@ -217,7 +218,7 @@ pub fn location_approval_error(
     ToolError::RequiresLocationApproval {
         name: tool_name.to_string(),
         path: path.to_owned(),
-        access: access.to_string(),
+        access,
         timeout_secs: None,
         timeout_policy: None,
     }
@@ -1042,7 +1043,11 @@ mod tests {
             if write { "file_write" } else { "file_read" },
             &ctx,
             request,
-            if write { "write" } else { "read" },
+            if write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            },
             false,
         );
         let ToolError::RequiresLocationApproval { path, .. } = error else {
@@ -1090,7 +1095,7 @@ mod tests {
         assert!(resolve_context_path(&ctx, "plan").is_err());
 
         let ToolError::RequiresLocationApproval { path, .. } =
-            location_approval_error("file_read", &ctx, "plan", "read", false)
+            location_approval_error("file_read", &ctx, "plan", LocationAccess::Read, false)
         else {
             panic!("location approval expected");
         };
@@ -1318,7 +1323,13 @@ mod tests {
             turn_id: None,
         };
         let requested = "../missing/deep/report.md";
-        let root = match location_approval_error("file_write", &ctx, requested, "write", false) {
+        let root = match location_approval_error(
+            "file_write",
+            &ctx,
+            requested,
+            LocationAccess::Write,
+            false,
+        ) {
             ToolError::RequiresLocationApproval { path, .. } => path,
             other => panic!("expected location approval, got {other:?}"),
         };
@@ -1354,7 +1365,7 @@ mod tests {
                     name,
                     &ctx,
                     "../missing-Annexe",
-                    "read",
+                    LocationAccess::Read,
                     directory_target,
                 );
                 let ToolError::RequiresLocationApproval { path, .. } = error else {
@@ -1440,7 +1451,13 @@ mod regression_tests {
             approval_root_for_request(&ctx, "new/notes", false).unwrap(),
             root.join("new")
         );
-        let error = location_approval_error("file_write", &ctx, "unapproved/notes", "write", false);
+        let error = location_approval_error(
+            "file_write",
+            &ctx,
+            "unapproved/notes",
+            LocationAccess::Write,
+            false,
+        );
         assert!(
             matches!(error, ToolError::ExecutionFailed { ref message, .. } if message.contains("non-UTF-8")),
             "a display path became approval authority: {error:?}"
@@ -1602,7 +1619,13 @@ mod regression_tests {
             );
         } else {
             assert!(
-                matches!(result, Err(ToolError::RequiresLocationApproval { ref access, .. }) if access == "write"),
+                matches!(
+                    result,
+                    Err(ToolError::RequiresLocationApproval {
+                        access: LocationAccess::Write,
+                        ..
+                    })
+                ),
                 "former scratch requires a separate write grant: {result:?}"
             );
         }
@@ -1645,7 +1668,13 @@ mod regression_tests {
         .execute(json!({"path": scratch.path().join("notes.txt")}), &ctx)
         .await;
         assert!(
-            matches!(outside, Err(ToolError::RequiresLocationApproval { ref access, .. }) if access == "read"),
+            matches!(
+                outside,
+                Err(ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Read,
+                    ..
+                })
+            ),
             "output grant exposed earlier scratch content: {outside:?}"
         );
     }

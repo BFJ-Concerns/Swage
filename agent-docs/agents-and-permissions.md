@@ -553,44 +553,63 @@ verdict, confidence, reason). The judge's instruction is the
 `reach-tiers`; its completion is capped at 4096 tokens so a judge that
 reasons first still answers.
 
-### Approval channel
+### Questions and remembered answers
 
-When `check_permission` returns `RequiresApproval`, the turn pauses and
-sends an `ApprovalRequest` to the connected client. The client responds with
-a decision (`Approved` or `Rejected`) and a scope.
+A gate that needs the person raises a question: the turn pauses and an
+`ApprovalRequest` row and an `approval_required` event carry it to the
+connected client. `swage-protocol/src/client/question.rs` is the one
+definition of what a question is and what an answer to it is remembered as;
+the gates, the decision routes, turn configuration, the wire events and the
+approval card all read it and none keeps a table of its own.
 
-**Scopes** (`ApprovalDecisionScope`):
+A question has a **subject** (`QuestionSubject`), the one thing asked about:
 
-| Scope | Persistence | Reach |
+| Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
-| `Once` | None — applies to the single pending call | This call only |
-| `Session` | In-memory `session_approval_grants`, until the gateway exits | Any session in this gateway process |
-| `Permanent` | In-memory + persisted to disk | This topic while the gateway runs; after restart, subject to agent-level `require_approval` configuration |
-| `PermanentGlobal` | In-memory + persisted to disk across all topics | All topics while the gateway runs; after restart, subject to topic- and agent-level `require_approval` configuration |
+| `tool_call { tool }` | A call of a granted tool that needs review (`require_approval`, or a hook's request) | `once`, `session`, `topic`, `everywhere` |
+| `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
+| `site { host }` | Driving the browser on a site | `session`, `everywhere` |
+| `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 
-`Session` is process-scoped, not session-scoped, despite the name.
-`ApprovalGrantKey` carries no session identifier, and `from_approval` sets
-`topic_id: None` for tool and hook approvals, so the grant is stored under a
-global key. `build_permission_config` drops the matching `require_approval`
-entry whenever that key is present, for every dispatcher built afterwards —
-in any session, any topic, until the gateway process exits. Existing
-dispatchers keep their original config; the grant takes effect on the next
-one built.
+`tool_call` and `location` are raised by the agent's gates
+(`handle_approval_gate`), and `unsandboxed` by `turn/sandbox_approval.rs`,
+which reads its remembered answer before it asks. Nothing raises `site`.
 
-For tool approvals, the persisted reach in the table is conditional after a
-restart. Persistence removes the tool from `require_approval` in the topic or
-global TOML file. That field uses replacement semantics in the Global → Topic
-→ Agent cascade, so an agent file can replace a persisted topic list, and a
-topic or agent file can replace a persisted global list. The process-local
-grant masks such a narrower approval requirement until the gateway exits;
-after restart, the narrower configuration takes effect again.
+`topic` is offered only in a session that runs under a topic. The question
+is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
+card shows exactly those, and a decision with any other scope is refused
+before it settles, leaving the question open.
 
-`Permanent` and `PermanentGlobal` also handle location-scoped approvals
-(workspace attachment trust). For tool and location approvals alike,
-`Permanent` grants carry the approving topic's `topic_id`, while
-`PermanentGlobal` grants use `topic_id: None`. `Session` grants are also
-global: tool and hook approvals get `topic_id: None` from `from_approval`,
-and location approvals explicitly use a global location key.
+An allowing answer with a scope other than `once` is remembered
+(`RememberedAnswer`): the subject as asked, and the sessions it applies to
+(`RememberedFor`: one session, one topic, or everywhere). A refusal is
+never remembered. Remembered answers of every kind are rows of the
+`remembered_answers` table, written by `question::remember_answer` in the
+gateway and audited as `answer_remembered`; `forget_answer` removes one and
+audits `answer_forgotten`. A session answer goes with its session and
+survives a gateway restart.
+
+A remembered answer covers a later question only by the subject's own rule
+(`QuestionSubject::covers`), and never a question of another kind:
+
+- a tool answer covers calls of that tool;
+- a location answer covers the directory and what lies inside it, for the
+  access it was given: `write` includes `read`, `read` never includes
+  `write`;
+- a site answer covers that host;
+- the sandbox answer covers the sandbox question.
+
+A turn applies remembered answers in two places. When it is configured,
+`SessionAnswers::load` reads those that apply to the session: a tool they
+cover leaves `require_approval`, and a location allowed for writing joins
+the allowed paths. While it runs, `TurnApprovalScope` holds the same
+subjects plus any answer given with a remembered scope during the turn, and
+each gate asks it whether its own subject is covered. A location allowed
+for reading is therefore passed at the gate for a read and asked about again
+for a write.
+
+Adding a kind of question is one `QuestionSubject` variant with its arm in
+`kind`, `offered_scopes` and `covers`.
 
 ### Timeout and rejection
 

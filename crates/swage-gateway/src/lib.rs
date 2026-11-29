@@ -74,6 +74,7 @@ pub mod operator;
 pub mod plugin;
 pub mod presence;
 pub mod provider_credential_exposure;
+mod question;
 pub mod recent_sessions;
 pub mod record_durability;
 pub mod request_judge;

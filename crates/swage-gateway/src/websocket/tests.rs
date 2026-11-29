@@ -865,7 +865,7 @@ fn client_event_approval_decision_approved_deserialises() {
         } => {
             assert_eq!(approval_id, expected_id);
             assert_eq!(decision, "approved");
-            assert_eq!(scope, swage_agent::approval::ApprovalDecisionScope::Once);
+            assert_eq!(scope, swage_agent::approval::AnswerScope::Once);
             assert!(reason.is_none(), "reason should be None when absent");
         }
         other => panic!("unexpected variant: {other:?}"),
@@ -888,7 +888,7 @@ fn client_event_approval_decision_rejected_with_reason_deserialises() {
         } => {
             assert_eq!(approval_id, expected_id);
             assert_eq!(decision, "rejected");
-            assert_eq!(scope, swage_agent::approval::ApprovalDecisionScope::Once);
+            assert_eq!(scope, swage_agent::approval::AnswerScope::Once);
             assert_eq!(reason.as_deref(), Some("too risky"));
         }
         other => panic!("unexpected variant: {other:?}"),
@@ -907,7 +907,13 @@ fn server_event_approval_required_serialises() {
         approval_id,
         turn_id,
         agent_id: "gateway".to_string(),
-        kind: "tool_call".to_string(),
+        subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+            tool: "shell".to_string(),
+        },
+        offered: vec![
+            swage_protocol::client::question::AnswerScope::Once,
+            swage_protocol::client::question::AnswerScope::Session,
+        ],
         tool_name: Some("shell".to_string()),
         tool_arguments: Some(serde_json::json!({"command": "rm -rf /"})),
         prompt: "Allow shell execution?".to_string(),
@@ -920,7 +926,11 @@ fn server_event_approval_required_serialises() {
     assert_eq!(json["approval_id"], approval_id.to_string());
     assert_eq!(json["turn_id"], turn_id.to_string());
     assert_eq!(json["agent_id"], "gateway");
-    assert_eq!(json["kind"], "tool_call");
+    assert_eq!(
+        json["subject"],
+        serde_json::json!({"kind": "tool_call", "tool": "shell"})
+    );
+    assert_eq!(json["offered"], serde_json::json!(["once", "session"]));
     assert_eq!(json["tool_name"], "shell");
     assert_eq!(json["tool_arguments"]["command"], "rm -rf /");
     assert_eq!(json["prompt"], "Allow shell execution?");
@@ -935,7 +945,8 @@ fn server_event_approval_required_omits_optional_fields_when_none() {
         approval_id: Uuid::new_v4(),
         turn_id: Uuid::new_v4(),
         agent_id: "gateway".to_string(),
-        kind: "generic".to_string(),
+        subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
+        offered: vec![swage_protocol::client::question::AnswerScope::Session],
         tool_name: None,
         tool_arguments: None,
         prompt: "Proceed?".to_string(),
@@ -1106,7 +1117,7 @@ async fn approval_decision_not_found_sends_error() {
 
 #[tokio::test]
 async fn approval_decision_already_decided_sends_error() {
-    use swage_storage::{ApprovalKind, ApprovalState, NewApprovalRequest};
+    use swage_storage::{ApprovalState, NewApprovalRequest};
 
     let state = make_empty_state();
     let session_id = Uuid::new_v4();
@@ -1117,7 +1128,10 @@ async fn approval_decision_already_decided_sends_error() {
         .create_approval(NewApprovalRequest {
             turn_id: Uuid::new_v4(),
             agent_id: "gateway".to_string(),
-            kind: ApprovalKind::Tool,
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".to_string()),
             tool_arguments: None,
             hook_name: None,
@@ -1165,7 +1179,7 @@ async fn approval_decision_already_decided_sends_error() {
 
 #[tokio::test]
 async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
-    use swage_storage::{ApprovalKind, NewApprovalRequest};
+    use swage_storage::NewApprovalRequest;
 
     let state = make_empty_state();
     let session_id = Uuid::new_v4();
@@ -1176,7 +1190,10 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
         .create_approval(NewApprovalRequest {
             turn_id: Uuid::new_v4(),
             agent_id: "gateway".to_string(),
-            kind: ApprovalKind::Tool,
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "write_file".to_string(),
+            },
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("write_file".to_string()),
             tool_arguments: None,
             hook_name: None,
@@ -1216,7 +1233,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
 
 #[tokio::test]
 async fn approval_decision_after_expiry_drops_the_waiting_channel() {
-    use swage_storage::{ApprovalKind, NewApprovalRequest};
+    use swage_storage::NewApprovalRequest;
 
     let state = make_empty_state();
     let session_id = Uuid::new_v4();
@@ -1227,7 +1244,10 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
         .create_approval(NewApprovalRequest {
             turn_id: Uuid::new_v4(),
             agent_id: "gateway".to_string(),
-            kind: ApprovalKind::Tool,
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "deploy".to_string(),
+            },
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("deploy".to_string()),
             tool_arguments: None,
             hook_name: None,

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
@@ -106,10 +107,12 @@ impl Tool for FileSearchTool {
         // Optional subdirectory — default to workspace root.
         let path_arg = params["path"].as_str().unwrap_or(".");
         let resolved = match params["path"].as_str() {
-            Some(sub) => resolve_context_path(ctx, sub)
-                .map_err(|_| location_approval_error(self.name(), ctx, sub, "read", true))?,
-            None => resolve_context_path(ctx, ".")
-                .map_err(|_| location_approval_error(self.name(), ctx, ".", "read", true))?,
+            Some(sub) => resolve_context_path(ctx, sub).map_err(|_| {
+                location_approval_error(self.name(), ctx, sub, LocationAccess::Read, true)
+            })?,
+            None => resolve_context_path(ctx, ".").map_err(|_| {
+                location_approval_error(self.name(), ctx, ".", LocationAccess::Read, true)
+            })?,
         };
 
         let cap = self.max_output_bytes;
@@ -841,7 +844,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval { ref access, .. } if access == "read"
+                ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Read,
+                    ..
+                }
             ),
             "got: {err}"
         );

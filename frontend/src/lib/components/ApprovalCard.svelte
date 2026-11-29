@@ -1,58 +1,54 @@
 <!--
   Approval card — replaces the message input while a turn is gated on a
-  human-in-the-loop approval.
+  question to the person.
+
+  The question arrives with the answers it offers (`approval.offered`), and
+  the card shows exactly those: one allowing answer per offered scope, and
+  the refusal. Which scopes a kind of question offers is decided where the
+  question is defined (`swage-protocol`, client/question.rs), never here.
 -->
 <script lang="ts">
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
+  import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
 
   interface Props {
     approval: PendingApproval;
-    /** Whether the session runs under a topic. A session in the general
-     *  scope has no topic to allow a tool for, so only the global permanent
-     *  approval is offered there for a tool; a location is kept against the
-     *  scope itself and is offered either way. */
-    inTopic?: boolean;
   }
 
-  let { approval, inTopic = true }: Props = $props();
-  const offerTopicScope = $derived(inTopic || approval.kind === "location");
+  let { approval }: Props = $props();
 
-  type ApprovalAction =
-    | "allow"
-    | "allow-session"
-    | "allow-permanent"
-    | "allow-global"
-    | "deny";
+  /** What an allowing answer of each scope is called on the card. */
+  const scopeLabels: Record<AnswerScope, string> = {
+    once: "Allow once",
+    session: "Allow for this session",
+    topic: "Allow for this topic",
+    everywhere: "Allow everywhere",
+  };
 
-  let busy = $state<ApprovalAction | null>(null);
+  let busy = $state<AnswerScope | "deny" | null>(null);
   let error = $state<string | null>(null);
-  let permanentMenuOpen = $state(false);
 
-  async function decide(action: ApprovalAction): Promise<void> {
+  async function allow(scope: AnswerScope): Promise<void> {
+    await decide(scope, () =>
+      approvePendingAction(approval.approval_id, "approval card", scope),
+    );
+  }
+
+  async function deny(): Promise<void> {
+    await decide("deny", () =>
+      rejectPendingAction(approval.approval_id, "denied by the user"),
+    );
+  }
+
+  async function decide(
+    action: AnswerScope | "deny",
+    send: () => Promise<void>,
+  ): Promise<void> {
     busy = action;
     error = null;
-    permanentMenuOpen = false;
     try {
-      if (action === "allow") {
-        await approvePendingAction(approval.approval_id, "approval card");
-      } else if (action === "allow-session") {
-        await approvePendingAction(approval.approval_id, "approval card", "session");
-      } else if (action === "allow-permanent") {
-        await approvePendingAction(
-          approval.approval_id,
-          "approval card",
-          "permanent",
-        );
-      } else if (action === "allow-global") {
-        await approvePendingAction(
-          approval.approval_id,
-          "approval card",
-          "permanent_global",
-        );
-      } else {
-        await rejectPendingAction(approval.approval_id, "denied by the user");
-      }
+      await send();
     } catch (err) {
       error = err instanceof Error ? err.message : "Approval decision failed.";
     } finally {
@@ -60,9 +56,7 @@
     }
   }
 
-  const subjectLabel = $derived(
-    approval.tool_name ?? approval.kind ?? "tool call",
-  );
+  const subjectLabel = $derived(approval.tool_name ?? approval.subject.kind);
 </script>
 
 <div class="approval-card" role="dialog" aria-label="Approval required">
@@ -77,78 +71,22 @@
   {/if}
 
   <div class="actions">
-    <button
-      type="button"
-      class="btn primary"
-      onclick={() => decide("allow")}
-      disabled={busy !== null}
-    >
-      {busy === "allow" ? "Allowing…" : "Allow once"}
-    </button>
-
-    <button
-      type="button"
-      class="btn"
-      onclick={() => decide("allow-session")}
-      disabled={busy !== null}
-      title="Allow matching approvals until the gateway exits"
-    >
-      {busy === "allow-session" ? "Allowing…" : "Allow for this session"}
-    </button>
-
-    {#if offerTopicScope}
-      <div class="split-action">
-        <button
-          type="button"
-          class="btn split-main"
-          onclick={() => decide("allow-permanent")}
-          disabled={busy !== null}
-          title="Persist this tool as allowed for this topic"
-        >
-          {busy === "allow-permanent" ? "Allowing…" : "Allow permanently"}
-        </button>
-        <button
-          type="button"
-          class="btn split-caret"
-          onclick={() => (permanentMenuOpen = !permanentMenuOpen)}
-          disabled={busy !== null}
-          aria-haspopup="menu"
-          aria-expanded={permanentMenuOpen}
-          title="More permanent approval scopes"
-        >
-          ▾
-        </button>
-        {#if permanentMenuOpen}
-          <div class="scope-menu" role="menu">
-            <button
-              type="button"
-              role="menuitem"
-              class="menu-item"
-              onclick={() => decide("allow-global")}
-            >
-              {busy === "allow-global"
-                ? "Allowing…"
-                : "Allow permanently globally"}
-            </button>
-          </div>
-        {/if}
-      </div>
-    {:else}
+    {#each approval.offered as scope, index (scope)}
       <button
         type="button"
         class="btn"
-        onclick={() => decide("allow-global")}
+        class:primary={index === 0}
+        onclick={() => allow(scope)}
         disabled={busy !== null}
-        title="Persist this tool as allowed everywhere"
       >
-        {busy === "allow-global" ? "Allowing…" : "Allow permanently globally"}
+        {busy === scope ? "Allowing…" : scopeLabels[scope]}
       </button>
-    {/if}
+    {/each}
 
     <button
       type="button"
       class="btn danger"
-      onclick={() => decide("deny")}
+      onclick={deny}
       disabled={busy !== null}
     >
       {busy === "deny" ? "Denying…" : "Deny"}
@@ -277,52 +215,5 @@
     background: var(--accent);
     color: var(--paper);
     border-color: var(--accent);
-  }
-
-  .split-action {
-    position: relative;
-    display: inline-flex;
-  }
-
-  .split-main {
-    border-right: 0;
-  }
-
-  .split-caret {
-    width: 34px;
-    justify-content: center;
-    padding-left: 0;
-    padding-right: 0;
-  }
-
-  .scope-menu {
-    position: absolute;
-    left: 0;
-    bottom: calc(100% + 6px);
-    min-width: 236px;
-    border: 1px solid var(--ink);
-    background: var(--paper);
-    z-index: 3;
-    box-shadow: 4px 4px 0 var(--accent);
-  }
-
-  .menu-item {
-    width: 100%;
-    padding: 9px 12px;
-    border: 0;
-    background: var(--paper);
-    color: var(--ink);
-    font-family: var(--font-display);
-    font-size: 13px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-align: left;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-
-  .menu-item:hover {
-    background: var(--ink);
-    color: var(--paper);
   }
 </style>

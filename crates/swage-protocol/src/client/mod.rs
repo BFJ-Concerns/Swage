@@ -15,6 +15,7 @@ pub mod memory;
 pub mod openapi;
 pub mod plugin;
 pub mod provider_signin;
+pub mod question;
 pub mod recovery;
 pub mod routes;
 pub mod schedule;

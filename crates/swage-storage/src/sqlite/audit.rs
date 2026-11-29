@@ -192,7 +192,7 @@ mod tests {
     use crate::store::{
         ApprovalStore, AuditStore, SessionStore, ThreadStore, TopicStore, TurnStore,
     };
-    use crate::{ApprovalKind, ApprovalState, AuditCursor, AuditEventFilter, NewAuditEvent};
+    use crate::{ApprovalState, AuditCursor, AuditEventFilter, NewAuditEvent};
     use crate::{NewApprovalRequest, NewSession, NewThread, NewTurn, TurnState};
     use swage_core::ApprovalTimeoutPolicy;
 
@@ -229,7 +229,10 @@ mod tests {
             .create_approval(NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".into(),
-                kind: ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "shell".into(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("shell".into()),
                 tool_arguments: None,
                 hook_name: None,

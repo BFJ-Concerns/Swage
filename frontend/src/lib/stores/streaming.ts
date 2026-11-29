@@ -7,8 +7,10 @@ import { fromStore, get, writable, type Writable } from "svelte/store";
 
 import { isPersonsMessage } from "../message-authorship";
 import { randomUuid } from "../random-uuid";
+import type { AnswerScope } from "../protocol/AnswerScope";
 import type { Effort } from "../protocol/Effort";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
+import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView } from "../types";
 import type { ConversationStore } from "./conversations";
@@ -20,7 +22,10 @@ export interface PendingApproval {
   approval_id: string;
   turn_id: string;
   agent_id: string;
-  kind: string;
+  /** What the person is asked to allow. */
+  subject: QuestionSubject;
+  /** The scopes an allowing answer may be given; the card offers these. */
+  offered: AnswerScope[];
   tool_name: string | null;
   prompt: string;
   timeout_at: string;
@@ -618,7 +623,8 @@ export function createStreamingStore(
             approval_id: event.approval_id,
             turn_id: event.turn_id,
             agent_id: event.agent_id,
-            kind: event.kind,
+            subject: event.subject,
+            offered: event.offered,
             tool_name: event.tool_name ?? null,
             prompt: event.prompt,
             timeout_at: event.timeout_at,

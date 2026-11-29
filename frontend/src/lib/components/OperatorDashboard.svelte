@@ -392,7 +392,7 @@
             {#each overview.approvals as approval (approval.id)}
               <section class="control-card">
                 <div class="primary-line">
-                  <span class="mono">{approval.tool_name ?? approval.kind}</span>
+                  <span class="mono">{approval.tool_name ?? approval.subject.kind}</span>
                   <StatusBadge register="wants-a-human" label={approval.agent_id} />
                 </div>
                 <p class="detail-copy">{approval.prompt}</p>

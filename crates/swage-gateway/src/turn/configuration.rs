@@ -4,6 +4,7 @@ use super::{
 };
 use swage_config::HierarchyLevel;
 use swage_core::ScopeLocation;
+use swage_protocol::client::question::LocationAccess;
 
 /// Host-only session metadata carrying every agent context whose effective
 /// grants bound a worker. The lineage is ordered outermost to innermost and is
@@ -460,24 +461,22 @@ pub(super) fn agent_workspace_from_policy(
     (tool_root.path, allowed_paths)
 }
 
-pub(super) fn append_approved_location_paths(
+/// Add the locations the person has allowed for this session to a turn's
+/// allowed paths. An allowed path grants reading and writing alike, so only
+/// a location allowed for writing joins them. A location allowed for
+/// reading alone stays outside: a call that reads it is passed at the
+/// turn's own gate, which knows the access asked, and a call that writes to
+/// it raises the question again (`AgentConfig::remembered_answers`).
+pub(super) fn append_remembered_write_locations(
     allowed_paths: &mut Vec<PathBuf>,
-    grants: &std::collections::HashSet<crate::state::ApprovalGrantKey>,
-    topic_id: Uuid,
-    session_id: Uuid,
+    answers: &crate::question::SessionAnswers,
     session_metadata: Option<&serde_json::Value>,
 ) {
     if worker_placement_metadata_present(session_metadata) {
         return;
     }
-    for grant in grants
-        .iter()
-        .filter(|grant| grant.kind == swage_storage::model::ApprovalKind::Location)
-        .filter(|grant| grant.session_id.is_none() || grant.session_id == Some(session_id))
-        .filter(|grant| grant.topic_id.is_none() || grant.topic_id == Some(topic_id))
-    {
-        let path = PathBuf::from(&grant.name);
-        if !allowed_paths.contains(&path) {
+    for (path, access) in answers.locations() {
+        if access == LocationAccess::Write && !allowed_paths.contains(&path) {
             allowed_paths.push(path);
         }
     }

@@ -42,6 +42,31 @@
       ],
       "type": "object"
     },
+    "AnswerScope": {
+      "description": "How far an allowing answer reaches, narrowest first.",
+      "oneOf": [
+        {
+          "const": "once",
+          "description": "The one question it was given to. Nothing is remembered.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "Every question it covers in the same session.",
+          "type": "string"
+        },
+        {
+          "const": "topic",
+          "description": "Every question it covers in sessions of the same topic.",
+          "type": "string"
+        },
+        {
+          "const": "everywhere",
+          "description": "Every question it covers in any session of the install.",
+          "type": "string"
+        }
+      ]
+    },
     "AnswerWorkflowRunHoldResponse": {
       "properties": {
         "hold": {
@@ -77,16 +102,6 @@
         "message"
       ],
       "type": "object"
-    },
-    "ApprovalDecisionScope": {
-      "description": "How widely an approved decision should apply.",
-      "enum": [
-        "once",
-        "session",
-        "permanent",
-        "permanent_global"
-      ],
-      "type": "string"
     },
     "ApprovalTimeoutPolicy": {
       "enum": [
@@ -570,7 +585,7 @@
               ]
             },
             "scope": {
-              "$ref": "#/$defs/ApprovalDecisionScope",
+              "$ref": "#/$defs/AnswerScope",
               "description": "How widely an approved decision should apply."
             },
             "type": {
@@ -2619,6 +2634,14 @@
       ],
       "type": "object"
     },
+    "LocationAccess": {
+      "description": "What a location is asked for.",
+      "enum": [
+        "read",
+        "write"
+      ],
+      "type": "string"
+    },
     "ManagedSecretEncryptionDiagnostics": {
       "properties": {
         "detail": {
@@ -4073,6 +4096,79 @@
         "bundled_then_system"
       ],
       "type": "string"
+    },
+    "QuestionSubject": {
+      "description": "What the person is asked to allow.",
+      "oneOf": [
+        {
+          "description": "A call of a tool the session is granted and is asked about before it\nruns. The call's arguments are shown with the question and are not\npart of its subject: an answer is about the tool.",
+          "properties": {
+            "kind": {
+              "const": "tool_call",
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reaching a directory outside the session's granted locations, for\nreading or for writing. `path` is the directory as the asker resolved\nit, absolute and canonical.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess"
+            },
+            "kind": {
+              "const": "location",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Driving the browser on a site. `host` is the site's host name in\nlower case.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "site",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Running the turn's commands without the sandbox.",
+          "properties": {
+            "kind": {
+              "const": "unsandboxed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "QueuedAttachmentResponse": {
       "properties": {
@@ -6366,13 +6462,20 @@
             "context": {
               "description": "Additional context the client may render to assist the decision."
             },
-            "kind": {
-              "description": "Category of the action requiring approval (e.g. `\"tool_call\"`).",
-              "type": "string"
+            "offered": {
+              "description": "The scopes an allowing answer may be given, narrowest first. The\nclient offers exactly these; a refusal is always open as well.",
+              "items": {
+                "$ref": "#/$defs/AnswerScope"
+              },
+              "type": "array"
             },
             "prompt": {
               "description": "Human-readable description of the action to be approved.",
               "type": "string"
+            },
+            "subject": {
+              "$ref": "#/$defs/QuestionSubject",
+              "description": "What the person is asked to allow."
             },
             "timeout_at": {
               "description": "ISO 8601 timestamp after which the approval is considered expired.",
@@ -6383,10 +6486,10 @@
               "type": "string"
             },
             "tool_arguments": {
-              "description": "Parsed arguments of the tool call, for display in the approval UI."
+              "description": "That call's parsed arguments, for display with the question."
             },
             "tool_name": {
-              "description": "Name of the tool involved, if the approval is for a tool call.",
+              "description": "The tool whose call raised the question, where a call did.",
               "type": [
                 "string",
                 "null"
@@ -6407,7 +6510,8 @@
             "approval_id",
             "turn_id",
             "agent_id",
-            "kind",
+            "subject",
+            "offered",
             "prompt",
             "timeout_at",
             "timeout_policy"

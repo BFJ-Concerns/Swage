@@ -2,9 +2,10 @@
 //! degraded isolation when the sandbox the configuration asked for cannot be
 //! built. Raised only on an attended turn — an unattended one refuses the
 //! fallback outright (the coordinator's decision, made before this is
-//! reached) — it is an ordinary hook-kind approval row, so the client sees it
-//! through the same `ApprovalRequired` event and answers it through the same
-//! decision route as a tool approval. The turn rests in `AwaitingApproval`
+//! reached) — it is an ordinary question row whose subject is running
+//! without the sandbox, so the client sees it through the same
+//! `ApprovalRequired` event and answers it through the same decision route
+//! as a tool approval. The turn rests in `AwaitingApproval`
 //! while the person decides and returns to `Processing` on any decision that
 //! lets it continue; a timeout follows the configured timeout policy and a
 //! cancelled wait leaves the turn interrupted.
@@ -15,9 +16,10 @@
 //! loudly — never a warn-and-continue.
 
 use super::{
-    AppState, ApprovalKind, ApprovalState, ApprovalTimeoutPolicy, CancellationToken, GatewayError,
+    AppState, ApprovalState, ApprovalTimeoutPolicy, CancellationToken, GatewayError,
     NewApprovalRequest, ServerEvent, TurnState, Uuid, mpsc,
 };
+use swage_protocol::client::question::QuestionSubject;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SandboxDegradationApproval {
@@ -58,12 +60,24 @@ pub(super) async fn request_sandbox_degradation_approval(
             .unwrap_or_else(|_| chrono::Duration::seconds(config.hitl.timeout as i64));
     let timeout_policy = config.hitl.timeout_policy.clone();
 
+    let subject = QuestionSubject::Unsandboxed;
+    // The person has already chosen this for the session: the question is
+    // not put again.
+    if crate::question::SessionAnswers::load(state, Some(session_id))
+        .await
+        .cover(&subject)
+    {
+        return Ok(SandboxDegradationApproval::Approved);
+    }
+    let offered =
+        subject.offered_scopes(&crate::question::question_place(state, session_id).await?);
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
             turn_id,
             agent_id: agent_id.to_owned(),
-            kind: ApprovalKind::Hook,
+            subject: subject.clone(),
+            offered: offered.clone(),
             tool_name: None,
             tool_arguments: None,
             hook_name: Some("sandbox_degradation".to_string()),
@@ -88,7 +102,8 @@ pub(super) async fn request_sandbox_degradation_approval(
         approval_id: approval.id,
         turn_id,
         agent_id: agent_id.to_owned(),
-        kind: "hook".to_string(),
+        subject,
+        offered,
         tool_name: None,
         tool_arguments: None,
         prompt,

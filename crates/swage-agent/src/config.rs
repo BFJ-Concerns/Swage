@@ -57,6 +57,16 @@ pub struct AgentConfig {
     /// evaluation and call auditing.
     #[serde(default = "approval_prompts_enabled_by_default")]
     pub approval_prompts_enabled: bool,
+    /// Whether the session runs under a topic, so that the person can be
+    /// offered an answer for that topic. A session with no topic is not.
+    #[serde(default)]
+    pub session_has_topic: bool,
+    /// What the person has already allowed for this session: the subjects
+    /// of the remembered answers that apply to it, as the gateway read them
+    /// when the turn began. A gate that asks about something one of them
+    /// covers is passed without a prompt.
+    #[serde(default)]
+    pub remembered_answers: Vec<swage_protocol::client::question::QuestionSubject>,
     /// The request put to the model when its final round after tool rounds
     /// returns no text (`closing_account`). The authored text is the default;
     /// a gateway serving another variant of the request sets it here.
@@ -106,6 +116,8 @@ impl AgentConfig {
             model_id: None,
             skip_permissions: false,
             approval_prompts_enabled: true,
+            session_has_topic: false,
+            remembered_answers: Vec::new(),
             closing_account_request: default_closing_account_request(),
             delivered_material_frame: swage_core::DeliveredMaterialFrame::authored(),
         }

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     channel::ChannelStatusListResponse,
-    client::{approval, schedule},
+    client::{approval, question, schedule},
     device,
 };
 
@@ -63,7 +63,10 @@ pub struct ApprovalSummary {
     pub id: Uuid,
     pub turn_id: Uuid,
     pub agent_id: String,
-    pub kind: String,
+    /// What the person is asked to allow.
+    pub subject: question::QuestionSubject,
+    /// The scopes an allowing answer may be given.
+    pub offered: Vec<question::AnswerScope>,
     pub tool_name: Option<String>,
     pub prompt: String,
     pub timeout_at: Option<String>,
@@ -87,7 +90,7 @@ pub struct ApprovalDecisionRequest {
     pub decision: approval::ApprovalDecisionValue,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
-    pub scope: approval::ApprovalDecisionScope,
+    pub scope: question::AnswerScope,
     pub reason: Option<String>,
 }
 

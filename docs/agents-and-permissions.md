@@ -575,41 +575,41 @@ it was authorised.
 
 ## Approval flow
 
-When `check_permission` determines a tool call requires approval, the turn
-pauses and sends an approval request to the connected client. The client
-responds with a decision and a scope that governs how far the approval
-reaches.
+When a tool call needs your say-so, the turn pauses and the question
+appears in the conversation. You allow it or deny it. When you allow it,
+you also choose how far your answer reaches.
 
-### Scopes
+### What you can be asked
 
-| Scope | Persistence | Reach |
+| Question | When it is asked |
+|---|---|
+| A tool's call | The tool is on the `require_approval` list, or a hook asked for a review |
+| A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
+| Running without the sandbox | The sandbox could not start (see above) |
+
+### How far an answer reaches
+
+| Scope | What is remembered | Where it applies |
 |---|---|---|
-| `Once` | None | The single pending call only |
-| `Session` | In-memory, until the gateway exits | All matching calls in any session in this gateway process |
-| `Permanent` | In-memory and persisted to disk | All matching calls in this topic while the gateway runs; after restart, subject to agent-level `require_approval` configuration |
-| `PermanentGlobal` | In-memory and persisted to disk across all topics | All matching calls everywhere while the gateway runs; after restart, subject to topic- and agent-level `require_approval` configuration |
+| Once | Nothing | The one question you answered |
+| This session | Your answer, kept with the session | Later questions in the same session, across gateway restarts |
+| This topic | Your answer, kept with the topic | Every session of that topic |
+| Everywhere | Your answer | Every session of the install |
 
-`Session` reaches further than its name suggests. The grant is not recorded
-against the session that approved it, or against a topic: it is held in the
-gateway process and consulted whenever a new turn dispatcher is built. Every
-turn started after the approval — in any conversation, in any topic — will
-run that tool without prompting, until the gateway is restarted. Turns
-already under way keep the permissions they started with. If you want an
-approval confined to the work in front of you, `Once` is the only scope that
-gives it.
+Each question offers only the scopes that make sense for it. A tool's call
+and a location offer all four, except that a session without a topic is
+never offered "this topic". Running without the sandbox is answered for the
+session; running a topic or the whole install without it is a setting under
+Security.
 
-For tool approvals, permanent persistence removes the tool from the
-`require_approval` list in the selected topic or global TOML file. That list
-uses replacement semantics in the Global → Topic → Agent cascade. An agent
-file can therefore restore a gate persisted at topic scope, and a topic or
-agent file can restore one persisted globally. The in-memory grant masks that
-narrower requirement until the gateway exits; after a restart, the narrower
-configuration applies again.
+A remembered answer covers what you were asked and nothing more. Allowing
+one tool says nothing about another tool, or about a location. Allowing a
+location for reading does not allow writing to it: the first write there
+asks again. Allowing it for writing allows reading as well. A location
+answer covers the directory you were asked about and everything inside it.
 
-`Permanent` and `PermanentGlobal` also handle location-scoped approvals —
-trusting a workspace attachment so that file operations within it no longer
-prompt. For tool and location approvals alike, `Permanent` applies only in
-the approving topic, while `PermanentGlobal` applies across all topics.
+A denial is never remembered. Every question, every answer, and every
+remembered answer is in the audit trail.
 
 ### Timeout behaviour
 

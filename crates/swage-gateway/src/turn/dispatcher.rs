@@ -1387,19 +1387,9 @@ pub(crate) async fn build_gateway_dispatcher(
     if let Some(policy) = workspace_policy.as_mut() {
         apply_worker_placement_permission(policy, agent_config, session_metadata);
     }
-    let session_approval_grants = state
-        .session_approval_grants
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let remembered_answers = crate::question::SessionAnswers::load(state, session_id).await;
     let startup_config = &state.config;
-    let permissions = build_permission_config(
-        config,
-        startup_config,
-        topic_id,
-        session_id,
-        &session_approval_grants,
-    );
+    let permissions = build_permission_config(config, startup_config, &remembered_answers);
 
     // A tool a platform agent holds is withheld from every other agent here,
     // before permissions are consulted: no grant, not even `*`, offers it.
@@ -1723,7 +1713,7 @@ pub(crate) fn call_hook_for(
 /// that names a tool must not name one the model cannot call. The gates are
 /// the ones the turn applies: the tool registered for the agent
 /// (`ToolRegistry::for_agent`), permitted by the resolved config with this
-/// session's approval grants (`build_permission_config`, as the dispatcher
+/// session's remembered answers (`build_permission_config`, as the dispatcher
 /// build and the Codex launch build it), and admitted by the device
 /// advertisement filter for the session's host
 /// (`build_gateway_advertisement_filter`). A granted tool that still needs
@@ -1737,9 +1727,7 @@ pub(crate) async fn turn_offered_tools(
     config: &swage_config::ResolvedConfig,
     agent_config: &AgentConfig,
     session_metadata: Option<&serde_json::Value>,
-    topic_id: Option<Uuid>,
-    session_id: Option<Uuid>,
-    session_approval_grants: &std::collections::HashSet<crate::state::ApprovalGrantKey>,
+    remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
 
@@ -1747,13 +1735,7 @@ pub(crate) async fn turn_offered_tools(
         .active_tool_dispatcher()
         .registry()
         .for_agent(&agent_config.agent_id);
-    let permissions = build_permission_config(
-        config,
-        &state.config,
-        topic_id,
-        session_id,
-        session_approval_grants,
-    );
+    let permissions = build_permission_config(config, &state.config, remembered_answers);
     let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
     let device = crate::device::resolve_device(state, session_metadata).await;
     let filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
@@ -264,7 +265,13 @@ fn parse_changes(
         validate_object_keys(change, &["path", "edits"], tool_name)?;
         let requested_path = parse_change_path(change, tool_name)?.to_owned();
         let resolved = resolve_context_path(ctx, &requested_path).map_err(|_| {
-            location_approval_error(tool_name, ctx, &requested_path, "write", false)
+            location_approval_error(
+                tool_name,
+                ctx,
+                &requested_path,
+                LocationAccess::Write,
+                false,
+            )
         })?;
         if !seen_paths.insert(resolved.path.clone()) {
             return Err(invalid(
@@ -996,7 +1003,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval { ref access, .. } if access == "write"
+                ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Write,
+                    ..
+                }
             ),
             "got: {err}"
         );

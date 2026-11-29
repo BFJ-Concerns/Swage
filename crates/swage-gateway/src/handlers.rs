@@ -2340,7 +2340,8 @@ pub async fn list_approvals(
             id: a.id,
             turn_id: a.turn_id,
             agent_id: a.agent_id,
-            kind: a.kind.to_string(),
+            subject: a.subject,
+            offered: a.offered,
             tool_name: a.tool_name,
             prompt: a.prompt,
             timeout_at: Some(a.timeout_at.to_rfc3339()),
@@ -2644,7 +2645,7 @@ mod tests {
     async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         use swage_client::http::GatewayClient;
         use swage_core::{FinishReason, StreamChunk, TokenUsage};
-        use swage_storage::model::{ApprovalKind, NewApprovalRequest, NewTurn, TurnState};
+        use swage_storage::model::{NewApprovalRequest, NewTurn, TurnState};
         use swage_storage::store::{ApprovalStore, SessionStore, ThreadStore, TurnStore};
 
         let provider = Arc::new(MockProvider::new(vec![
@@ -2821,7 +2822,10 @@ mod tests {
             .create_approval(NewApprovalRequest {
                 turn_id: approval_turn.id,
                 agent_id: "gateway".to_string(),
-                kind: ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "shell".to_string(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("shell".to_string()),
                 tool_arguments: Some(serde_json::json!({ "command": "ls" })),
                 hook_name: None,

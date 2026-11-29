@@ -2840,7 +2840,7 @@ mod tests {
         timeout_policy: swage_core::ApprovalTimeoutPolicy,
     ) -> (uuid::Uuid, uuid::Uuid) {
         // Returns (turn_id, approval_id).
-        use swage_storage::model::{ApprovalKind, NewApprovalRequest, NewTurn, TurnState};
+        use swage_storage::model::{NewApprovalRequest, NewTurn, TurnState};
         use swage_storage::store::{ApprovalStore, TurnStore};
 
         let turn = storage
@@ -2858,7 +2858,10 @@ mod tests {
             .create_approval(NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".to_string(),
-                kind: ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "write_file".to_string(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("write_file".to_string()),
                 tool_arguments: None,
                 hook_name: None,

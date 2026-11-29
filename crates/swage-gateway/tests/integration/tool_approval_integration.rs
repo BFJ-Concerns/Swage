@@ -143,7 +143,7 @@ impl swage_tool::tool::Tool for OutsideReadTool {
             Err(swage_core::ToolError::RequiresLocationApproval {
                 name: "outside_read".into(),
                 path,
-                access: "read".into(),
+                access: swage_protocol::client::question::LocationAccess::Read,
                 timeout_secs: None,
                 timeout_policy: None,
             })
@@ -660,7 +660,7 @@ async fn tool_approval_approve_continues_turn() {
     let approval_id = approval_event["approval_id"]
         .as_str()
         .expect("should have approval_id");
-    assert_eq!(approval_event["kind"], "tool");
+    assert_eq!(approval_event["subject"]["kind"], "tool_call");
     assert_eq!(approval_event["tool_name"], "write_file");
 
     // Approve the request.
@@ -824,12 +824,12 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
     })
     .await
     .unwrap_or_else(|_| panic!("the turn should request location approval: {granting_events:?}"));
-    assert_eq!(approval["kind"], "location");
+    assert_eq!(approval["subject"]["kind"], "location");
     assert_eq!(
-        approval["context"]["path"],
+        approval["subject"]["path"],
         location.path().to_string_lossy().as_ref()
     );
-    assert_eq!(approval["context"]["access"], "read");
+    assert_eq!(approval["subject"]["access"], "read");
     let approval_id = approval["approval_id"].as_str().expect("approval id");
 
     let (approval_status, approval_body) = live_http_json(
@@ -1299,7 +1299,7 @@ async fn agent_scoped_routing_isolates_approval_events() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_approval_re_emitted_on_connect() {
     use swage_core::ApprovalTimeoutPolicy;
-    use swage_storage::model::{ApprovalKind, NewApprovalRequest, NewTurn, TurnState};
+    use swage_storage::model::{NewApprovalRequest, NewTurn, TurnState};
     use swage_storage::store::{ApprovalStore, ThreadStore, TurnStore};
     use uuid::Uuid;
 
@@ -1335,7 +1335,10 @@ async fn pending_approval_re_emitted_on_connect() {
             .create_approval(NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".to_string(),
-                kind: ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "write_file".to_string(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("write_file".to_string()),
                 tool_arguments: Some(serde_json::json!({"path": "/tmp/test.txt"})),
                 hook_name: None,
@@ -1355,7 +1358,7 @@ async fn pending_approval_re_emitted_on_connect() {
         .expect("pending approval should be re-emitted on WebSocket connect");
 
     assert_eq!(event["tool_name"], "write_file");
-    assert_eq!(event["kind"], "tool");
+    assert_eq!(event["subject"]["kind"], "tool_call");
     assert_eq!(event["agent_id"], "gateway");
     assert!(event["approval_id"].is_string(), "should carry approval_id");
     assert!(event["timeout_at"].is_string(), "should carry timeout_at");
@@ -1396,7 +1399,7 @@ async fn no_pending_approvals_no_event_on_connect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn approvals_for_other_session_not_re_emitted_on_connect() {
     use swage_core::ApprovalTimeoutPolicy;
-    use swage_storage::model::{ApprovalKind, NewApprovalRequest, NewTurn, TurnState};
+    use swage_storage::model::{NewApprovalRequest, NewTurn, TurnState};
     use swage_storage::store::{ApprovalStore, ThreadStore, TurnStore};
     use uuid::Uuid;
 
@@ -1434,7 +1437,10 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
             .create_approval(NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".to_string(),
-                kind: ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "read_file".to_string(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("read_file".to_string()),
                 tool_arguments: None,
                 hook_name: None,
@@ -1652,10 +1658,10 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
                         needs_approval,
                         "matching {scope} grant must suppress another prompt: {event}"
                     );
-                    assert_eq!(event["kind"], "location");
+                    assert_eq!(event["subject"]["kind"], "location");
                     if !read && index == 0 {
                         assert_eq!(
-                            event["context"]["path"],
+                            event["subject"]["path"],
                             annexe.join("build/reviews").to_string_lossy().as_ref()
                         );
                     }
@@ -1738,8 +1744,8 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
         );
         assert!(!annexe.join("outside.md").exists());
     }
-    // A fresh gateway has no session grant cache: permanent access must load from storage.
-    let (router, addr) = if scope == "permanent" {
+    // A fresh gateway reads the remembered answer from storage.
+    let (router, addr) = if scope == "everywhere" {
         let provider = MockProvider::new(vec![next(), native_done()]);
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
@@ -1770,7 +1776,7 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
             let event = ws_recv_lenient(&mut other_stream).await.unwrap();
             if event["type"] == "approval_required" {
                 prompts += 1;
-                assert_ne!(scope, "permanent", "permanent location approval must reach a new session");
+                assert_ne!(scope, "everywhere", "a location allowed everywhere must reach a new session");
                 ws_send(&mut other_sink, json!({"type": "approval_decision", "approval_id": event["approval_id"], "decision": "rejected"})).await;
             }
             if event["type"] == "turn_complete" { break event; }
@@ -1778,7 +1784,7 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
         }
     }).await.expect("new session turn completes");
     let call = native_result(&storage, &complete, "next").await;
-    if scope == "permanent" {
+    if scope == "everywhere" {
         assert_eq!(prompts, 0);
         assert_eq!(call.status.as_deref(), Some("success"), "{:?}", call.result);
         if read {
@@ -1810,8 +1816,8 @@ async fn native_file_approval_session_releases_matching_calls_in_one_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_file_approval_permanent_releases_calls_in_new_sessions() {
-    native_approval_scope("permanent", false).await;
+async fn native_file_approval_everywhere_releases_calls_in_new_sessions() {
+    native_approval_scope("everywhere", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1865,7 +1871,7 @@ async fn native_file_approval_timeout_records_expired_result_and_refuses_late_gr
         addr,
         reqwest::Method::POST,
         &format!("/api/approvals/{approval_id}"),
-        Some(json!({"decision": "approved", "scope": "permanent"})),
+        Some(json!({"decision": "approved", "scope": "everywhere"})),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1895,8 +1901,8 @@ async fn native_file_approval_session_releases_matching_reads_in_one_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_file_approval_permanent_releases_reads_in_new_sessions() {
-    native_approval_scope("permanent", true).await;
+async fn native_file_approval_everywhere_releases_reads_in_new_sessions() {
+    native_approval_scope("everywhere", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1951,7 +1957,7 @@ async fn native_file_approval_missing_read_keeps_workspace_and_granted_path_read
                         "a missing read grant must not cause another approval: {event}"
                     );
                     assert_eq!(
-                        event["context"]["path"],
+                        event["subject"]["path"],
                         files.path().join("missing").to_string_lossy().as_ref()
                     );
                     let (status, body) = live_http_json(
@@ -2037,15 +2043,21 @@ async fn native_missing_directory_approval(tool_name: &str) {
                 if event["type"] == "approval_required" {
                     prompts += 1;
                     let expected = files.path().join(if call_id == "missing" { "not-created-Annexe" } else { "other-Annexe" });
-                    assert_eq!(event["context"]["path"], expected.to_string_lossy().as_ref(), "a directory approval must not cover its siblings");
-                    assert_eq!(event["context"]["access"], "read");
+                    assert_eq!(event["subject"]["path"], expected.to_string_lossy().as_ref(), "a directory approval must not cover its siblings");
+                    assert_eq!(event["subject"]["access"], "read");
                     let approval_id = event["approval_id"].as_str().unwrap();
                     let (status, body) = live_http_json(addr, reqwest::Method::POST,
                         &format!("/api/approvals/{approval_id}"),
                         Some(json!({"decision": if call_id == "missing" { "approved" } else { "rejected" }, "scope": "session"}))).await;
                     assert_eq!(status, StatusCode::OK, "{body}");
                     let approval = storage.get_approval(approval_id.parse().unwrap()).await.unwrap().unwrap();
-                    assert_eq!(approval.context.as_ref().unwrap()["path"], expected.to_string_lossy().as_ref());
+                    assert_eq!(
+                        approval.subject,
+                        swage_protocol::client::question::QuestionSubject::Location {
+                            path: expected.to_string_lossy().into_owned(),
+                            access: swage_protocol::client::question::LocationAccess::Read,
+                        }
+                    );
                 }
                 if event["type"] == "turn_complete" { break event; }
                 assert_ne!(event["type"], "error", "{event}");
@@ -2419,7 +2431,7 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
                             needs_approval,
                             "shipped call {call_id} requested approval: {event}"
                         );
-                        assert_eq!(event["kind"], "location");
+                        assert_eq!(event["subject"]["kind"], "location");
                         let (status, body) = live_http_json(
                             addr,
                             reqwest::Method::POST,

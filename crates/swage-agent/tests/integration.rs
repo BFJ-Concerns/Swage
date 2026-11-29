@@ -800,7 +800,7 @@ impl Hook for RecordPostToolUse {
 }
 
 async fn approved_metadata_result() -> (swage_storage::model::ToolCallRecord, serde_json::Value) {
-    use swage_agent::approval::{ApprovalDecision, ApprovalDecisionScope, ApprovalDecisionValue};
+    use swage_agent::approval::{AnswerScope, ApprovalDecision, ApprovalDecisionValue};
     use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
 
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -859,7 +859,7 @@ async fn approved_metadata_result() -> (swage_storage::model::ToolCallRecord, se
             sender
                 .send(ApprovalDecision {
                     decision: ApprovalDecisionValue::Approved,
-                    scope: ApprovalDecisionScope::Once,
+                    scope: AnswerScope::Once,
                     reason: None,
                 })
                 .expect("approval receiver");

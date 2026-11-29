@@ -17,8 +17,8 @@ use swage_protocol::client::turn::MessageAttachment;
 use swage_protocol::client::workflow::{WorkflowAttemptResolution, WorkflowProviderRoundOutcome};
 use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
 use swage_storage::model::{
-    AppendMessage, ApprovalKind, ApprovalState, InboundAudit, NewAgentMessage, NewApprovalRequest,
-    NewTurn, ToolCallRecord, TurnState,
+    AppendMessage, ApprovalState, InboundAudit, NewAgentMessage, NewApprovalRequest, NewTurn,
+    ToolCallRecord, TurnState,
 };
 
 use swage_config::{HierarchyLevel, prompt_rule::PromptRule};
@@ -612,16 +612,10 @@ pub(super) async fn process_turn_with_composition_and_focus(
 
     // The agent's configuration is settled before context is assembled: the
     // standing text (orientation, memory) asks which tools this turn will offer.
-    let session_approval_grants = state
-        .session_approval_grants
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    append_approved_location_paths(
+    let remembered_answers = crate::question::SessionAnswers::load(state, Some(session_id)).await;
+    append_remembered_write_locations(
         &mut allowed_paths,
-        &session_approval_grants,
-        topic_id,
-        session_id,
+        &remembered_answers,
         session.metadata.as_ref(),
     );
     let mut agent_config = build_agent_config_with_workspace(
@@ -639,14 +633,21 @@ pub(super) async fn process_turn_with_composition_and_focus(
         agent_config.max_output_retries = max_retries;
     }
     agent_config.approval_prompts_enabled = attendance == TurnAttendance::Attended;
+    agent_config.session_has_topic = !topic.is_general;
+    agent_config.remembered_answers = remembered_answers.subjects();
+    if worker_placement_metadata_present(session.metadata.as_ref()) {
+        // A placed worker's directory is its whole filesystem authority, so
+        // it takes no location the session was allowed.
+        agent_config.remembered_answers.retain(|subject| {
+            subject.kind() != swage_protocol::client::question::QuestionKind::Location
+        });
+    }
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,
         &agent_config,
         session.metadata.as_ref(),
-        Some(topic_id),
-        Some(session_id),
-        &session_approval_grants,
+        &remembered_answers,
     )
     .await;
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(

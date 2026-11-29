@@ -1,4 +1,5 @@
 import type { OperatorOverview } from "../types";
+import type { AnswerScope } from "../protocol/AnswerScope";
 import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
 import type { AuditEventListResponse } from "../protocol/AuditEventListResponse";
 import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
@@ -74,7 +75,7 @@ export async function fetchAuditEvents(filter: AuditEventFilter = {}): Promise<A
 export async function approvePendingAction(
   approvalId: string,
   reason?: string,
-  scope: "once" | "session" | "permanent" | "permanent_global" = "once",
+  scope: AnswerScope = "once",
 ): Promise<void> {
   await request(`/api/approvals/${approvalId}`, "POST", {
     decision: "approved",

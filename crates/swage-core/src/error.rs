@@ -349,7 +349,7 @@ pub enum ToolError {
     RequiresLocationApproval {
         name: String,
         path: String,
-        access: String,
+        access: swage_protocol::client::question::LocationAccess,
         timeout_secs: Option<u64>,
         timeout_policy: Option<ApprovalTimeoutPolicy>,
     },

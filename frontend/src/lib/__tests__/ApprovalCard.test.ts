@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from "svelte";
 
 import ApprovalCard from "../components/ApprovalCard.svelte";
 import { setOperatorBaseUrl } from "../api/operator";
+import type { PendingApproval } from "../stores/streaming";
 
 let component: ReturnType<typeof mount> | undefined;
 
@@ -26,7 +27,8 @@ describe("approval denial", () => {
           approval_id: "approval-1",
           turn_id: "turn-1",
           agent_id: "agent",
-          kind: "tool",
+          subject: { kind: "tool_call", tool: "shell" },
+          offered: ["once", "session", "everywhere"],
           tool_name: "shell",
           prompt: "Allow shell?",
           timeout_at: "2099-01-01T00:00:00Z",
@@ -53,29 +55,71 @@ describe("approval denial", () => {
   });
 });
 
-describe("permanent approval scopes", () => {
-  const approval = {
-    approval_id: "approval-1", turn_id: "turn-1", agent_id: "agent", kind: "tool",
-    tool_name: "shell", prompt: "Allow shell?", timeout_at: "2099-01-01T00:00:00Z", timeout_policy: "reject",
+describe("offered answers", () => {
+  const approval: PendingApproval = {
+    approval_id: "approval-1",
+    turn_id: "turn-1",
+    agent_id: "agent",
+    subject: { kind: "location", path: "/srv/data", access: "read" },
+    offered: ["once", "session", "everywhere"],
+    tool_name: "file_read",
+    prompt: "Allow reading /srv/data?",
+    timeout_at: "2099-01-01T00:00:00Z",
+    timeout_policy: "reject",
   };
-  const labels = () => Array.from(document.querySelectorAll("button")).map((button) => button.textContent?.trim());
+  const labels = () =>
+    Array.from(document.querySelectorAll("button")).map((button) =>
+      button.textContent?.trim(),
+    );
 
-  it("offers no topic approval in a session without a topic", () => {
-    component = mount(ApprovalCard, { target: document.body, props: { approval, inTopic: false } });
+  it("shows exactly the answers the question offers, and the refusal", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval },
+    });
     flushSync();
-    expect(labels()).not.toContain("Allow permanently");
-    expect(labels()).toContain("Allow permanently globally");
+    expect(labels()).toEqual([
+      "Allow once",
+      "Allow for this session",
+      "Allow everywhere",
+      "Deny",
+    ]);
   });
 
-  it("offers a location approval for the scope in a session without a topic", () => {
-    component = mount(ApprovalCard, { target: document.body, props: { approval: { ...approval, kind: "location" }, inTopic: false } });
+  it("shows no answer for one action on a question that offers none", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: {
+        approval: {
+          ...approval,
+          subject: { kind: "unsandboxed" },
+          offered: ["session"],
+          tool_name: null,
+        },
+      },
+    });
     flushSync();
-    expect(labels()).toContain("Allow permanently");
+    expect(labels()).toEqual(["Allow for this session", "Deny"]);
   });
 
-  it("offers the topic approval in a session with a topic", () => {
-    component = mount(ApprovalCard, { target: document.body, props: { approval, inTopic: true } });
+  it("sends the scope of the answer the person chose", async () => {
+    const fetch = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetch);
+    setOperatorBaseUrl("");
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: { ...approval, offered: ["once", "session", "topic"] } },
+    });
     flushSync();
-    expect(labels()).toContain("Allow permanently");
+
+    const forTopic = Array.from(document.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Allow for this topic",
+    );
+    forTopic!.click();
+
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    const decision = JSON.parse(fetch.mock.calls[0][1].body);
+    expect(decision.decision).toBe("approved");
+    expect(decision.scope).toBe("topic");
   });
 });

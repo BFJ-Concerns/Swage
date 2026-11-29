@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
@@ -83,8 +84,9 @@ impl Tool for FileReadTool {
             .to_string();
         let offset_bytes = optional_offset_bytes(&params, self.name())?;
 
-        let resolved = resolve_context_path(ctx, &path_str)
-            .map_err(|_| location_approval_error(self.name(), ctx, &path_str, "read", false))?;
+        let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
+            location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, false)
+        })?;
 
         let max_bytes = self.max_output_bytes;
         tokio::task::spawn_blocking(move || {
@@ -295,7 +297,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval { ref access, .. } if access == "read"
+                ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Read,
+                    ..
+                }
             ),
             "got: {err}"
         );
