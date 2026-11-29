@@ -20,9 +20,9 @@
 //! default — tightened. The approval prompts' direction comes from the tools
 //! a turn would ask about before and after, bundles expanded. A write that
 //! changes nothing records nothing. A scope's file can also be edited by
-//! hand: each turn compares the scopes it runs under with the reading last
-//! recorded for them and records a difference once, the same kind of record
-//! with the file as its source. These records are the ones a relaxation
+//! hand: each turn compares what the files of the scopes it runs under hold
+//! with what was last recorded for them and records a difference once, the
+//! same kind of record with the file as its source. These records are the ones a relaxation
 //! leaves: a turn run under it records only its own isolation. A write takes
 //! effect for the next turn: the install's active configuration is updated
 //! in place, and a topic's file is read by every turn that runs under it.
@@ -100,13 +100,14 @@ pub async fn save_security_settings(
     Ok(current)
 }
 
-/// Record, once, what a turn's scopes relax that the audit trail does not
-/// yet say: a check relaxed or restored by editing a `config.toml` by hand
-/// rather than through a save here. The install is compared always, and the
-/// turn's topic when it has one of its own; each scope only on the checks it
-/// relaxes itself, so a topic inheriting the install's relaxation adds no
-/// record of it. A scope whose reading matches its last record, or that has
-/// no record and relaxes nothing, records nothing.
+/// Record, once, a change to a turn's scopes that the audit trail does not
+/// yet hold: a `config.toml` edited by hand rather than saved here. The
+/// install is compared always, and the turn's topic when it has settings of
+/// its own. Each scope is compared on its own overrides — what its file
+/// holds — with the last record for it, or, with none, with holding none;
+/// so a topic inheriting the install's settings adds nothing, and a save
+/// made here is not recorded twice. A difference is recorded as a save is,
+/// its summary naming the way each check moved from the last reading.
 pub(crate) async fn record_relaxations_set_in_files(
     state: &AppState,
     topic_id: Option<uuid::Uuid>,
@@ -118,92 +119,103 @@ pub(crate) async fn record_relaxations_set_in_files(
             scopes.push(SettingsScope::Topic { topic_id });
         }
     }
-    let gateway_error = |error: ApiError| swage_core::GatewayError::ConfigError(error.to_string());
     let _config_update = state.config_updates.lock().await;
     for scope in scopes {
-        let resolved = ResolvedScope::resolve(state, &scope)
+        record_file_change(state, &scope)
             .await
-            .map_err(gateway_error)?;
-        let current = resolved.read(state).await.map_err(gateway_error)?;
-        let entity_id = resolved.entity_id();
-        let last = state
-            .storage
-            .list_audit_events_filtered(swage_storage::AuditEventFilter {
-                entity_kind: Some("security_settings".into()),
-                entity_id: Some(entity_id.clone()),
-                limit: 1,
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .next()
-            .map(|event| event.metadata["new_state"].clone());
-        let scope_value = serde_json::to_value(&scope)
-            .map_err(snapshot_error)
-            .map_err(gateway_error)?;
-        let own = |relaxed: &serde_json::Value| -> Vec<serde_json::Value> {
-            relaxed
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|entry| entry["relaxed_by"] == scope_value)
-                .cloned()
-                .collect()
-        };
-        let current_value = serde_json::to_value(&current)
-            .map_err(snapshot_error)
-            .map_err(gateway_error)?;
-        let now = own(&current_value["relaxed"]);
-        let before = last
-            .as_ref()
-            .map_or_else(Vec::new, |state| own(&state["relaxed"]));
-        if now == before {
-            continue;
-        }
-        record_config_change(
-            state,
-            ConfigChange {
-                entity_kind: "security_settings",
-                entity_id: &entity_id,
-                action: "read_security_settings_file",
-                source: "config_file",
-                session_id: None,
-                summary: &format!(
-                    "security settings found in the configuration file for {}: {}",
-                    resolved.describe(),
-                    describe_drift(&before, &now)
-                ),
-                prior_state: last,
-                new_state: Some(current_value),
-            },
-        )
-        .await?;
+            .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))?;
     }
     Ok(())
 }
 
-/// Which way each check moved between two lists of a scope's own
-/// relaxations, as recorded entries.
-fn describe_drift(before: &[serde_json::Value], after: &[serde_json::Value]) -> String {
-    let changes: Vec<String> = [
-        SecurityCheck::Sandbox,
-        SecurityCheck::ApprovalPrompts,
-        SecurityCheck::AccessGate,
-    ]
-    .into_iter()
-    .filter_map(|check| {
-        let check_value = serde_json::to_value(check).expect("a check serialises as its name");
-        let find = |entries: &[serde_json::Value]| {
-            entries
-                .iter()
-                .find(|entry| entry["check"] == check_value)
-                .cloned()
-        };
-        let movement = relaxation_movement(find(before), find(after), || None)?;
-        Some(format!("{} {movement}", check_name(check)))
-    })
-    .collect();
-    changes.join(", ")
+async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(), ApiError> {
+    let resolved = ResolvedScope::resolve(state, scope).await?;
+    let (current, current_gated) = resolved.reading(state).await?;
+    let entity_id = resolved.entity_id();
+    let last = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some("security_settings".into()),
+            entity_id: Some(entity_id.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .map_err(storage_error)?
+        .into_iter()
+        .next();
+    let prior = match &last {
+        Some(event) => {
+            serde_json::from_value::<SecuritySettingsResponse>(event.metadata["new_state"].clone())
+                .map_err(snapshot_error)?
+        }
+        None => unconfigured_reading(state, &current).await?,
+    };
+    let overrides = |reading: &SecuritySettingsResponse| serde_json::to_value(&reading.overrides);
+    if overrides(&prior).map_err(snapshot_error)? == overrides(&current).map_err(snapshot_error)? {
+        return Ok(());
+    }
+    let prior_gated = gated_tools_for(state, &resolved.location, &prior.effective)?;
+    record_config_change(
+        state,
+        ConfigChange {
+            entity_kind: "security_settings",
+            entity_id: &entity_id,
+            action: "read_security_settings_file",
+            source: "config_file",
+            session_id: None,
+            summary: &format!(
+                "security settings found in the configuration file for {}: {}",
+                resolved.describe(),
+                describe_change(&prior, &prior_gated, &current, &current_gated)
+            ),
+            prior_state: last.map(|event| event.metadata["new_state"].clone()),
+            new_state: Some(serde_json::to_value(&current).map_err(snapshot_error)?),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The reading a scope had before its file held anything: the shipped
+/// defaults for the install, the install's reading for a topic.
+async fn unconfigured_reading(
+    state: &AppState,
+    current: &SecuritySettingsResponse,
+) -> Result<SecuritySettingsResponse, ApiError> {
+    let mut reading = match current.scope {
+        SettingsScope::Install => SecuritySettingsResponse {
+            available_tools: current.available_tools.clone(),
+            scope: SettingsScope::Install,
+            effective: shipped_defaults(),
+            overrides: SecurityOverrides::default(),
+            relaxed: Vec::new(),
+        },
+        SettingsScope::Topic { .. } => {
+            ResolvedScope::resolve(state, &SettingsScope::Install)
+                .await?
+                .read(state)
+                .await?
+        }
+    };
+    reading.scope = current.scope.clone();
+    reading.overrides = SecurityOverrides::default();
+    Ok(reading)
+}
+
+/// The tools a turn at `location` would ask about under `checks`' approval
+/// list, bundles expanded as the location's configuration defines them.
+fn gated_tools_for(
+    state: &AppState,
+    location: &ScopeLocation,
+    checks: &EffectiveSecurityChecks,
+) -> Result<Vec<String>, ApiError> {
+    let mut config = scope_config(state, location)?;
+    config.tools.permissions.require_approval = config_entries(&checks.require_approval)?;
+    Ok(crate::turn::expand_require_approval_entries(&config)
+        .into_iter()
+        .map(|entry| entry.tool_name)
+        .collect())
 }
 
 /// A scope with its configuration file and location resolved.
@@ -317,17 +329,7 @@ fn effective_checks(
     state: &AppState,
     location: &ScopeLocation,
 ) -> Result<(EffectiveSecurityChecks, Vec<String>), ApiError> {
-    let config = if location.is_general() {
-        state.active_config()
-    } else {
-        crate::turn::load_session_config_from_root(
-            &state.config_root,
-            state.active_config(),
-            location,
-            RESERVED_WORKFLOW_AGENT_ID,
-        )
-        .map_err(ApiError::from)?
-    };
+    let config = scope_config(state, location)?;
     let gated_tools = crate::turn::expand_require_approval_entries(&config)
         .into_iter()
         .map(|entry| entry.tool_name)
@@ -341,6 +343,25 @@ fn effective_checks(
         },
         gated_tools,
     ))
+}
+
+/// The configuration a turn at `location` runs under, with no agent
+/// overlay: the install's active configuration for the general scope, the
+/// topic's file over it for a topic.
+fn scope_config(
+    state: &AppState,
+    location: &ScopeLocation,
+) -> Result<swage_config::ResolvedConfig, ApiError> {
+    if location.is_general() {
+        return Ok(state.active_config());
+    }
+    crate::turn::load_session_config_from_root(
+        &state.config_root,
+        state.active_config(),
+        location,
+        RESERVED_WORKFLOW_AGENT_ID,
+    )
+    .map_err(ApiError::from)
 }
 
 /// The shipped defaults every relaxation is measured against.
@@ -512,9 +533,9 @@ fn check_name(check: SecurityCheck) -> &'static str {
 /// its relaxation; `order` compares the two relaxed states, `Less` where the
 /// current one lets more through, and is asked only when both are relaxed
 /// and differ.
-fn relaxation_movement<T: PartialEq>(
-    before: Option<T>,
-    after: Option<T>,
+fn relaxation_movement(
+    before: Option<RelaxedCheck>,
+    after: Option<RelaxedCheck>,
     order: impl FnOnce() -> Option<std::cmp::Ordering>,
 ) -> Option<&'static str> {
     use std::cmp::Ordering;
@@ -1353,12 +1374,39 @@ mod tests {
             .await
             .expect("reconcile");
 
+        // A prompt added through a save and taken out of the file by hand.
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        save_security_settings(
+            &state,
+            scope,
+            serde_json::from_value(serde_json::json!({"require_approval": [
+                "shell", "file_edit", "file_write", "python_execute", "browser_navigate"
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .expect("topic save");
+        let written = std::fs::read_to_string(&topic_config).unwrap();
+        assert!(written.contains("browser_navigate"), "{written}");
+        std::fs::write(
+            &topic_config,
+            "[tools]\nrequire_approval = [\"shell\", \"file_edit\", \"file_write\", \"python_execute\"]\n",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            record_relaxations_set_in_files(&state, Some(topic.id))
+                .await
+                .expect("reconcile");
+        }
+
         assert_eq!(
             security_summaries(&storage).await,
             [
                 "security settings found in the configuration file for topic Orchard: sandbox relaxed",
                 "security settings found in the configuration file for topic Orchard: sandbox restored",
                 "security settings saved for the install: sandbox relaxed",
+                "security settings saved for topic Orchard: approval prompts tightened",
+                "security settings found in the configuration file for topic Orchard: approval prompts relaxed",
             ]
         );
     }
