@@ -233,6 +233,28 @@ fn detects_password_assignment() {
 }
 
 #[test]
+fn detects_password_written_as_json() {
+    let detector = LeakDetector::default();
+    let input = r#"{"password": "not-a-real-credential-0000", "user": "probe"}"#;
+    let result = detector.scan(input);
+    assert_eq!(
+        result,
+        r#"{"password": "[REDACTED:high_entropy]", "user": "probe"}"#
+    );
+}
+
+#[test]
+fn detects_password_written_as_json_inside_a_serialised_result() {
+    let detector = LeakDetector::default();
+    let input = r#"{"output":"{\"password\": \"not-a-real-credential-0000\"}\n"}"#;
+    let result = detector.scan(input);
+    assert_eq!(
+        result,
+        r#"{"output":"{\"password\": \"[REDACTED:high_entropy]\"}\n"}"#
+    );
+}
+
+#[test]
 fn detects_secret_with_colon() {
     let detector = LeakDetector::default();
     let input = "SECRET: abcdefghijklmnop1234";
