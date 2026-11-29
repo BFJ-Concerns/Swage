@@ -14,8 +14,13 @@
 //!
 //! A write updates only the supplied security overrides. One that changes a
 //! scope's overrides is recorded once in the audit trail with the prior and
-//! new readings, its summary naming each check it relaxed or restored; a
-//! write that changes nothing records nothing. A write takes
+//! new readings, its summary naming which way it moved each check: relaxed,
+//! relaxed further, relaxed differently, partly restored, restored, or — for
+//! the approval prompts, a list the person can lengthen past the shipped
+//! default — tightened. The approval prompts' direction comes from the tools
+//! a turn would ask about before and after, bundles expanded. A write that
+//! changes nothing records nothing. This record is the one a relaxation
+//! leaves: a turn run under it records only its own isolation. A write takes
 //! effect for the next turn: the install's active configuration is updated
 //! in place, and a topic's file is read by every turn that runs under it.
 //! No write here touches tool grants: the allow and deny lists are the
@@ -56,7 +61,7 @@ pub async fn save_security_settings(
     let resolved = ResolvedScope::resolve(state, &scope).await?;
     validate_overrides(&scope, &request)?;
     let _config_update = state.config_updates.lock().await;
-    let prior = resolved.read(state).await?;
+    let (prior, prior_gated) = resolved.reading(state).await?;
 
     let mut partial = read_partial(&resolved.config_path).await?;
     apply_overrides(&mut partial, &request)?;
@@ -66,7 +71,7 @@ pub async fn save_security_settings(
         apply_to_active_config(state, &partial);
     }
 
-    let current = resolved.read(state).await?;
+    let (current, current_gated) = resolved.reading(state).await?;
     let prior_overrides = serde_json::to_value(&prior.overrides).map_err(snapshot_error)?;
     if serde_json::to_value(&current.overrides).map_err(snapshot_error)? == prior_overrides {
         return Ok(current);
@@ -82,7 +87,7 @@ pub async fn save_security_settings(
             summary: &format!(
                 "security settings saved for {}: {}",
                 resolved.describe(),
-                describe_change(&prior, &current)
+                describe_change(&prior, &prior_gated, &current, &current_gated)
             ),
             prior_state: Some(serde_json::to_value(&prior).map_err(snapshot_error)?),
             new_state: Some(serde_json::to_value(&current).map_err(snapshot_error)?),
@@ -151,6 +156,14 @@ impl ResolvedScope {
     /// scope's own file, and the relaxations each attributed to the scope
     /// whose setting caused it.
     async fn read(&self, state: &AppState) -> Result<SecuritySettingsResponse, ApiError> {
+        Ok(self.reading(state).await?.0)
+    }
+
+    /// The scope's reading, beside the tools a turn in it asks about.
+    async fn reading(
+        &self,
+        state: &AppState,
+    ) -> Result<(SecuritySettingsResponse, Vec<String>), ApiError> {
         let overrides = overrides_from_partial(&read_partial(&self.config_path).await?)?;
         let (effective, gated_tools) = effective_checks(state, &self.location)?;
         let install_overrides = match self.scope {
@@ -174,13 +187,16 @@ impl ResolvedScope {
             .map(str::to_owned)
             .collect();
         available_tools.sort();
-        Ok(SecuritySettingsResponse {
-            available_tools,
-            scope: self.scope.clone(),
-            effective,
-            overrides,
-            relaxed,
-        })
+        Ok((
+            SecuritySettingsResponse {
+                available_tools,
+                scope: self.scope.clone(),
+                effective,
+                overrides,
+                relaxed,
+            },
+            gated_tools,
+        ))
     }
 }
 
@@ -302,9 +318,16 @@ fn relaxations(
     relaxed
 }
 
-/// What a save did to the checks: each one it relaxed, relaxed further,
-/// partly restored or restored to the shipped default.
-fn describe_change(prior: &SecuritySettingsResponse, current: &SecuritySettingsResponse) -> String {
+/// What a save did to the checks, each named with the way it moved. The
+/// approval prompts move by the tools a turn asks about (`*_gated`, bundles
+/// expanded), so a tool outside the shipped list counts, and a bundle in
+/// place of the tools it holds is no move at all.
+fn describe_change(
+    prior: &SecuritySettingsResponse,
+    prior_gated: &[String],
+    current: &SecuritySettingsResponse,
+    current_gated: &[String],
+) -> String {
     let changes: Vec<String> = [
         SecurityCheck::Sandbox,
         SecurityCheck::ApprovalPrompts,
@@ -312,11 +335,6 @@ fn describe_change(prior: &SecuritySettingsResponse, current: &SecuritySettingsR
     ]
     .into_iter()
     .filter_map(|check| {
-        let name = match check {
-            SecurityCheck::Sandbox => "sandbox",
-            SecurityCheck::ApprovalPrompts => "approval prompts",
-            SecurityCheck::AccessGate => "access gate",
-        };
         let find = |reading: &SecuritySettingsResponse| {
             reading
                 .relaxed
@@ -324,18 +342,49 @@ fn describe_change(prior: &SecuritySettingsResponse, current: &SecuritySettingsR
                 .find(|entry| entry.check == check)
                 .cloned()
         };
-        let movement = match (find(prior), find(current)) {
-            (None, None) => return None,
-            (None, Some(_)) => "relaxed",
-            (Some(_), None) => "restored",
-            (Some(before), Some(after)) if before == after => return None,
-            (Some(_), Some(_)) => {
-                match relaxation_order(check, &prior.effective, &current.effective) {
-                    Some(std::cmp::Ordering::Less) => "relaxed further",
-                    Some(std::cmp::Ordering::Greater) => "partly restored",
-                    _ => "relaxed differently",
+        let (before, after) = (find(prior), find(current));
+        let movement = match check {
+            SecurityCheck::Sandbox => relaxation_movement(before, after, || None)?,
+            SecurityCheck::AccessGate => relaxation_movement(before, after, || {
+                let strictness = |mode: AccessGateMode| match mode {
+                    AccessGateMode::Token => 2,
+                    AccessGateMode::Warn => 1,
+                    AccessGateMode::Off => 0,
+                };
+                Some(
+                    strictness(current.effective.access_gate)
+                        .cmp(&strictness(prior.effective.access_gate)),
+                )
+            })?,
+            SecurityCheck::ApprovalPrompts => {
+                let asked = |tools: &[String]| -> std::collections::BTreeSet<String> {
+                    tools.iter().cloned().collect()
+                };
+                let (asked_before, asked_after) = (asked(prior_gated), asked(current_gated));
+                if asked_before == asked_after {
+                    return None;
+                }
+                if asked_after.is_subset(&asked_before) {
+                    if before.is_some() {
+                        "relaxed further"
+                    } else {
+                        "relaxed"
+                    }
+                } else if asked_before.is_subset(&asked_after) {
+                    match (before, after) {
+                        (_, Some(_)) => "partly restored",
+                        (Some(_), None) => "restored",
+                        (None, None) => "tightened",
+                    }
+                } else {
+                    "relaxed differently"
                 }
             }
+        };
+        let name = match check {
+            SecurityCheck::Sandbox => "sandbox",
+            SecurityCheck::ApprovalPrompts => "approval prompts",
+            SecurityCheck::AccessGate => "access gate",
         };
         Some(format!("{name} {movement}"))
     })
@@ -346,44 +395,26 @@ fn describe_change(prior: &SecuritySettingsResponse, current: &SecuritySettingsR
     changes.join(", ")
 }
 
-/// How the current reading of a relaxed check compares with the prior one:
-/// `Less` when it lets more through, `Greater` when less, and `None` when
-/// neither covers the other.
-fn relaxation_order(
-    check: SecurityCheck,
-    prior: &EffectiveSecurityChecks,
-    current: &EffectiveSecurityChecks,
-) -> Option<std::cmp::Ordering> {
+/// How a check that is either on or relaxed moved between two readings of
+/// its relaxation; `order` compares the two relaxed states, `Less` where the
+/// current one lets more through, and is asked only when both are relaxed
+/// and differ.
+fn relaxation_movement(
+    before: Option<RelaxedCheck>,
+    after: Option<RelaxedCheck>,
+    order: impl FnOnce() -> Option<std::cmp::Ordering>,
+) -> Option<&'static str> {
     use std::cmp::Ordering;
-    match check {
-        SecurityCheck::Sandbox => Some(Ordering::Equal),
-        SecurityCheck::ApprovalPrompts => {
-            let asked = |checks: &EffectiveSecurityChecks| -> std::collections::BTreeSet<String> {
-                checks
-                    .require_approval
-                    .iter()
-                    .map(|entry| entry.tool_name().to_owned())
-                    .collect()
-            };
-            let (before, after) = (asked(prior), asked(current));
-            if before == after {
-                Some(Ordering::Equal)
-            } else if after.is_subset(&before) {
-                Some(Ordering::Less)
-            } else if before.is_subset(&after) {
-                Some(Ordering::Greater)
-            } else {
-                None
-            }
-        }
-        SecurityCheck::AccessGate => {
-            let strictness = |mode: AccessGateMode| match mode {
-                AccessGateMode::Token => 2,
-                AccessGateMode::Warn => 1,
-                AccessGateMode::Off => 0,
-            };
-            Some(strictness(current.access_gate).cmp(&strictness(prior.access_gate)))
-        }
+    match (before, after) {
+        (None, None) => None,
+        (None, Some(_)) => Some("relaxed"),
+        (Some(_), None) => Some("restored"),
+        (Some(before), Some(after)) if before == after => None,
+        (Some(_), Some(_)) => Some(match order() {
+            Some(Ordering::Less) => "relaxed further",
+            Some(Ordering::Greater) => "partly restored",
+            _ => "relaxed differently",
+        }),
     }
 }
 
@@ -1013,6 +1044,52 @@ mod tests {
                 "security settings saved for the install: approval prompts relaxed",
                 "security settings saved for the install: approval prompts partly restored",
                 "security settings saved for the install: approval prompts relaxed further",
+            ]
+        );
+    }
+
+    /// The approval prompts move by the tools a turn would ask about: a tool
+    /// beyond the shipped list counts, and a bundle in place of its tools
+    /// moves nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_approval_prompts_move_by_the_tools_asked_about() {
+        let (state, storage, _root) = fixture().await;
+        let mut config = state.active_config();
+        config.tools.permissions.bundles.insert(
+            "editing".into(),
+            vec!["file_edit".into(), "file_write".into()],
+        );
+        *state.runtime_config.write().unwrap() = config;
+        let shipped = ["shell", "file_edit", "file_write", "python_execute"];
+        let with_browser = [&shipped[..], &["browser_navigate"]].concat();
+        for body in [
+            serde_json::json!({"require_approval": with_browser}),
+            serde_json::json!({"require_approval": shipped}),
+            serde_json::json!({"require_approval": ["shell", "editing", "python_execute"]}),
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                serde_json::from_value(body).unwrap(),
+            )
+            .await
+            .expect("save");
+        }
+        let mut changes = storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("security_settings".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit read");
+        changes.sort_by_key(|event| event.created_at);
+        let summaries: Vec<&str> = changes.iter().map(|event| event.summary.as_str()).collect();
+        assert_eq!(
+            summaries,
+            [
+                "security settings saved for the install: approval prompts tightened",
+                "security settings saved for the install: approval prompts relaxed",
+                "security settings saved for the install: no check relaxed or restored",
             ]
         );
     }
