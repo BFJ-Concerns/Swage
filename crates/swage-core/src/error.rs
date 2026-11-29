@@ -358,6 +358,10 @@ pub enum ToolError {
         name: String,
         path: String,
         access: swage_protocol::client::question::LocationAccess,
+        /// What the location holds that a person should know before they
+        /// allow it, in a sentence shown with the question; `None` where it
+        /// is an ordinary directory.
+        holds: Option<String>,
         timeout_secs: Option<u64>,
         timeout_policy: Option<ApprovalTimeoutPolicy>,
     },

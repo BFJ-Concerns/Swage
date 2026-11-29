@@ -144,6 +144,7 @@ impl swage_tool::tool::Tool for OutsideReadTool {
                 name: "outside_read".into(),
                 path,
                 access: swage_protocol::client::question::LocationAccess::Read,
+                holds: None,
                 timeout_secs: None,
                 timeout_policy: None,
             })

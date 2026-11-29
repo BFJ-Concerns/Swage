@@ -449,6 +449,11 @@ sandbox (`swage-sandbox`):
    granted write. Of `~/.ssh`, `config`, `known_hosts` and the `.pub`
    files reopen read-only; the shipped skills' directory under the data
    root reopens read-only. A grant naming the data root reopens it.
+   The gateway's file tools hold the same line (`PrivatePlace`,
+   `tool/workspace.rs`, from `masked_paths`): a path in a masked place
+   resolves only through a granted root at or beneath that place, so an
+   attached workspace that contains one raises a location question, whose
+   prompt names what the place holds, and `file_search` walks past it.
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2

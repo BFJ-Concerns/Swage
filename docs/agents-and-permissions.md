@@ -652,6 +652,14 @@ refused unless a judge allows it, and the agent is told why: with no judge
 configured, the refusal says so. An attended session asks the person, as
 above.
 
+Swage's own data root — its database, memory pages and secret store — and
+the places in your home that hold keys and credentials (`~/.ssh`,
+`~/.gnupg`, cloud and cluster credentials, token files) count as outside
+the granted locations even when an attached workspace contains them: the
+file tools ask before reading or writing there, and the question says what
+the place holds, just as a sandboxed command never sees them. Allowing the
+location opens it as any other location answer does.
+
 A judge is a model named in settings, off by default:
 
 ```toml

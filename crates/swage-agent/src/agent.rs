@@ -3465,6 +3465,7 @@ impl Agent {
         ctx: &AgentToolContext,
         path: String,
         access: LocationAccess,
+        holds: Option<String>,
         timeout_secs: Option<u64>,
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         skip_tool_permission_gate: bool,
@@ -3475,7 +3476,10 @@ impl Agent {
             timeout_secs.map(std::time::Duration::from_secs),
             timeout_policy,
         );
-        let prompt = format!("Approval required to {access} location: {path}");
+        let prompt = match &holds {
+            Some(holds) => format!("Approval required to {access} location: {path}\n\n{holds}"),
+            None => format!("Approval required to {access} location: {path}"),
+        };
         // The question is the location with the access the call asked for.
         // An answer the person has given passes this gate only where it
         // covers both, so a location allowed for reading is asked about
@@ -3929,6 +3933,7 @@ impl Agent {
                         Err(swage_core::ToolError::RequiresLocationApproval {
                             path,
                             access,
+                            holds,
                             timeout_secs,
                             timeout_policy,
                             ..
@@ -3945,6 +3950,7 @@ impl Agent {
                                     &ctx,
                                     path,
                                     access,
+                                    holds,
                                     timeout_secs,
                                     timeout_policy,
                                     true,
@@ -3997,6 +4003,7 @@ impl Agent {
                             Err(swage_core::ToolError::RequiresLocationApproval {
                                 path,
                                 access,
+                                holds,
                                 timeout_secs,
                                 timeout_policy,
                                 ..
@@ -4012,6 +4019,7 @@ impl Agent {
                                     &ctx,
                                     path,
                                     access,
+                                    holds,
                                     timeout_secs,
                                     timeout_policy,
                                     true,
@@ -4039,6 +4047,7 @@ impl Agent {
             Err(swage_core::ToolError::RequiresLocationApproval {
                 path,
                 access,
+                holds,
                 timeout_secs,
                 timeout_policy,
                 ..
@@ -4054,6 +4063,7 @@ impl Agent {
                     &ctx,
                     path,
                     access,
+                    holds,
                     timeout_secs,
                     timeout_policy,
                     false,
@@ -4862,6 +4872,7 @@ mod judge_seam_tests {
                     name: "outside_read".into(),
                     path,
                     access: LocationAccess::Read,
+                    holds: None,
                     timeout_secs: None,
                     timeout_policy: None,
                 })

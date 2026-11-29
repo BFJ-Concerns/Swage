@@ -142,6 +142,9 @@
   .body-text {
     margin: 0;
     padding: 0 14px;
+    /* A question's prompt can carry a second paragraph: what the location
+       it asks about holds. */
+    white-space: pre-line;
     font-family: var(--font-body);
     font-size: 13px;
     line-height: 1.55;

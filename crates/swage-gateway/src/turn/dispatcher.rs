@@ -1066,7 +1066,7 @@ pub(crate) fn ssh_files_without_keys(home: &Path) -> Vec<PathBuf> {
 /// last, so the grant shows through the mask without the rest; a grant equal
 /// to the root, or to any masked private path, binds after the mask and
 /// reopens what it names.
-fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
+pub(crate) fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
     let mut masked: Vec<PathBuf> = Vec::new();
     for path in MASKED_PLACES
         .iter()

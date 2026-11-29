@@ -16,7 +16,9 @@ use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
-use crate::tool::workspace::{location_approval_error, read_text_sample, resolve_context_path};
+use crate::tool::workspace::{
+    closed_places, location_approval_error, read_text_sample, resolve_context_path,
+};
 
 // ---------------------------------------------------------------------------
 // Implementation
@@ -123,11 +125,13 @@ impl Tool for FileSearchTool {
             });
         }
         let search_pattern = pattern.clone();
+        let closed = closed_places(ctx, &resolved.root);
         let window = run_search(std::time::Duration::from_secs(30), move |control| {
             let mut window = SearchWindow::new(offset_bytes, cap);
             search_tree(
                 &resolved.path,
                 &resolved.root,
+                &closed,
                 &search_pattern,
                 &mut window,
                 &control,
@@ -288,20 +292,32 @@ where
         .map_err(|error| error.to_string())?
 }
 
+/// Search the tree under `root`, staying within `workspace_root` and out of
+/// every `closed` place: a private place the workspace root does not open.
 fn search_tree(
     root: &Path,
     workspace_root: &Path,
+    closed: &[PathBuf],
     pattern: &str,
     window: &mut SearchWindow,
     control: &SearchControl,
 ) -> Result<(), String> {
     let mut visited = std::collections::HashSet::new();
-    search_dir(root, workspace_root, pattern, window, control, &mut visited)
+    search_dir(
+        root,
+        workspace_root,
+        closed,
+        pattern,
+        window,
+        control,
+        &mut visited,
+    )
 }
 
 fn search_dir(
     dir: &Path,
     workspace_root: &Path,
+    closed: &[PathBuf],
     pattern: &str,
     window: &mut SearchWindow,
     control: &SearchControl,
@@ -311,7 +327,10 @@ fn search_dir(
     let Ok(canonical) = dir.canonicalize() else {
         return Ok(());
     };
-    if !canonical.starts_with(workspace_root) || !visited.insert(canonical) {
+    if !canonical.starts_with(workspace_root)
+        || closed.iter().any(|place| canonical.starts_with(place))
+        || !visited.insert(canonical)
+    {
         return Ok(());
     }
     let entries = match std::fs::read_dir(dir) {
@@ -331,7 +350,9 @@ fn search_dir(
         let Ok(canonical) = path.canonicalize() else {
             continue;
         };
-        if !canonical.starts_with(workspace_root) {
+        if !canonical.starts_with(workspace_root)
+            || closed.iter().any(|place| canonical.starts_with(place))
+        {
             continue;
         }
         let Ok(metadata) = canonical.metadata() else {
@@ -340,7 +361,15 @@ fn search_dir(
         if metadata.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.starts_with('.') && !SKIP_DIRS.contains(&name) {
-                search_dir(&path, workspace_root, pattern, window, control, visited)?;
+                search_dir(
+                    &path,
+                    workspace_root,
+                    closed,
+                    pattern,
+                    window,
+                    control,
+                    visited,
+                )?;
             }
         } else if metadata.is_file() {
             let Ok(file) = File::open(&canonical) else {
@@ -990,7 +1019,7 @@ mod regression_tests {
         let path = dir.path().to_path_buf();
         let result = run_search(std::time::Duration::ZERO, move |control| {
             let mut window = SearchWindow::new(0, 100);
-            search_tree(&path, &path, "needle", &mut window, &control)?;
+            search_tree(&path, &path, &[], "needle", &mut window, &control)?;
             Ok(window)
         })
         .await;
