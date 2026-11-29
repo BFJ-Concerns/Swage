@@ -6,7 +6,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::error::ApiError;
-use crate::secret::{CreateSecretRequest, PreparedCredentialWrites, parse_secret_reference};
+use crate::secret::{
+    CreateSecretRequest, RotateSecretRequest, parse_secret_reference, prepare_secret_creation,
+    prepared_secret_reference,
+};
 use crate::state::AppState;
 
 pub use swage_protocol::client::settings::{
@@ -199,27 +202,15 @@ async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), A
     )))
 }
 
+/// Save the install's settings: write the configuration, then each pasted
+/// credential, then apply the result. A credential that cannot be stored
+/// leaves the configuration saved and is named in the error.
 pub async fn save_settings(
     state: &AppState,
     request: SaveSettingsRequest,
 ) -> Result<SettingsResponse, ApiError> {
-    save_settings_with_writer(state, request, |path, body| async move {
-        write_config_atomically(&path, &body).await
-    })
-    .await
-}
-
-async fn save_settings_with_writer<F, Fut>(
-    state: &AppState,
-    request: SaveSettingsRequest,
-    write_config: F,
-) -> Result<SettingsResponse, ApiError>
-where
-    F: FnOnce(PathBuf, String) -> Fut,
-    Fut: std::future::Future<Output = Result<(), ApiError>>,
-{
-    // Serialise file compensation with every other writer of the
-    // configuration: settings saves, security saves and permanent approvals.
+    // Serialise with every other writer of the configuration: settings
+    // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
     validate_settings_request(&request)?;
     if let Some(context) = &request.context {
@@ -350,18 +341,12 @@ where
             ApiError::validation(format!("failed to create config directory: {error}"))
         })?;
     }
-    // Validate every pasted-key reference before writing any secret, so a
-    // later refusal cannot leave an earlier provider's credential rotated.
-    let mut provider_keys = Vec::with_capacity(requested_providers.len());
+    let mut credentials = Vec::new();
     for (provider_id, provider) in &requested_providers {
-        let secret_id = validate_provider_key_rotation(state, provider).await?;
-        provider_keys.push((provider_id, provider, secret_id));
-    }
-    let mut credentials = PreparedCredentialWrites::default();
-    for (provider_id, provider, secret_id) in provider_keys {
-        if let Some(reference) =
-            prepare_provider_key(&mut credentials, state, provider_id, provider, secret_id).await?
-        {
+        let Some(write) = provider_credential_write(state, provider_id, provider).await? else {
+            continue;
+        };
+        if let CredentialWrite::Create(record) = &write {
             partial
                 .providers
                 .as_mut()
@@ -369,8 +354,9 @@ where
                 .expect("settings save always writes provider entries")
                 .get_mut(provider_id)
                 .expect("requested provider was collected")
-                .api_key_secret_ref = Some(reference);
+                .api_key_secret_ref = Some(prepared_secret_reference(record));
         }
+        credentials.push((provider_id.clone(), write));
     }
     let body = toml::to_string_pretty(&partial)
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
@@ -424,48 +410,17 @@ where
     runtime_config.voice = voice.unwrap_or_else(|| runtime_config.voice.clone());
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
-    let new_settings = settings_audit_snapshot(&response)?;
-    let settings_event =
-        crate::config_change::config_change_event(crate::config_change::ConfigChange {
-            entity_kind: "settings",
-            entity_id: "global",
-            action: "save_settings",
-            source: "operator_http",
-            session_id: None,
-            summary: "saved settings",
-            prior_state: Some(prior_settings),
-            new_state: Some(new_settings),
-        });
-    let previous_body = match tokio::fs::read_to_string(&path).await {
-        Ok(body) => Some(body),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(ApiError::validation(format!(
-                "failed to read config: {error}"
-            )));
+    write_config_atomically(&path, &body).await?;
+    // An existing credential is rotated only once the configuration naming
+    // it is written; a failed write leaves it as it was.
+    let mut failed_credentials = Vec::new();
+    for (provider_id, write) in credentials {
+        if let Err(error) = write.apply(state).await {
+            failed_credentials.push(format!(
+                "{provider_id} ({})",
+                ApiError::from(error).message()
+            ));
         }
-    };
-    // No credential is written until the config succeeds. All credentials
-    // and their records then commit together, before exposing the new runtime.
-    write_config(path.clone(), body).await?;
-    if let Err(error) = state
-        .secret_manager
-        .commit_credentials(credentials, settings_event)
-        .await
-    {
-        let restored = match previous_body {
-            Some(body) => write_config_atomically(&path, &body).await,
-            None => tokio::fs::remove_file(&path)
-                .await
-                .map_err(|error| ApiError::validation(format!("failed to remove config: {error}"))),
-        };
-        if let Err(restore_error) = restored {
-            return Err(ApiError::validation(format!(
-                "settings save failed ({error}); restoring config failed: {}",
-                restore_error.message()
-            )));
-        }
-        return Err(ApiError::from(swage_core::GatewayError::Storage(error)));
     }
     let provider =
         crate::startup::create_provider(&runtime_config, &state.secret_manager, &state.storage)
@@ -498,6 +453,29 @@ where
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.replace_voice_provider(voice_provider);
 
+    crate::config_change::record_config_change(
+        state,
+        crate::config_change::ConfigChange {
+            entity_kind: "settings",
+            entity_id: "global",
+            action: "save_settings",
+            source: "operator_http",
+            session_id: None,
+            summary: "saved settings",
+            prior_state: Some(prior_settings),
+            new_state: Some(settings_audit_snapshot(&response)?),
+        },
+    )
+    .await?;
+    if !failed_credentials.is_empty() {
+        return Err(ApiError::new(
+            swage_protocol::client::error::ErrorCode::InternalError,
+            format!(
+                "Settings saved, but the API key for {} was not stored. Paste it again to retry.",
+                failed_credentials.join(", ")
+            ),
+        ));
+    }
     Ok(response)
 }
 
@@ -1280,38 +1258,44 @@ fn validate_named_list(label: &str, values: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn validate_provider_key_rotation(
-    state: &AppState,
-    provider: &SaveProviderSettings,
-) -> Result<Option<uuid::Uuid>, ApiError> {
-    if provider.api_key.as_deref().is_none_or(str::is_empty) {
-        return Ok(None);
-    }
-    let Some(reference) = provider.api_key_secret_ref.as_deref() else {
-        return Ok(None);
-    };
-    let id = parse_secret_reference(reference)?;
-    let existing = state.secret_manager.get_secret(id).await?;
-    if existing.backend_kind != crate::secret::MANAGED_BACKEND {
-        let source = match existing.backend_kind.as_str() {
-            crate::secret::ENV_BACKEND => "environment variable",
-            crate::secret::FILE_BACKEND => "file",
-            _ => "external source",
-        };
-        return Err(ApiError::validation(format!(
-            "This credential is read from its {source}. Update it there instead of pasting a replacement key."
-        )));
-    }
-    Ok(Some(id))
+/// A pasted API key, ready to store once the configuration is written.
+enum CredentialWrite {
+    Create(Box<swage_storage::NewSecretRecord>),
+    Rotate { id: uuid::Uuid, value: String },
 }
 
-async fn prepare_provider_key(
-    credentials: &mut PreparedCredentialWrites,
+impl CredentialWrite {
+    async fn apply(self, state: &AppState) -> Result<(), swage_core::GatewayError> {
+        match self {
+            Self::Create(record) => state
+                .secret_manager
+                .create_prepared(*record)
+                .await
+                .map(|_| ()),
+            Self::Rotate { id, value } => state
+                .secret_manager
+                .rotate_secret(
+                    id,
+                    RotateSecretRequest {
+                        value: Some(value),
+                        external_reference: None,
+                        metadata: None,
+                    },
+                )
+                .await
+                .map(|_| ()),
+        }
+    }
+}
+
+/// What a provider's pasted key asks to store: a rotation of the managed
+/// credential it names, or a new managed credential. A key pasted over a
+/// credential read from elsewhere is refused, naming where it is read from.
+async fn provider_credential_write(
     state: &AppState,
     provider_id: &str,
     provider: &SaveProviderSettings,
-    secret_id: Option<uuid::Uuid>,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<CredentialWrite>, ApiError> {
     let Some(value) = provider
         .api_key
         .as_deref()
@@ -1319,38 +1303,37 @@ async fn prepare_provider_key(
     else {
         return Ok(None);
     };
-    if let Some(id) = secret_id
-        && let Some(pending) = credentials.pending_rotation(id)
-    {
-        if pending != value {
-            return Err(ApiError::validation(
-                "Providers sharing a credential must use the same replacement key.".into(),
-            ));
+    if let Some(reference) = provider.api_key_secret_ref.as_deref() {
+        let id = parse_secret_reference(reference)?;
+        let existing = state.secret_manager.get_secret(id).await?;
+        if existing.backend_kind != crate::secret::MANAGED_BACKEND {
+            let source = match existing.backend_kind.as_str() {
+                crate::secret::ENV_BACKEND => "environment variable",
+                crate::secret::FILE_BACKEND => "file",
+                _ => "external source",
+            };
+            return Err(ApiError::validation(format!(
+                "This credential is read from its {source}. Update it there instead of pasting a replacement key."
+            )));
         }
-        return Ok(provider.api_key_secret_ref.clone());
+        return Ok(Some(CredentialWrite::Rotate {
+            id,
+            value: value.to_string(),
+        }));
     }
-    let reference = if let Some(id) = secret_id {
-        state
-            .secret_manager
-            .prepare_rotation(credentials, id, value.to_string())
-            .await?
-    } else {
-        state.secret_manager.prepare_creation(
-            credentials,
-            CreateSecretRequest {
-                name: format!("provider:{provider_id}:api-key"),
-                material_kind: "provider_key".into(),
-                owner_kind: "provider".into(),
-                backend_kind: "managed".into(),
-                scope_kind: "global".into(),
-                scope_id: None,
-                metadata: Some(json!({ "provider_id": provider_id })),
-                value: Some(value.to_string()),
-                external_reference: None,
-            },
-        )?
-    };
-    Ok(Some(reference))
+    Ok(Some(CredentialWrite::Create(Box::new(
+        prepare_secret_creation(CreateSecretRequest {
+            name: format!("provider:{provider_id}:api-key"),
+            material_kind: "provider_key".into(),
+            owner_kind: "provider".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: Some(json!({ "provider_id": provider_id })),
+            value: Some(value.to_string()),
+            external_reference: None,
+        })?,
+    ))))
 }
 
 fn global_config_path(config_root: &std::path::Path) -> PathBuf {
@@ -1541,14 +1524,13 @@ mod tests {
     async fn model_discovery_follows_the_plaintext_credential_policy() {
         use swage_storage::store::AuditStore;
 
-        let Some(address) =
-            crate::handlers::local_interface_addresses()
-                .ok()
-                .and_then(|addresses| {
-                    addresses.into_iter().find(
-                        |address| matches!(address, std::net::IpAddr::V4(v4) if !v4.is_loopback()),
-                    )
-                })
+        let Some(address) = crate::handlers::gateway::local_interface_addresses()
+            .ok()
+            .and_then(|addresses| {
+                addresses.into_iter().find(
+                    |address| matches!(address, std::net::IpAddr::V4(v4) if !v4.is_loopback()),
+                )
+            })
         else {
             eprintln!("no non-loopback interface: discovery under the policy not exercised");
             return;
@@ -1656,259 +1638,6 @@ mod tests {
             let kept = format!("{} {}", event.summary, event.metadata);
             !kept.contains("discovery-fixture-key") && !kept.contains("url-pw")
         }));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn settings_config_write_failure_keeps_managed_key_and_runtime_until_success() {
-        use swage_storage::store::AuditStore;
-
-        let home = SwageHomeGuard::new();
-        let _key = crate::secret::tests::with_secret_env();
-        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-        let state = AppState::new_with_config_root(
-            storage.clone(),
-            storage.clone(),
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
-            swage_config::ResolvedConfig::default(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-            home.path().to_path_buf(),
-        );
-        let mut request = succession_settings_request(None);
-        request.providers.get_mut("local").unwrap().api_key = Some("original-fixture-key".into());
-        let first = super::save_settings(&state, request).await.unwrap();
-        let reference = first.providers["local"].api_key_secret_ref.clone().unwrap();
-        let before = serde_json::to_value(state.active_config()).unwrap();
-        let config_before = tokio::fs::read(home.path().join("config.toml"))
-            .await
-            .unwrap();
-        let mut request = succession_settings_request(None);
-        let provider = request.providers.get_mut("local").unwrap();
-        provider.api_key_secret_ref = Some(reference.clone());
-        provider.api_key = Some("replacement-fixture-key".into());
-        provider.display_name = Some("Changed provider".into());
-        let failed = super::save_settings_with_writer(&state, request.clone(), |_, _| {
-            std::future::ready(Err(crate::error::ApiError::validation(
-                "injected config write failure".into(),
-            )))
-        })
-        .await;
-        assert!(
-            failed
-                .unwrap_err()
-                .message()
-                .contains("injected config write failure")
-        );
-        assert_eq!(
-            state
-                .secret_manager
-                .resolve(&reference)
-                .await
-                .unwrap()
-                .value,
-            "original-fixture-key",
-            "failed config write must not rotate the existing credential"
-        );
-        assert_eq!(serde_json::to_value(state.active_config()).unwrap(), before);
-        assert_eq!(
-            tokio::fs::read(home.path().join("config.toml"))
-                .await
-                .unwrap(),
-            config_before
-        );
-
-        let saved = super::save_settings(&state, request).await.unwrap();
-        assert_eq!(
-            saved.providers["local"].api_key_secret_ref.as_deref(),
-            Some(reference.as_str())
-        );
-        assert_eq!(
-            state
-                .secret_manager
-                .resolve(&reference)
-                .await
-                .unwrap()
-                .value,
-            "replacement-fixture-key"
-        );
-        assert_eq!(
-            state.active_config().providers.entries["local"]
-                .display_name
-                .as_deref(),
-            Some("Changed provider")
-        );
-        let rotations = storage
-            .list_audit_events()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.event_kind == "rotated")
-            .count();
-        assert_eq!(
-            rotations, 1,
-            "only the successful save rotates the credential, exactly once"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn settings_rotation_failure_keeps_config_managed_key_runtime_and_audit() {
-        use swage_storage::store::AuditStore;
-
-        let home = SwageHomeGuard::new();
-        let _key = crate::secret::tests::with_secret_env();
-        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-        let state = AppState::new_with_config_root(
-            storage.clone(),
-            storage.clone(),
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
-            swage_config::ResolvedConfig::default(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-            home.path().to_path_buf(),
-        );
-        let mut request = succession_settings_request(None);
-        request.providers.get_mut("local").unwrap().api_key = Some("original-fixture-key".into());
-        let first = super::save_settings(&state, request).await.unwrap();
-        let reference = first.providers["local"].api_key_secret_ref.clone().unwrap();
-        let before = serde_json::to_value(state.active_config()).unwrap();
-        let config_before = tokio::fs::read(home.path().join("config.toml"))
-            .await
-            .unwrap();
-        let mut request = succession_settings_request(None);
-        let provider = request.providers.get_mut("local").unwrap();
-        provider.api_key_secret_ref = Some(reference.clone());
-        provider.api_key = Some("replacement-fixture-key".into());
-        provider.display_name = Some("Changed provider".into());
-        let shared_provider = provider.clone();
-        let mut new_provider = provider.clone();
-        new_provider.api_key_secret_ref = None;
-        request.providers.insert("new".into(), new_provider);
-        request.providers.insert("shared".into(), shared_provider);
-        let audit_before =
-            serde_json::to_value(storage.list_audit_events().await.unwrap()).unwrap();
-        let secrets_before = serde_json::to_value(storage.list_secrets().await.unwrap()).unwrap();
-        for trigger in [
-            "CREATE TEMP TRIGGER fail_save BEFORE INSERT ON audit_events WHEN NEW.event_kind = 'rotated' BEGIN SELECT RAISE(ABORT, 'injected rotation audit failure'); END;",
-            "CREATE TEMP TRIGGER fail_save BEFORE UPDATE ON managed_secret_values BEGIN SELECT RAISE(ABORT, 'injected credential update failure'); END;",
-            "CREATE TEMP TRIGGER fail_save BEFORE INSERT ON audit_events WHEN NEW.event_kind = 'configuration_change' BEGIN SELECT RAISE(ABORT, 'injected settings audit failure'); END;",
-        ] {
-            storage
-                .with_conn(|conn| conn.execute_batch(trigger))
-                .await
-                .unwrap();
-            let writes = std::sync::atomic::AtomicUsize::new(0);
-            let write_count = &writes;
-            let failed = super::save_settings_with_writer(
-                &state,
-                request.clone(),
-                |path, body| async move {
-                    write_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    super::write_config_atomically(&path, &body).await
-                },
-            )
-            .await;
-            assert!(failed.unwrap_err().message().contains("injected"));
-            assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(
-                tokio::fs::read(home.path().join("config.toml"))
-                    .await
-                    .unwrap(),
-                config_before,
-                "failed rotation must restore the config file"
-            );
-            assert_eq!(
-                storage
-                    .get_managed_secret_value(
-                        crate::secret::parse_secret_reference(&reference).unwrap()
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                "original-fixture-key",
-                "failed rotation must restore credential material"
-            );
-            assert_eq!(serde_json::to_value(state.active_config()).unwrap(), before);
-            assert_eq!(
-                serde_json::to_value(storage.list_secrets().await.unwrap()).unwrap(),
-                secrets_before
-            );
-            assert_eq!(
-                serde_json::to_value(storage.list_audit_events().await.unwrap()).unwrap(),
-                audit_before
-            );
-            storage
-                .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_save"))
-                .await
-                .unwrap();
-        }
-        let writes = std::sync::atomic::AtomicUsize::new(0);
-        let write_count = &writes;
-        super::save_settings_with_writer(&state, request, |path, body| async move {
-            write_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            super::write_config_atomically(&path, &body).await
-        })
-        .await
-        .unwrap();
-        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let events = storage.list_audit_events().await.unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.event_kind == "rotated")
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.event_kind == "configuration_change")
-                .count(),
-            2
-        );
-        assert_eq!(storage.list_secrets().await.unwrap().len(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn settings_initial_save_failure_leaves_no_config_or_credentials() {
-        use swage_storage::store::AuditStore;
-
-        let home = SwageHomeGuard::new();
-        let _key = crate::secret::tests::with_secret_env();
-        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-        let state = AppState::new_with_config_root(
-            storage.clone(),
-            storage.clone(),
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
-            swage_config::ResolvedConfig::default(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-            home.path().to_path_buf(),
-        );
-        let before = serde_json::to_value(state.active_config()).unwrap();
-        storage.with_conn(|conn| conn.execute_batch(
-            "CREATE TEMP TRIGGER fail_save BEFORE INSERT ON audit_events WHEN NEW.event_kind = 'created' BEGIN SELECT RAISE(ABORT, 'injected creation audit failure'); END;"
-        )).await.unwrap();
-        let mut request = succession_settings_request(None);
-        request.providers.get_mut("local").unwrap().api_key = Some("fixture-key".into());
-        let failed = super::save_settings_with_writer(&state, request, |path, body| async move {
-            super::write_config_atomically(&path, &body).await?;
-            assert!(
-                path.exists(),
-                "config must be written before the injected failure"
-            );
-            Ok(())
-        })
-        .await;
-        assert!(
-            failed
-                .unwrap_err()
-                .message()
-                .contains("injected creation audit failure")
-        );
-        assert!(!home.path().join("config.toml").exists());
-        assert!(storage.list_secrets().await.unwrap().is_empty());
-        assert!(storage.list_audit_events().await.unwrap().is_empty());
-        assert_eq!(serde_json::to_value(state.active_config()).unwrap(), before);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2077,6 +1806,49 @@ mod tests {
         serde_json::from_value(value).expect("settings request")
     }
 
+    /// The configuration is written before any credential, so a key that
+    /// cannot be stored leaves the rest of the save in place and names the
+    /// provider whose key it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_cannot_be_stored_is_named_and_the_configuration_stays_saved() {
+        let home = SwageHomeGuard::new();
+        let _key = crate::secret::tests::with_secret_env();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER fail_key BEFORE INSERT ON secrets BEGIN SELECT RAISE(ABORT, 'injected credential failure'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let mut request = succession_settings_request(None);
+        request.providers.get_mut("local").unwrap().api_key = Some("fixture-key".into());
+        let message = save_settings(&state, request)
+            .await
+            .unwrap_err()
+            .message()
+            .to_owned();
+        assert!(
+            message.starts_with("Settings saved, but the API key for local ("),
+            "{message}"
+        );
+        let written = tokio::fs::read_to_string(home.path().join("config.toml"))
+            .await
+            .unwrap();
+        assert!(written.contains("kept-wire"), "{written}");
+        assert_eq!(state.active_config().models.default, "kept");
+    }
+
     /// A save that names the policy sets it; one that leaves it out keeps
     /// what stands, so a page without the control cannot reset it.
     #[tokio::test(flavor = "multi_thread")]
@@ -2190,85 +1962,6 @@ mod tests {
             "rotated-fixture-key"
         );
         assert!(after.revealed_value.is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn provider_settings_refuse_mixed_key_pastes_without_rotating_any_credential() {
-        let home = tempfile::tempdir().unwrap();
-        let _key = crate::secret::tests::with_secret_env();
-        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-        let state = AppState::new_with_config_root(
-            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
-            storage.clone() as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
-            swage_config::ResolvedConfig::default(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-            home.path().to_path_buf(),
-        );
-        let managed = state
-            .secret_manager
-            .create_secret(CreateSecretRequest {
-                name: "managed-provider-key".into(),
-                material_kind: "provider_key".into(),
-                owner_kind: "provider".into(),
-                backend_kind: "managed".into(),
-                scope_kind: "global".into(),
-                scope_id: None,
-                metadata: None,
-                value: Some("original-managed-key".into()),
-                external_reference: None,
-            })
-            .await
-            .unwrap();
-        let external = state
-            .secret_manager
-            .create_secret(CreateSecretRequest {
-                name: "environment-provider-key".into(),
-                material_kind: "provider_key".into(),
-                owner_kind: "provider".into(),
-                backend_kind: "env".into(),
-                scope_kind: "global".into(),
-                scope_id: None,
-                metadata: None,
-                value: None,
-                external_reference: Some("SWAGE_MIXED_PASTE_PROVIDER_KEY".into()),
-            })
-            .await
-            .unwrap();
-        let mut request = succession_settings_request(None);
-        let other = request.providers["local"].clone();
-        request.providers.insert("other".into(), other);
-        // Assign the managed reference to the first visited entry so the
-        // regression exercises partial rotation regardless of HashMap order.
-        for (provider, secret) in request.providers.values_mut().zip([&managed, &external]) {
-            provider.api_key_secret_ref = Some(secret.reference.clone());
-            provider.api_key = Some("replacement-key".into());
-        }
-        let before = storage.get_secret(managed.id).await.unwrap().unwrap();
-        let result = save_settings(&state, request).await;
-        assert!(
-            result
-                .unwrap_err()
-                .message()
-                .contains("read from its environment variable")
-        );
-        assert_eq!(
-            state
-                .secret_manager
-                .resolve(&managed.reference)
-                .await
-                .unwrap()
-                .value,
-            "original-managed-key",
-            "a refused multi-provider save must not rotate the earlier managed credential"
-        );
-        let after = storage.get_secret(managed.id).await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(after).unwrap(),
-            serde_json::to_value(before).unwrap()
-        );
-        assert!(!home.path().join("config.toml").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

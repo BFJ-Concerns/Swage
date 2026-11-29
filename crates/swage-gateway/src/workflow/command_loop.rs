@@ -1,0 +1,2537 @@
+//! The loop that serves a run's host commands in order.
+//!
+//! One loop per engine generation takes each command, replays its recorded
+//! outcome where the journal has one, and otherwise journals the intent and
+//! does the work, spawning what may run beside other commands. It owns what
+//! spans commands: sequence numbers, the order replayed replies are
+//! released in, timers, and asking `parking` whether a wait may park. What
+//! an arm does for its own subject is in that subject's module.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use serde_json::Value;
+use swage_protocol::client::workflow::WorkflowBudget;
+use swage_storage::{NewWorkflowJournalIntent, NewWorkflowRunHold, WorkflowJournalRecord};
+use swage_workflow::{
+    HeldWorkerOpen, ResolvedWorkerPlacement, WorkflowHostError, journal_args_hash,
+};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::agent_call::{
+    classify_agent_call_failure, complete_agent_entry, resolve_agent_budget_route,
+    validate_agent_call,
+};
+use super::budget::{
+    RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
+    completed_fallback_agent_usage_before, record_agent_budget_refusal, route_is_exhausted,
+    route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
+};
+use super::captured_sources::complete_captured_sources;
+use super::child_run::{complete_workflow_call_entry, resolve_composed_workflow};
+use super::effect::complete_effect_entry;
+use super::handover::FailedAgentCallRef;
+use super::held_worker::{
+    HeldWorker, HeldWorkerTurnState, check_held_worker_turn, complete_worker_close,
+    complete_worker_open, held_worker_replay_matches, held_worker_staleness_reading,
+    resolve_held_worker_open,
+};
+use super::hold::{replay_has_answered_concurrent_hold, settle_answered_hold};
+use super::host::{HostCommand, HostCommandAdmission};
+use super::journal::recorded_call;
+use super::parking::RunParking;
+use super::run_event::{
+    complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
+};
+use super::wake_gate::complete_gate_entry;
+use super::worker_placement::{
+    classify_agent_placement_error, complete_worker_placement_listing, provision_worker_command,
+    resolve_agent_placement_command, resolve_worker_directory_command,
+};
+
+use crate::state::AppState;
+use crate::websocket::ServerEvent;
+use crate::workflow_delivery::capability_from_grant;
+
+#[cfg(test)]
+use super::budget::TokenBudgetState;
+#[cfg(test)]
+use super::staged_pauses::{PAUSE_BEFORE_HOLD_PARK, workflow_pause_test_hook};
+
+/// The shortest timer worth tearing an engine down for. Below it, an
+/// in-process sleep is cheaper than a replay; above it, a parked run frees
+/// its thread and survives restarts. Explicit here until workflow settings
+/// join the resolved configuration model.
+pub(super) const PARK_TIMER_THRESHOLD_MS: u64 = 60_000;
+
+#[cfg(test)]
+pub(super) fn run_host_commands(
+    state: AppState,
+    run_id: Uuid,
+    topic_id: Uuid,
+    dispatch_bound_agent_ids: Vec<String>,
+    dispatch_bound_task_definition_ids: Vec<String>,
+    inherited_worker_placement: Option<ResolvedWorkerPlacement>,
+    delivery_grant: Option<Value>,
+    budget: WorkflowBudget,
+    replay: Vec<WorkflowJournalRecord>,
+    agent_calls: Arc<AtomicU32>,
+    spent_tokens: Arc<AtomicU64>,
+    failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
+    park: CancellationToken,
+    park_threshold_ms: u64,
+    commands: mpsc::UnboundedReceiver<HostCommand>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    let initial_budget = RouteTokenBudgetState {
+        default: TokenBudgetState {
+            spent: spent_tokens.load(Ordering::SeqCst),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let token_budget = Arc::new(Mutex::new(initial_budget));
+    run_host_commands_with_budget(
+        state,
+        run_id,
+        topic_id,
+        dispatch_bound_agent_ids,
+        dispatch_bound_task_definition_ids,
+        inherited_worker_placement,
+        delivery_grant,
+        budget,
+        replay,
+        agent_calls,
+        spent_tokens,
+        token_budget,
+        failed_agent_calls,
+        park,
+        park_threshold_ms,
+        Arc::new(StdMutex::new(HostCommandAdmission::default())),
+        commands,
+    )
+}
+
+// Child workflows construct another host-command loop. Erase the loop future at
+// that recursive boundary so rustc can use the explicit `Send` contract instead
+// of recursively inspecting the async function's opaque type.
+pub(super) fn run_host_commands_with_budget(
+    state: AppState,
+    run_id: Uuid,
+    topic_id: Uuid,
+    dispatch_bound_agent_ids: Vec<String>,
+    dispatch_bound_task_definition_ids: Vec<String>,
+    inherited_worker_placement: Option<ResolvedWorkerPlacement>,
+    delivery_grant: Option<Value>,
+    budget: WorkflowBudget,
+    replay: Vec<WorkflowJournalRecord>,
+    agent_calls: Arc<AtomicU32>,
+    spent_tokens: Arc<AtomicU64>,
+    token_budget: Arc<Mutex<RouteTokenBudgetState>>,
+    failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
+    park: CancellationToken,
+    park_threshold_ms: u64,
+    admission: Arc<StdMutex<HostCommandAdmission>>,
+    commands: mpsc::UnboundedReceiver<HostCommand>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(run_host_commands_inner(
+        state,
+        run_id,
+        topic_id,
+        dispatch_bound_agent_ids,
+        dispatch_bound_task_definition_ids,
+        inherited_worker_placement,
+        delivery_grant,
+        budget,
+        replay,
+        agent_calls,
+        spent_tokens,
+        token_budget,
+        failed_agent_calls,
+        park,
+        park_threshold_ms,
+        admission,
+        commands,
+    ))
+}
+
+async fn run_host_commands_inner(
+    state: AppState,
+    run_id: Uuid,
+    topic_id: Uuid,
+    dispatch_bound_agent_ids: Vec<String>,
+    dispatch_bound_task_definition_ids: Vec<String>,
+    inherited_worker_placement: Option<ResolvedWorkerPlacement>,
+    delivery_grant: Option<Value>,
+    budget: WorkflowBudget,
+    replay: Vec<WorkflowJournalRecord>,
+    agent_calls: Arc<AtomicU32>,
+    spent_tokens: Arc<AtomicU64>,
+    token_budget: Arc<Mutex<RouteTokenBudgetState>>,
+    failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
+    park: CancellationToken,
+    park_threshold_ms: u64,
+    admission: Arc<StdMutex<HostCommandAdmission>>,
+    mut commands: mpsc::UnboundedReceiver<HostCommand>,
+) {
+    // Working calls reserve one equal share of the working partition so the
+    // closing reserve cannot crowd configured parallelism out. Once wind-down
+    // begins, calls keep the full-ceiling estimate: shrinking the estimate a
+    // second time would admit work that the closing partition cannot fund.
+    // These are estimates, not provider caps; actual usage replaces the
+    // reservation at settlement under the same accounting lock.
+    let working_token_reservation = budget.max_total_tokens.map(|limit| {
+        token_reservation_per_call(
+            limit.saturating_sub(budget.reserved_closing_tokens.unwrap_or(0)),
+            &budget,
+        )
+    });
+    let closing_token_reservation = budget
+        .max_total_tokens
+        .map(|limit| token_reservation_per_call(limit, &budget));
+    // Wind-down is replay position, not run end-state. A transition later in
+    // the journal must not classify earlier started calls as closing work.
+    let mut winding_down = false;
+    // Held workers this run has open, by the journal entry id that opened
+    // them. A resumed run rebuilds this table by replaying the script's own
+    // session()/send()/close() calls, so it never needs to survive the
+    // process — which is what keeps a parked run free of resident state.
+    let mut held_workers: std::collections::HashMap<Uuid, HeldWorker> =
+        std::collections::HashMap::new();
+    let effect_seq = Arc::new(AtomicU64::new(
+        replay
+            .iter()
+            .filter(|entry| entry.kind == "effect" && entry.status == "completed")
+            .count() as u64,
+    ));
+    let seq = Arc::new(AtomicU64::new(0));
+    let semaphore = Arc::new(Semaphore::new(
+        budget.max_concurrent_agent_calls.unwrap_or(4).max(1) as usize,
+    ));
+    let replay = Arc::new(replay);
+    // Every spawned-reply kind — agent calls, child workflows, gate
+    // evaluations — can be outstanding together, and the script observes
+    // their completion order. Map their persisted completion order to a
+    // dense rank so replay releases those replies in exactly the
+    // interleaving the original run observed, irrespective of unrelated
+    // log rows; without this, a replayed gate answering instantly beside
+    // rank-gated agent replies would turn a wall-clock ordering into a
+    // scheduler race and fail deterministic scripts with
+    // NondeterministicReplayError.
+    let mut replay_agent_orders = replay
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.kind.as_str(),
+                "agent_call" | "workflow_call" | "gate" | "await_event" | "hold"
+            ) && entry.status == "completed"
+        })
+        .filter_map(|entry| entry.completed_order.map(|order| (entry.seq, order)))
+        .collect::<Vec<_>>();
+    replay_agent_orders.sort_by_key(|(_, order)| *order);
+    let replay_agent_ranks = Arc::new(
+        replay_agent_orders
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (sequence, _))| (sequence, rank as u64))
+            .collect::<std::collections::HashMap<_, _>>(),
+    );
+    let replay_release_rank = Arc::new(AtomicU64::new(0));
+    let replay_release_notify = Arc::new(Notify::new());
+    // Timer firing never writes the journal; the race's verdict does —
+    // ConfirmTimer completes the entry (timer won), AbandonTimer cancels the
+    // armed sleep and leaves it `started` (timer beaten) — so a completed
+    // timer entry always means the timer won a wait, however close the race.
+    // The entry id is None when replay found the entry already completed
+    // (confirm is then a no-op).
+    let mut timer_entries: std::collections::HashMap<u64, Option<Uuid>> =
+        std::collections::HashMap::new();
+    // Every live truth the durable park guard reads — armed timers,
+    // unsettled spawned work, handed-back commands, admission, the recorded
+    // wake — has one owner (workflow/parking.rs). The arms that can park
+    // ask it; nothing else reads those truths.
+    let mut parking = RunParking::new(admission, park);
+    // The terminal handover is assembled only after every accepted agent
+    // call has settled and registered its failure reference.
+    let mut agent_tasks = tokio::task::JoinSet::new();
+    loop {
+        let command = match parking.next_deferred() {
+            Some(command) => command,
+            None => match commands.recv().await {
+                Some(command) => command,
+                None => break,
+            },
+        };
+        let command = match command {
+            HostCommand::DispatchAgent {
+                mut request,
+                cancellation,
+                reply,
+            } => {
+                // A turn addressed to a held worker is checked against the
+                // table before anything is journalled: the worker must be one
+                // this run opened and has not closed, and the turn must not
+                // ask for a bigger model or more effort than the worker was
+                // opened with. Refusing here rather than in the shim means a
+                // direct agent() call carrying a session token cannot walk
+                // around it.
+                let session_worker = request.session.as_ref().and_then(|session| {
+                    held_workers.iter().find_map(|(worker_id, worker)| {
+                        let held_session = worker
+                            .session
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        (held_session.as_ref() == Some(session)).then_some(*worker_id)
+                    })
+                });
+                if let (Some(explicit), Some(resolved)) = (request.worker, session_worker)
+                    && explicit != resolved
+                {
+                    let _ = reply.send(Err(WorkflowHostError::Message(format!(
+                        "HeldWorkerError: session token belongs to worker {resolved}, not {explicit}"
+                    ))));
+                    continue;
+                }
+                let worker_id = request.worker.or(session_worker);
+                if let Some(worker_id) = worker_id {
+                    let Some(worker) = held_workers.get(&worker_id) else {
+                        let _ = reply.send(Err(WorkflowHostError::Message(format!(
+                            "HeldWorkerError: worker {worker_id} is not an open worker of this run"
+                        ))));
+                        continue;
+                    };
+                    request.worker = Some(worker_id);
+                    if let Err(error) = check_held_worker_turn(worker, worker_id, &request) {
+                        let _ = reply.send(Err(WorkflowHostError::Message(error)));
+                        continue;
+                    }
+                }
+                // A requested placement consumes one sequence slot before the
+                // agent call. Probe the following slot without provisioning so
+                // fresh author errors are reported before any journal intent
+                // or worktree work, while an already journalled call replays
+                // from its own recorded row.
+                let agent_call_seq = seq.load(Ordering::SeqCst)
+                    + u64::from(request.isolation.is_some() || request.cwd.is_some());
+                let request_hash = journal_args_hash(
+                    &serde_json::to_value(&request).expect("agent request serialises"),
+                );
+                if recorded_call(&replay, agent_call_seq, "agent_call", &request_hash).is_none()
+                    && let Err(error) = validate_agent_call(&request)
+                {
+                    let _ = reply.send(Err(WorkflowHostError::Message(error)));
+                    continue;
+                }
+                let resolved_working_directory = match resolve_agent_placement_command(
+                    &state,
+                    run_id,
+                    topic_id,
+                    &replay,
+                    &seq,
+                    inherited_worker_placement.as_ref(),
+                    &request,
+                )
+                .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkflowHostError::Message(
+                            classify_agent_placement_error(error),
+                        )));
+                        continue;
+                    }
+                };
+                HostCommand::Agent {
+                    request,
+                    resolved_working_directory,
+                    cancellation,
+                    reply,
+                }
+            }
+            command => command,
+        };
+        match command {
+            HostCommand::Record { kind, message } => {
+                let request = serde_json::json!({ "message": message });
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                // Replay check like every other journalled command: a resumed
+                // script re-emits its logs, and the recorded row already
+                // holds them — re-inserting would collide on (run_id, seq).
+                if replay.get(current_seq as usize).is_some() {
+                    continue;
+                }
+                if let Ok(intent) = state
+                    .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                        run_id,
+                        seq: current_seq,
+                        kind,
+                        args_hash: journal_args_hash(&request),
+                        request,
+                        effect_kind: None,
+                        idempotency_key: None,
+                        target_kind: None,
+                    })
+                    .await
+                {
+                    let _ = state
+                        .complete_workflow_journal_entry(intent.id, Value::Null)
+                        .await;
+                }
+            }
+            HostCommand::ProvisionWorker {
+                cwd,
+                isolation,
+                reply,
+            } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let result = provision_worker_command(
+                    &state,
+                    run_id,
+                    topic_id,
+                    &replay,
+                    current_seq,
+                    inherited_worker_placement.as_ref(),
+                    cwd,
+                    isolation,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            HostCommand::ResolveWorkerDirectory { cwd, reply } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let result = resolve_worker_directory_command(
+                    &state,
+                    run_id,
+                    topic_id,
+                    &replay,
+                    current_seq,
+                    inherited_worker_placement.as_ref(),
+                    cwd,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            HostCommand::ListWorkerPlacements { reply } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request = serde_json::json!({"action": "list"});
+                let hash = journal_args_hash(&request);
+                let existing = replay.get(current_seq as usize);
+                let result = if let Some(entry) = existing {
+                    if entry.kind != "worker_placement" || entry.args_hash != hash {
+                        Err("NondeterministicReplayError".into())
+                    } else if entry.status == "completed" {
+                        entry
+                            .result
+                            .clone()
+                            .ok_or_else(|| "completed placement listing has no result".into())
+                    } else if entry.status == "failed" {
+                        Err(entry
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "recorded placement listing failure".into()))
+                    } else {
+                        complete_worker_placement_listing(&state, run_id, entry.id).await
+                    }
+                } else {
+                    match state
+                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                            run_id,
+                            seq: current_seq,
+                            kind: "worker_placement".into(),
+                            args_hash: hash,
+                            request,
+                            effect_kind: None,
+                            idempotency_key: None,
+                            target_kind: None,
+                        })
+                        .await
+                    {
+                        Ok(intent) => {
+                            complete_worker_placement_listing(&state, run_id, intent.id).await
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::CapturedSources { reply } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request = serde_json::json!({"action": "captured_sources"});
+                let hash = journal_args_hash(&request);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.kind != "captured_sources" || entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    Some(entry) if entry.status == "completed" => entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed captured-sources entry has no result".into()),
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded captured-sources failure".into())),
+                    Some(entry) => {
+                        complete_captured_sources(&state, run_id, topic_id, entry.id).await
+                    }
+                    None => match state
+                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                            run_id,
+                            seq: current_seq,
+                            kind: "captured_sources".into(),
+                            args_hash: hash,
+                            request,
+                            effect_kind: None,
+                            idempotency_key: None,
+                            target_kind: None,
+                        })
+                        .await
+                    {
+                        Ok(intent) => {
+                            complete_captured_sources(&state, run_id, topic_id, intent.id).await
+                        }
+                        Err(error) => Err(error.to_string()),
+                    },
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::DispatchAgent { .. } => {
+                unreachable!("dispatch commands are resolved before journal admission")
+            }
+            HostCommand::Agent {
+                request,
+                resolved_working_directory,
+                cancellation,
+                reply,
+            } => {
+                let held_worker_turn = request.worker.and_then(|worker_id| {
+                    held_workers
+                        .get(&worker_id)
+                        .map(|worker| HeldWorkerTurnState {
+                            session: Arc::clone(&worker.session),
+                            selected_model: Arc::clone(&worker.selected_model),
+                            last_completed_at: Arc::clone(&worker.last_completed_at),
+                        })
+                });
+                let current_seq = seq.load(Ordering::SeqCst);
+                let existing_call = replay.get(current_seq as usize);
+                let mut call_reservation = 0;
+                let mut route_call_uses_closing_partition = false;
+                let request_json =
+                    serde_json::to_value(&request).expect("agent request serialises");
+                let request_hash = journal_args_hash(&request_json);
+                // A replayed entry keeps its recorded admission route. A
+                // started call already passed admission; only fresh calls are
+                // judged against current spend. Every call settles to the
+                // provider route captured by the completed turn.
+                let budget_route = match existing_call
+                    .and_then(|entry| entry.request.get("provider_route"))
+                    .and_then(Value::as_str)
+                {
+                    Some(route) => Some(route.to_string()),
+                    None => match resolve_agent_budget_route(&state, topic_id, &request).await {
+                        Ok(route) => route,
+                        Err(error) => {
+                            seq.fetch_add(1, Ordering::SeqCst);
+                            let _ = reply.send(Err(WorkflowHostError::Message(format!(
+                                "AgentCallError: {error}"
+                            ))));
+                            continue;
+                        }
+                    },
+                };
+                let route_limit = budget_route
+                    .as_ref()
+                    .and_then(|route| budget.per_route.get(route).cloned());
+                let mut journal_request = request_json.clone();
+                if let Some(route) = budget_route.as_ref()
+                    && !budget.per_route.is_empty()
+                {
+                    journal_request["provider_route"] = Value::String(route.clone());
+                }
+                if let Some(entry) = existing_call
+                    && entry.kind == "wind_down"
+                {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                    if let Some(route_limit) = route_limit.as_ref()
+                        && let Some(route) = budget_route.as_deref()
+                    {
+                        let result = if entry.args_hash != request_hash {
+                            Err("NondeterministicReplayError".into())
+                        } else if entry.status == "completed" {
+                            let mut accounting = token_budget.lock().await;
+                            let ledger = accounting.ledger_mut(route);
+                            ledger.closing_limit = entry
+                                .result
+                                .as_ref()
+                                .and_then(|reading| reading["closing_limit"].as_u64())
+                                .or_else(|| {
+                                    Some(ledger.spent.saturating_add(
+                                        route_limit.reserved_closing_tokens.unwrap_or(0),
+                                    ))
+                                });
+                            Err("BudgetWindDownError: working token allowance exhausted".into())
+                        } else if entry.status == "failed" {
+                            Err(entry
+                                .error_message
+                                .clone()
+                                .unwrap_or_else(|| "recorded wind-down failure".to_string()))
+                        } else {
+                            let mut accounting = token_budget.lock().await;
+                            let ledger = accounting.ledger_mut(route);
+                            let transition_spent = ledger.spent;
+                            let reserve = route_limit.reserved_closing_tokens.unwrap_or(0);
+                            let closing_limit = transition_spent.saturating_add(reserve);
+                            drop(accounting);
+                            let reading = serde_json::json!({
+                                "spent": transition_spent,
+                                "remaining": 0,
+                                "working_remaining": 0,
+                                "closing_remaining": reserve,
+                                "closing_limit": closing_limit,
+                                "winding_down": true,
+                            });
+                            match state
+                                .complete_workflow_journal_entry(entry.id, reading)
+                                .await
+                            {
+                                Ok(_) => {
+                                    token_budget.lock().await.ledger_mut(route).closing_limit =
+                                        Some(closing_limit);
+                                    Err("BudgetWindDownError: working token allowance exhausted"
+                                        .into())
+                                }
+                                Err(error) => Err(error.to_string()),
+                            }
+                        };
+                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        continue;
+                    }
+                    let result = if entry.args_hash != request_hash {
+                        Err("NondeterministicReplayError".into())
+                    } else if entry.status == "completed" {
+                        winding_down = true;
+                        let mut accounting = token_budget.lock().await;
+                        if accounting.closing_limit.is_none() {
+                            accounting.closing_limit = Some(
+                                completed_fallback_agent_usage_before(
+                                    &replay,
+                                    current_seq,
+                                    &budget,
+                                )
+                                .0
+                                .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+                                .saturating_add(accounting.replayed_working_credit),
+                            );
+                            accounting.replayed_working_credit = 0;
+                        }
+                        Err("BudgetWindDownError: working token allowance exhausted".into())
+                    } else if entry.status == "failed" {
+                        Err(entry
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "recorded wind-down failure".to_string()))
+                    } else {
+                        // The intent exists but its completion did not land.
+                        // Retry that idempotent completion and latch only once
+                        // the transition is durable.
+                        let mut accounting = token_budget.lock().await;
+                        let transition_spent =
+                            completed_fallback_agent_usage_before(&replay, current_seq, &budget)
+                                .0
+                                .saturating_add(accounting.replayed_working_credit);
+                        let reserve = budget.reserved_closing_tokens.unwrap_or(0);
+                        let reading = serde_json::json!({
+                            "spent": transition_spent,
+                            "remaining": 0,
+                            "working_remaining": 0,
+                            "closing_remaining": reserve,
+                            "winding_down": true,
+                        });
+                        match state
+                            .complete_workflow_journal_entry(entry.id, reading)
+                            .await
+                        {
+                            Ok(_) => {
+                                winding_down = true;
+                                accounting.closing_limit =
+                                    Some(transition_spent.saturating_add(reserve));
+                                accounting.replayed_working_credit = 0;
+                                Err("BudgetWindDownError: working token allowance exhausted".into())
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    };
+                    let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                    continue;
+                }
+                if existing_call.is_none()
+                    && budget
+                        .max_agent_calls
+                        .is_some_and(|limit| agent_calls.load(Ordering::SeqCst) >= limit)
+                {
+                    // Replay admission counting recognises this prefix in `launch_existing_run`.
+                    let error = "BudgetExceededError: agent call limit reached";
+                    seq.fetch_add(1, Ordering::SeqCst);
+                    let result =
+                        record_agent_budget_refusal(&state, run_id, current_seq, &request, error)
+                            .await
+                            .map_or_else(Err, |_| Err(error.into()));
+                    let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                    continue;
+                }
+                if let Some(route_limit) = route_limit.as_ref()
+                    && let Some(route) = budget_route.as_deref()
+                {
+                    let mut accounting = token_budget.lock().await;
+                    let ledger = accounting.ledger_mut(route);
+                    route_call_uses_closing_partition = if existing_call.is_some() {
+                        route_was_winding_down_before(&replay, current_seq, route)
+                    } else {
+                        ledger.closing_limit.is_some()
+                    };
+                    if existing_call.is_none() && ledger.usage_unavailable_calls > 0 {
+                        let unavailable = ledger.usage_unavailable_calls;
+                        drop(accounting);
+                        let error = format!(
+                            "BudgetUsageUnavailableError: token usage unavailable for {unavailable} completed call(s)"
+                        );
+                        seq.fetch_add(1, Ordering::SeqCst);
+                        let result = record_agent_budget_refusal(
+                            &state,
+                            run_id,
+                            current_seq,
+                            &request,
+                            &error,
+                        )
+                        .await
+                        .map_or_else(Err, |_| Err(error));
+                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        continue;
+                    }
+                    if existing_call.is_none() && route_is_exhausted(ledger, route_limit) {
+                        let reserve = route_limit.reserved_closing_tokens.unwrap_or(0);
+                        let transition = ledger.closing_limit.is_none() && reserve > 0;
+                        let transition_spent = ledger.spent;
+                        let closing_limit = transition_spent.saturating_add(reserve);
+                        drop(accounting);
+                        seq.fetch_add(1, Ordering::SeqCst);
+                        let result = if transition {
+                            let reading = serde_json::json!({
+                                "spent": transition_spent,
+                                "remaining": 0,
+                                "working_remaining": 0,
+                                "closing_remaining": reserve,
+                                "closing_limit": closing_limit,
+                                "winding_down": true,
+                            });
+                            let recorded = match state
+                                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                    run_id,
+                                    seq: current_seq,
+                                    kind: "wind_down".into(),
+                                    args_hash: request_hash,
+                                    request: journal_request,
+                                    effect_kind: None,
+                                    idempotency_key: None,
+                                    target_kind: None,
+                                })
+                                .await
+                            {
+                                Ok(intent) => state
+                                    .complete_workflow_journal_entry(intent.id, reading)
+                                    .await
+                                    .map_err(|error| error.to_string()),
+                                Err(error) => Err(error.to_string()),
+                            };
+                            if recorded.is_ok() {
+                                token_budget.lock().await.ledger_mut(route).closing_limit =
+                                    Some(closing_limit);
+                            }
+                            recorded.and(Err(
+                                "BudgetWindDownError: working token allowance exhausted".into(),
+                            ))
+                        } else {
+                            let error = "BudgetExceededError: token limit reached";
+                            record_agent_budget_refusal(
+                                &state,
+                                run_id,
+                                current_seq,
+                                &request,
+                                error,
+                            )
+                            .await
+                            .map_or_else(Err, |_| Err(error.into()))
+                        };
+                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        continue;
+                    }
+                }
+                if let Some(limit) = budget.max_total_tokens
+                    && route_limit.is_none()
+                    && budget_route.is_some()
+                    && existing_call.is_none_or(|entry| entry.status == "started")
+                {
+                    let reservation = if winding_down {
+                        closing_token_reservation
+                    } else {
+                        working_token_reservation
+                    }
+                    .expect("a token limit has a reservation estimate");
+                    let mut accounting = token_budget.lock().await;
+                    if existing_call.is_none() {
+                        if accounting.usage_unavailable_calls > 0 {
+                            let unavailable = accounting.usage_unavailable_calls;
+                            drop(accounting);
+                            let error = format!(
+                                "BudgetUsageUnavailableError: token usage unavailable for {unavailable} completed call(s)"
+                            );
+                            seq.fetch_add(1, Ordering::SeqCst);
+                            let result = record_agent_budget_refusal(
+                                &state,
+                                run_id,
+                                current_seq,
+                                &request,
+                                &error,
+                            )
+                            .await
+                            .map_or_else(Err, |_| Err(error));
+                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            continue;
+                        }
+                        if !winding_down
+                            && let Some(reserve) = budget
+                                .reserved_closing_tokens
+                                .filter(|reserve| *reserve > 0)
+                        {
+                            let working_limit = limit.saturating_sub(reserve);
+                            let committed = accounting
+                                .spent
+                                .saturating_add(accounting.working_reserved)
+                                .saturating_add(accounting.closing_reserved);
+                            let working_available = working_limit.saturating_sub(committed);
+                            if working_available < reservation {
+                                seq.fetch_add(1, Ordering::SeqCst);
+                                let transition_spent = accounting.spent;
+                                let reading = serde_json::json!({
+                                    "spent": transition_spent,
+                                    "remaining": 0,
+                                    "working_remaining": 0,
+                                    "closing_remaining": reserve,
+                                    "winding_down": true,
+                                });
+                                let recorded = match state
+                                    .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                        run_id,
+                                        seq: current_seq,
+                                        kind: "wind_down".into(),
+                                        args_hash: request_hash,
+                                        request: request_json,
+                                        effect_kind: None,
+                                        idempotency_key: None,
+                                        target_kind: None,
+                                    })
+                                    .await
+                                {
+                                    Ok(intent) => match state
+                                        .complete_workflow_journal_entry(intent.id, reading)
+                                        .await
+                                    {
+                                        Ok(_) => Ok(()),
+                                        Err(error) => {
+                                            let error = error.to_string();
+                                            // If completing the transition fails,
+                                            // preserve the failure as its terminal
+                                            // replay result. A resumed run must not
+                                            // reinterpret this observed failure as a
+                                            // completed wind-down latch.
+                                            let _ = state
+                                                .fail_workflow_journal_entry(intent.id, &error)
+                                                .await;
+                                            Err(error)
+                                        }
+                                    },
+                                    Err(error) => Err(error.to_string()),
+                                };
+                                if recorded.is_ok() {
+                                    winding_down = true;
+                                    accounting.closing_limit =
+                                        Some(transition_spent.saturating_add(reserve));
+                                    accounting.replayed_working_credit = 0;
+                                }
+                                drop(accounting);
+                                let result = recorded.and(Err(
+                                    "BudgetWindDownError: working token allowance exhausted".into(),
+                                ));
+                                let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                                continue;
+                            }
+                        }
+                        let admission_limit = if winding_down {
+                            accounting.closing_limit.unwrap_or(limit)
+                        } else {
+                            limit
+                        };
+                        let reserved = if winding_down {
+                            // Working calls admitted before wind-down settle
+                            // against the working partition. Their actual spend
+                            // extends closing_limit below, so their estimates
+                            // must not consume the reserved closing allowance.
+                            accounting.closing_reserved
+                        } else {
+                            accounting
+                                .working_reserved
+                                .saturating_add(accounting.closing_reserved)
+                        };
+                        let available = admission_limit
+                            .saturating_sub(accounting.spent.saturating_add(reserved));
+                        if available < reservation {
+                            drop(accounting);
+                            // Replay admission counting recognises this prefix in `launch_existing_run`.
+                            let error = "BudgetExceededError: token limit reached";
+                            seq.fetch_add(1, Ordering::SeqCst);
+                            let result = record_agent_budget_refusal(
+                                &state,
+                                run_id,
+                                current_seq,
+                                &request,
+                                error,
+                            )
+                            .await
+                            .map_or_else(Err, |_| Err(error.into()));
+                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            continue;
+                        }
+                    }
+                    // A started replay is executing real provider work again. Its
+                    // original admission is already included in agent_calls, but
+                    // its token estimate must be held again until this attempt
+                    // settles so new calls cannot spend the same capacity.
+                    if winding_down {
+                        accounting.closing_reserved =
+                            accounting.closing_reserved.saturating_add(reservation);
+                    } else {
+                        accounting.working_reserved =
+                            accounting.working_reserved.saturating_add(reservation);
+                    }
+                    call_reservation = reservation;
+                }
+                if existing_call.is_none() {
+                    agent_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                seq.fetch_add(1, Ordering::SeqCst);
+                let completed_replay =
+                    existing_call.is_some_and(|entry| entry.status == "completed");
+                let started_replay = existing_call.is_some_and(|entry| entry.status == "started");
+                let state = state.clone();
+                let dispatch_bound_agent_ids = dispatch_bound_agent_ids.clone();
+                let dispatch_bound_task_definition_ids = dispatch_bound_task_definition_ids.clone();
+                let replay = Arc::clone(&replay);
+                let spent = Arc::clone(&spent_tokens);
+                let token_budget = Arc::clone(&token_budget);
+                let configured_route_budgets = Arc::new(budget.per_route.clone());
+                let admission_budget = Arc::new(budget.clone());
+                let call_uses_closing_partition = winding_down;
+                let semaphore = Arc::clone(&semaphore);
+                let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
+                let replay_release_rank = Arc::clone(&replay_release_rank);
+                let replay_release_notify = Arc::clone(&replay_release_notify);
+                let failed_agent_calls = Arc::clone(&failed_agent_calls);
+                let work = parking.begin_work();
+                // The channel is the deterministic boundary. Assigning sequence
+                // numbers inside spawned tasks would make scheduler timing part of
+                // the journal, which is an especially unhelpful kind of experiment.
+                agent_tasks.spawn(async move {
+                    let _permit = match semaphore.acquire().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            // A refusal is a reply like any other: the
+                            // ticket settles before it, or the run could
+                            // never park again.
+                            let settled = work.settle();
+                            let _ = reply.send(Err(WorkflowHostError::Message(
+                                "workflow concurrency gate closed".into(),
+                            )));
+                            settled.hand_off(run_id).await;
+                            return;
+                        }
+                    };
+                    let hash = request_hash;
+                    let existing = replay.get(current_seq as usize);
+                    let failed_replay = existing.is_some_and(|entry| entry.status == "failed");
+                    let route_admission = RouteAdmission {
+                        budget: Arc::clone(&admission_budget),
+                        accounting: Arc::clone(&token_budget),
+                    };
+                    let (journal_entry_id, result) = if let Some(entry) = existing {
+                        let journal_entry_id = entry.id;
+                        if entry.args_hash != hash {
+                            (
+                                Some(journal_entry_id),
+                                Err(WorkflowHostError::Message(
+                                    "NondeterministicReplayError".into(),
+                                )),
+                            )
+                        } else if entry.status == "failed" {
+                            // The original run observed this failure (and may
+                            // have caught it); replay returns the recorded
+                            // error rather than re-executing the call.
+                            (
+                                Some(journal_entry_id),
+                                Err(WorkflowHostError::Message(
+                                    entry
+                                        .error_message
+                                        .clone()
+                                        .unwrap_or_else(|| "recorded agent failure".to_string()),
+                                )),
+                            )
+                        } else if entry.status == "completed" {
+                            let result = entry
+                                .result
+                                .clone()
+                                .ok_or_else(|| "completed agent entry has no result".to_string())
+                                .and_then(|value| {
+                                    serde_json::from_value(value).map_err(|error| error.to_string())
+                                })
+                                .map_err(WorkflowHostError::Message);
+                            if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
+                                await_replay_release(
+                                    rank,
+                                    &replay_release_rank,
+                                    &replay_release_notify,
+                                )
+                                .await;
+                            }
+                            (Some(journal_entry_id), result)
+                        } else {
+                            (
+                                Some(journal_entry_id),
+                                Box::pin(complete_agent_entry(
+                                    &state,
+                                    run_id,
+                                    topic_id,
+                                    &dispatch_bound_agent_ids,
+                                    &dispatch_bound_task_definition_ids,
+                                    journal_entry_id,
+                                    request,
+                                    resolved_working_directory,
+                                    cancellation,
+                                    &route_admission,
+                                ))
+                                .await,
+                            )
+                        }
+                    } else {
+                        match state
+                            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                run_id,
+                                seq: current_seq,
+                                kind: "agent_call".into(),
+                                args_hash: hash,
+                                request: journal_request,
+                                effect_kind: None,
+                                idempotency_key: None,
+                                target_kind: None,
+                            })
+                            .await
+                        {
+                            Ok(intent) => {
+                                let journal_entry_id = intent.id;
+                                (
+                                    Some(journal_entry_id),
+                                    Box::pin(complete_agent_entry(
+                                        &state,
+                                        run_id,
+                                        topic_id,
+                                        &dispatch_bound_agent_ids,
+                                        &dispatch_bound_task_definition_ids,
+                                        journal_entry_id,
+                                        request,
+                                        resolved_working_directory,
+                                        cancellation,
+                                        &route_admission,
+                                    ))
+                                    .await,
+                                )
+                            }
+                            Err(error) => {
+                                (None, Err(WorkflowHostError::Message(error.to_string())))
+                            }
+                        }
+                    };
+                    let result = if result.is_err()
+                        && let Some(journal_entry_id) = journal_entry_id
+                    {
+                        let failed_call_ref = FailedAgentCallRef {
+                            journal_entry_id,
+                            seq: current_seq,
+                        };
+                        failed_agent_calls
+                            .lock()
+                            .await
+                            .insert(failed_call_ref.host_reference(), failed_call_ref);
+                        result.map_err(|error| {
+                            classify_agent_call_failure(
+                                error,
+                                failed_call_ref.host_reference(),
+                                failed_replay,
+                            )
+                        })
+                    } else {
+                        result
+                    };
+                    if let Some(worker) = held_worker_turn.as_ref()
+                        && let Ok(completed) = result.as_ref()
+                    {
+                        if let (Some(session_id), Some(thread_id)) =
+                            (completed.session_id, completed.thread_id)
+                        {
+                            *worker
+                                .session
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                Some(swage_workflow::AgentSessionRef {
+                                    session_id,
+                                    thread_id,
+                                });
+                        }
+                        if let Some(served_model) = completed.served_model.as_ref() {
+                            *worker
+                                .selected_model
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                Some(served_model.clone());
+                        }
+                        let completed_at = existing
+                            .and_then(|entry| entry.completed_at)
+                            .unwrap_or_else(chrono::Utc::now);
+                        *worker
+                            .last_completed_at
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = completed_at;
+                    }
+                    // A settled call whose usage is unavailable contributes
+                    // no tokens to the running total — there are none to
+                    // contribute — but it does make the total incomplete, and
+                    // the accounting records that rather than absorbing the
+                    // absence as a zero-spend call.
+                    let known = if !completed_replay {
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|result| result.usage.known_total())
+                    } else {
+                        None
+                    };
+                    let actual = known.flatten().unwrap_or(0);
+                    let mut accounting = token_budget.lock().await;
+                    if call_reservation > 0 {
+                        if call_uses_closing_partition {
+                            accounting.closing_reserved =
+                                accounting.closing_reserved.saturating_sub(call_reservation);
+                        } else {
+                            accounting.working_reserved =
+                                accounting.working_reserved.saturating_sub(call_reservation);
+                        }
+                    }
+                    let settled_route = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|result| result.provider_route.as_ref())
+                        .filter(|route| configured_route_budgets.contains_key(*route))
+                        .cloned();
+                    if let Some(route) = settled_route {
+                        let ledger = accounting.ledger_mut(&route);
+                        if matches!(known, Some(None)) {
+                            ledger.usage_unavailable_calls =
+                                ledger.usage_unavailable_calls.saturating_add(1);
+                        }
+                        ledger.spent = ledger.spent.saturating_add(actual);
+                        // A call admitted while this route was still working
+                        // may settle after another call has wound the route
+                        // down. Its spend belongs to the working partition, so
+                        // it extends the closing limit rather than consuming
+                        // the allowance reserved for the closing turn.
+                        if !route_call_uses_closing_partition
+                            && actual > 0
+                            && let Some(limit) = ledger.closing_limit.as_mut()
+                        {
+                            *limit = limit.saturating_add(actual);
+                        }
+                    } else {
+                        if matches!(known, Some(None)) {
+                            accounting.usage_unavailable_calls =
+                                accounting.usage_unavailable_calls.saturating_add(1);
+                        }
+                        accounting.spent = accounting.spent.saturating_add(actual);
+                        spent.store(accounting.spent, Ordering::SeqCst);
+                        if !call_uses_closing_partition && actual > 0 {
+                            if let Some(limit) = accounting.closing_limit.as_mut() {
+                                *limit = limit.saturating_add(actual);
+                            } else if started_replay {
+                                accounting.replayed_working_credit =
+                                    accounting.replayed_working_credit.saturating_add(actual);
+                            }
+                        }
+                    }
+                    let settled = work.settle();
+                    let _ = reply.send(result);
+                    settled.hand_off(run_id).await;
+                });
+            }
+            HostCommand::Workflow {
+                request,
+                cancellation,
+                reply,
+            } => {
+                let request_json =
+                    serde_json::to_value(&request).expect("workflow request serialises");
+                let hash = journal_args_hash(&request_json);
+                // A fresh call resolves its target before it reserves a
+                // sequence number: an unresolvable reference journals no row,
+                // and a consumed slot with no row would shift every later
+                // command out of its recorded position on replay.
+                let resolved =
+                    if recorded_call(&replay, seq.load(Ordering::SeqCst), "workflow_call", &hash)
+                        .is_some()
+                    {
+                        None
+                    } else {
+                        match resolve_composed_workflow(&state, run_id, topic_id, &request).await {
+                            Ok(script) => Some(script),
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        }
+                    };
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let existing = replay.get(current_seq as usize).cloned();
+                let state = state.clone();
+                let work = parking.begin_work();
+                let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
+                let replay_release_rank = Arc::clone(&replay_release_rank);
+                let replay_release_notify = Arc::clone(&replay_release_notify);
+                // Spawned so a slow child run does not block the host loop —
+                // log records and timer arms must keep flowing while a child
+                // works. Seq was assigned at the channel boundary above.
+                tokio::spawn(async move {
+                    let result = match existing {
+                        Some(entry) if entry.args_hash != hash => {
+                            Err("NondeterministicReplayError".into())
+                        }
+                        Some(entry) if entry.status == "completed" => {
+                            let result = entry.result.clone().ok_or_else(|| {
+                                "completed workflow entry has no result".to_string()
+                            });
+                            if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
+                                await_replay_release(
+                                    rank,
+                                    &replay_release_rank,
+                                    &replay_release_notify,
+                                )
+                                .await;
+                            }
+                            result
+                        }
+                        Some(entry) => {
+                            complete_workflow_call_entry(
+                                &state,
+                                run_id,
+                                topic_id,
+                                entry.id,
+                                current_seq,
+                                request,
+                                cancellation,
+                                None,
+                            )
+                            .await
+                        }
+                        None => {
+                            match resolved {
+                                // Only a call whose own row is recorded at this
+                                // slot skips resolution, so an empty slot always
+                                // carries its freshly resolved script.
+                                None => Err("NondeterministicReplayError".into()),
+                                Some(script) => {
+                                    match state
+                                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                            run_id,
+                                            seq: current_seq,
+                                            kind: "workflow_call".into(),
+                                            args_hash: hash,
+                                            request: request_json,
+                                            effect_kind: None,
+                                            idempotency_key: None,
+                                            target_kind: None,
+                                        })
+                                        .await
+                                    {
+                                        Ok(intent) => {
+                                            complete_workflow_call_entry(
+                                                &state,
+                                                run_id,
+                                                topic_id,
+                                                intent.id,
+                                                current_seq,
+                                                request,
+                                                cancellation,
+                                                Some(script),
+                                            )
+                                            .await
+                                        }
+                                        Err(error) => Err(error.to_string()),
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let settled = work.settle();
+                    let _ = reply.send(result);
+                    settled.hand_off(run_id).await;
+                });
+            }
+            HostCommand::AbandonTimer { timer_id } => {
+                if let Some(token) = parking.disarm_timer(timer_id) {
+                    token.cancel();
+                }
+            }
+            HostCommand::Timer {
+                ms,
+                timer_id,
+                cancellation,
+                reply,
+            } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request_json = serde_json::json!({ "ms": ms });
+                let hash = journal_args_hash(&request_json);
+                // A completed timer entry replays instantly, so a wait the
+                // timer won wakes the same way on resume. A started entry is
+                // re-armed with its REMAINING time from the recorded start —
+                // durable waits are wall-clock, so a four-hour sleep
+                // interrupted at hour three owes one hour, not four (a
+                // parked run's wake replays through exactly this arm). The
+                // intent is written here, in the loop, so timer_entries is
+                // populated before any ConfirmTimer can arrive.
+                let (entry_id, effective_ms) =
+                    match replay.get(current_seq as usize) {
+                        Some(entry) if entry.args_hash != hash => {
+                            let _ = reply.send(Err("NondeterministicReplayError".into()));
+                            continue;
+                        }
+                        Some(entry) if entry.status == "completed" => {
+                            timer_entries.insert(timer_id, None);
+                            let _ =
+                                reply.send(entry.result.clone().ok_or_else(|| {
+                                    "completed timer entry has no result".to_string()
+                                }));
+                            continue;
+                        }
+                        Some(entry) => {
+                            let elapsed = (chrono::Utc::now() - entry.started_at)
+                                .num_milliseconds()
+                                .max(0) as u64;
+                            (entry.id, ms.saturating_sub(elapsed))
+                        }
+                        None => {
+                            match state
+                                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                    run_id,
+                                    seq: current_seq,
+                                    kind: "timer".into(),
+                                    args_hash: hash,
+                                    request: request_json,
+                                    effect_kind: None,
+                                    idempotency_key: None,
+                                    target_kind: None,
+                                })
+                                .await
+                            {
+                                Ok(intent) => (intent.id, ms),
+                                Err(error) => {
+                                    let _ = reply.send(Err(error.to_string()));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                timer_entries.insert(timer_id, Some(entry_id));
+                let due = chrono::Utc::now()
+                    + chrono::Duration::milliseconds(effective_ms.min(i64::MAX as u64) as i64);
+                // Once parked, every further timer draining from the queue
+                // joins the park — a run wakes at its EARLIEST due, so a
+                // later, shorter timer lowers wake_at and a longer one
+                // changes nothing.
+                let reply = match parking.join_park(reply) {
+                    Ok(()) => {
+                        if let Some(current_due) = parking.parked_due()
+                            && due < current_due
+                        {
+                            if let Err(error) =
+                                state.storage.set_workflow_run_parked(run_id, due).await
+                            {
+                                tracing::warn!(%run_id, %error, "could not lower a parked run's wake time");
+                            } else {
+                                parking.lower_wake(due);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(reply) => reply,
+                };
+                // A durable parked wait: a long enough sleep, with nothing
+                // alive the park would lose (the guard in
+                // workflow/parking.rs), tears the engine down instead of
+                // holding an OS thread on a timer. The run records when it
+                // is due; the waker resumes it by replay, and this same arm
+                // then fires the remainder.
+                let reply = if effective_ms >= park_threshold_ms {
+                    match parking.try_park(&commands) {
+                        Ok(attempt) => {
+                            let park_result =
+                                state.storage.set_workflow_run_parked(run_id, due).await;
+                            let landed = match park_result {
+                                Ok(()) => Some(due),
+                                Err(error) => {
+                                    // Park bookkeeping failed: fall through
+                                    // to an in-process wait — slower, never
+                                    // wrong.
+                                    tracing::warn!(%run_id, %error, "could not park workflow run; keeping its engine");
+                                    None
+                                }
+                            };
+                            match parking.settle_park(attempt, landed, reply) {
+                                None => continue,
+                                Some(reply) => reply,
+                            }
+                        }
+                        Err(_refusal) => reply,
+                    }
+                } else {
+                    reply
+                };
+                let abandon = CancellationToken::new();
+                parking.arm_timer(timer_id, abandon.clone());
+                // The firing only reports; it writes nothing. The journal
+                // settles on the race's verdict via ConfirmTimer.
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = tokio::time::sleep(std::time::Duration::from_millis(effective_ms)) => {
+                            // Reporting only — the entry is completed by
+                            // ConfirmTimer once the race declares this
+                            // firing the winner. A firing the race ignores
+                            // (its wait() already took a completion) leaves
+                            // the entry `started`.
+                            let _ = reply.send(Ok(serde_json::json!({ "fired": true })));
+                        }
+                        () = abandon.cancelled() => {}
+                        () = cancellation.cancelled() => {
+                            let _ = reply.send(Err("WorkflowCancelledError: timer cancelled".into()));
+                        }
+                    }
+                });
+            }
+            HostCommand::ConfirmTimer { timer_id, reply } => {
+                parking.disarm_timer(timer_id);
+                let result = match timer_entries.get(&timer_id) {
+                    // Replayed-completed: nothing to write.
+                    Some(None) => Ok(()),
+                    Some(Some(entry_id)) => state
+                        .complete_workflow_journal_entry(
+                            *entry_id,
+                            serde_json::json!({"fired": true}),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    None => Err("WaitTimerError: unknown timer id".into()),
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::PostEvent { mut event, reply } => {
+                // Kind validation consumes no journal seq, so it is
+                // deterministic across live runs and replays alike.
+                event.kind = match normalise_run_event_kind(&event.kind) {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request_json = serde_json::json!({
+                    "action": "post", "kind": event.kind, "payload": event.payload,
+                });
+                let hash = journal_args_hash(&request_json);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    Some(entry) if entry.status == "completed" => entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed event entry has no result".to_string()),
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded event failure".to_string())),
+                    // Started: the original run crashed between intent and
+                    // completion. The row insert is idempotent on the entry
+                    // id, so re-completing never duplicates the event.
+                    Some(entry) => complete_event_post(&state, run_id, entry.id, event).await,
+                    None => {
+                        match state
+                            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                run_id,
+                                seq: current_seq,
+                                kind: "event".into(),
+                                args_hash: hash,
+                                request: request_json,
+                                effect_kind: None,
+                                idempotency_key: None,
+                                target_kind: None,
+                            })
+                            .await
+                        {
+                            Ok(intent) => {
+                                complete_event_post(&state, run_id, intent.id, event).await
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::AwaitEvent { request, reply } => {
+                if request.kinds.is_empty() {
+                    let _ = reply.send(Err(
+                        "RunEventError: kinds must contain at least one namespaced event kind"
+                            .into(),
+                    ));
+                    continue;
+                }
+                let kinds = match request
+                    .kinds
+                    .iter()
+                    .map(|kind| normalise_run_event_kind(kind))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(kinds) => kinds,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request_json = serde_json::json!({"action": "await", "kinds": kinds});
+                let hash = journal_args_hash(&request_json);
+                let existing = replay.get(current_seq as usize).cloned();
+                if existing
+                    .as_ref()
+                    .is_some_and(|entry| entry.args_hash != hash)
+                {
+                    let _ = reply.send(Err("NondeterministicReplayError".into()));
+                    continue;
+                }
+                if let Some(entry) = existing
+                    .as_ref()
+                    .filter(|entry| entry.status == "completed")
+                {
+                    if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
+                        await_replay_release(rank, &replay_release_rank, &replay_release_notify)
+                            .await;
+                    }
+                    let _ =
+                        reply.send(entry.result.clone().ok_or_else(|| {
+                            "completed await-event entry has no result".to_string()
+                        }));
+                    continue;
+                }
+                if let Some(entry) = existing.as_ref().filter(|entry| entry.status == "failed") {
+                    let _ = reply.send(Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded await-event failure".into())));
+                    continue;
+                }
+                let entry_id = match existing {
+                    Some(entry) => entry.id,
+                    None => match state
+                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                            run_id,
+                            seq: current_seq,
+                            kind: "await_event".into(),
+                            args_hash: hash,
+                            request: request_json,
+                            effect_kind: None,
+                            idempotency_key: None,
+                            target_kind: None,
+                        })
+                        .await
+                    {
+                        Ok(entry) => entry.id,
+                        Err(error) => {
+                            let _ = reply.send(Err(error.to_string()));
+                            continue;
+                        }
+                    },
+                };
+                let reply =
+                    match complete_await_event(&state, run_id, entry_id, current_seq, &kinds).await
+                    {
+                        Ok(Some(result)) => {
+                            let _ = reply.send(Ok(result));
+                            continue;
+                        }
+                        Ok(None) => reply,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    };
+                // Already parked by a sibling wait: this wait joins the park.
+                // A post wakes the parked run, and the replay re-reads here.
+                let mut reply = match parking.join_park(reply) {
+                    Ok(()) => continue,
+                    Err(reply) => reply,
+                };
+                // The same guard a timer or a hold honours (workflow/parking.rs)
+                // — a wait beside live work watches in process instead.
+                if let Ok(attempt) = parking.try_park(&commands) {
+                    let distant = chrono::Utc::now() + chrono::Duration::days(36500);
+                    let park_result = state
+                        .storage
+                        .park_workflow_run_if_no_matching_events(run_id, distant, &kinds)
+                        .await;
+                    let landed = matches!(park_result, Ok(true)).then_some(distant);
+                    let Some(returned) = parking.settle_park(attempt, landed, reply) else {
+                        continue;
+                    };
+                    reply = returned;
+                    match park_result {
+                        Ok(true) => unreachable!("a landed park holds its reply"),
+                        Ok(false) => {
+                            // The pending read and park are deliberately
+                            // separated by script work. The storage CAS
+                            // closes that window: if a matching post won,
+                            // consume it now instead of sleeping past it.
+                            match complete_await_event(
+                                &state,
+                                run_id,
+                                entry_id,
+                                current_seq,
+                                &kinds,
+                            )
+                            .await
+                            {
+                                Ok(Some(result)) => {
+                                    let _ = reply.send(Ok(result));
+                                }
+                                Ok(None) => {
+                                    let _ = reply.send(Err(
+                                        "WorkflowCancelledError: run changed state before event wait could park"
+                                            .into(),
+                                    ));
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error));
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error.to_string()));
+                            continue;
+                        }
+                    }
+                }
+                // The guard refused: watch for the post in process. The
+                // watcher ends when the script stops waiting (its receiver
+                // is dropped on cancellation or engine teardown).
+                let watch_state = state.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = reply.closed() => return,
+                            () = tokio::time::sleep(std::time::Duration::from_millis(
+                                REFUSED_PARK_WATCH_INTERVAL_MS,
+                            )) => {}
+                        }
+                        match complete_await_event(
+                            &watch_state,
+                            run_id,
+                            entry_id,
+                            current_seq,
+                            &kinds,
+                        )
+                        .await
+                        {
+                            Ok(Some(result)) => {
+                                let _ = reply.send(Ok(result));
+                                return;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+            HostCommand::Hold {
+                request,
+                cancellation,
+                reply,
+            } => {
+                // The raise-time rule is checked before a seq is consumed,
+                // so a refused hold is deterministic across live runs and
+                // replays alike and leaves the journal's sequence alone.
+                let verdicts = match request.validated_verdicts() {
+                    Ok(verdicts) => verdicts,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                let content = request.content.trim().to_owned();
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request_json = serde_json::json!({
+                    "action": "raise", "content": content, "verdicts": verdicts,
+                });
+                let hash = journal_args_hash(&request_json);
+                let existing = replay.get(current_seq as usize).cloned();
+                if existing
+                    .as_ref()
+                    .is_some_and(|entry| entry.args_hash != hash)
+                {
+                    let _ = reply.send(Err("NondeterministicReplayError".into()));
+                    continue;
+                }
+                if let Some(entry) = existing
+                    .as_ref()
+                    .filter(|entry| entry.status == "completed")
+                {
+                    if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
+                        await_replay_release(rank, &replay_release_rank, &replay_release_notify)
+                            .await;
+                    }
+                    let _ = reply.send(
+                        entry
+                            .result
+                            .clone()
+                            .ok_or_else(|| "completed hold entry has no result".to_string()),
+                    );
+                    continue;
+                }
+                if let Some(entry) = existing.as_ref().filter(|entry| entry.status == "failed") {
+                    let _ = reply.send(Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded hold failure".into())));
+                    continue;
+                }
+                let entry_id = match existing {
+                    Some(entry) => entry.id,
+                    None => match state
+                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                            run_id,
+                            seq: current_seq,
+                            kind: "hold".into(),
+                            args_hash: hash,
+                            request: request_json,
+                            effect_kind: None,
+                            idempotency_key: None,
+                            target_kind: None,
+                        })
+                        .await
+                    {
+                        Ok(entry) => entry.id,
+                        Err(error) => {
+                            let _ = reply.send(Err(error.to_string()));
+                            continue;
+                        }
+                    },
+                };
+                // Opening the hold is idempotent on the raising entry, so a
+                // started entry redone after a crash reads its own decision
+                // back instead of opening a second one.
+                let hold = match state
+                    .storage
+                    .create_workflow_run_hold(NewWorkflowRunHold {
+                        run_id,
+                        journal_entry_id: entry_id,
+                        content,
+                        verdicts,
+                    })
+                    .await
+                {
+                    Ok(hold) => hold,
+                    Err(error) => {
+                        let _ = reply.send(Err(error.to_string()));
+                        continue;
+                    }
+                };
+                // The journal intent can reach readers before the hold exists.
+                // Announce the open decision even when the run cannot park.
+                let _ = state
+                    .broadcast
+                    .send(ServerEvent::WorkflowRunUpdated { run_id });
+                match settle_answered_hold(&state, entry_id, hold.id).await {
+                    Ok(Some(result)) => {
+                        let _ = reply.send(Ok(result));
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+                // Already parked by a sibling wait: this hold joins the park
+                // rather than lowering the run's wake, which nothing but an
+                // answer can bring forward.
+                let reply = match parking.join_park(reply) {
+                    Ok(()) => continue,
+                    Err(reply) => reply,
+                };
+                // Parking honours the guards a durable timer wait does (the
+                // model in workflow/parking.rs), plus one of its own: an
+                // answered sibling must reach the script first, since it may
+                // be the winner of a concurrent race while this hold remains
+                // open. Raising a hold is itself idempotent, so when a guard
+                // refuses the park the engine simply stays up and watches
+                // the decision in process.
+                let answered_concurrent_hold = replay_has_answered_concurrent_hold(
+                    &state,
+                    run_id,
+                    replay.as_ref(),
+                    current_seq,
+                )
+                .await;
+                let admitted = if answered_concurrent_hold {
+                    None
+                } else {
+                    parking.try_park(&commands).ok()
+                };
+                let reply = if let Some(attempt) = admitted {
+                    let distant = chrono::Utc::now() + chrono::Duration::days(36500);
+                    #[cfg(test)]
+                    workflow_pause_test_hook::pause(PAUSE_BEFORE_HOLD_PARK, run_id).await;
+                    let park_result = state
+                        .storage
+                        .park_workflow_run_if_hold_open(run_id, distant, hold.id)
+                        .await;
+                    let landed = matches!(park_result, Ok(true)).then_some(distant);
+                    let Some(reply) = parking.settle_park(attempt, landed, reply) else {
+                        continue;
+                    };
+                    match park_result {
+                        Ok(true) => unreachable!("a landed park holds its reply"),
+                        Ok(false) => {
+                            // The storage CAS closes the window between
+                            // opening the hold and parking on it: an answer
+                            // that won the race is taken now instead of
+                            // being slept past.
+                            match settle_answered_hold(&state, entry_id, hold.id).await {
+                                Ok(Some(result)) => {
+                                    let _ = reply.send(Ok(result));
+                                }
+                                Ok(None) => {
+                                    let _ = reply.send(Err(
+                                        "WorkflowCancelledError: run changed state before the hold could park"
+                                            .into(),
+                                    ));
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error));
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error.to_string()));
+                            continue;
+                        }
+                    }
+                } else {
+                    reply
+                };
+                let watch_state = state.clone();
+                let hold_id = hold.id;
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = cancellation.cancelled() => {
+                                let _ = reply.send(Err(
+                                    "WorkflowCancelledError: hold cancelled".into(),
+                                ));
+                                return;
+                            }
+                            () = tokio::time::sleep(std::time::Duration::from_millis(
+                                REFUSED_PARK_WATCH_INTERVAL_MS,
+                            )) => {}
+                        }
+                        match settle_answered_hold(&watch_state, entry_id, hold_id).await {
+                            Ok(Some(result)) => {
+                                let _ = reply.send(Ok(result));
+                                return;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+            HostCommand::DeliverEvents { selection, reply } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let mut request_json = serde_json::to_value(&selection).expect("event selection");
+                request_json["action"] = serde_json::json!("deliver");
+                let hash = journal_args_hash(&request_json);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    Some(entry) if entry.status == "completed" => entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed event entry has no result".to_string()),
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded event failure".to_string())),
+                    // Started: the stamp is idempotent, so redoing it is safe.
+                    Some(entry) => {
+                        complete_events_delivery(&state, run_id, entry.id, current_seq, &selection)
+                            .await
+                    }
+                    None => {
+                        match state
+                            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                run_id,
+                                seq: current_seq,
+                                kind: "event".into(),
+                                args_hash: hash,
+                                request: request_json,
+                                effect_kind: None,
+                                idempotency_key: None,
+                                target_kind: None,
+                            })
+                            .await
+                        {
+                            Ok(intent) => {
+                                complete_events_delivery(
+                                    &state,
+                                    run_id,
+                                    intent.id,
+                                    current_seq,
+                                    &selection,
+                                )
+                                .await
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::OpenHeldWorker { open, reply } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let open = match replay.get(current_seq as usize) {
+                    Some(entry)
+                        if entry.kind == "worker"
+                            && entry.request.get("action").and_then(Value::as_str)
+                                == Some("open") =>
+                    {
+                        let recorded = entry
+                            .request
+                            .get("open")
+                            .cloned()
+                            .ok_or_else(|| {
+                                "recorded worker open has no creation envelope".to_string()
+                            })
+                            .and_then(|value| {
+                                serde_json::from_value::<HeldWorkerOpen>(value)
+                                    .map_err(|error| error.to_string())
+                            });
+                        match recorded {
+                            Ok(recorded)
+                                if held_worker_replay_matches(
+                                    &state.active_config(),
+                                    &open,
+                                    &recorded,
+                                ) =>
+                            {
+                                recorded
+                            }
+                            Ok(_) => {
+                                let _ = reply.send(Err("NondeterministicReplayError".into()));
+                                continue;
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        }
+                    }
+                    _ => match resolve_held_worker_open(&state, topic_id, open).await {
+                        Ok(open) => open,
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                            continue;
+                        }
+                    },
+                };
+                let request = serde_json::json!({
+                    "action": "open",
+                    "open": serde_json::to_value(&open).expect("held worker open serialises"),
+                });
+                let hash = journal_args_hash(&request);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    Some(entry) if entry.status == "completed" => entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed worker entry has no result".to_string()),
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded worker failure".to_string())),
+                    // Started: the original run crashed between intent and
+                    // completion. The worker id is the entry id, so
+                    // re-completing lands the same identity it would have.
+                    Some(entry) => complete_worker_open(&state, entry.id, &open).await,
+                    None => {
+                        match state
+                            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                run_id,
+                                seq: current_seq,
+                                kind: "worker".into(),
+                                args_hash: hash,
+                                request,
+                                effect_kind: None,
+                                idempotency_key: None,
+                                target_kind: None,
+                            })
+                            .await
+                        {
+                            Ok(intent) => complete_worker_open(&state, intent.id, &open).await,
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                };
+                if let Ok(value) = result.as_ref()
+                    && let Some(worker_id) = value
+                        .get("worker_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                {
+                    held_workers.insert(
+                        worker_id,
+                        HeldWorker {
+                            selected_model: Arc::new(std::sync::Mutex::new(open.model.clone())),
+                            open,
+                            session: Arc::new(std::sync::Mutex::new(None)),
+                            last_completed_at: Arc::new(std::sync::Mutex::new(chrono::Utc::now())),
+                        },
+                    );
+                }
+                let _ = reply.send(result);
+            }
+            HostCommand::CloseHeldWorker { worker_id, reply } => {
+                // Closing a worker that was never open, or is already closed,
+                // is a script error and consumes no journal seq — the same
+                // treatment event-kind validation gets, so the verdict is
+                // identical live and on replay.
+                if !held_workers.contains_key(&worker_id) {
+                    let _ = reply.send(Err(format!(
+                        "HeldWorkerError: worker {worker_id} is not an open worker of this run"
+                    )));
+                    continue;
+                }
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request = serde_json::json!({
+                    "action": "close", "worker_id": worker_id, "closed_by": "script",
+                });
+                let hash = journal_args_hash(&request);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    Some(entry) if entry.status == "completed" => entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed worker entry has no result".to_string()),
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded worker failure".to_string())),
+                    Some(entry) => {
+                        complete_worker_close(&state, entry.id, worker_id, "script").await
+                    }
+                    None => {
+                        match state
+                            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                run_id,
+                                seq: current_seq,
+                                kind: "worker".into(),
+                                args_hash: hash,
+                                request,
+                                effect_kind: None,
+                                idempotency_key: None,
+                                target_kind: None,
+                            })
+                            .await
+                        {
+                            Ok(intent) => {
+                                complete_worker_close(&state, intent.id, worker_id, "script").await
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                };
+                if result.is_ok() {
+                    held_workers.remove(&worker_id);
+                }
+                let _ = reply.send(result);
+            }
+            HostCommand::HeldWorkerStaleness { worker_id, reply } => {
+                let Some(worker) = held_workers.get(&worker_id) else {
+                    let _ = reply.send(Err(format!(
+                        "HeldWorkerError: worker {worker_id} is not an open worker of this run"
+                    )));
+                    continue;
+                };
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request = serde_json::json!({
+                    "action": "staleness", "worker_id": worker_id,
+                });
+                let hash = journal_args_hash(&request);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    // Replay returns the RECORDED reading. Idle time is
+                    // wall-clock, so a fresh measurement here would differ
+                    // from the one the script branched on live.
+                    Some(entry) if entry.status == "completed" => entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed worker entry has no result".to_string()),
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded worker failure".to_string())),
+                    existing => {
+                        let reading = held_worker_staleness_reading(&state.active_config(), worker);
+                        match existing {
+                            Some(entry) => state
+                                .complete_workflow_journal_entry(entry.id, reading.clone())
+                                .await
+                                .map(|_| reading)
+                                .map_err(|error| error.to_string()),
+                            None => {
+                                match state
+                                    .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                        run_id,
+                                        seq: current_seq,
+                                        kind: "worker".into(),
+                                        args_hash: hash,
+                                        request,
+                                        effect_kind: None,
+                                        idempotency_key: None,
+                                        target_kind: None,
+                                    })
+                                    .await
+                                {
+                                    Ok(intent) => state
+                                        .complete_workflow_journal_entry(intent.id, reading.clone())
+                                        .await
+                                        .map(|_| reading)
+                                        .map_err(|error| error.to_string()),
+                                    Err(error) => Err(error.to_string()),
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::BudgetSnapshot { reply } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request_json = serde_json::json!({ "budget": "snapshot" });
+                let hash = journal_args_hash(&request_json);
+                let result = match replay.get(current_seq as usize) {
+                    Some(entry) if entry.args_hash != hash => {
+                        Err("NondeterministicReplayError".into())
+                    }
+                    // Replay returns the RECORDED reading: the live counters
+                    // hold end-state by now, and a script that branched on
+                    // this value live must branch the same way again.
+                    Some(entry) if entry.status == "completed" => {
+                        let reading = entry
+                            .result
+                            .clone()
+                            .ok_or_else(|| "completed budget entry has no result".to_string());
+                        if reading
+                            .as_ref()
+                            .is_ok_and(|reading| reading["winding_down"] == true)
+                        {
+                            winding_down = true;
+                            let mut accounting = token_budget.lock().await;
+                            if accounting.closing_limit.is_none() && reading.is_ok() {
+                                accounting.closing_limit = Some(
+                                    completed_fallback_agent_usage_before(
+                                        &replay,
+                                        current_seq,
+                                        &budget,
+                                    )
+                                    .0
+                                    .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+                                    .saturating_add(accounting.replayed_working_credit),
+                                );
+                                accounting.replayed_working_credit = 0;
+                            }
+                        }
+                        reading
+                    }
+                    Some(entry) if entry.status == "failed" => Err(entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded budget failure".to_string())),
+                    existing => {
+                        let mut accounting = token_budget.lock().await;
+                        let spent = accounting.spent;
+                        let committed = spent
+                            .saturating_add(accounting.working_reserved)
+                            .saturating_add(accounting.closing_reserved);
+                        let snapshot_starts_wind_down = !winding_down
+                            && accounting.usage_unavailable_calls == 0
+                            && budget
+                                .reserved_closing_tokens
+                                .filter(|reserve| *reserve > 0)
+                                .is_some_and(|reserve| {
+                                    let working_limit = budget
+                                        .max_total_tokens
+                                        .unwrap_or(0)
+                                        .saturating_sub(reserve);
+                                    working_limit.saturating_sub(committed)
+                                        < working_token_reservation.unwrap_or(0)
+                                });
+                        let reading_winding_down = winding_down || snapshot_starts_wind_down;
+                        let usage_complete = accounting.usage_unavailable_calls == 0;
+                        let working_remaining = usage_complete
+                            .then(|| {
+                                budget.max_total_tokens.map(|limit| {
+                                    limit
+                                        .saturating_sub(budget.reserved_closing_tokens.unwrap_or(0))
+                                        .saturating_sub(spent)
+                                })
+                            })
+                            .flatten();
+                        let proposed_closing_limit = snapshot_starts_wind_down.then(|| {
+                            spent.saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+                        });
+                        let remaining = if !usage_complete {
+                            None
+                        } else if reading_winding_down {
+                            if snapshot_starts_wind_down {
+                                working_remaining
+                            } else {
+                                Some(accounting.closing_limit.unwrap_or(0).saturating_sub(spent))
+                            }
+                        } else {
+                            budget
+                                .max_total_tokens
+                                .map(|limit| limit.saturating_sub(spent))
+                        };
+                        let closing_remaining = usage_complete
+                            .then(|| {
+                                closing_partition_remaining(
+                                    budget.max_total_tokens,
+                                    budget.reserved_closing_tokens,
+                                    reading_winding_down
+                                        .then(|| {
+                                            proposed_closing_limit.or(accounting.closing_limit)
+                                        })
+                                        .flatten(),
+                                    spent,
+                                )
+                            })
+                            .flatten();
+                        let working_remaining = if !usage_complete {
+                            None
+                        } else if reading_winding_down {
+                            budget.max_total_tokens.map(|_| 0)
+                        } else {
+                            working_remaining
+                        };
+                        let mut reading = serde_json::json!({
+                            "spent": spent,
+                            "remaining": remaining,
+                            "working_remaining": working_remaining,
+                            "closing_remaining": closing_remaining,
+                            "winding_down": reading_winding_down,
+                            "usage_unavailable_calls": accounting.usage_unavailable_calls,
+                        });
+                        reading["per_route"] =
+                            terminal_budget_reading(&accounting, &budget)["per_route"].clone();
+                        let entry_id = match existing {
+                            Some(entry) => Ok(entry.id),
+                            None => state
+                                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                    run_id,
+                                    seq: current_seq,
+                                    kind: "budget".into(),
+                                    args_hash: hash,
+                                    request: request_json,
+                                    effect_kind: None,
+                                    idempotency_key: None,
+                                    target_kind: None,
+                                })
+                                .await
+                                .map(|intent| intent.id)
+                                .map_err(|error| error.to_string()),
+                        };
+                        match entry_id {
+                            Ok(entry_id) => match state
+                                .complete_workflow_journal_entry(entry_id, reading.clone())
+                                .await
+                            {
+                                Ok(_) => {
+                                    if snapshot_starts_wind_down {
+                                        winding_down = true;
+                                        accounting.closing_limit = proposed_closing_limit;
+                                        accounting.replayed_working_credit = 0;
+                                    }
+                                    Ok(reading)
+                                }
+                                Err(error) => Err(error.to_string()),
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            HostCommand::Gate {
+                request,
+                cancellation,
+                reply,
+            } => {
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let request_json = serde_json::to_value(&request).expect("gate request serialises");
+                let hash = journal_args_hash(&request_json);
+                let existing = replay.get(current_seq as usize).cloned();
+                let state = state.clone();
+                let work = parking.begin_work();
+                let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
+                let replay_release_rank = Arc::clone(&replay_release_rank);
+                let replay_release_notify = Arc::clone(&replay_release_notify);
+                // Spawned like agent calls: a model evaluation must not block
+                // log records and timer arms.
+                tokio::spawn(async move {
+                    let result = match existing {
+                        Some(entry) if entry.args_hash != hash => {
+                            Err("NondeterministicReplayError".into())
+                        }
+                        Some(entry) if entry.status == "completed" => {
+                            let result = entry
+                                .result
+                                .clone()
+                                .ok_or_else(|| "completed gate entry has no result".to_string());
+                            if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
+                                await_replay_release(
+                                    rank,
+                                    &replay_release_rank,
+                                    &replay_release_notify,
+                                )
+                                .await;
+                            }
+                            result
+                        }
+                        Some(entry) if entry.status == "failed" => Err(entry
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "recorded gate failure".to_string())),
+                        Some(entry) => {
+                            complete_gate_entry(&state, run_id, entry.id, request, cancellation)
+                                .await
+                        }
+                        None => {
+                            match state
+                                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                                    run_id,
+                                    seq: current_seq,
+                                    kind: "gate".into(),
+                                    args_hash: hash,
+                                    request: request_json,
+                                    effect_kind: None,
+                                    idempotency_key: None,
+                                    target_kind: None,
+                                })
+                                .await
+                            {
+                                Ok(intent) => {
+                                    complete_gate_entry(
+                                        &state,
+                                        run_id,
+                                        intent.id,
+                                        request,
+                                        cancellation,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error.to_string()),
+                            }
+                        }
+                    };
+                    let settled = work.settle();
+                    let _ = reply.send(result);
+                    settled.hand_off(run_id).await;
+                });
+            }
+            HostCommand::Deliver {
+                payload,
+                cancellation,
+                reply,
+            } => {
+                let request_json =
+                    serde_json::to_value(&payload).expect("effect payload serialises");
+                let hash = journal_args_hash(&request_json);
+                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let current_effect = effect_seq.load(Ordering::SeqCst);
+                let existing = replay.get(current_seq as usize);
+                let result = if let Some(entry) = existing {
+                    if entry.args_hash != hash {
+                        Err("NondeterministicReplayError".into())
+                    } else if entry.status == "failed" {
+                        // A terminal effect failure is part of the observed
+                        // run. Only a started effect enters recovery.
+                        Err(entry
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "recorded effect failure".to_string()))
+                    } else if entry.status == "completed" {
+                        entry
+                            .result
+                            .clone()
+                            .ok_or_else(|| "completed effect entry has no result".to_string())
+                            .and_then(|value| {
+                                serde_json::from_value(value).map_err(|error| error.to_string())
+                            })
+                    } else if let Some(key) = entry.idempotency_key {
+                        let capability = match capability_from_grant(
+                            Some(state.clone()),
+                            run_id,
+                            topic_id,
+                            Arc::clone(&state.storage),
+                            delivery_grant.as_ref(),
+                            payload.target.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(capability) => capability,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        };
+                        complete_effect_entry(
+                            &state,
+                            capability,
+                            entry.id,
+                            payload,
+                            cancellation,
+                            current_effect,
+                            key,
+                        )
+                        .await
+                    } else {
+                        Err("effect intent has no idempotency key".into())
+                    }
+                } else {
+                    let key = Uuid::new_v4();
+                    let capability = match capability_from_grant(
+                        Some(state.clone()),
+                        run_id,
+                        topic_id,
+                        Arc::clone(&state.storage),
+                        delivery_grant.as_ref(),
+                        payload.target.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(capability) => capability,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    };
+                    let effect_kind = match capability.effect_kind() {
+                        swage_workflow::EffectKind::IdempotencyKey => "idempotency_key",
+                        swage_workflow::EffectKind::CheckBeforeRedo => "check_before_redo",
+                    };
+                    match state
+                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                            run_id,
+                            seq: current_seq,
+                            kind: "effect".into(),
+                            args_hash: hash,
+                            request: request_json,
+                            effect_kind: Some(effect_kind.into()),
+                            idempotency_key: Some(key),
+                            target_kind: Some(capability.kind().into()),
+                        })
+                        .await
+                    {
+                        Ok(intent) => {
+                            complete_effect_entry(
+                                &state,
+                                capability,
+                                intent.id,
+                                payload,
+                                cancellation,
+                                current_effect,
+                                key,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                };
+                if result.is_ok() {
+                    effect_seq.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = reply.send(result);
+            }
+        }
+    }
+    while agent_tasks.join_next().await.is_some() {}
+}
+
+async fn await_replay_release(rank: u64, next: &AtomicU64, notify: &Notify) {
+    loop {
+        if next
+            .compare_exchange(rank, rank + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            notify.notify_waiters();
+            return;
+        }
+        notify.notified().await;
+    }
+}
+
+/// How often a wait that could not park — a hold, an event wait — re-reads
+/// what it waits for. Only reached when the park guard refused; a parked run
+/// is woken by the answer or the post itself.
+const REFUSED_PARK_WATCH_INTERVAL_MS: u64 = 200;
+
+#[cfg(test)]
+mod tests;

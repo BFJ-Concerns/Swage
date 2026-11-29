@@ -3853,6 +3853,19 @@
         },
         "type": "object"
       },
+      "ProviderAttemptDestination": {
+        "description": "Where a provider attempt was sent.",
+        "properties": {
+          "url": {
+            "description": "The URL the attempt requested, without any credentials it carried or\nits fragment, which is never sent. A query is part of the destination\nand stays. Registered secret values in it are masked before the\nrecord is kept, as they are in the attempt's request.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
       "ProviderAttemptOutcome": {
         "enum": [
           "outstanding",
@@ -3869,6 +3882,17 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderAttemptDestination"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where this attempt was sent, absent when the adapter that opened it\ncannot say. The destination is stated here and never inside\n`request`, whose shape is the provider's own."
           },
           "ended_at_ms": {
             "format": "uint64",
@@ -5366,6 +5390,13 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "external_reference": {
+            "description": "Where an `env` or `file` secret's value is read from: the\nenvironment variable's name or the file's path on the gateway host.\nAbsent for a managed secret, whose value the gateway holds.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "format": "uuid",

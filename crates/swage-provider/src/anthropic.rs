@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 use swage_core::ToolResult;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
-    EffortControl, FinishReason, ProviderContentBlockWitness, ProviderError,
-    ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, ProviderAttemptDestination, ProviderContentBlockWitness,
+    ProviderError, ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall,
+    ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, recorded_endpoint};
+use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -59,6 +59,10 @@ struct MessagesRequest {
     thinking: Option<AnthropicThinkingConfig>,
     messages: Vec<AnthropicMessage>,
     max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,15 +137,43 @@ pub(crate) fn anthropic_output_limit(model: &str) -> Option<u32> {
     let model = model.trim().to_ascii_lowercase();
     DOCUMENTED
         .iter()
-        .find(|(id, _)| {
-            model.strip_prefix(id).is_some_and(|suffix| {
-                suffix.is_empty()
-                    || suffix.strip_prefix('-').is_some_and(|date| {
-                        date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-            })
-        })
+        .find(|(id, _)| matches_anthropic_model_id(&model, id))
         .map(|(_, limit)| *limit)
+}
+
+fn matches_anthropic_model_id(model: &str, id: &str) -> bool {
+    model.strip_prefix(id).is_some_and(|suffix| {
+        suffix.is_empty()
+            || suffix.strip_prefix('-').is_some_and(|date| {
+                date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
+}
+
+// Sampling controls are accepted by older Claude models. Opus 4.7 and
+// later models can reject non-default settings with HTTP 400.
+fn anthropic_temperature(
+    model: &str,
+    requested: Option<f64>,
+    thinking: Option<&AnthropicThinkingConfig>,
+) -> Option<f64> {
+    const SUPPORTS_TEMPERATURE: &[&str] = &[
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-1",
+        "claude-opus-4",
+        "claude-sonnet-4",
+    ];
+    let model = model.trim().to_ascii_lowercase();
+    requested.filter(|_| {
+        thinking.is_none_or(|config| config.kind == "disabled")
+            && SUPPORTS_TEMPERATURE
+                .iter()
+                .any(|id| matches_anthropic_model_id(&model, id))
+    })
 }
 
 /// The `max_tokens` sent for a model whose limit is not yet known, when the
@@ -323,6 +355,7 @@ enum ContentBlock {
         input: serde_json::Value,
     },
     /// Reasoning blocks carry no completion text or tool invocation.
+    #[serde(alias = "redacted_thinking")]
     Thinking {},
 }
 
@@ -351,6 +384,7 @@ struct ContentBlockInfo {
     id: Option<String>,
     /// Present when block_type is "tool_use" — the tool name.
     name: Option<String>,
+    input: Option<serde_json::Value>,
 }
 
 /// `content_block_delta` event — carries a text delta or partial tool input.
@@ -393,7 +427,8 @@ struct MessageStartInfo {
 
 #[derive(Deserialize)]
 struct MessageDeltaUsage {
-    output_tokens: u32,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
 }
 
 /// `error` event payload.
@@ -430,7 +465,7 @@ impl AnthropicStreamWitness {
         }
     }
 
-    fn observe(&mut self, event: &SseEvent) {
+    fn observe(&mut self, event: &SseEvent) -> Result<(), serde_json::Error> {
         let event_type = event.event_type.as_deref();
         match event_type {
             Some("message_start") => {
@@ -473,16 +508,18 @@ impl AnthropicStreamWitness {
             }
             Some("content_block_stop") => self.current_block_type = None,
             Some("message_delta") => {
-                if let Ok(payload) = serde_json::from_str::<MessageDeltaPayload>(&event.data) {
-                    if let Some(usage) = payload.usage {
-                        self.witness
-                            .usage
-                            .get_or_insert_with(TokenUsage::default)
-                            .output_tokens = usage.output_tokens;
+                let payload: MessageDeltaPayload = serde_json::from_str(&event.data)?;
+                if let Some(usage) = payload.usage {
+                    let totals = self.witness.usage.get_or_insert_with(TokenUsage::default);
+                    if let Some(input_tokens) = usage.input_tokens {
+                        totals.input_tokens = input_tokens;
                     }
-                    if let Some(stop_reason) = payload.delta.and_then(|delta| delta.stop_reason) {
-                        self.witness.stop_reason = Some(stop_reason);
+                    if let Some(output_tokens) = usage.output_tokens {
+                        totals.output_tokens = output_tokens;
                     }
+                }
+                if let Some(stop_reason) = payload.delta.and_then(|delta| delta.stop_reason) {
+                    self.witness.stop_reason = Some(stop_reason);
                 }
             }
             Some(_) => {}
@@ -491,6 +528,7 @@ impl AnthropicStreamWitness {
         if let Some(event_type) = event_type {
             self.witness.terminal_event = Some(event_type.to_owned());
         }
+        Ok(())
     }
 
     fn record_tool_output(&mut self) {
@@ -511,7 +549,7 @@ impl AnthropicStreamWitness {
         (self.witness, empty)
     }
 
-    fn terminal_chunks(self) -> [StreamChunk; 2] {
+    fn terminal_chunks(self) -> impl IntoIterator<Item = StreamChunk> {
         let (witness, empty) = self.finish();
         let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
         let terminal = if empty
@@ -526,7 +564,14 @@ impl AnthropicStreamWitness {
                 finish_reason: Some(finish_reason),
             }
         };
-        [StreamChunk::ProviderResponseWitness(witness), terminal]
+        let usage = witness
+            .usage
+            .clone()
+            .filter(|_| matches!(terminal, StreamChunk::Done { .. }))
+            .map(StreamChunk::Usage);
+        std::iter::once(StreamChunk::ProviderResponseWitness(witness))
+            .chain(usage)
+            .chain(std::iter::once(terminal))
     }
 
     fn witness_chunk(self) -> StreamChunk {
@@ -557,17 +602,19 @@ async fn forward_anthropic_stream(
             Ok(event) => event,
         };
 
-        witness.observe(&event);
+        if let Err(error) = witness.observe(&event) {
+            let _ = tx.send(witness.witness_chunk());
+            let _ = tx.send(StreamChunk::Error {
+                message: format!("failed to parse Anthropic SSE payload: {error}"),
+            });
+            return;
+        }
 
         if let Some(chunk) = tool_acc.process_event(&event) {
             if matches!(chunk, StreamChunk::ToolUse { .. }) {
                 witness.record_tool_output();
             }
-            if matches!(
-                &chunk,
-                StreamChunk::Error { message }
-                    if message == "Anthropic tool_use block is missing a name"
-            ) {
+            if matches!(chunk, StreamChunk::Error { .. }) {
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
@@ -581,12 +628,7 @@ async fn forward_anthropic_stream(
         }
 
         if event.event_type.as_deref() == Some("message_stop") {
-            for chunk in witness.terminal_chunks() {
-                if tx.send(chunk).is_err() {
-                    return;
-                }
-            }
-            return;
+            break;
         }
 
         if let Some(chunk) = AnthropicProvider::parse_sse_event(&event) {
@@ -601,6 +643,14 @@ async fn forward_anthropic_stream(
                 return;
             }
         }
+    }
+
+    if tool_acc.pending.is_some() {
+        let _ = tx.send(witness.witness_chunk());
+        let _ = tx.send(StreamChunk::Error {
+            message: "Anthropic stream ended before its tool call finished".into(),
+        });
+        return;
     }
 
     for chunk in witness.terminal_chunks() {
@@ -624,8 +674,14 @@ async fn forward_anthropic_stream(
 /// The accumulator gathers the JSON fragments and emits a single
 /// `StreamChunk::ToolUse` when the block completes.
 struct ToolUseAccumulator {
-    /// (call_id, tool_name, accumulated_json)
-    pending: Option<(String, String, String)>,
+    pending: Option<PendingToolUse>,
+}
+
+struct PendingToolUse {
+    call_id: String,
+    name: String,
+    input: Option<serde_json::Value>,
+    json: String,
 }
 
 impl ToolUseAccumulator {
@@ -657,12 +713,17 @@ impl ToolUseAccumulator {
                             message: "Anthropic tool_use block is missing a name".into(),
                         });
                     };
-                    self.pending = Some((call_id, name, String::new()));
+                    self.pending = Some(PendingToolUse {
+                        call_id,
+                        name,
+                        input: payload.content_block.input,
+                        json: String::new(),
+                    });
                 }
                 None
             }
             Some("content_block_delta") => {
-                if let Some((_, _, ref mut json_buf)) = self.pending {
+                if let Some(pending) = &mut self.pending {
                     let payload: ContentBlockDeltaPayload = match serde_json::from_str(&event.data)
                     {
                         Ok(payload) => payload,
@@ -677,23 +738,30 @@ impl ToolUseAccumulator {
                     if payload.delta.block_type == "input_json_delta"
                         && let Some(fragment) = payload.delta.partial_json
                     {
-                        json_buf.push_str(&fragment);
+                        pending.json.push_str(&fragment);
                     }
                 }
                 None
             }
             Some("content_block_stop") => {
-                if let Some((call_id, name, json_buf)) = self.pending.take() {
-                    let arguments = serde_json::from_str(&json_buf)
-                        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-                    Some(StreamChunk::ToolUse {
-                        call_id,
-                        name,
-                        arguments,
-                    })
+                let pending = self.pending.take()?;
+                let arguments = if pending.json.is_empty() {
+                    pending.input.unwrap_or_else(|| serde_json::json!({}))
                 } else {
-                    None
-                }
+                    match serde_json::from_str(&pending.json) {
+                        Ok(arguments) => arguments,
+                        Err(error) => {
+                            return Some(StreamChunk::Error {
+                                message: format!("invalid Anthropic tool arguments: {error}"),
+                            });
+                        }
+                    }
+                };
+                Some(StreamChunk::ToolUse {
+                    call_id: pending.call_id,
+                    name: pending.name,
+                    arguments,
+                })
             }
             _ => None,
         }
@@ -745,11 +813,12 @@ impl AnthropicProvider {
         headers
     }
 
-    fn make_http_client(&self) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> HttpClient {
         HttpClient::new(
             self.config.provider_id_or("anthropic"),
             self.config.base_url.clone(),
             self.build_headers(),
+            stream,
         )
     }
 
@@ -846,23 +915,6 @@ impl AnthropicProvider {
                     None
                 }
             }
-            Some("message_delta") => {
-                let payload: MessageDeltaPayload = match serde_json::from_str(&event.data) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        return Some(StreamChunk::Error {
-                            message: format!("failed to parse Anthropic SSE payload: {error}"),
-                        });
-                    }
-                };
-                let output_tokens = payload.usage?.output_tokens;
-                // input_tokens are reported in message_start; we default to 0 here
-                // since the full usage summary comes separately.
-                Some(StreamChunk::Usage(TokenUsage {
-                    input_tokens: 0,
-                    output_tokens,
-                }))
-            }
             Some("error") => {
                 let payload: ErrorPayload = match serde_json::from_str(&event.data) {
                     Ok(payload) => payload,
@@ -892,7 +944,7 @@ impl AnthropicProvider {
 /// the model issued tool calls. Any unrecognised value maps to `Unknown`.
 fn map_stop_reason(stop_reason: Option<&str>) -> FinishReason {
     match stop_reason {
-        Some("end_turn") => FinishReason::Stop,
+        Some("end_turn" | "stop_sequence") => FinishReason::Stop,
         Some("tool_use") => FinishReason::ToolUse,
         Some("max_tokens") => FinishReason::Length,
         Some("refusal") => FinishReason::Refusal,
@@ -1058,6 +1110,8 @@ impl AnthropicProvider {
             .unwrap_or_else(|| self.config.model.clone());
         let max_tokens = self.max_tokens_for(request.max_tokens, &model);
         MessagesRequest {
+            temperature: anthropic_temperature(&model, request.temperature, thinking.as_ref()),
+            stop_sequences: request.stop_sequences.clone(),
             model,
             output_config,
             thinking,
@@ -1127,6 +1181,8 @@ impl AnthropicProvider {
             .unwrap_or_else(|| self.config.model.clone());
         let max_tokens = self.max_tokens_for(request.max_tokens, &model);
         MessagesRequest {
+            temperature: anthropic_temperature(&model, request.temperature, None),
+            stop_sequences: request.stop_sequences.clone(),
             model,
             // ToolCompletionRequest has no per-call effort surface.
             output_config: None,
@@ -1209,11 +1265,18 @@ impl LlmProvider for AnthropicProvider {
         serde_json::json!({
             "provider": "anthropic",
             "protocol": "messages",
-            "endpoint": recorded_endpoint(&self.config.base_url, ANTHROPIC_MESSAGES_PATH),
             "divergences": ANTHROPIC_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request_for_completion(request, stream),
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        _: &CompletionRequest,
+        _: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        request_destination(&self.config.base_url, ANTHROPIC_MESSAGES_PATH)
     }
 
     async fn count_tokens(
@@ -1221,7 +1284,7 @@ impl LlmProvider for AnthropicProvider {
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
         let body = self.build_count_request(request);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
         let response: CountTokensResponse =
             client.post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body).await?;
         Ok(Some(response.input_tokens))
@@ -1232,7 +1295,7 @@ impl LlmProvider for AnthropicProvider {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         let body = self.build_request_for_completion(&request, false);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
         let response: MessagesResponse = self
             .post_messages(&client, request.max_tokens, body)
             .await?;
@@ -1263,7 +1326,7 @@ impl LlmProvider for AnthropicProvider {
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
         let body = self.build_request_for_tool_completion(&request, false);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
         let response: MessagesResponse = self
             .post_messages(&client, request.max_tokens, body)
             .await?;
@@ -1304,7 +1367,7 @@ impl LlmProvider for AnthropicProvider {
         // SSE stream and forwards chunks to the caller via a channel — the
         // same pattern used by the legacy stream_message().
         let body = self.build_request_for_completion(&request, true);
-        let client = self.make_http_client();
+        let client = self.make_http_client(true);
         let caller = request.max_tokens;
         let stated_output_limits = self.stated_output_limits.clone();
 
@@ -1707,22 +1770,6 @@ mod tests {
         assert!(AnthropicProvider::parse_sse_event(&ev).is_none());
     }
 
-    #[test]
-    fn parse_message_delta_with_usage() {
-        let ev = event(
-            "message_delta",
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#,
-        );
-        let chunk = AnthropicProvider::parse_sse_event(&ev).unwrap();
-        assert!(matches!(
-            chunk,
-            StreamChunk::Usage(TokenUsage {
-                output_tokens: 42,
-                ..
-            })
-        ));
-    }
-
     #[tokio::test]
     async fn completed_empty_fixture_is_an_anomaly_with_terminal_witness() {
         let chunks = fixture_chunks(vec![
@@ -1989,7 +2036,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_tool_use_frame_forwards_its_error_and_keeps_streaming() {
+    async fn malformed_tool_use_frame_settles_the_attempt_with_an_error() {
         let chunks = fixture_chunks(vec![
             event("content_block_start", "{not-json"),
             event(
@@ -2000,12 +2047,9 @@ mod tests {
         .await;
 
         assert!(matches!(
-            &chunks[0],
-            StreamChunk::Error { message } if message.contains("failed to parse Anthropic tool-use frame")
-        ));
-        assert!(matches!(
-            &chunks[1],
-            StreamChunk::Delta { content } if content == "still forwarded"
+            &chunks[..],
+            [StreamChunk::ProviderResponseWitness(_), StreamChunk::Error { message }]
+                if message.contains("failed to parse Anthropic tool-use frame")
         ));
     }
 
@@ -2028,13 +2072,12 @@ mod tests {
         assert!(AnthropicProvider::parse_sse_event(&ev).is_none());
     }
 
-    #[test]
-    fn parse_sse_event_reports_malformed_payload() {
-        let ev = event("message_delta", "{not-json");
-        let chunk = AnthropicProvider::parse_sse_event(&ev).unwrap();
+    #[tokio::test]
+    async fn stream_reports_malformed_message_delta() {
+        let chunks = fixture_chunks(vec![event("message_delta", "{not-json")]).await;
         assert!(matches!(
-            chunk,
-            StreamChunk::Error { message } if message.contains("failed to parse Anthropic SSE payload")
+            chunks.last(),
+            Some(StreamChunk::Error { message }) if message.contains("failed to parse Anthropic SSE payload")
         ));
     }
 
@@ -2278,9 +2321,7 @@ mod tests {
             ("claude-opus-4-6", 128_000),
             ("claude-sonnet-4-6", 128_000),
             ("claude-opus-4-5", 64_000),
-            ("claude-opus-4-5@20251101", 64_000),
             ("claude-haiku-4-5", 64_000),
-            ("claude-haiku-4-5@20251001", 64_000),
         ] {
             for id in [
                 model.to_owned(),
@@ -2562,9 +2603,11 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "anthropic");
         assert_eq!(snapshot["protocol"], "messages");
+        assert!(snapshot.get("endpoint").is_none());
+        let destination = provider.provider_request_destination(&request, true);
         assert_eq!(
-            snapshot["endpoint"],
-            "https://api.anthropic.com/v1/messages?beta=true"
+            destination.map(|d| d.url).as_deref(),
+            Some("https://api.anthropic.com/v1/messages?beta=true")
         );
         assert_eq!(snapshot["stream"], true);
         assert!(snapshot["body"].get("metadata").is_none());

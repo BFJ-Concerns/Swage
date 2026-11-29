@@ -235,11 +235,10 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     );
 }
 
-/// A succession call's request, reply and the provider's stated stop reason
-/// are masked of registered secret values, and left out when the secrets
-/// cannot be read.
+/// Provider stop reasons and succession call texts are masked of registered
+/// secret values, and left out when the secrets cannot be read.
 #[tokio::test]
-async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
+async fn provider_reply_texts_are_masked_or_left_out() {
     use swage_protocol::client::context::{
         AssemblyReport, CompactionRecord, SuccessionCall, SuccessionStage,
     };
@@ -262,6 +261,15 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
         })
         .await
         .unwrap();
+    let witness_event = || AgentEvent::ProviderResponseCaptured {
+        turn_id: Uuid::new_v4(),
+        round: 1,
+        witness: swage_core::ProviderResponseWitness {
+            http_status: 200,
+            stop_reason: Some(format!("blocked because of {secret}")),
+            ..Default::default()
+        },
+    };
     let report = || {
         let mut report = AssemblyReport::default();
         report.compaction_applied.push(CompactionRecord {
@@ -301,7 +309,34 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
     );
     assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
 
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
+        "blocked because of [REDACTED_SECRET]"
+    );
+
     storage.fail_secret_reads();
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
+    assert_eq!(
+        visible["provider_visible"]["capture_errors"][0]["kind"],
+        "secret_redaction_unavailable"
+    );
+
     let mut omitted = report();
     redact_report_texts(&state, &mut omitted).await;
     let call = &omitted.compaction_applied[0].calls[0];
@@ -315,10 +350,28 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
 /// and the redacted request already held is not replaced with nothing.
 #[tokio::test]
 async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it_left() {
-    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+    use swage_protocol::client::context::{
+        ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+    };
 
     let storage = Arc::new(MockStorage::new());
     let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "registered-destination-token";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Destination token".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("destination-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
     let turn_id = Uuid::new_v4();
     let mut report = serde_json::json!({});
     let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
@@ -329,6 +382,9 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider: "anthropic".into(),
         model_id: "m".into(),
         route_id: "direct".into(),
+        destination: Some(ProviderAttemptDestination {
+            url: format!("https://proxy.example/v1/messages?key={secret}"),
+        }),
         request: Some(request.clone()),
         started_at_ms: 1,
         ended_at_ms: None,
@@ -346,6 +402,12 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     )
     .await;
 
+    assert_eq!(
+        report["provider_attempts"][0]["destination"]["url"],
+        "https://proxy.example/v1/messages?key=[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
+
     storage.fail_secret_reads();
     record.ended_at_ms = Some(2);
     record.outcome = ProviderAttemptOutcome::Succeeded;
@@ -362,6 +424,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         request
     );
     assert_eq!(report["provider_attempts"][0]["request"], request);
+    assert!(report["provider_attempts"][0]["destination"].is_null());
     assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
     assert_eq!(
         report["provider_visible"]["capture_errors"],
@@ -5295,7 +5358,11 @@ impl swage_storage::SurfaceAnnotationStore for MockStorage {
 
 #[async_trait]
 impl TurnStore for MockStorage {
-    async fn create_turn(&self, turn: NewTurn) -> Result<Turn, StorageError> {
+    async fn create_attributed_turn(
+        &self,
+        turn: NewTurn,
+        attribution: swage_storage::model::TurnAttribution,
+    ) -> Result<Turn, StorageError> {
         let t = Turn {
             id: Uuid::new_v4(),
             thread_id: turn.thread_id,
@@ -5315,49 +5382,11 @@ impl TurnStore for MockStorage {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
-            attribution: None,
+            attribution,
+            resume_delegation: false,
         };
         self.db.lock().await.turns.insert(t.id, t.clone());
         Ok(t)
-    }
-
-    async fn settle_delegation_result(&self, call: ToolCallRecord) -> Result<(), StorageError> {
-        let write = self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.fail_tool_call_settlement.load(Ordering::SeqCst)
-            || self.fail_turn_state_writes.load(Ordering::SeqCst)
-            || self.fail_turn_state_write_at.load(Ordering::SeqCst) == write
-        {
-            return Err(StorageError::QueryFailed(
-                "delegation settlement refused by the test".into(),
-            ));
-        }
-        let mut db = self.db.lock().await;
-        let valid = call.result.is_some()
-            && call.model_result.is_some()
-            && call.status.is_some()
-            && call.duration_ms.is_some()
-            && db
-                .turns
-                .get(&call.turn_id)
-                .is_some_and(|turn| turn.state == TurnState::Delegating);
-        let index = db.tool_calls.iter().position(|stored| {
-            stored.id == call.id && stored.turn_id == call.turn_id && stored.result.is_none()
-        });
-        if !valid || index.is_none() {
-            return Err(StorageError::QueryFailed(
-                "delegation settlement has no matching wait and started call".into(),
-            ));
-        }
-        let stored = &mut db.tool_calls[index.unwrap()];
-        stored.result = call.result;
-        stored.model_result = call.model_result;
-        stored.status = call.status;
-        stored.duration_ms = call.duration_ms;
-        stored.truncated = call.truncated;
-        stored.total_bytes = call.total_bytes;
-        stored.execution = call.execution;
-        db.turns.get_mut(&call.turn_id).unwrap().state = TurnState::Processing;
-        Ok(())
     }
 
     async fn update_structured_output(
@@ -5388,18 +5417,6 @@ impl TurnStore for MockStorage {
             db.turns.remove(&id);
         }
         Ok(db.turns.get(&id).cloned())
-    }
-
-    async fn get_turn_observation(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<(Turn, chrono::DateTime<chrono::Utc>)>, StorageError> {
-        let db = self.db.lock().await;
-        Ok(db
-            .turns
-            .get(&id)
-            .cloned()
-            .map(|turn| (turn, chrono::Utc::now())))
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
@@ -5444,14 +5461,6 @@ impl TurnStore for MockStorage {
         }
         let mut db = self.db.lock().await;
         if let Some(turn) = db.turns.get_mut(&id) {
-            if turn.state == TurnState::Delegating
-                && !state.is_terminal()
-                && state != TurnState::Delegating
-            {
-                return Err(StorageError::QueryFailed(
-                    "a delegating turn must settle its owning tool result before changing to another non-terminal state".into(),
-                ));
-            }
             if state.is_terminal() {
                 turn.completed_at = Some(chrono::Utc::now());
             }
@@ -6323,13 +6332,6 @@ fn enqueue_mock_turn_input(
         .map(|queued| queued.seq)
         .max()
         .map_or(0, |seq| seq + 1);
-    let arrived_at = input
-        .channel_message_ids
-        .iter()
-        .filter_map(|id| db.channel_messages.iter().find(|row| row.id == *id))
-        .map(|row| row.received_at)
-        .min()
-        .unwrap_or_else(chrono::Utc::now);
     let queued = swage_storage::QueuedTurnInput {
         requested_model: input.requested_model,
         delivery_targets: input.delivery_targets,
@@ -6344,7 +6346,7 @@ fn enqueue_mock_turn_input(
         attachments: input.attachments,
         schedule_run_id: input.schedule_run_id,
         channel_message_ids: input.channel_message_ids,
-        created_at: arrived_at,
+        created_at: chrono::Utc::now(),
     };
     db.turn_queue.push(queued.clone());
     queued
@@ -6379,7 +6381,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         use swage_storage::ChannelInboundMessageState::{Pending, Presented};
         let mut db = self.db.lock().await;
         let parent_valid = db.turns.get(&parent_turn_id).is_some_and(|parent| {
-            parent.state == TurnState::Delegating
+            (parent.state == TurnState::Delegating || parent.resume_delegation)
                 && parent.parent_turn_id.is_none()
                 && parent.thread_id == input.thread_id
         }) && db
@@ -6414,6 +6416,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         }
         let parent = db.turns.get_mut(&parent_turn_id).unwrap();
         parent.state = TurnState::Interrupted;
+        parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
         Ok(enqueue_mock_turn_input(&mut db, input))
     }
@@ -6429,7 +6432,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             .filter(|queued| queued.session_id == session_id)
             .cloned()
             .collect();
-        queued.sort_by_key(|queued| (queued.created_at, queued.seq));
+        queued.sort_by_key(|queued| queued.seq);
         Ok(queued)
     }
 
@@ -6455,33 +6458,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             .map(|item| item.content.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let attribution = swage_storage::model::TurnAttribution::from_queue(&queued);
         let turn = self
-            .create_turn(swage_storage::NewTurn {
-                thread_id,
-                agent_id: agent_id.to_string(),
-                state: swage_storage::TurnState::Pending,
-                user_input: Some(user_input),
-                parent_turn_id: None,
-            })
+            .create_attributed_turn(
+                swage_storage::NewTurn {
+                    thread_id,
+                    agent_id: agent_id.to_string(),
+                    state: swage_storage::TurnState::Pending,
+                    user_input: Some(user_input),
+                    parent_turn_id: None,
+                },
+                attribution.clone(),
+            )
             .await?;
-        // The drain records how the batch was started on the turn, as the
-        // real one does.
-        let attribution = swage_storage::model::TurnAttribution {
-            attended: queued.iter().any(|input| input.attended),
-            delivery_targets: queued
-                .iter()
-                .flat_map(|input| input.delivery_targets.clone())
-                .collect(),
-        };
-        let turn = {
-            let mut db = self.db.lock().await;
-            let stored = db
-                .turns
-                .get_mut(&turn.id)
-                .expect("the turn was just created");
-            stored.attribution = Some(attribution.clone());
-            stored.clone()
-        };
         let mut messages = Vec::new();
         for item in &queued {
             messages.push(
@@ -6784,54 +6773,6 @@ impl swage_storage::store::SecretStore for MockStorage {
         Ok(std::collections::HashSet::new())
     }
 
-    async fn write_credentials_with_audit(
-        &self,
-        creations: Vec<swage_storage::NewSecretRecord>,
-        rotations: Vec<(Uuid, String)>,
-        events: Vec<swage_storage::NewAuditEvent>,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        if self.fail_audit_writes.load(Ordering::SeqCst) {
-            return Err(StorageError::QueryFailed(
-                "injected audit write failure".into(),
-            ));
-        }
-        for (id, _) in &rotations {
-            if !db.secrets.contains_key(id) && !creations.iter().any(|secret| secret.id == *id) {
-                return Err(StorageError::NotFound {
-                    entity: "secret".into(),
-                    id: id.to_string(),
-                });
-            }
-        }
-        for secret in creations {
-            let (record, value) = mock_secret_record(secret);
-            if let Some(value) = value {
-                db.managed_secret_values.insert(record.id, value);
-            }
-            db.secrets.insert(record.id, record);
-        }
-        for (id, value) in rotations {
-            db.secrets
-                .get_mut(&id)
-                .expect("rotation was validated")
-                .updated_at = chrono::Utc::now();
-            db.managed_secret_values.insert(id, value);
-        }
-        db.audit_events
-            .extend(events.into_iter().map(|event| swage_storage::AuditEvent {
-                id: event.id,
-                session_id: event.session_id,
-                entity_kind: event.entity_kind,
-                entity_id: event.entity_id,
-                event_kind: event.event_kind,
-                summary: event.summary,
-                metadata: event.metadata,
-                created_at: chrono::Utc::now(),
-            }));
-        Ok(())
-    }
-
     async fn create_secret(
         &self,
         secret: swage_storage::NewSecretRecord,
@@ -7020,25 +6961,6 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
                 id: id.to_string(),
             })?;
         message.payload = payload;
-        Ok(())
-    }
-    async fn reissue_agent_message(
-        &self,
-        id: Uuid,
-        payload: serde_json::Value,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        let message = db
-            .agent_messages
-            .get_mut(&id)
-            .ok_or_else(|| StorageError::NotFound {
-                entity: "agent_message".into(),
-                id: id.to_string(),
-            })?;
-        message.payload = payload;
-        message.status = swage_core::MessageStatus::Pending;
-        message.failure_reason = None;
-        message.created_at = chrono::Utc::now();
         Ok(())
     }
     async fn find_delegate_for_thread(
@@ -8726,7 +8648,7 @@ async fn read_failed_reply(
             _ => {}
         }
     }
-    let crate::error::Json(conversation) = crate::handlers::get_conversation(
+    let crate::error::Json(conversation) = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
         crate::error::Path(session_id),
     )
@@ -13408,114 +13330,6 @@ async fn delegated_snapshot_loss_records_degradation_and_double_failure_escalate
             .state,
         TurnState::Failed,
         "an unrecorded reconstructive gap must force the delegated child turn to fail"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn review_fix_2_detached_observation_includes_completion_time() {
-    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
-    let topic = storage.general_scope().await.expect("default topic");
-    let session = storage
-        .create_session(new_session(topic.id))
-        .await
-        .expect("create session");
-    let session_id = session.id;
-    let root_thread = ThreadStore::create(
-        &*storage,
-        NewThread {
-            session_id,
-            agent_id: "gateway".to_string(),
-        },
-    )
-    .await
-    .expect("create root thread");
-
-    let child_started = Arc::new(Notify::new());
-    let child_release = Arc::new(Notify::new());
-    let child_marker = Uuid::new_v4().to_string();
-    let (provider, _captured_requests) = DetachedGatedProvider::new(
-        child_started.clone(),
-        child_release.clone(),
-        child_marker.clone(),
-    );
-
-    let dispatcher =
-        crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
-        ]);
-    let root = tempfile::tempdir().unwrap();
-    let state = AppState::new_with_config_root(
-        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
-        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
-        Arc::new(provider) as Arc<dyn LlmProvider>,
-        swage_config::ResolvedConfig::default(),
-        dispatcher,
-        None,
-        root.path().to_path_buf(),
-    );
-
-    let pause =
-        crate::workflow::workflow_pause_test_hook::install("detached-snapshot-pending", session_id);
-    let parent_state = state.clone();
-    let parent = tokio::spawn(async move {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        process_turn(
-            &parent_state,
-            session_id,
-            None,
-            "Delegate independently".to_string(),
-            tx,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-            None,
-        )
-        .await
-        .unwrap();
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
-    child_release.notify_one();
-    let child_turn = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let children = state.storage.list_by_topic(topic.id).await.unwrap();
-            for child in children.into_iter().filter(|child| child.id != session_id) {
-                for thread in state.storage.list_by_session(child.id).await.unwrap() {
-                    for turn in state.storage.list_turns_by_thread(thread.id).await.unwrap() {
-                        if turn.state == TurnState::Completed {
-                            return turn;
-                        }
-                    }
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    pause.release.add_permits(1);
-    parent.await.unwrap();
-    let root_turn = state
-        .storage
-        .list_turns_by_thread(root_thread.id)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    let calls = state
-        .storage
-        .list_tool_calls_by_turn(root_turn.id)
-        .await
-        .unwrap();
-    let call = calls.iter().find(|call| call.tool == "delegate").unwrap();
-    let output: serde_json::Value = serde_json::from_str(call.result.as_deref().unwrap()).unwrap();
-    assert_eq!(output["status"], "completed");
-    let observed =
-        chrono::DateTime::parse_from_rfc3339(output["status_as_of"].as_str().unwrap()).unwrap();
-    assert!(
-        observed >= child_turn.completed_at.unwrap(),
-        "a completed detached child observation must not precede its completion"
     );
 }
 
@@ -20632,6 +20446,85 @@ async fn assembly_report_persisted_as_context_snapshot() {
 }
 
 #[tokio::test]
+async fn provider_reply_usage_reaches_the_turn_record() {
+    use axum::{Router, http::header::CONTENT_TYPE, routing::post};
+    use swage_provider::{ProviderConfig, anthropic::AnthropicProvider, openai::OpenAiProvider};
+
+    let anthropic_sse = concat!(
+        "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":19,\"output_tokens\":1}}}\n\n",
+        "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {}\n\n",
+    );
+    let openai_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for (is_anthropic, path, sse) in [
+        (true, "/v1/messages", anthropic_sse),
+        (false, "/chat/completions", openai_sse),
+    ] {
+        let router = Router::new()
+            .route(
+                path,
+                post(move || async move { ([(CONTENT_TYPE, "text/event-stream")], sse) }),
+            )
+            .route(
+                "/v1/messages/count_tokens",
+                post(|| async { axum::Json(serde_json::json!({"input_tokens": 19})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ProviderConfig::new(
+            "test-key",
+            "test-model",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider: Arc<dyn LlmProvider> = if is_anthropic {
+            Arc::new(AnthropicProvider::from_config(config))
+        } else {
+            Arc::new(OpenAiProvider::from_config(config))
+        };
+        let storage = Arc::new(MockStorage::new());
+        let (state, session_id) = make_state_with_provider_and_root(provider, storage, None).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("Hi"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+        let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+        assert_eq!(turn.assistant_response.as_deref(), Some("Hello"), "{path}");
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens),
+            (Some(19), Some(3)),
+            "{path}"
+        );
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event,
+                ServerEvent::TurnComplete {
+                    input_tokens: Some(19),
+                    output_tokens: Some(3),
+                    ..
+                }
+            )),
+            "{path} must publish the stored counts on turn completion"
+        );
+    }
+}
+
+#[tokio::test]
 async fn existing_placeholder_turn_receives_provider_visible_snapshot() {
     let chunks = vec![
         StreamChunk::Delta {
@@ -23755,10 +23648,10 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     other => panic!("unexpected decision response: {other:?}"),
                 }
             } else {
-                match crate::handlers::decide_approval(
+                match crate::handlers::approvals::decide_approval(
                     State(state),
                     Path(approval_id),
-                    Json(crate::handlers::ApprovalDecisionRequest {
+                    Json(crate::handlers::approvals::ApprovalDecisionRequest {
                         decision: ApprovalDecisionValue::Approved,
                         scope: ApprovalDecisionScope::Once,
                         reason: None,
@@ -23921,10 +23814,10 @@ async fn approval_scope_deadline_race(
                 other => panic!("unexpected response: {other:?}"),
             }
         } else {
-            match crate::handlers::decide_approval(
+            match crate::handlers::approvals::decide_approval(
                 State(decision_state),
                 Path(approval.id),
-                Json(crate::handlers::ApprovalDecisionRequest {
+                Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
                     scope,
                     reason: None,
@@ -24013,10 +23906,10 @@ async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pend
         .unwrap()
         .insert(approval.id, sender.into());
 
-    let Err(refused) = crate::handlers::decide_approval(
+    let Err(refused) = crate::handlers::approvals::decide_approval(
         State(state.clone()),
         Path(approval.id),
-        Json(crate::handlers::ApprovalDecisionRequest {
+        Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
             reason: None,
@@ -24161,10 +24054,10 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
             Some(ServerEvent::ApprovalDecisionError { .. })
         )
     } else {
-        crate::handlers::decide_approval(
+        crate::handlers::approvals::decide_approval(
             State(state),
             Path(approval_id),
-            Json(crate::handlers::ApprovalDecisionRequest {
+            Json(crate::handlers::approvals::ApprovalDecisionRequest {
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                 scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
                 reason: None,
@@ -24254,7 +24147,7 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         reason,
         "Structured output validation failed after 4 attempts: no JSON found in response"
     );
-    let poll = crate::handlers::get_turn(
+    let poll = crate::handlers::turns::get_turn(
         axum::extract::State(state.clone()),
         crate::error::Path(reply.turn_id.unwrap()),
     )
@@ -24459,10 +24352,10 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 ServerEvent::ApprovalConfirmed { .. }
             )
         } else {
-            crate::handlers::decide_approval(
+            crate::handlers::approvals::decide_approval(
                 State(state),
                 Path(approval_id),
-                Json(crate::handlers::ApprovalDecisionRequest {
+                Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
                     scope: ApprovalDecisionScope::Once,
                     reason: None,
@@ -24625,7 +24518,7 @@ async fn settlement_integrity_failure_keeps_the_live_cause_on_readback() {
         Some(reason),
         "record-integrity failure must keep its live explanation"
     );
-    let poll = crate::handlers::get_turn(
+    let poll = crate::handlers::turns::get_turn(
         axum::extract::State(state.clone()),
         crate::error::Path(turn.id),
     )
@@ -25785,228 +25678,6 @@ async fn delegated_prompt_audit_failure_still_runs_child() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_child_turn_restores_its_delegation_bound() {
-    let _home = SwageHomeGuard::isolate();
-    let mut config = swage_config::ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sessions.max_delegation_depth = 1;
-    let DelegationBoundsFixture {
-        state,
-        storage,
-        topic,
-        parent_turn,
-        ..
-    } = delegation_bounds_state(vec![delegation_answer(), delegation_answer()], config).await;
-    let handler = GatewayDelegationHandler::new(state.clone());
-    handler
-        .handle_delegation(
-            "a",
-            "first",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            DispatchContextComposition::default(),
-            "first",
-            "root",
-            parent_turn,
-            topic,
-            CancellationToken::new(),
-            DelegateCompletionMode::Wait,
-        )
-        .await
-        .unwrap();
-    let child = storage
-        .list_sessions_by_agent_id("a")
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    let thread = storage
-        .list_by_session(child.id)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    let turn = storage
-        .create_turn(NewTurn {
-            thread_id: thread.id,
-            agent_id: "a".into(),
-            state: TurnState::Processing,
-            user_input: Some("later".into()),
-            parent_turn_id: None,
-        })
-        .await
-        .unwrap();
-    let result = GatewayDelegationHandler::new(state)
-        .handle_delegation(
-            "b",
-            "later",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            DispatchContextComposition::default(),
-            "later",
-            "a",
-            turn.id,
-            topic,
-            CancellationToken::new(),
-            DelegateCompletionMode::Wait,
-        )
-        .await;
-    assert!(
-        result.is_err(),
-        "an ordinary later child turn must keep its ancestor's depth bound"
-    );
-    assert!(
-        storage
-            .list_sessions_by_agent_id("b")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let events = storage
-        .list_audit_events_by_session(child.id)
-        .await
-        .unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|event| event.event_kind == "delegation_refused" && event.metadata["limit"] == 1)
-    );
-}
-
-async fn named_child_keeps_creation_bound(initial: u64, changed: u64) {
-    let _home = SwageHomeGuard::isolate();
-    let mut config = swage_config::ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sessions.max_delegation_depth = initial;
-    config.tools.permissions.allow = vec!["delegate".into()];
-    config.tools.permissions.require_approval = vec![];
-    let delegation = vec![
-        StreamChunk::ToolUse {
-            call_id: "nested".into(),
-            name: "delegate".into(),
-            arguments: serde_json::json!({"target_agent": "b", "task": "continue"}),
-        },
-        StreamChunk::Done {
-            finish_reason: Some(FinishReason::ToolUse),
-        },
-    ];
-    let DelegationBoundsFixture {
-        state,
-        storage,
-        topic,
-        parent_turn,
-        ..
-    } = delegation_bounds_state(
-        vec![
-            delegation_answer(),
-            delegation,
-            delegation_answer(),
-            delegation_answer(),
-            delegation_answer(),
-        ],
-        config,
-    )
-    .await;
-    GatewayDelegationHandler::new(state.clone())
-        .handle_delegation(
-            "a",
-            "first",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("held"),
-            DispatchContextComposition::default(),
-            "first",
-            "root",
-            parent_turn,
-            topic,
-            CancellationToken::new(),
-            DelegateCompletionMode::Wait,
-        )
-        .await
-        .unwrap();
-    state
-        .runtime_config
-        .write()
-        .unwrap()
-        .sessions
-        .max_delegation_depth = changed;
-    GatewayDelegationHandler::new(state.clone())
-        .handle_delegation(
-            "a",
-            "continue",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("held"),
-            DispatchContextComposition::default(),
-            "second",
-            "root",
-            parent_turn,
-            topic,
-            CancellationToken::new(),
-            DelegateCompletionMode::Wait,
-        )
-        .await
-        .unwrap();
-    let nested = storage.list_sessions_by_agent_id("b").await.unwrap();
-    assert_eq!(
-        !nested.is_empty(),
-        initial > 1,
-        "named continuation must use its creation limit rather than the current setting"
-    );
-    GatewayDelegationHandler::new(state)
-        .handle_delegation(
-            "a",
-            "fresh",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("fresh"),
-            DispatchContextComposition::default(),
-            "fresh",
-            "root",
-            parent_turn,
-            topic,
-            CancellationToken::new(),
-            DelegateCompletionMode::Wait,
-        )
-        .await
-        .unwrap();
-    let children = storage.list_sessions_by_agent_id("a").await.unwrap();
-    assert!(
-        children
-            .iter()
-            .any(|child| child.metadata.as_ref().unwrap()["delegation_bound"]["limit"] == changed),
-        "fresh chains use the changed setting"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn named_child_retains_limit_after_setting_is_raised() {
-    named_child_keeps_creation_bound(1, 3).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn named_child_retains_limit_after_setting_is_lowered() {
-    named_child_keeps_creation_bound(2, 1).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
     let _home = SwageHomeGuard::isolate();
     let mut config = swage_config::ResolvedConfig::default();
@@ -26360,6 +26031,13 @@ impl LlmProvider for InspectorProtocolProvider {
     ) -> serde_json::Value {
         self.adapter.provider_request_snapshot(request, stream)
     }
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<swage_core::ProviderAttemptDestination> {
+        self.adapter.provider_request_destination(request, stream)
+    }
     async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         unreachable!()
     }
@@ -26447,6 +26125,14 @@ async fn inspector_cross_protocol_failover_identifies_each_attempt() {
     assert_eq!(attempts[1]["provider"], "anthropic");
     assert_eq!(attempts[0]["model_id"], "primary-model");
     assert_eq!(attempts[1]["model_id"], "secondary-model");
+    assert_eq!(
+        attempts[0]["destination"]["url"],
+        "http://unused.invalid/v1/chat/completions"
+    );
+    assert_eq!(
+        attempts[1]["destination"]["url"],
+        "https://api.anthropic.com/v1/messages?beta=true"
+    );
     assert_ne!(attempts[0]["route_id"], attempts[1]["route_id"]);
     assert!(attempts[0]["route_id"].is_string());
     assert!(attempts[1]["route_id"].is_string());

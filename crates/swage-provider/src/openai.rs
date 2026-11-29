@@ -12,18 +12,16 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
-    EffortControl, FinishReason, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, ProviderAttemptDestination, ProviderError, Role, StreamChunk,
+    ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{HttpClient, SseEvent, recorded_endpoint};
+use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
-/// Known native-harness mismatch retained while this provider deliberately
-/// remains on Chat Completions. Recording it does not make it an admitted
-/// harness-parity divergence: a Responses API implementation is still needed.
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 
+/// How the Chat Completions envelope differs from the native GPT harness.
 const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
     "unresolved_product_defect",
     "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools",
@@ -58,6 +56,9 @@ pub(crate) fn openai_effort_capability() -> EffortCapability {
 pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     model.starts_with("gpt-5")
+        || model == "gpt-6"
+        || model.starts_with("gpt-6.")
+        || model.starts_with("gpt-6-")
         || model.starts_with("o1")
         || model.starts_with("o3")
         || model.starts_with("o4")
@@ -317,11 +318,12 @@ impl OpenAiProvider {
     }
 
     /// Construct the `HttpClient` for this provider.
-    fn make_http_client(&self) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> HttpClient {
         HttpClient::new(
             self.config.provider_id_or("openai"),
             self.config.base_url.clone(),
             self.build_headers(),
+            stream,
         )
     }
 
@@ -605,19 +607,15 @@ impl OpenAiProvider {
 
     /// Parse tool calls from an OpenAI response, normalising JSON string
     /// arguments into structured JSON.
-    fn parse_tool_calls(calls: &[OpenAiToolCall]) -> Vec<ToolCall> {
+    fn parse_tool_calls(calls: &[OpenAiToolCall]) -> Result<Vec<ToolCall>, ProviderError> {
         calls
             .iter()
             .map(|tc| {
-                // OpenAI sends arguments as a JSON string — parse it into a Value.
-                let arguments = serde_json::from_str(&tc.function.arguments)
-                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-
-                ToolCall {
-                    call_id: tc.id.clone(),
-                    name: tc.function.name.clone(),
-                    arguments,
-                }
+                parse_tool_call(
+                    tc.id.clone(),
+                    tc.function.name.clone(),
+                    &tc.function.arguments,
+                )
             })
             .collect()
     }
@@ -699,16 +697,21 @@ impl OpenAiProvider {
                     });
                 }
                 chunks.extend(refusal);
-                chunks.extend(
-                    tool_acc
-                        .take()
-                        .into_iter()
-                        .map(|tool_call| StreamChunk::ToolUse {
-                            call_id: tool_call.call_id,
-                            name: tool_call.name,
-                            arguments: tool_call.arguments,
-                        }),
-                );
+                match tool_acc.take() {
+                    Ok(calls) => {
+                        chunks.extend(calls.into_iter().map(|call| StreamChunk::ToolUse {
+                            call_id: call.call_id,
+                            name: call.name,
+                            arguments: call.arguments,
+                        }))
+                    }
+                    Err(error) => {
+                        chunks.push(StreamChunk::Error {
+                            message: error.to_string(),
+                        });
+                        return chunks;
+                    }
+                }
                 if let Some(usage) = usage {
                     chunks.push(usage);
                 }
@@ -733,9 +736,8 @@ impl OpenAiProvider {
             }
             chunks.extend(refusal);
 
-            if !chunks.is_empty() {
-                return chunks;
-            }
+            chunks.extend(usage);
+            return chunks;
         }
 
         // Usage information (sent in some streaming responses, often with
@@ -821,20 +823,25 @@ impl ToolCallAccumulator {
     }
 
     /// Drain all accumulated tool calls, returning them as complete ToolCalls.
-    fn take(&mut self) -> Vec<ToolCall> {
+    fn take(&mut self) -> Result<Vec<ToolCall>, ProviderError> {
         self.calls
             .drain(..)
-            .map(|acc| {
-                let arguments = serde_json::from_str(&acc.arguments)
-                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-                ToolCall {
-                    call_id: acc.id,
-                    name: acc.name,
-                    arguments,
-                }
-            })
+            .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
             .collect()
     }
+}
+
+fn parse_tool_call(call_id: String, name: String, json: &str) -> Result<ToolCall, ProviderError> {
+    // Some Chat Completions endpoints send an empty string for a call with no arguments.
+    let json = if json.is_empty() { "{}" } else { json };
+    let arguments = serde_json::from_str(json).map_err(|error| {
+        ProviderError::InvalidResponse(format!("invalid Chat Completions tool arguments: {error}"))
+    })?;
+    Ok(ToolCall {
+        call_id,
+        name,
+        arguments,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -859,11 +866,18 @@ impl LlmProvider for OpenAiProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "chat_completions",
-            "endpoint": recorded_endpoint(&self.config.base_url, CHAT_COMPLETIONS_PATH),
             "divergences": OPENAI_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": self.build_request(request, stream),
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        _: &CompletionRequest,
+        _: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        request_destination(&self.config.base_url, CHAT_COMPLETIONS_PATH)
     }
 
     async fn complete(
@@ -871,7 +885,7 @@ impl LlmProvider for OpenAiProvider {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         let body = self.build_request(&request, false);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
 
         let response: ChatCompletionsResponse =
             client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
@@ -902,7 +916,7 @@ impl LlmProvider for OpenAiProvider {
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
         let body = self.build_tool_request(&request, false);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
 
         let response: ChatCompletionsResponse =
             client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
@@ -922,6 +936,7 @@ impl LlmProvider for OpenAiProvider {
             .tool_calls
             .as_deref()
             .map(Self::parse_tool_calls)
+            .transpose()?
             .unwrap_or_default();
 
         let (content, finish_reason) = Self::message_outcome(&choice);
@@ -940,7 +955,7 @@ impl LlmProvider for OpenAiProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         let body = self.build_request(&request, true);
-        let client = self.make_http_client();
+        let client = self.make_http_client(true);
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client
@@ -961,7 +976,10 @@ impl LlmProvider for OpenAiProvider {
             let mut refused = false;
             let mut output = ModelOutputWitness::default();
 
-            'events: while let Some(result) = sse_stream.next().await {
+            let mut finish = None;
+            let mut usage = None;
+
+            while let Some(result) = sse_stream.next().await {
                 let event = match result {
                     Err(e) => {
                         let _ = tx.send(StreamChunk::Error {
@@ -969,37 +987,35 @@ impl LlmProvider for OpenAiProvider {
                         });
                         return;
                     }
-                    Ok(ev) => ev,
+                    Ok(event) => event,
                 };
 
-                // Emit accumulated tool calls before Done.
                 for chunk in
                     OpenAiProvider::parse_stream_event_chunks(&event, &mut tool_acc, &mut refused)
                 {
-                    let is_done = matches!(chunk, StreamChunk::Done { .. });
-
-                    // If we hit Done and there are remaining tool calls, emit them first.
-                    if is_done {
-                        let remaining = tool_acc.take();
-                        for tc in remaining {
-                            let tool_use = output.observe(StreamChunk::ToolUse {
-                                call_id: tc.call_id,
-                                name: tc.name,
-                                arguments: tc.arguments,
-                            });
-                            let _ = tx.send(tool_use.expect("a tool call is model output"));
+                    match chunk {
+                        StreamChunk::Done { .. } => finish = Some(chunk),
+                        StreamChunk::Usage(_) => usage = Some(chunk),
+                        StreamChunk::Error { .. } => {
+                            let _ = tx.send(chunk);
+                            return;
+                        }
+                        _ => {
+                            if let Some(chunk) = output.observe(chunk)
+                                && tx.send(chunk).is_err()
+                            {
+                                return;
+                            }
                         }
                     }
-
-                    let Some(chunk) = output.observe(chunk) else {
-                        let _ = tx.send(output.anomaly("Chat Completions"));
-                        return;
-                    };
-                    let _ = tx.send(chunk);
-                    if is_done {
-                        break 'events;
-                    }
                 }
+            }
+            // Chat Completions can send its final usage in a separate frame.
+            if let Some(done) = finish.and_then(|chunk| output.observe(chunk)) {
+                if let Some(usage) = usage {
+                    let _ = tx.send(usage);
+                }
+                let _ = tx.send(done);
             }
             if !output.completed {
                 let _ = tx.send(output.anomaly("Chat Completions"));
@@ -1429,7 +1445,12 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "openai");
         assert_eq!(snapshot["protocol"], "chat_completions");
-        assert_eq!(snapshot["endpoint"], "http://localhost/chat/completions");
+        assert!(snapshot.get("endpoint").is_none());
+        let destination = provider.provider_request_destination(&request, true);
+        assert_eq!(
+            destination.map(|d| d.url).as_deref(),
+            Some("http://localhost/chat/completions")
+        );
         assert_eq!(
             snapshot["divergences"],
             serde_json::json!([[
@@ -1693,7 +1714,7 @@ mod tests {
                 arguments: r#"{"location": "London"}"#.into(),
             },
         }];
-        let parsed = OpenAiProvider::parse_tool_calls(&calls);
+        let parsed = OpenAiProvider::parse_tool_calls(&calls).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].call_id, "call_1");
         assert_eq!(parsed[0].name, "get_weather");
@@ -1701,8 +1722,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_tool_calls_handles_malformed_arguments() {
-        // Malformed JSON string should fall back to empty object.
+    fn parse_tool_calls_rejects_malformed_arguments() {
         let calls = vec![OpenAiToolCall {
             id: "call_bad".into(),
             call_type: "function".into(),
@@ -1711,8 +1731,7 @@ mod tests {
                 arguments: "not valid json".into(),
             },
         }];
-        let parsed = OpenAiProvider::parse_tool_calls(&calls);
-        assert!(parsed[0].arguments.is_object());
+        assert!(OpenAiProvider::parse_tool_calls(&calls).is_err());
     }
 
     // --- Tool call accumulator ---
@@ -1741,7 +1760,7 @@ mod tests {
             }),
         });
 
-        let calls = acc.take();
+        let calls = acc.take().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].call_id, "call_1");
         assert_eq!(calls[0].name, "search");
@@ -1770,7 +1789,7 @@ mod tests {
             }),
         });
 
-        let calls = acc.take();
+        let calls = acc.take().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "tool_a");
         assert_eq!(calls[1].name, "tool_b");

@@ -751,8 +751,10 @@ them:
 - **Desktop app:** quit and reopen the app.
 - **Standalone process:** stop and start the process.
 
-Only the global `config.toml` needs the restart: it is read when the gateway
-starts and rewritten by Settings saves, which apply at once. A topic's or
+Only the global layer needs the restart: its `config.toml` and
+`instructions/` are read when the gateway starts, and each turn takes the
+running configuration's instructions as given. Settings saves rewrite the
+global `config.toml` and apply at once. A topic's or
 agent's `config.toml` and `instructions/` are read at each turn and overlaid
 on the running configuration, so an edit there applies to the next turn
 under that scope, in every session alike, with no restart.

@@ -324,36 +324,6 @@ impl SecretStore for SqliteStorage {
         .await
     }
 
-    async fn write_credentials_with_audit(
-        &self,
-        creations: Vec<NewSecretRecord>,
-        rotations: Vec<(Uuid, String)>,
-        events: Vec<crate::model::NewAuditEvent>,
-    ) -> Result<(), StorageError> {
-        self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            for secret in creations {
-                create_secret_record(&tx, secret)?;
-            }
-            let now = Utc::now().to_rfc3339();
-            for (id, value) in rotations {
-                tx.execute(
-                    "UPDATE secrets SET updated_at = ?2 WHERE id = ?1",
-                    params![id.to_string(), now],
-                )?;
-                if tx.changes() != 1 {
-                    return Err(rusqlite::Error::QueryReturnedNoRows);
-                }
-                store_managed_secret_value(&tx, id, &value, &now)?;
-            }
-            for event in events {
-                super::audit::insert_audit_event(&tx, event)?;
-            }
-            tx.commit()
-        })
-        .await
-    }
-
     async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError> {
         self.with_conn(move |conn| {
             conn.execute_batch("BEGIN IMMEDIATE")?;

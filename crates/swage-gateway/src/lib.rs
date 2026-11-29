@@ -9,7 +9,7 @@
 //!
 //! | Module | Responsibility |
 //! |--------|----------------|
-//! | [`handlers`] | HTTP route handlers for conversations, topics, and health |
+//! | [`handlers`] | HTTP route handlers, one module for each resource served |
 //! | [`websocket`] | WebSocket upgrade and bidirectional message protocol |
 //! | [`turn`] | Agent turn orchestration: provider streaming, tool dispatch, storage |
 //! | [`tool`] | Tool dispatch pipeline with permission checks and rate limiting |

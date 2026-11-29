@@ -9,7 +9,7 @@ use swage_core::{
     tool_result_reference,
 };
 
-use crate::model::{NewThread, Thread, ThreadBranch, ThreadState};
+use crate::model::{NewThread, Thread, ThreadBranch, ThreadState, TurnState};
 use crate::sqlite::SqliteStorage;
 use crate::store::ThreadStore;
 
@@ -477,11 +477,12 @@ impl ThreadStore for SqliteStorage {
                 })
                 .collect();
             let mut turn_id_map: HashMap<String, String> = HashMap::new();
+            let mut observed_turns = HashSet::new();
             for original_turn_id in messages
                 .iter()
                 .filter_map(|(turn_id, ..)| turn_id.as_ref())
             {
-                if turn_id_map.contains_key(original_turn_id) {
+                if !observed_turns.insert(original_turn_id) {
                     continue;
                 }
 
@@ -527,6 +528,18 @@ impl ThreadStore for SqliteStorage {
                     parent_turn_id,
                 )) = turn
                 {
+                    let recorded_state = state.parse::<TurnState>().map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            6,
+                            rusqlite::types::Type::Text,
+                            Box::new(StrError(error)),
+                        )
+                    })?;
+                    // A branch keeps recorded ancestor messages, but a turn
+                    // still executing belongs to the source thread alone.
+                    if !recorded_state.is_terminal() {
+                        continue;
+                    }
                     conn.execute(
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,

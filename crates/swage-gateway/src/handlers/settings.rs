@@ -1,0 +1,79 @@
+//! The gateway's settings (`/api/settings`) and the security checks of the
+//! install and of one topic (`/api/settings/security`,
+//! `/api/topics/{id}/settings/security`).
+
+use axum::extract::State;
+use uuid::Uuid;
+
+use crate::{
+    error::{ApiError, Json, Path},
+    settings::{SaveSettingsRequest, SettingsResponse},
+    state::AppState,
+};
+
+pub async fn get_settings(
+    State(state): State<AppState>,
+) -> Result<Json<SettingsResponse>, ApiError> {
+    Ok(Json(crate::settings::load_settings(&state).await?))
+}
+
+pub async fn save_settings(
+    State(state): State<AppState>,
+    Json(request): Json<SaveSettingsRequest>,
+) -> Result<Json<SettingsResponse>, ApiError> {
+    Ok(Json(crate::settings::save_settings(&state, request).await?))
+}
+
+pub async fn get_install_security_settings(
+    State(state): State<AppState>,
+) -> Result<Json<swage_protocol::client::security_settings::SecuritySettingsResponse>, ApiError> {
+    Ok(Json(
+        crate::security_settings::read_security_settings(
+            &state,
+            swage_protocol::client::security_settings::SettingsScope::Install,
+        )
+        .await?,
+    ))
+}
+
+pub async fn save_install_security_settings(
+    State(state): State<AppState>,
+    Json(request): Json<swage_protocol::client::security_settings::SaveSecuritySettingsRequest>,
+) -> Result<Json<swage_protocol::client::security_settings::SecuritySettingsResponse>, ApiError> {
+    Ok(Json(
+        crate::security_settings::save_security_settings(
+            &state,
+            swage_protocol::client::security_settings::SettingsScope::Install,
+            request,
+        )
+        .await?,
+    ))
+}
+
+pub async fn get_topic_security_settings(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+) -> Result<Json<swage_protocol::client::security_settings::SecuritySettingsResponse>, ApiError> {
+    Ok(Json(
+        crate::security_settings::read_security_settings(
+            &state,
+            swage_protocol::client::security_settings::SettingsScope::Topic { topic_id },
+        )
+        .await?,
+    ))
+}
+
+pub async fn save_topic_security_settings(
+    State(state): State<AppState>,
+    Path(topic_id): Path<Uuid>,
+    Json(request): Json<swage_protocol::client::security_settings::SaveSecuritySettingsRequest>,
+) -> Result<Json<swage_protocol::client::security_settings::SecuritySettingsResponse>, ApiError> {
+    Ok(Json(
+        crate::security_settings::save_security_settings(
+            &state,
+            swage_protocol::client::security_settings::SettingsScope::Topic { topic_id },
+            request,
+        )
+        .await?,
+    ))
+}

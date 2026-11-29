@@ -22,7 +22,6 @@ const HOSTILE_KEYWORDS: &[&str] = &[
     "exclusiveMinimum",
     "format",
     "if",
-    "items",
     "maxItems",
     "maxLength",
     "maximum",
@@ -82,6 +81,9 @@ fn project_schema(schema: &Value) -> Value {
             }
             "enum" if value.is_array() => {
                 projected.insert(key.clone(), value.clone());
+            }
+            "items" if value.is_object() => {
+                projected.insert(key.clone(), project_schema(value));
             }
             "properties" => {
                 if let Some(properties) = value.as_object() {
@@ -143,7 +145,6 @@ fn stripped_constraint_summary(keyword: &str, value: &Value) -> String {
             "allOf ({})",
             describe_schema_choices(value, "all of", "and")
         ),
-        "items" => describe_item_constraint(value),
         "const" | "minLength" | "pattern" => {
             format!("{keyword} ({})", describe_constant(value))
         }
@@ -219,44 +220,11 @@ fn describe_schema_choice(schema: &Value) -> String {
     }
 }
 
-fn describe_item_constraint(value: &Value) -> String {
-    let Some(object) = value.as_object() else {
-        return "items".to_string();
-    };
-
-    match object.get("type") {
-        Some(Value::String(kind)) => format!("items must be {}", indefinite_noun(kind)),
-        Some(Value::Array(kinds)) => {
-            let kinds: Vec<_> = kinds
-                .iter()
-                .filter_map(Value::as_str)
-                .map(indefinite_noun)
-                .collect();
-            if kinds.is_empty() {
-                "items".to_string()
-            } else {
-                format!("items must be {}", kinds.join(" or "))
-            }
-        }
-        _ => "items".to_string(),
-    }
-}
-
 fn is_null_schema_type(value: &Value) -> bool {
     matches!(value, Value::String(kind) if kind == "null")
         || value
             .as_array()
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == "null"))
-}
-
-fn indefinite_noun(kind: &str) -> String {
-    match kind {
-        "array" => "an array".to_string(),
-        "object" => "an object".to_string(),
-        "integer" => "an integer".to_string(),
-        "null" => "`null`".to_string(),
-        _ => format!("a {kind}"),
-    }
 }
 
 fn describe_constant(value: &Value) -> String {
@@ -481,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_tool_schema_describes_eight_choices_and_uses_plain_item_guidance() {
+    fn provider_tool_schema_describes_eight_choices_and_keeps_item_schemas() {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -490,7 +458,7 @@ mod tests {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "secret": {"type": "string", "description": "Do not expose this schema."}
+                            "label": {"type": "string", "description": "Label"}
                         }
                     }
                 }
@@ -511,19 +479,14 @@ mod tests {
 
         let projected = provider_tool_schema(&schema);
         let description = projected["description"].as_str().unwrap();
-        let changes_description = projected["properties"]["changes"]["description"]
-            .as_str()
-            .unwrap();
-
         assert!(description.contains("is `null`"));
         assert!(description.contains("requires `seventh`"));
         assert!(!description.contains("requires `eighth`"));
         assert!(description.contains("remaining alternatives are validated locally"));
         assert_eq!(
-            changes_description,
-            "Additional local validation applies for: items must be an object."
+            projected["properties"]["changes"]["items"]["properties"]["label"],
+            json!({"type": "string", "description": "Label"})
         );
-        assert!(!changes_description.contains("secret"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse,
 };
 
-use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord};
+use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
 
 use crate::provider::{
     LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
@@ -187,6 +187,14 @@ impl LlmProvider for RetryProvider {
         self.inner.provider_request_snapshot(request, stream)
     }
 
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        self.inner.provider_request_destination(request, stream)
+    }
+
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
         self.inner.effort_capability(model)
     }
@@ -302,6 +310,7 @@ impl LlmProvider for RetryProvider {
                         .unwrap_or_else(|| inner.model_id())
                         .to_owned(),
                     route_id: "direct".into(),
+                    destination: inner.provider_request_destination(&request, true),
                     request: Some(snapshot),
                     id: format!("{:032x}", rand::random::<u128>()),
                     round: 0,
@@ -997,6 +1006,16 @@ mod tests {
             "sequenced-stream"
         }
 
+        fn provider_request_destination(
+            &self,
+            _: &CompletionRequest,
+            _: bool,
+        ) -> Option<ProviderAttemptDestination> {
+            Some(ProviderAttemptDestination {
+                url: "https://provider.example/v1/sequenced".into(),
+            })
+        }
+
         async fn complete(
             &self,
             _: CompletionRequest,
@@ -1610,6 +1629,16 @@ mod tests {
             serde_json::json!({"provider": "probe", "stream": stream})
         }
 
+        fn provider_request_destination(
+            &self,
+            _: &CompletionRequest,
+            _: bool,
+        ) -> Option<ProviderAttemptDestination> {
+            Some(ProviderAttemptDestination {
+                url: "https://probe.example/v1".into(),
+            })
+        }
+
         fn effort_capability(&self, _: &str) -> Option<EffortCapability> {
             Some(EffortCapability::Levels {
                 levels: vec![swage_core::Effort::Low],
@@ -1683,6 +1712,50 @@ mod tests {
         assert_eq!(
             provider.provider_request_snapshot(&count_req(), true),
             serde_json::json!({"provider": "probe", "stream": true})
+        );
+    }
+
+    #[test]
+    fn provider_request_destination_delegates_to_the_wrapped_provider() {
+        let provider = RetryProvider::with_defaults(CountingProbe);
+        assert_eq!(
+            provider
+                .provider_request_destination(&count_req(), true)
+                .map(|d| d.url)
+                .as_deref(),
+            Some("https://probe.example/v1")
+        );
+    }
+
+    /// An attempt's record states the destination the wrapped provider gives
+    /// for the request, from the record that opens the attempt to the one
+    /// that settles it.
+    #[tokio::test]
+    async fn an_attempt_record_states_the_wrapped_providers_destination() {
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::new(Mutex::new(0)),
+                attempts: Mutex::new(vec![vec![StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                }]]),
+            },
+            zero_backoff(),
+        );
+
+        let destinations: Vec<Option<String>> = retry
+            .stream(count_req())
+            .filter_map(|chunk| {
+                futures::future::ready(match chunk {
+                    StreamChunk::ProviderAttempt(record) => Some(record.destination.map(|d| d.url)),
+                    _ => None,
+                })
+            })
+            .collect()
+            .await;
+
+        assert_eq!(
+            destinations,
+            vec![Some("https://provider.example/v1/sequenced".to_owned()); 2]
         );
     }
 }

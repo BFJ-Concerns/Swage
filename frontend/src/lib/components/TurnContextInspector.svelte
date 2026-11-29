@@ -143,6 +143,7 @@
   const servingAttempt = $derived(
     attempts.findLast((attempt) => attempt.outcome === "succeeded") ?? null,
   );
+  const attemptsById = $derived(new Map(attempts.map(attempt => [attempt.id, attempt])));
   const model = $derived(object(visible.effective_model));
   const effort = $derived(object(visible.effort));
   const requests = $derived(list(visible.requests).map(object));
@@ -205,7 +206,7 @@
         {#if model.provider_id}<p>Selected provider: {String(model.provider_id)}</p>{/if}
         {#if servingAttempt}
           <p>Served by: {servingAttempt.provider} · {servingAttempt.model_id} · route {servingAttempt.route_id}</p>
-          {#if object(servingAttempt.request).endpoint}<p>Endpoint: {String(object(servingAttempt.request).endpoint)}</p>{/if}
+          {#if servingAttempt.destination?.url}<p>Endpoint: {servingAttempt.destination.url}</p>{/if}
         {:else if attempts.length > 0}
           <p>Served by: {running ? "no attempt has answered yet" : "no attempt succeeded"}</p>
         {/if}
@@ -221,13 +222,15 @@
       <section aria-label="Provider requests">
         <h3>Provider requests</h3>
         {#each fullRequests as request}
-          {@const sent = request.attempt_id != null}
+          {@const attemptId = request.attempt_id}
+          {@const sent = attemptId != null}
+          {@const destination = typeof attemptId === "string" ? attemptsById.get(attemptId)?.destination?.url : undefined}
           <!-- A request with no attempt is the one prepared before the round
                began; the provider has not been sent it. -->
           {#if request.request != null}
             <details>
               <summary>{sent ? "Sent request" : "Prepared request, not yet sent"} · round {String(request.round)}</summary>
-              {#if object(request.request).endpoint}<p>Endpoint: {String(object(request.request).endpoint)}</p>{/if}
+              {#if destination}<p>Endpoint: {destination}</p>{/if}
               <pre>{JSON.stringify(blind(request.request), null, 2)}</pre>
             </details>
           {:else}
@@ -253,8 +256,8 @@
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
+              {#if attempt.destination?.url}<div>Endpoint: {attempt.destination.url}</div>{/if}
               {#if attempt.request}
-                {#if object(attempt.request).endpoint}<div>Endpoint: {String(object(attempt.request).endpoint)}</div>{/if}
                 <details>
                   <summary>Attempt request</summary>
                   <pre>{JSON.stringify(blind(attempt.request), null, 2)}</pre>

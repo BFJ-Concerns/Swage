@@ -1,0 +1,436 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::extract::State;
+use serde_json::Value;
+use swage_storage::{
+    NewWorkflowJournalIntent, NewWorkflowRun, SqliteStorage, Storage, TopicStore, WorkflowStore,
+};
+use swage_workflow::{EventDelivery, GateRequest, RunEventPost};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use super::evaluate_run_gate;
+
+use crate::error::Path;
+use crate::state::AppState;
+use crate::workflow::host::HostCommand;
+use crate::workflow::run_event::complete_event_post;
+use crate::workflow::run_projection::get_run;
+use crate::workflow::start::source_hash;
+use crate::workflow::test_support::{
+    ScriptedGateProvider, event_gate_fixture, send_post_event, spawn_event_loop,
+};
+
+struct RecordingGateProvider {
+    model_id: &'static str,
+    calls: AtomicUsize,
+    requests: std::sync::Mutex<Vec<swage_core::CompletionRequest>>,
+}
+
+impl RecordingGateProvider {
+    fn new(model_id: &'static str) -> Self {
+        Self {
+            model_id,
+            calls: AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl swage_provider::LlmProvider for RecordingGateProvider {
+    fn model_id(&self) -> &str {
+        self.model_id
+    }
+
+    async fn complete(
+        &self,
+        request: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().expect("requests").push(request);
+        Ok(swage_core::CompletionResponse {
+            content: r#"{"wake":true,"reasoning":"event is decisive"}"#.into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: swage_core::FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unimplemented!("gate evaluations use complete")
+    }
+
+    fn stream(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        unimplemented!("gate evaluations use complete")
+    }
+}
+
+async fn configured_event_gate_fixture() -> (
+    Arc<SqliteStorage>,
+    AppState,
+    swage_storage::WorkflowRunRecord,
+    Arc<RecordingGateProvider>,
+    Arc<RecordingGateProvider>,
+) {
+    let default_provider_model = "default-provider-model";
+    let selected_provider_model = "provider-facing-model";
+    let default = Arc::new(RecordingGateProvider::new(default_provider_model));
+    let selected = Arc::new(RecordingGateProvider::new(selected_provider_model));
+    let provider = Arc::new(swage_provider::failover::FailoverProvider::with_defaults(
+        vec![
+            Arc::clone(&default) as Arc<dyn swage_provider::LlmProvider>,
+            Arc::clone(&selected) as Arc<dyn swage_provider::LlmProvider>,
+        ],
+    ));
+    let config = swage_config::ResolvedConfig {
+        models: swage_config::ModelCatalogConfig {
+            default: "default".into(),
+            entries: [
+                (
+                    "default".into(),
+                    swage_config::ModelEndpointConfig {
+                        provider_id: "default-provider".into(),
+                        model_id: default_provider_model.into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "gate-alias".into(),
+                    swage_config::ModelEndpointConfig {
+                        provider_id: "selected-provider".into(),
+                        model_id: selected_provider_model.into(),
+                        aliases: vec!["cheap-gate".into()],
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        },
+        providers: swage_config::ProviderCatalogConfig {
+            default: "default-provider".into(),
+            entries: ["default-provider", "selected-provider"]
+                .into_iter()
+                .map(|id| (id.into(), swage_config::ProviderEndpointConfig::default()))
+                .collect(),
+        },
+        ..Default::default()
+    };
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source_hash: source_hash("return null"),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let entry = state
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 0,
+            kind: "event".into(),
+            args_hash: "test-event".into(),
+            request: serde_json::json!({"kind": "completion"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("event intent");
+    complete_event_post(
+        &state,
+        run.id,
+        entry.id,
+        RunEventPost {
+            kind: "worker.completion".into(),
+            payload: serde_json::json!({"worker": "w1"}),
+        },
+    )
+    .await
+    .expect("pending event");
+    (storage, state, run, default, selected)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_gate_model_sends_the_catalogue_entries_model_id() {
+    let (_storage, state, run, _default, selected) = configured_event_gate_fixture().await;
+
+    evaluate_run_gate(
+        &state,
+        run.id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: Some("cheap-gate".into()),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("gate verdict");
+
+    let requests = selected.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model.as_deref(), Some("provider-facing-model"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_gate_model_reaches_its_non_default_provider() {
+    let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
+
+    evaluate_run_gate(
+        &state,
+        run.id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: Some("gate-alias".into()),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("gate verdict");
+
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_uses_the_default_model_and_provider() {
+    let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
+
+    evaluate_run_gate(
+        &state,
+        run.id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("gate verdict");
+
+    assert_eq!(default.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+    let requests = default.requests.lock().expect("requests");
+    assert_eq!(requests[0].model.as_deref(), Some("default-provider-model"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_gate_model_retains_the_catalogue_error() {
+    let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
+
+    let error = evaluate_run_gate(
+        &state,
+        run.id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: Some("missing".into()),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("unknown model");
+
+    assert_eq!(
+        error,
+        "RunEventError: gate model 'missing' is not in the configured model catalogue"
+    );
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+}
+
+async fn send_gate(
+    tx: &mpsc::UnboundedSender<HostCommand>,
+    criteria: &str,
+) -> Result<Value, String> {
+    let (reply, receive) = oneshot::channel();
+    tx.send(HostCommand::Gate {
+        request: GateRequest {
+            criteria: criteria.into(),
+            model: None,
+        },
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .expect("gate");
+    receive.await.expect("gate reply")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn suppressed_events_ride_the_next_wake_and_metrics_derive() {
+    let provider = Arc::new(ScriptedGateProvider {
+        replies: std::sync::Mutex::new(std::collections::VecDeque::from([
+            r#"{"wake": false, "reasoning": "only one pipeline has settled"}"#,
+            r#"{"wake": true, "reasoning": "both pipelines settled with evidence"}"#,
+        ])),
+        calls: AtomicUsize::new(0),
+    });
+    let (storage, state, run) = event_gate_fixture(Arc::clone(&provider)).await;
+    let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
+
+    let first = send_post_event(
+        &tx,
+        "worker.completion",
+        serde_json::json!({"worker": "w1"}),
+    )
+    .await
+    .expect("first post");
+    assert_eq!(first["seq"], 1);
+    let suppressed = send_gate(&tx, "wake when every pipeline has settled")
+        .await
+        .expect("first gate");
+    assert_eq!(suppressed["wake"], false);
+    assert_eq!(suppressed["read_up_to_seq"], 1);
+
+    // The suppressed event is still pending: the next gate reads it
+    // again beside the new one — suppression consumes nothing.
+    send_post_event(
+        &tx,
+        "worker.completion",
+        serde_json::json!({"worker": "w2"}),
+    )
+    .await
+    .expect("second post");
+    let waking = send_gate(&tx, "wake when every pipeline has settled")
+        .await
+        .expect("second gate");
+    assert_eq!(waking["wake"], true);
+    assert_eq!(waking["events"].as_array().expect("events").len(), 2);
+    assert_eq!(waking["read_up_to_seq"], 2);
+
+    let (reply, receive) = oneshot::channel();
+    tx.send(HostCommand::DeliverEvents {
+        selection: EventDelivery::Through { up_to_seq: 2 },
+        reply,
+    })
+    .expect("deliver");
+    let delivered = receive.await.expect("deliver reply").expect("delivered");
+    assert_eq!(delivered["delivered"], 2);
+    drop(tx);
+    task.await.expect("host loop");
+
+    let detail = get_run(State(state), Path(run.id)).await.expect("detail").0;
+    assert_eq!(detail.wake_metrics.gate_evaluations, 2);
+    assert_eq!(detail.wake_metrics.gate_wakes, 1);
+    assert_eq!(detail.wake_metrics.gate_suppressions, 1);
+    assert_eq!(detail.wake_metrics.events_posted, 2);
+    assert_eq!(detail.wake_metrics.events_pending, 0);
+    let kinds: Vec<_> = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal")
+        .into_iter()
+        .map(|entry| entry.kind)
+        .collect();
+    assert_eq!(kinds, ["event", "gate", "event", "gate", "event"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_treats_an_unfamiliar_event_kind_as_wakeable_data() {
+    let provider = Arc::new(ScriptedGateProvider {
+        replies: std::sync::Mutex::new(std::collections::VecDeque::from([
+            r#"{"wake": true, "reasoning": "the custom signal requires attention"}"#,
+        ])),
+        calls: AtomicUsize::new(0),
+    });
+    let (_storage, state, run) = event_gate_fixture(Arc::clone(&provider)).await;
+    let (tx, task) = spawn_event_loop(state, run.id, run.topic_id, vec![]);
+
+    send_post_event(
+        &tx,
+        " experiment.signal-v2 ",
+        serde_json::json!({"outcome": "unexpected"}),
+    )
+    .await
+    .expect("post unfamiliar kind");
+    let verdict = send_gate(&tx, "wake for novel experimental outcomes")
+        .await
+        .expect("gate unfamiliar kind");
+
+    assert_eq!(verdict["wake"], true);
+    assert_eq!(verdict["events"][0]["kind"], "experiment.signal-v2");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    drop(tx);
+    task.await.expect("host loop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_posts_and_gates_return_recorded_results_without_reexecution() {
+    let provider = Arc::new(ScriptedGateProvider {
+        replies: std::sync::Mutex::new(std::collections::VecDeque::from([
+            r#"{"wake": false, "reasoning": "nothing decisive yet"}"#,
+        ])),
+        calls: AtomicUsize::new(0),
+    });
+    let (storage, state, run) = event_gate_fixture(Arc::clone(&provider)).await;
+    let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
+    send_post_event(
+        &tx,
+        "worker.escalation",
+        serde_json::json!({"worker": "w1"}),
+    )
+    .await
+    .expect("post");
+    let live = send_gate(&tx, "wake on any escalation")
+        .await
+        .expect("gate");
+    assert_eq!(live["wake"], false);
+    drop(tx);
+    task.await.expect("first loop");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+    // Resume: the same script steps replay against the journal. The post
+    // finds its existing row (no duplicate event) and the gate returns
+    // its recorded verdict without consulting the model again.
+    let replay = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal");
+    let (tx, task) = spawn_event_loop(state, run.id, run.topic_id, replay);
+    let replayed_post = send_post_event(
+        &tx,
+        "worker.escalation",
+        serde_json::json!({"worker": "w1"}),
+    )
+    .await
+    .expect("replayed post");
+    assert_eq!(replayed_post["seq"], 1);
+    let replayed_gate = send_gate(&tx, "wake on any escalation")
+        .await
+        .expect("replayed gate");
+    assert_eq!(replayed_gate["wake"], false);
+    drop(tx);
+    task.await.expect("second loop");
+    assert_eq!(
+        storage
+            .list_workflow_run_events(run.id)
+            .await
+            .expect("events")
+            .len(),
+        1,
+        "the replayed post duplicated nothing"
+    );
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the replayed gate never re-consulted the model"
+    );
+}
