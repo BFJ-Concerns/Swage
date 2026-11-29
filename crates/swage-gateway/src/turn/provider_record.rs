@@ -83,15 +83,33 @@ pub(crate) async fn apply_provider_snapshot_event(
     };
     match event {
         AgentEvent::ProviderAttempt { mut record, .. } => {
-            if let Some(request) = record.request.take() {
-                record.request = match redact_provider_visible_request(state, request).await {
-                    Ok(request) => Some(request),
-                    Err(_) => {
-                        append_provider_visible_capture_error(report_json, record.round);
-                        // A settlement carries the request its attempt left
-                        // with: what was redacted when it left still stands.
-                        recorded_attempt_request(report_json, &record.id)
+            let secrets = if record.request.is_some()
+                || record.destination.is_some()
+                || record.error.is_some()
+            {
+                known_secret_values(state).await.ok()
+            } else {
+                None
+            };
+            if secrets.is_none() && (record.request.is_some() || record.destination.is_some()) {
+                append_provider_visible_capture_error(report_json, record.round);
+            }
+            if let Some(destination) = &mut record.destination {
+                if let Some(secrets) = &secrets {
+                    mask_text(&mut destination.url, secrets);
+                } else {
+                    record.destination = None;
+                }
+            }
+            if let Some(mut request) = record.request.take() {
+                record.request = match &secrets {
+                    Some(secrets) => {
+                        mask_json_strings(&mut request, secrets);
+                        Some(request)
                     }
+                    // A settlement carries the request its attempt left
+                    // with: what was redacted when it left still stands.
+                    None => recorded_attempt_request(report_json, &record.id),
                 };
                 let requests = provider_visible_array(report_json, "requests");
                 // Replace the provisional pre-stream snapshot with concrete
@@ -115,11 +133,11 @@ pub(crate) async fn apply_provider_snapshot_event(
                 }
             }
             if let Some(error) = &mut record.error {
-                match known_secret_values(state).await {
-                    Ok(secrets) => {
-                        mask_text(error, &secrets);
+                match &secrets {
+                    Some(secrets) => {
+                        mask_text(error, secrets);
                     }
-                    Err(_) => {
+                    None => {
                         *error =
                             "Error detail omitted because secret redaction was unavailable".into();
                     }
@@ -161,7 +179,18 @@ pub(crate) async fn apply_provider_snapshot_event(
                 }
             }
         }
-        AgentEvent::ProviderResponseCaptured { round, witness, .. } => {
+        AgentEvent::ProviderResponseCaptured {
+            round, mut witness, ..
+        } => {
+            if let Some(mut reason) = witness.stop_reason.take() {
+                match known_secret_values(state).await {
+                    Ok(secrets) => {
+                        mask_text(&mut reason, &secrets);
+                        witness.stop_reason = Some(reason);
+                    }
+                    Err(_) => append_provider_visible_capture_error(report_json, round),
+                }
+            }
             append_provider_visible_response(report_json, round, witness);
         }
         AgentEvent::ProviderReasoningCaptured {

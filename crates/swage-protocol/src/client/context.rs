@@ -240,6 +240,10 @@ pub struct ProviderAttemptRecord {
     /// Stable position in the provider chain, independent of retry number and
     /// cooldown order. A standalone provider uses `direct`.
     pub route_id: String,
+    /// Where this attempt was sent, absent when the adapter that opened it
+    /// cannot say. The destination is stated here and never inside
+    /// `request`, whose shape is the provider's own.
+    pub destination: Option<ProviderAttemptDestination>,
     /// Concrete provider-visible request for this attempt, omitted if secret
     /// redaction could not be completed when the attempt left.
     #[ts(optional, type = "unknown")]
@@ -250,6 +254,17 @@ pub struct ProviderAttemptRecord {
     pub ended_at_ms: Option<u64>,
     pub outcome: ProviderAttemptOutcome,
     pub error: Option<String>,
+}
+
+/// Where a provider attempt was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderAttemptDestination {
+    /// The URL the attempt requested, without any credentials it carried or
+    /// its fragment, which is never sent. A query is part of the destination
+    /// and stays. Registered secret values in it are masked before the
+    /// record is kept, as they are in the attempt's request.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
