@@ -39,7 +39,7 @@ describe("settings api", () => {
 
     expect(fetch).toHaveBeenCalledWith("/api/settings/providers/llama/models", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify(draft),
     });
   });

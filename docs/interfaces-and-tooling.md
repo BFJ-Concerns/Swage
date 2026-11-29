@@ -63,16 +63,24 @@ without it.
 
 Whatever the binding, a page on another site cannot drive the gateway. A
 WebSocket, or a request that changes anything, that a browser marks as
-made by another site's page is refused. The browser's `Sec-Fetch-Site`
-says so, and no page can set it. A browser that does not send it is judged
-by its `Origin` against the address the request was sent to (`Host`, or a
-proxy's `X-Forwarded-Host`). A browser sends no `Sec-Fetch-Site` on a
-WebSocket, so the gateway's page presents a token on each socket it opens.
-It reads that token from the gateway (`/api/page-token`); the gateway makes
-it anew at each start, and another site's page cannot read it. The gateway's own page is served however it
-was reached: directly, by another machine's name, through a proxy, in the
-desktop app, or from the frontend's development server. The command line,
-devices and channels send no `Origin` and are served as before.
+made by another site's page is refused. Where the browser sends
+`Sec-Fetch-Site`, that header decides, and no page can set it. Browsers send
+it only to an `https` or loopback address, never on a WebSocket, and not to
+a page loaded over plain HTTP by another machine's name or address. Without
+it, a request is judged by its `Origin` against the address the request was
+sent to (`Host`, or a proxy's `X-Forwarded-Host`). So that a proxy which
+rewrites `Host` cannot make that comparison refuse the gateway's own page,
+the page marks its requests as its own. It presents a token on each socket
+it opens, read from the gateway (`/api/page-token`); the gateway makes the
+token anew at each start, and another site's page cannot read it. On every
+other request that can change something, the page sets the
+`x-swage-page-request` header, which another site's page cannot send. The
+gateway's own page is served however it was reached: directly, by another
+machine's name, through a proxy, in the desktop app, or from the frontend's
+development server. A proxy must pass `Origin`, `Sec-Fetch-Site`, the
+socket's `page_token` query and the `x-swage-page-request` header on
+unchanged. The command line, devices and channels send no `Origin` and are
+served as before.
 
 The gateway generates the token on its first start, in `gateway-token` in
 the data root, readable only by its owner. A client gets it by pairing

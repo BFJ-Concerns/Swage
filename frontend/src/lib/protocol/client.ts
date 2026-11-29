@@ -75,6 +75,10 @@ import type { WriteSurfaceModuleRequest } from "./WriteSurfaceModuleRequest";
 import type { WriteSurfaceModuleResponse } from "./WriteSurfaceModuleResponse";
 import { ApiError } from "../api/error";
 
+/** The header the gateway's own page sets on a request that can change
+ * something; another site's page cannot send it. */
+export const PAGE_REQUEST_HEADER = "x-swage-page-request";
+
 let baseUrl = "";
 
 /** Prefix every request with a base URL (empty means same-origin). */
@@ -82,17 +86,33 @@ export function setClientBaseUrl(url: string): void {
   baseUrl = url;
 }
 
+/**
+ * The fetch options for a request to the gateway: a JSON body where
+ * there is one, and on a request that can change something the header
+ * that marks it as the gateway's own page's.
+ */
+export function gatewayRequestInit(method: string, body?: unknown): RequestInit {
+  const init: RequestInit = { method };
+  const headers: Record<string, string> = {};
+  if (method !== "GET") {
+    headers[PAGE_REQUEST_HEADER] = "1";
+  }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  if (Object.keys(headers).length > 0) {
+    init.headers = headers;
+  }
+  return init;
+}
+
 async function request<T>(
   method: string,
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const init: RequestInit = { method };
-  if (body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(body);
-  }
-  const response = await fetch(`${baseUrl}${path}`, init);
+  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);
   }

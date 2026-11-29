@@ -7,6 +7,7 @@ import type { VoiceCapabilitiesResponse } from "../protocol/VoiceCapabilitiesRes
 import type { SynthesiseSpeechRequest } from "../protocol/SynthesiseSpeechRequest";
 import type { CreateScheduleRequest } from "../protocol/CreateScheduleRequest";
 import type { Schedule } from "../protocol/Schedule";
+import { gatewayRequestInit } from "../protocol/client";
 import { ApiError } from "./error";
 
 let baseUrl = "";
@@ -20,14 +21,7 @@ async function request(
   method: string,
   body?: unknown,
 ): Promise<Response> {
-  const init: RequestInit = { method };
-
-  if (body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(body);
-  }
-
-  const response = await fetch(`${baseUrl}${path}`, init);
+  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);
   }

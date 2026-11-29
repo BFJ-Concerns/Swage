@@ -33,3 +33,11 @@ pub struct PageTokenResponse {
 pub struct PageTokenQuery {
     pub page_token: String,
 }
+
+/// The header the gateway's own page sets on every request that can change
+/// something, so that the request is served where the browser sends no
+/// `Sec-Fetch-Site` and a proxy has rewritten the address `Origin` is
+/// compared with. A browser sends this header for a page on another site
+/// only after a CORS preflight the gateway answers, and the gateway answers
+/// none; a form post cannot carry it at all.
+pub const PAGE_REQUEST_HEADER: &str = "x-swage-page-request";

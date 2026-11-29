@@ -8,21 +8,26 @@
 //! something (any method but `GET`, `HEAD` and `OPTIONS`), that a page on
 //! another site made is refused.
 //!
-//! Which site made it, the browser says itself: `Sec-Fetch-Site`, which no
-//! page can set and a proxy passes on unchanged, reads `same-origin` for the
-//! gateway's own page wherever it was loaded from — directly, by another
-//! machine's name, through any proxy, the desktop shell, or the frontend's
-//! development server. A browser that sends no `Sec-Fetch-Site` is judged
-//! by its `Origin` instead, against the address the request was sent to:
+//! Which site made it, the browser says itself where it sends
+//! `Sec-Fetch-Site`, which no page can set and a proxy passes on unchanged:
+//! `same-origin` for the gateway's own page wherever it was loaded from.
+//! Browsers send it only to an `https` or loopback address, though. A page
+//! loaded over plain HTTP by another machine's name or address gets none,
+//! and a browser sends none on a WebSocket handshake. Without it a request
+//! is judged by its `Origin` against the address the request was sent to:
 //! its `Host`, or the `X-Forwarded-Host` a proxy that rewrites `Host` adds.
 //! A request with no `Origin` — the command-line client, a device, a
 //! channel, a script — is not a page's and is served as before.
 //!
-//! A browser sends no `Sec-Fetch-Site` on a WebSocket handshake, so behind
-//! a proxy that rewrites `Host` and adds no `X-Forwarded-Host` the
-//! comparison would refuse the gateway's own page. A socket that presents
-//! this run's page token ([`crate::page_token`]), which only a page of the
-//! gateway's own origin can read, is the gateway's page's and is served.
+//! Behind a proxy that rewrites `Host` and adds no `X-Forwarded-Host`, that
+//! comparison would refuse the gateway's own page, so the page says it is
+//! the gateway's in a way another site's page cannot. A socket presents this
+//! run's page token ([`crate::page_token`]), which only a page of the
+//! gateway's own origin can read. Any other request that can change
+//! something carries [`PAGE_REQUEST_HEADER`], which a browser sends for
+//! another site's page only after a CORS preflight the gateway answers;
+//! the gateway answers none, and a form post cannot carry a header at all.
+//! A proxy must pass both on unchanged.
 
 use axum::body::Body;
 use std::sync::Arc;
@@ -31,6 +36,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+
+use swage_protocol::client::page_token::PAGE_REQUEST_HEADER;
 
 use crate::error::ApiError;
 use crate::page_token::PageToken;
@@ -60,7 +67,12 @@ fn refusal(request: &Request<Body>, page_token: &PageToken) -> Option<ApiError> 
     if !can_change_anything(request.method(), headers) {
         return None;
     }
-    if is_upgrade(headers) && page_token.presented_on(request.uri()) {
+    let page_says_its_own = if is_upgrade(headers) {
+        page_token.presented_on(request.uri())
+    } else {
+        headers.contains_key(PAGE_REQUEST_HEADER)
+    };
+    if page_says_its_own {
         return None;
     }
     let same_site = match headers.get(FETCH_SITE) {
@@ -248,6 +260,25 @@ mod tests {
             ("origin", "http://127.0.0.1:8000"),
         ];
         assert_eq!(status("GET", "/api/read", &reading).await, 200);
+    }
+
+    /// A page loaded over plain HTTP by another machine's name gets no
+    /// `Sec-Fetch-Site`; behind a proxy that rewrites `Host` and adds no
+    /// `X-Forwarded-Host`, its writes are served by the header it sets on
+    /// them, and refused without it.
+    #[tokio::test]
+    async fn a_write_carrying_the_page_header_is_served() {
+        let proxied = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "http://box.lan:8080"),
+        ];
+        assert_eq!(status("POST", "/api/change", &proxied).await, 403);
+        let marked = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "http://box.lan:8080"),
+            (PAGE_REQUEST_HEADER, "1"),
+        ];
+        assert_eq!(status("POST", "/api/change", &marked).await, 200);
     }
 
     /// A socket that presents this run's page token is the gateway's own
