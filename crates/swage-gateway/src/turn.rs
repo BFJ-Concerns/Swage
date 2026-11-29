@@ -162,6 +162,66 @@ pub(super) async fn process_turn_with_composition_and_focus(
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
 ) -> Result<(), GatewayError> {
+    // Every path a turn can fail on ends here, so what a failed turn leaves
+    // — its explanation, and the message it was asked — is settled once
+    // for all of them rather than at each exit.
+    let mut prepared_turn_id = existing_turn_id;
+    let asked = (!reuse_persisted_input).then(|| input.clone());
+    let result = Box::pin(coordinate_turn(
+        state,
+        session_id,
+        target_thread_id,
+        input,
+        ws_tx,
+        subscription,
+        output_schema_override,
+        max_output_retries_override,
+        effort_override,
+        cancellation_override,
+        existing_turn_id,
+        attendance,
+        composition,
+        agent_call_scope,
+        compaction_focus,
+        requested_model,
+        provider_failure_observer,
+        workflow_run_id,
+        reuse_persisted_input,
+        &mut prepared_turn_id,
+    ))
+    .await;
+    if let (Err(error), Some(turn_id)) = (&result, prepared_turn_id) {
+        turn_release::settle_failed_turn(state, session_id, turn_id, error, asked.as_ref()).await;
+    }
+    result
+}
+
+/// The turn itself, from admission to settlement. `prepared_turn_id` is
+/// filled in once the turn's record exists, so the caller can settle a
+/// turn that fails after that point.
+#[allow(clippy::too_many_arguments)]
+async fn coordinate_turn(
+    state: &AppState,
+    session_id: Uuid,
+    target_thread_id: Option<Uuid>,
+    input: TurnInput,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    subscription: Arc<Mutex<SubscriptionState>>,
+    output_schema_override: Option<serde_json::Value>,
+    max_output_retries_override: Option<u32>,
+    effort_override: Option<swage_core::Effort>,
+    cancellation_override: Option<CancellationToken>,
+    existing_turn_id: Option<Uuid>,
+    attendance: TurnAttendance,
+    composition: DispatchContextComposition,
+    agent_call_scope: Option<Uuid>,
+    compaction_focus: Option<String>,
+    requested_model: Option<String>,
+    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_run_id: Option<Uuid>,
+    reuse_persisted_input: bool,
+    prepared_turn_slot: &mut Option<Uuid>,
+) -> Result<(), GatewayError> {
     let TurnInput {
         text: content,
         attachments,
@@ -288,6 +348,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 .id
         }
     };
+    *prepared_turn_slot = Some(prepared_turn_id);
 
     if session
         .metadata

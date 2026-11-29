@@ -361,27 +361,40 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
+    let input = crate::turn::TurnInput::text(brief).with_origin(MessageOrigin::Platform);
     // The curator's session belongs to the conversation's topic, so the
-    // draw follows that topic's experimentation switches and pins.
-    let config = curator_session_config(state, curator_session_id).await?;
-    crate::experimentation::select_session_variant(
-        state,
-        &config.experimentation,
-        crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
-        &[],
-        "default",
-        curator_session_id,
-        Some(turn_id),
-    )
-    .await
-    .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
-    let reply = crate::automated_turn::run_placeholder_turn(
-        state,
-        curator_session_id,
-        crate::turn::TurnInput::text(brief).with_origin(MessageOrigin::Platform),
-        turn_id,
-    )
-    .await?;
+    // draw follows that topic's experimentation switches and pins. A topic
+    // whose configuration cannot be read fails this turn, which then no
+    // longer holds the curator session against the next pass.
+    let drawn = async {
+        let config = curator_session_config(state, curator_session_id).await?;
+        crate::experimentation::select_session_variant(
+            state,
+            &config.experimentation,
+            crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
+            &[],
+            "default",
+            curator_session_id,
+            Some(turn_id),
+        )
+        .await
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))
+    }
+    .await;
+    if let Err(error) = drawn {
+        crate::turn::turn_release::settle_failed_turn(
+            state,
+            curator_session_id,
+            turn_id,
+            &error,
+            Some(&input),
+        )
+        .await;
+        return Err(error);
+    }
+    let reply =
+        crate::automated_turn::run_placeholder_turn(state, curator_session_id, input, turn_id)
+            .await?;
     let writes = state.storage.list_tool_calls_by_turn(turn_id).await?;
     // A write the curator attempted and the store refused is a fact lost if
     // the position advances past it: the pass fails here, and the stretch
@@ -1019,6 +1032,57 @@ mod tests {
             "{memory}"
         );
         assert!(!memory.contains(swage_context::memory::READ_ROUTE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_over_an_unreadable_topic_configuration_fails_and_the_next_runs_once_it_is_mended()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![vec![
+                StreamChunk::Delta {
+                    content: "Nothing to keep".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]],
+            root.path(),
+        )
+        .await;
+        let topic = swage_storage::TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "Broken".into(),
+                slug: "broken".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let topic_dir = topic.location().data_dir(root.path());
+        std::fs::create_dir_all(&topic_dir).unwrap();
+        std::fs::write(topic_dir.join("config.toml"), "not valid toml =").unwrap();
+        let session_id = create_curator_session(&state, topic.id, None)
+            .await
+            .unwrap();
+
+        let error = run_curator_turn(&state, session_id, "Brief".into())
+            .await
+            .expect_err("an unreadable topic configuration fails the pass");
+        let thread =
+            crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session_id, None)
+                .await
+                .unwrap();
+        let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, swage_storage::TurnState::Failed);
+        assert_eq!(turns[0].failure_message, Some(error.to_string()));
+
+        std::fs::remove_file(topic_dir.join("config.toml")).unwrap();
+        let pass = run_curator_turn(&state, session_id, "Brief".into())
+            .await
+            .expect("the mended topic's next pass runs");
+        assert_eq!(pass.reply, "Nothing to keep");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -24217,6 +24217,59 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
     );
 }
 
+/// A person's message refused at admission — here by an agent configuration
+/// file that cannot be read — reads after a reload as it did live: the
+/// message stays in the conversation, and its turn carries the cause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+
+    let error = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect_err("an unreadable agent configuration refuses the turn");
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let messages = state
+        .storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1, "the person's message is kept");
+    let view = crate::service::recorded_message_view(state.storage.as_ref(), messages[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(view.role, "user");
+    assert_eq!(view.content, "Hello");
+    assert_eq!(
+        view.turn_state,
+        Some(swage_protocol::client::conversation::TurnState::Failed)
+    );
+    assert_eq!(view.failure_message, Some(error.to_string()));
+    assert!(state.active_turns.lock().await.is_empty());
+}
+
 #[tokio::test]
 async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
     for limit in [1, 2] {

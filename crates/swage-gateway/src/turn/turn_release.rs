@@ -121,6 +121,87 @@ pub(super) async fn record_inbound_refusal_and_release(
     record_terminal_state_and_release(state, session_id, turn_id, TurnState::Failed).await
 }
 
+/// Settle a turn whose coordinator returned `error`, so that what the turn
+/// leaves reads after a reload, on a branch and in the API's poll as it did
+/// when it happened. A turn still open is failed and its session released;
+/// a failed turn keeps `error` as its explanation unless one was recorded
+/// already, and the message it was asked, `input`, when it ended before that
+/// message was recorded — a turn refused at admission, say. A turn that
+/// ended in any other state was settled by its own path and is left alone.
+///
+/// `TurnInProgress` is not this turn's failure: the session belongs to the
+/// turn already running, whose slot this must not release.
+pub(crate) async fn settle_failed_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    error: &GatewayError,
+    input: Option<&super::TurnInput>,
+) {
+    if matches!(error, GatewayError::TurnInProgress { .. }) {
+        return;
+    }
+    if let Err(settle_error) =
+        settle_failed_turn_records(state, session_id, turn_id, error, input).await
+    {
+        tracing::error!(%settle_error, %turn_id, "a failed turn's records could not be settled");
+    }
+}
+
+async fn settle_failed_turn_records(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    error: &GatewayError,
+    input: Option<&super::TurnInput>,
+) -> Result<(), GatewayError> {
+    let Some(mut turn) = state.storage.get_turn(turn_id).await? else {
+        return Ok(());
+    };
+    if !turn.state.is_terminal() {
+        record_terminal_state_and_release(state, session_id, turn_id, TurnState::Failed).await?;
+        turn.state = TurnState::Failed;
+    }
+    if turn.state != TurnState::Failed {
+        return Ok(());
+    }
+    if let Some(input) = input {
+        let recorded = state
+            .storage
+            .list_messages_by_thread(turn.thread_id)
+            .await?
+            .iter()
+            .any(|message| message.turn_id == Some(turn_id));
+        if !recorded {
+            state
+                .storage
+                .append_message(swage_storage::model::AppendMessage {
+                    thread_id: turn.thread_id,
+                    attachments: super::attachment_records(&input.attachments),
+                    turn_id: Some(turn_id),
+                    role: swage_core::Role::User,
+                    origin: input.origin,
+                    delivered: false,
+                    content: input.text.clone(),
+                    agent_id: turn.agent_id.clone(),
+                })
+                .await?;
+        }
+    }
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        &error.to_string(),
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    Ok(())
+}
+
 /// Persist the resolved dispatch before a provider can execute it.
 ///
 /// Both provider runtimes share this refusal path so neither can make a call
