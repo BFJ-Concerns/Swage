@@ -41,6 +41,21 @@ event naming the checks left relaxed. Every writer of a configuration file
 — general settings, security settings, permanent approvals — holds
 `AppState::config_updates` for its read-modify-write.
 
+## Requests from another site's page
+
+`crates/swage-gateway/src/same_origin.rs` refuses, with 403 and whatever the
+binding, a WebSocket upgrade or any request but `GET`, `HEAD` and `OPTIONS`
+that another site's page made. A request with no `Origin` (the CLI, devices,
+channels, scripts) is never refused. The browser's `Sec-Fetch-Site` decides
+where present (`same-origin` and `none` served). Without it, `Origin` must
+match `Host` or `X-Forwarded-Host`. A socket that presents this run's page
+token as `page_token` in its query is served: the token is made at each
+gateway start, kept in memory (`page_token.rs`), and issued at
+`GET /api/page-token` with no CORS header, so only the gateway's own page
+can read it. The web UI's sockets get their address from
+`frontend/src/lib/api/gateway-socket.ts`, which reads the token afresh for
+each attempt.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and

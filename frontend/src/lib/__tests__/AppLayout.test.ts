@@ -19,6 +19,8 @@ import {
 
 import * as operatorApi from "../api/operator";
 
+vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
+
 vi.mock("../api/sessions", () => ({
   listRecentSessions: vi.fn(async () => []),
 }));

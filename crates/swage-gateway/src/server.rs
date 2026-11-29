@@ -553,7 +553,8 @@ pub fn build_router(state: AppState) -> Router {
         ))
         // Refuse a socket, or a request that changes anything, made by a page
         // on another site (crate::same_origin).
-        .layer(middleware::from_fn(
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::clone(&state.page_token),
             crate::same_origin::same_origin_middleware,
         ))
         // Emit a tracing span for every inbound request.

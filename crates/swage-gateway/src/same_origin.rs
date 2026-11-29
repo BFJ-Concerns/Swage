@@ -17,14 +17,23 @@
 //! its `Host`, or the `X-Forwarded-Host` a proxy that rewrites `Host` adds.
 //! A request with no `Origin` — the command-line client, a device, a
 //! channel, a script — is not a page's and is served as before.
+//!
+//! A browser sends no `Sec-Fetch-Site` on a WebSocket handshake, so behind
+//! a proxy that rewrites `Host` and adds no `X-Forwarded-Host` the
+//! comparison would refuse the gateway's own page. A socket that presents
+//! this run's page token ([`crate::page_token`]), which only a page of the
+//! gateway's own origin can read, is the gateway's page's and is served.
 
 use axum::body::Body;
-use axum::extract::Request;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::ApiError;
+use crate::page_token::PageToken;
 
 /// The header a proxy adds naming the address a client asked for.
 const FORWARDED_HOST: &str = "x-forwarded-host";
@@ -34,17 +43,24 @@ const FETCH_SITE: &str = "sec-fetch-site";
 
 /// Refuse a WebSocket upgrade or a changing request a page on another site
 /// made; serve everything else.
-pub async fn same_origin_middleware(request: Request<Body>, next: Next) -> Response {
-    match refusal(&request) {
+pub async fn same_origin_middleware(
+    State(page_token): State<Arc<PageToken>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    match refusal(&request, &page_token) {
         Some(refusal) => refusal.into_response(),
         None => next.run(request).await,
     }
 }
 
-fn refusal(request: &Request<Body>) -> Option<ApiError> {
+fn refusal(request: &Request<Body>, page_token: &PageToken) -> Option<ApiError> {
     let headers = request.headers();
     let origin = headers.get(header::ORIGIN)?.to_str().unwrap_or("null");
     if !can_change_anything(request.method(), headers) {
+        return None;
+    }
+    if is_upgrade(headers) && page_token.presented_on(request.uri()) {
         return None;
     }
     let same_site = match headers.get(FETCH_SITE) {
@@ -69,11 +85,15 @@ fn refusal(request: &Request<Body>) -> Option<ApiError> {
 
 /// A WebSocket upgrade, or a method other than the reading ones.
 fn can_change_anything(method: &Method, headers: &HeaderMap) -> bool {
-    let upgrade = headers
+    is_upgrade(headers) || !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// A WebSocket upgrade.
+fn is_upgrade(headers: &HeaderMap) -> bool {
+    headers
         .get(header::UPGRADE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-    upgrade || !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
 }
 
 /// The `host[:port]` of a serialised origin, lower-cased; `None` for an
@@ -119,18 +139,29 @@ mod tests {
     use super::*;
 
     fn router() -> Router {
+        router_with(Arc::new(PageToken::generate()))
+    }
+
+    fn router_with(page_token: Arc<PageToken>) -> Router {
         Router::new()
             .route("/api/change", post(|| async { "changed" }))
             .route("/api/read", get(|| async { "read" }))
-            .layer(axum::middleware::from_fn(same_origin_middleware))
+            .layer(axum::middleware::from_fn_with_state(
+                page_token,
+                same_origin_middleware,
+            ))
     }
 
     async fn status(method: &str, path: &str, headers: &[(&str, &str)]) -> u16 {
+        status_on(router(), method, path, headers).await
+    }
+
+    async fn status_on(router: Router, method: &str, path: &str, headers: &[(&str, &str)]) -> u16 {
         let mut builder = Request::builder().method(method).uri(path);
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
-        router()
+        router
             .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .unwrap()
@@ -217,5 +248,30 @@ mod tests {
             ("origin", "http://127.0.0.1:8000"),
         ];
         assert_eq!(status("GET", "/api/read", &reading).await, 200);
+    }
+
+    /// A socket that presents this run's page token is the gateway's own
+    /// page's, however a proxy rewrote the address; one with no token or
+    /// another run's is judged as any other.
+    #[tokio::test]
+    async fn a_socket_presenting_the_page_token_is_served() {
+        let page_token = Arc::new(PageToken::generate());
+        let headers = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "https://swage.example"),
+            ("upgrade", "websocket"),
+        ];
+        let presented = format!("/api/read?page_token={}", page_token.value());
+        let router = router_with(Arc::clone(&page_token));
+        assert_eq!(
+            status_on(router.clone(), "GET", &presented, &headers).await,
+            200
+        );
+        assert_eq!(
+            status_on(router.clone(), "GET", "/api/read", &headers).await,
+            403
+        );
+        let other_run = format!("/api/read?page_token={}", PageToken::generate().value());
+        assert_eq!(status_on(router, "GET", &other_run, &headers).await, 403);
     }
 }

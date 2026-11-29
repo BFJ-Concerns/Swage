@@ -66,7 +66,10 @@ WebSocket, or a request that changes anything, that a browser marks as
 made by another site's page is refused. The browser's `Sec-Fetch-Site`
 says so, and no page can set it. A browser that does not send it is judged
 by its `Origin` against the address the request was sent to (`Host`, or a
-proxy's `X-Forwarded-Host`). The gateway's own page is served however it
+proxy's `X-Forwarded-Host`). A browser sends no `Sec-Fetch-Site` on a
+WebSocket, so the gateway's page presents a token on each socket it opens.
+It reads that token from the gateway (`/api/page-token`); the gateway makes
+it anew at each start, and another site's page cannot read it. The gateway's own page is served however it
 was reached: directly, by another machine's name, through a proxy, in the
 desktop app, or from the frontend's development server. The command line,
 devices and channels send no `Origin` and are served as before.

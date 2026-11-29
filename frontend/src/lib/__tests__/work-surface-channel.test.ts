@@ -5,6 +5,8 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { createWorkSurfaceChannel, openSharedWorkSurfaceChannel } from "../api/work-surface";
 import type { ServerEvent } from "../types";
 
+vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
+
 class FakeSocket {
   static last: FakeSocket | null = null;
   onopen: (() => void) | null = null;

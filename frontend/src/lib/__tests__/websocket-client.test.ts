@@ -24,6 +24,8 @@ import { createWebSocketClient } from "../api/websocket";
 import * as conversationsApi from "../api/conversations";
 import { ApiError } from "../api/error";
 
+vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
+
 // ---------------------------------------------------------------------------
 // Mock WebSocket
 // ---------------------------------------------------------------------------

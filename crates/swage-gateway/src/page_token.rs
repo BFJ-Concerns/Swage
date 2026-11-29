@@ -52,6 +52,12 @@ impl PageToken {
         Self(random_hex(32))
     }
 
+    /// The token itself, for a test that presents it.
+    #[cfg(test)]
+    pub(crate) fn value(&self) -> &str {
+        &self.0
+    }
+
     /// Whether a request to `uri` presents this run's token in its query.
     pub fn presented_on(&self, uri: &Uri) -> bool {
         Query::<PageTokenQuery>::try_from_uri(uri).is_ok_and(|Query(presented)| {
