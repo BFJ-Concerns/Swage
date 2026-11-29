@@ -1,3 +1,43 @@
+//! The gateway's HTTP route handlers, one module for each resource served.
+//!
+//! [`crate::server`] mounts every handler by its module:
+//! `handlers::topics::create_topic`. A handler belongs to the resource it
+//! returns or changes, whatever path it is mounted under, so a topic's
+//! sessions are in [`conversations`] and its attachments in [`attachments`].
+//! A handler extracts the request, calls the gateway module that does the
+//! work, and shapes the response; wire types come from `swage-protocol`.
+//!
+//! Each module's tests are in its own `tests.rs` and drive the router
+//! [`crate::server::build_router`] builds. `test_support` holds the fixtures
+//! two or more of them share; `tests` holds the tests that cross resources.
+
+pub mod access;
+pub mod agent_definitions;
+pub mod agent_messages;
+pub mod approvals;
+pub mod attachments;
+pub mod channels;
+pub mod conversations;
+pub mod devices;
+pub mod gateway;
+pub mod materials;
+pub mod memory;
+pub mod operator;
+pub mod plugins;
+pub mod providers;
+pub mod recovery;
+pub mod schedules;
+pub mod secrets;
+pub mod settings;
+pub mod skills;
+pub mod topics;
+pub mod turn_graph;
+pub mod turns;
+pub mod voice;
+
+#[cfg(test)]
+mod test_support;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -64,10 +104,7 @@ use crate::{
     service::{
         ConversationBranchListResponse, ConversationDetail, ConversationResponse,
         ConversationService, ConversationSummary, ConversationThreadDetail,
-        CreateConversationBranchRequest, CreateTopicRequest, CreateWorkspaceAttachmentRequest,
-        RelinkWorkspaceAttachmentRequest, TopicListResponse, TopicResponse, TopicService,
-        UpdateTopicRequest, UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse,
-        WorkspaceAttachmentResponse, WorkspaceAttachmentService,
+        CreateConversationBranchRequest,
     },
     settings::{SaveProviderSettings, SaveSettingsRequest, SettingsResponse},
     state::AppState,
@@ -1305,130 +1342,6 @@ pub async fn cancel_conversation_turn(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---------------------------------------------------------------------------
-// Topic handlers
-// ---------------------------------------------------------------------------
-
-/// `POST /api/topics` — create a new topic.
-///
-/// Returns 201 Created with the topic's metadata, or 409/422 on error.
-pub async fn create_topic(
-    State(state): State<AppState>,
-    Json(req): Json<CreateTopicRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.create_topic(req).await?;
-    Ok((StatusCode::CREATED, Json(resp)))
-}
-
-/// `GET /api/topics` — list all topics.
-///
-/// Returns 200 with `{ topics: [...] }`.
-pub async fn list_topics(
-    State(state): State<AppState>,
-) -> Result<Json<TopicListResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.list_topics().await?;
-    Ok(Json(resp))
-}
-
-/// `GET /api/topics/:id` — get a topic by ID.
-///
-/// Returns 200 with the topic, or 404 if not found.
-pub async fn get_topic(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<TopicResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.get_topic(id).await?;
-    Ok(Json(resp))
-}
-
-/// `PUT /api/topics/:id` — partially update a topic.
-///
-/// Returns 200 with the updated topic, 404 if not found, or 422/409 on error.
-pub async fn update_topic(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateTopicRequest>,
-) -> Result<Json<TopicResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.update_topic(id, req).await?;
-    Ok(Json(resp))
-}
-
-/// `DELETE /api/topics/:id` — delete a topic.
-///
-/// Returns 204 No Content on success, 404 if not found, or 409 if refusing
-/// to delete the general scope.
-pub async fn delete_topic(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    svc.delete_topic(id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `GET /api/topics/:id/workspaces` — list workspaces attached to a topic.
-pub async fn list_topic_workspaces(
-    State(state): State<AppState>,
-    Path(topic_id): Path<Uuid>,
-) -> Result<Json<WorkspaceAttachmentListResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
-    Ok(Json(svc.list_workspaces(topic_id).await?))
-}
-
-/// `POST /api/topics/:id/workspaces` — attach an external workspace.
-pub async fn attach_topic_workspace(
-    State(state): State<AppState>,
-    Path(topic_id): Path<Uuid>,
-    Json(req): Json<CreateWorkspaceAttachmentRequest>,
-) -> Result<(StatusCode, Json<WorkspaceAttachmentResponse>), ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
-    Ok((
-        StatusCode::CREATED,
-        Json(svc.attach_workspace(topic_id, req).await?),
-    ))
-}
-
-/// `PUT /api/topics/:topic_id/workspaces/:workspace_id/trust` — set workspace trust.
-pub async fn update_topic_workspace_trust(
-    State(state): State<AppState>,
-    Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<UpdateWorkspaceTrustRequest>,
-) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
-    Ok(Json(svc.set_trust(topic_id, workspace_id, req).await?))
-}
-
-/// `PUT /api/topics/:topic_id/workspaces/:workspace_id/relink` — change an attachment's path.
-pub async fn relink_topic_workspace(
-    State(state): State<AppState>,
-    Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<RelinkWorkspaceAttachmentRequest>,
-) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
-    Ok(Json(
-        svc.relink_workspace(topic_id, workspace_id, req).await?,
-    ))
-}
-
-/// `DELETE /api/topics/:topic_id/workspaces/:workspace_id` — detach a workspace.
-pub async fn detach_topic_workspace(
-    State(state): State<AppState>,
-    Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
-    svc.detach_workspace(topic_id, workspace_id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// `POST /api/conversations/:id/branches` — create a branch thread.
 pub async fn create_conversation_branch(
     State(state): State<AppState>,
@@ -2499,7 +2412,7 @@ mod tests {
 
     use std::{net::SocketAddr, sync::Arc};
 
-    use axum::{Router, body::to_bytes, extract::ConnectInfo, http::Request};
+    use axum::{Router, extract::ConnectInfo, http::Request};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
@@ -2508,6 +2421,10 @@ mod tests {
     use swage_provider::LlmProvider;
     use swage_storage::store::{MessageStore, SessionStore, Storage, TopicStore, TurnStore};
 
+    use super::test_support::{
+        body_json, make_router, make_router_with_provider_and_config, spawn_live_server,
+        wait_for_terminal_message_status,
+    };
     use super::*;
     use crate::{
         server::build_router,
@@ -2516,68 +2433,6 @@ mod tests {
         turn::tests::{CapturingMultiRoundProvider, MockProvider, MockStorage},
         websocket::ServerEvent,
     };
-
-    // -----------------------------------------------------------------------
-    // Test helpers
-    // -----------------------------------------------------------------------
-
-    /// Build an axum `Router` backed by an empty `MockStorage`.
-    ///
-    /// Returns the router and the storage handle so tests can inspect state.
-    fn make_router() -> (Router, Arc<MockStorage>) {
-        let storage = Arc::new(MockStorage::new());
-        let provider = Arc::new(MockProvider::new(vec![]));
-        make_router_with_provider(provider as Arc<dyn LlmProvider>, storage)
-    }
-
-    fn make_router_with_provider(
-        provider: Arc<dyn LlmProvider>,
-        storage: Arc<MockStorage>,
-    ) -> (Router, Arc<MockStorage>) {
-        make_router_with_provider_and_config(
-            provider,
-            storage,
-            swage_config::ResolvedConfig::default(),
-        )
-    }
-
-    fn make_router_with_provider_and_config(
-        provider: Arc<dyn LlmProvider>,
-        storage: Arc<MockStorage>,
-        config: swage_config::ResolvedConfig,
-    ) -> (Router, Arc<MockStorage>) {
-        let state = AppState::for_test(
-            Arc::clone(&storage) as Arc<dyn Storage>,
-            Arc::clone(&storage) as Arc<dyn TopicStore>,
-            provider,
-            config,
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-        );
-        (build_router(state), storage)
-    }
-
-    async fn spawn_live_server(
-        provider: Arc<dyn LlmProvider>,
-        storage: Arc<MockStorage>,
-    ) -> (String, tokio::task::JoinHandle<()>, Arc<MockStorage>) {
-        let (router, storage) = make_router_with_provider(provider, storage);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test listener");
-        let address = listener.local_addr().expect("listener address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("serve test router");
-        });
-        (format!("http://{address}"), server, storage)
-    }
-
-    async fn body_json(resp: axum::response::Response) -> serde_json::Value {
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
 
     #[test]
     fn effective_agent_response_maps_each_source_scope() {
@@ -2616,24 +2471,6 @@ mod tests {
                 .source_scope,
             EffectiveAgentDefinitionSourceScope::Topic
         );
-    }
-
-    async fn wait_for_terminal_message_status(
-        client: &swage_client::http::GatewayClient,
-        message_id: Uuid,
-    ) -> swage_client::http::MessageResponse {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
-            let current = client
-                .get_message_status(message_id)
-                .await
-                .expect("query message status");
-            if matches!(current.status.as_str(), "delivered" | "failed") {
-                return current;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("delegate message should leave pending before the deadline");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4573,286 +4410,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
-    }
-
-    // -----------------------------------------------------------------------
-    // POST /api/topics
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn post_spaces_returns_201_with_json() {
-        let (router, _) = make_router();
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"My Topic"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        let body = body_json(resp).await;
-        assert!(body["id"].is_string(), "response should have a string id");
-        assert!(body["slug"].is_string(), "response should have a slug");
-        assert_eq!(body["name"].as_str().unwrap(), "My Topic");
-    }
-
-    #[tokio::test]
-    async fn post_spaces_empty_name_returns_422() {
-        let (router, _) = make_router();
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":""}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[tokio::test]
-    async fn post_spaces_duplicate_name_returns_409() {
-        let (router, _) = make_router();
-
-        // First creation succeeds.
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"Dup"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        // Second with same name must conflict.
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"Dup"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-    }
-
-    // -----------------------------------------------------------------------
-    // GET /api/topics
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn get_spaces_returns_200_with_list() {
-        let (router, _) = make_router();
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/topics")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_json(resp).await;
-        // At least the seeded default topic.
-        assert!(body["topics"].is_array());
-    }
-
-    // -----------------------------------------------------------------------
-    // GET /api/topics/:id
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn get_topic_by_id_returns_200() {
-        let (router, _) = make_router();
-
-        let create_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"Fetched"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let created = body_json(create_resp).await;
-        let id = created["id"].as_str().unwrap();
-
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/topics/{id}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_json(resp).await;
-        assert_eq!(body["id"].as_str().unwrap(), id);
-    }
-
-    #[tokio::test]
-    async fn get_topic_nonexistent_returns_404() {
-        let (router, _) = make_router();
-        let missing = Uuid::new_v4();
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/topics/{missing}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    // -----------------------------------------------------------------------
-    // PUT /api/topics/:id
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn put_topic_returns_200_with_updated_fields() {
-        let (router, _) = make_router();
-
-        let create_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"Original"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let created = body_json(create_resp).await;
-        let id = created["id"].as_str().unwrap();
-
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/topics/{id}"))
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"Renamed"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_json(resp).await;
-        assert_eq!(body["name"].as_str().unwrap(), "Renamed");
-    }
-
-    #[tokio::test]
-    async fn put_topic_nonexistent_returns_404() {
-        let (router, _) = make_router();
-        let missing = Uuid::new_v4();
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/topics/{missing}"))
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"X"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    // -----------------------------------------------------------------------
-    // DELETE /api/topics/:id
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn delete_topic_returns_204() {
-        let (router, _) = make_router();
-
-        let create_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/topics")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"name":"Deletable"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let created = body_json(create_resp).await;
-        let id = created["id"].as_str().unwrap();
-
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/topics/{id}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    }
-
-    #[tokio::test]
-    async fn delete_general_scope_returns_409() {
-        use crate::service::TopicService;
-
-        let (router, storage) = make_router();
-        // The general scope is not a topic the API can delete.
-        let svc = TopicService::new(
-            Arc::clone(&storage) as Arc<dyn TopicStore>,
-            std::path::PathBuf::from(".swage"),
-        );
-        let general = svc.topic_store.general_scope().await.unwrap();
-        let id = general.id;
-
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/topics/{id}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
 
     // -----------------------------------------------------------------------

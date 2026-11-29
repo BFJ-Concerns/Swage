@@ -143,29 +143,30 @@ pub fn build_router(state: AppState) -> Router {
         // Topic CRUD
         .route(
             "/api/topics",
-            post(handlers::create_topic).get(handlers::list_topics),
+            post(handlers::topics::create_topic).get(handlers::topics::list_topics),
         )
         .route(
             "/api/topics/{id}",
-            get(handlers::get_topic)
-                .put(handlers::update_topic)
-                .delete(handlers::delete_topic),
+            get(handlers::topics::get_topic)
+                .put(handlers::topics::update_topic)
+                .delete(handlers::topics::delete_topic),
         )
         .route(
             "/api/topics/{id}/workspaces",
-            get(handlers::list_topic_workspaces).post(handlers::attach_topic_workspace),
+            get(handlers::topics::list_topic_workspaces)
+                .post(handlers::topics::attach_topic_workspace),
         )
         .route(
             "/api/topics/{topic_id}/workspaces/{workspace_id}",
-            delete(handlers::detach_topic_workspace),
+            delete(handlers::topics::detach_topic_workspace),
         )
         .route(
             "/api/topics/{topic_id}/workspaces/{workspace_id}/trust",
-            put(handlers::update_topic_workspace_trust),
+            put(handlers::topics::update_topic_workspace_trust),
         )
         .route(
             "/api/topics/{topic_id}/workspaces/{workspace_id}/relink",
-            put(handlers::relink_topic_workspace),
+            put(handlers::topics::relink_topic_workspace),
         )
         .route(
             "/api/topics/{id}/knowledge-mirror",
