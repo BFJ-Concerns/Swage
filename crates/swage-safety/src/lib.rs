@@ -95,12 +95,22 @@ impl LeakDetector {
         // credential assignment. The name may be quoted, as a JSON or YAML
         // key is: `"password": "…"`, and the quotes escaped, as they are in
         // a tool result serialised as JSON. A quoted value is redacted whole
-        // up to its closing quote, whatever it holds; an unquoted one only
-        // where it is a long run of token characters, so prose such as
-        // `token: none` stays readable.
+        // up to its closing quote, whatever it holds, escapes included; an
+        // unquoted one only where it is a long run of token characters, so
+        // prose such as `token: none` stays readable.
+        //
+        // A quoted value is read at one of two layers. Written plainly, it
+        // runs from `"` to the next `"` that no backslash escapes. Inside a
+        // string serialised once more, as a tool result's output is, its
+        // quotes arrive as `\"`, and each escape it held arrives doubled: a
+        // backslash as `\\\\`, a quote as `\\\"`, any other escape as `\\x`.
+        // The serialisation's own escapes, such as `\u00e9`, are single.
         let high_entropy_regex = Regex::new(concat!(
             r#"(?i)secret://|(?:password|secret|token|api_key)(?:\\?["'])?\s*[=:]\s*"#,
-            r#"(?:\\?"([^"\\]+)\\?"|'([^'\\]+)'|([A-Za-z0-9+/=_\-]{16,}))"#,
+            r#"(?:"((?:[^"\\]|\\.)+)""#,
+            r#"|\\"((?:[^"\\]|\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\])+)\\""#,
+            r#"|'((?:[^'\\]|\\.)+)'"#,
+            r#"|([A-Za-z0-9+/=_\-]{16,}))"#,
         ))
         .expect("built-in high_entropy regex is valid");
         regex_patterns.push(CompiledRegex {

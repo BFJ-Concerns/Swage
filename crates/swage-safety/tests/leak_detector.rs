@@ -276,6 +276,34 @@ fn a_quoted_password_with_punctuation_is_redacted_whole() {
 }
 
 #[test]
+fn a_quoted_password_holding_escapes_is_redacted_whole() {
+    let detector = LeakDetector::default();
+    for (input, expected) in [
+        // Written plainly: an escaped backslash, an escaped quote.
+        (
+            r#"{"password":"short\\punct!"}"#,
+            r#"{"password":"[REDACTED:high_entropy]"}"#,
+        ),
+        (
+            r#"{"password":"a\"b!c", "user": "probe"}"#,
+            r#"{"password":"[REDACTED:high_entropy]", "user": "probe"}"#,
+        ),
+        // The same values inside a tool result serialised as JSON, where
+        // each escape arrives doubled and the serialisation adds its own.
+        (
+            r#"{"output":"{\"password\":\"short\\\\punct!\"}\n"}"#,
+            r#"{"output":"{\"password\":\"[REDACTED:high_entropy]\"}\n"}"#,
+        ),
+        (
+            r#"{"output":"{\"password\":\"a\\\"b!c\u00e9\\n\"}"}"#,
+            r#"{"output":"{\"password\":\"[REDACTED:high_entropy]\"}"}"#,
+        ),
+    ] {
+        assert_eq!(detector.scan(input), expected, "{input}");
+    }
+}
+
+#[test]
 fn detects_secret_with_colon() {
     let detector = LeakDetector::default();
     let input = "SECRET: abcdefghijklmnop1234";
