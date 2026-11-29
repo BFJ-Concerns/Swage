@@ -2156,6 +2156,75 @@ mod tests {
         assert_eq!(recovered.parent_turn_id, Some(parent_turn_id));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_recovery_keeps_turn_non_terminal_when_worker_thread_release_fails() {
+        use swage_storage::SqliteStorage;
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                metadata: Some(serde_json::json!({})),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .expect("worker session");
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            NewThread {
+                session_id: session.id,
+                agent_id: "worker".into(),
+            },
+        )
+        .await
+        .expect("worker thread");
+        storage
+            .update_state(thread.id, ThreadState::Processing)
+            .await
+            .expect("persist processing worker thread");
+        let orphan = storage
+            .create_turn(swage_storage::NewTurn {
+                thread_id: thread.id,
+                agent_id: "worker".into(),
+                state: TurnState::Processing,
+                user_input: Some("continue".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("orphaned worker turn");
+
+        storage
+            .with_conn(|connection| {
+                connection.execute_batch(
+                    "CREATE TEMP TRIGGER reject_orphaned_worker_thread_release
+                 BEFORE UPDATE OF state ON threads
+                 WHEN NEW.id = OLD.id AND NEW.state = 'idle'
+                 BEGIN SELECT RAISE(FAIL, 'injected worker thread release failure'); END;",
+                )
+            })
+            .await
+            .expect("install thread release failure trigger");
+
+        let error = crate::shutdown::recover_orphaned_turns(
+            storage.as_ref(),
+            storage.as_ref(),
+            &swage_agent::MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .expect_err("thread release failure aborts recovery");
+        assert!(
+            error
+                .to_string()
+                .contains("injected worker thread release failure")
+        );
+        assert_eq!(
+            storage.get_turn(orphan.id).await.unwrap().unwrap().state,
+            TurnState::Processing,
+            "a failed worker release must leave the turn recoverable on the next startup"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Approval startup recovery tests
     //
