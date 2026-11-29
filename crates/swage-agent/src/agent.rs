@@ -1569,6 +1569,7 @@ impl Agent {
         let mut tool_position: i32 = 0;
         let mut round = 0usize;
         let mut incomplete_reason;
+        let mut provider_explanation;
         // The closing-account request is made at most once per turn.
         let mut closing_account_requested = false;
         let mut closing_notice = None;
@@ -1609,6 +1610,7 @@ impl Agent {
                 )
                 .await?;
             incomplete_reason = round_outcome.incomplete_reason;
+            provider_explanation = round_outcome.provider_explanation;
             let round_text = round_outcome.text;
             let round_tool_calls = round_outcome.tool_calls;
             let round_reasoning = round_outcome.reasoning;
@@ -2176,6 +2178,7 @@ impl Agent {
                     )
                     .await?;
                 incomplete_reason = retry_outcome.incomplete_reason;
+                provider_explanation = retry_outcome.provider_explanation;
                 accumulated = retry_outcome.text;
                 if incomplete_reason.is_some() {
                     break None;
@@ -2237,14 +2240,20 @@ impl Agent {
                         role: Role::User,
                         origin: swage_storage::MessageOrigin::Platform,
                         delivered: true,
-                        content: format!(
-                            "{STOPPED_EARLY_ACCOUNT_PREFIX} {} ({reason}).",
-                            if reason == "content_filter" {
-                                "the provider's content filter stopped the response"
-                            } else {
-                                "output token limit reached"
-                            }
-                        ),
+                        content: match provider_explanation.as_deref() {
+                            Some(explanation) if reason == "content_filter" => format!(
+                                "{STOPPED_EARLY_ACCOUNT_PREFIX} the provider's content filter \
+                                 stopped the response ({reason}). The provider said: {explanation}"
+                            ),
+                            _ => format!(
+                                "{STOPPED_EARLY_ACCOUNT_PREFIX} {} ({reason}).",
+                                if reason == "content_filter" {
+                                    "the provider's content filter stopped the response"
+                                } else {
+                                    "output token limit reached"
+                                }
+                            ),
+                        },
                         attachments: Vec::new(),
                         agent_id: self.config.agent_id.clone(),
                     })
@@ -2338,6 +2347,8 @@ impl Agent {
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
         let mut incomplete_reason = None;
+        // The provider's own account of why it stopped, as its response witness reports it.
+        let mut provider_stop_reason = None;
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
 
         loop {
@@ -2411,6 +2422,7 @@ impl Agent {
                             *total_output_tokens += usage.output_tokens;
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
+                            provider_stop_reason = witness.stop_reason.clone();
                             let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
                                 turn_id: execution.turn_id,
                                 round,
@@ -2502,8 +2514,11 @@ impl Agent {
             },
         });
 
+        let provider_explanation =
+            provider_stop_reason.filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
         Ok(StreamRoundOutcome {
             incomplete_reason,
+            provider_explanation,
             text,
             tool_calls,
             reasoning,
@@ -2513,6 +2528,8 @@ impl Agent {
 
 struct StreamRoundOutcome {
     incomplete_reason: Option<String>,
+    /// What the provider said of a filtered reply, for the account the person reads.
+    provider_explanation: Option<String>,
     text: String,
     tool_calls: Vec<ToolCall>,
     reasoning: Vec<ToolReplayReasoning>,
