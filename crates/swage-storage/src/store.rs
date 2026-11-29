@@ -1366,15 +1366,18 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         account: serde_json::Value,
     ) -> Result<(), StorageError>;
-    /// Atomically cancel a parked run, attach its account, and settle any
-    /// journal entries the cancellation caught in flight. `false` means a
-    /// waker or another canceller moved the run first.
+    /// Atomically cancel a parked run, attach its account, settle any
+    /// journal entries the cancellation caught in flight, and record
+    /// `request`, the cancellation's audit event, with them. `false` means a
+    /// waker or another canceller moved the run first, and nothing is
+    /// recorded.
     async fn try_cancel_parked_workflow_run(
         &self,
         id: Uuid,
         account: serde_json::Value,
         journal_error: Option<&str>,
         journal_termination: Option<serde_json::Value>,
+        request: crate::model::NewAuditEvent,
     ) -> Result<bool, StorageError>;
     /// A boot's interruption pass, in one transaction: every run still
     /// `running` is marked `interrupted` (the process that ran it is gone;
@@ -3339,6 +3342,7 @@ mod tests {
             _: serde_json::Value,
             _: Option<&str>,
             _: Option<serde_json::Value>,
+            _: crate::model::NewAuditEvent,
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }

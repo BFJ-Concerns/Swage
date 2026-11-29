@@ -3166,6 +3166,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: serde_json::Value,
         _: Option<&str>,
         _: Option<serde_json::Value>,
+        _: swage_storage::NewAuditEvent,
     ) -> Result<bool, StorageError> {
         unimplemented!()
     }

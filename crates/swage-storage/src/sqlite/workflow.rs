@@ -764,6 +764,7 @@ impl WorkflowStore for SqliteStorage {
         account: serde_json::Value,
         journal_error: Option<&str>,
         journal_termination: Option<serde_json::Value>,
+        request: crate::model::NewAuditEvent,
     ) -> Result<bool, StorageError> {
         let account = serde_json::to_string(&account)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
@@ -814,6 +815,7 @@ impl WorkflowStore for SqliteStorage {
                     )?;
                 }
             }
+            crate::sqlite::audit::insert_audit_event(&tx, request)?;
             tx.commit()?;
             Ok(true)
         })
@@ -1411,6 +1413,95 @@ impl WorkflowStore for SqliteStorage {
 mod tests {
     use super::*;
     use crate::{NewTopic, TopicStore};
+
+    fn cancellation_request(run_id: Uuid) -> crate::model::NewAuditEvent {
+        crate::model::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "workflow_run".into(),
+            entity_id: run_id.to_string(),
+            event_kind: "cancellation_requested".into(),
+            summary: "Workflow cancellation requested through the API".into(),
+            metadata: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_cancellation_lands_with_its_request_or_not_at_all() {
+        use crate::AuditStore;
+
+        let storage = SqliteStorage::in_memory().expect("storage");
+        let topic = crate::TopicStore::general_scope(&storage)
+            .await
+            .expect("topic");
+        let run = storage
+            .create_workflow_run(crate::fixtures::new_workflow_run(topic.id))
+            .await
+            .expect("run");
+        storage
+            .update_workflow_run_state(run.id, "parked", None, None, None)
+            .await
+            .expect("park");
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_request BEFORE INSERT ON audit_events \
+                     WHEN NEW.event_kind = 'cancellation_requested' \
+                     BEGIN SELECT RAISE(FAIL, 'audit refused'); END;",
+                )
+            })
+            .await
+            .expect("install trigger");
+        storage
+            .try_cancel_parked_workflow_run(
+                run.id,
+                serde_json::json!({}),
+                None,
+                None,
+                cancellation_request(run.id),
+            )
+            .await
+            .expect_err("a request that cannot be recorded fails the cancellation");
+        let unchanged = storage
+            .get_workflow_run(run.id)
+            .await
+            .expect("read")
+            .expect("run");
+        assert_eq!(unchanged.state, "parked");
+
+        storage
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_request;"))
+            .await
+            .expect("drop trigger");
+        assert!(
+            storage
+                .try_cancel_parked_workflow_run(
+                    run.id,
+                    serde_json::json!({}),
+                    None,
+                    None,
+                    cancellation_request(run.id),
+                )
+                .await
+                .expect("cancel")
+        );
+        let cancelled = storage
+            .get_workflow_run(run.id)
+            .await
+            .expect("read")
+            .expect("run");
+        assert_eq!(cancelled.state, "cancelled");
+        let requests = storage
+            .list_audit_events_filtered(crate::AuditEventFilter {
+                entity_id: Some(run.id.to_string()),
+                event_kind: Some("cancellation_requested".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("audit");
+        assert_eq!(requests.len(), 1);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn run_accounts_ending_receipts_are_bounded_durable_and_scoped() {
