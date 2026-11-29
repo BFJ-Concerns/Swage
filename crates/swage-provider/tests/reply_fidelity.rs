@@ -467,11 +467,11 @@ async fn chat_completions_reports_a_tool_call_cut_by_the_output_limit_as_cut_sho
 
 #[tokio::test]
 async fn responses_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
-    let call = json!({"type":"function_call","status":"incomplete","call_id":"call_1","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
+    let cut_call = json!({"type":"function_call","status":"incomplete","call_id":"call_1","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
     let body = events(
         &[
-            json!({"type":"response.output_item.done","item":call}),
-            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[call],"usage":{"input_tokens":75,"output_tokens":300}}}),
+            json!({"type":"response.output_item.done","item":cut_call}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[cut_call],"usage":{"input_tokens":75,"output_tokens":300}}}),
         ],
         true,
     );
