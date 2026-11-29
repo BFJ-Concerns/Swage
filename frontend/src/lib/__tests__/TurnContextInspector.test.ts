@@ -436,6 +436,20 @@ it("opens a succession summary's request and reply, with why it failed", async (
   expect(calls).toContain("Provider said: Provider policy: summaries withheld.");
 });
 
+it("says why a compaction failed before it made any call", async () => {
+  const reason = "experimentation location 'prompts.succession_summary' forced unknown variant 'missing-variant'";
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    compaction_applied: [{
+      element: "history", requested_strategy: "succession", actual_strategy: "none",
+      messages_removed: 0, tokens_before: 199, tokens_after: 199, source_message_range: null, budget: null,
+      failure_reason: reason, calls: [],
+    }],
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "no-call", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain("history via none"));
+  expect(document.body.textContent).toContain(reason);
+});
+
 it("fetches a running turn's record again until the turn ends, and once after", async () => {
   vi.useFakeTimers();
   try {

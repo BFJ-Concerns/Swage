@@ -377,6 +377,10 @@
                 ? ` (requested ${record.requested_strategy})`
                 : ""}: {record.tokens_before} → {record.tokens_after} tokens
               ({record.messages_removed} messages removed)
+              <!-- Why the pass failed, unless a call below already says it. -->
+              {#if record.failure_reason && !record.calls.some((call) => call.failure_reason === record.failure_reason)}
+                <div class="error">{record.failure_reason}</div>
+              {/if}
               {#if record.calls.length > 0}
                 <ol class="calls">
                   {#each record.calls as call}
