@@ -547,15 +547,17 @@ config options govern sandbox behaviour:
 A command an agent runs never inherits the gateway's own environment,
 sandboxed or not. It is given the program path, home, user, shell, locale,
 terminal, time zone and temporary directory; the XDG, Cargo, Rust, Go, uv
-and npm locations; the git configuration selectors; and, where it reaches
+and npm locations; the git configuration selectors; your SSH agent, so
+`git push` over SSH works with the sandbox on or off; and, where it reaches
 the host's network, the proxy variables. Any other variable the gateway was
 started with, the secret store's key and provider keys included, stays with
 the gateway. The programs of yours the gateway runs on a sandboxed
 command's behalf — your git credential helpers and signing program — also
-get your SSH agent, session bus, runtime directory and GnuPG home. The
+get your session bus, runtime directory and GnuPG home. The
 driven browser gets the same environment as a command. To give all of them
 another variable, name it in `environment_passthrough`, in the install's
-`config.toml`; the list is read once, when the gateway starts.
+`config.toml`; the list is read once, when the gateway starts, and a
+topic's or an agent's `config.toml` that sets it fails to load.
 
 ```toml
 [sandbox]
