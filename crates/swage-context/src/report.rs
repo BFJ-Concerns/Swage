@@ -245,11 +245,11 @@ mod tests {
 
     #[test]
     fn compaction_record_requested_and_actual_strategy_round_trip() {
-        // Simulates a case where structured_extraction was requested but LLM
-        // was unavailable, so the actual strategy fell back to truncation.
+        // Summarisation was requested but the summariser was unavailable, so
+        // the actual strategy fell back to truncation.
         let record = CompactionRecord {
             element: "history".to_string(),
-            requested_strategy: "structured_extraction".to_string(),
+            requested_strategy: "summarisation".to_string(),
             actual_strategy: "truncation".to_string(),
             messages_removed: 3,
             tokens_before: 1000,
@@ -263,7 +263,7 @@ mod tests {
         };
         let json = serde_json::to_string(&record).unwrap();
         let decoded: CompactionRecord = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.requested_strategy, "structured_extraction");
+        assert_eq!(decoded.requested_strategy, "summarisation");
         assert_eq!(decoded.actual_strategy, "truncation");
         assert_eq!(decoded.source_message_range, Some((2, 8)));
         assert_eq!(decoded.budget, Some(700));
