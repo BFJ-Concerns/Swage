@@ -655,3 +655,30 @@ async fn anthropic_reports_unparsable_tool_arguments_without_an_output_limit() {
         "{chunks:?}"
     );
 }
+
+#[tokio::test]
+async fn responses_reports_the_output_limit_after_a_finished_tool_call() {
+    let finished = json!({"type":"function_call","status":"completed","call_id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"});
+    let cut = json!({"type":"function_call","status":"incomplete","call_id":"call_2","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
+    let body = events(
+        &[
+            json!({"type":"response.output_item.done","item":finished}),
+            json!({"type":"response.output_item.done","item":cut}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[finished, cut],"usage":{"input_tokens":75,"output_tokens":300}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Length)
+        }),
+        "{chunks:?}"
+    );
+}
