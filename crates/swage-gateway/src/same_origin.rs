@@ -5,17 +5,18 @@
 //! `POST` — to the gateway, and on loopback the gateway asks for no token.
 //! What the browser always adds to such a request is the `Origin` of the
 //! page that made it. So a WebSocket upgrade, or a request that can change
-//! something (any method but `GET`, `HEAD` and `OPTIONS`), whose `Origin`
-//! is not the address the request was sent to is refused.
+//! something (any method but `GET`, `HEAD` and `OPTIONS`), that a page on
+//! another site made is refused.
 //!
-//! The address the request was sent to is its `Host` — or, behind a proxy
-//! that rewrites `Host`, the `X-Forwarded-Host` the proxy adds. That one
-//! comparison serves the page the gateway serves, the desktop shell (which
-//! loads the gateway's own address), a gateway reached by another machine's
-//! name or through a proxy, and the frontend's development server, which
-//! forwards the page's requests with its own `Host`. A request with no
-//! `Origin` — the command-line client, a device, a channel, a script — is
-//! not a page's and is served as before.
+//! Which site made it, the browser says itself: `Sec-Fetch-Site`, which no
+//! page can set and a proxy passes on unchanged, reads `same-origin` for the
+//! gateway's own page wherever it was loaded from — directly, by another
+//! machine's name, through any proxy, the desktop shell, or the frontend's
+//! development server. A browser that sends no `Sec-Fetch-Site` is judged
+//! by its `Origin` instead, against the address the request was sent to:
+//! its `Host`, or the `X-Forwarded-Host` a proxy that rewrites `Host` adds.
+//! A request with no `Origin` — the command-line client, a device, a
+//! channel, a script — is not a page's and is served as before.
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -27,6 +28,9 @@ use crate::error::ApiError;
 
 /// The header a proxy adds naming the address a client asked for.
 const FORWARDED_HOST: &str = "x-forwarded-host";
+
+/// The header a browser adds saying whose page made the request.
+const FETCH_SITE: &str = "sec-fetch-site";
 
 /// Refuse a WebSocket upgrade or a changing request a page on another site
 /// made; serve everything else.
@@ -43,9 +47,14 @@ fn refusal(request: &Request<Body>) -> Option<ApiError> {
     if !can_change_anything(request.method(), headers) {
         return None;
     }
-    let origin_host = origin_authority(origin);
-    let addressed = addressed_hosts(request);
-    if origin_host.is_some_and(|origin| addressed.iter().any(|host| host == &origin)) {
+    let same_site = match headers.get(FETCH_SITE) {
+        // `none` is a request the person made themselves, such as a typed
+        // address; neither it nor the gateway's own page is another site's.
+        Some(site) => matches!(site.to_str(), Ok("same-origin" | "none")),
+        None => origin_authority(origin)
+            .is_some_and(|origin| addressed_hosts(request).iter().any(|host| host == &origin)),
+    };
+    if same_site {
         return None;
     }
     tracing::warn!(
@@ -146,6 +155,33 @@ mod tests {
         assert_eq!(status("GET", "/api/read", &socket).await, 403);
         let opaque = [("host", "127.0.0.1:3000"), ("origin", "null")];
         assert_eq!(status("POST", "/api/change", &opaque).await, 403);
+        for site in ["cross-site", "same-site"] {
+            let marked = [
+                ("host", "127.0.0.1:3000"),
+                ("origin", "http://127.0.0.1:8000"),
+                ("sec-fetch-site", site),
+            ];
+            assert_eq!(status("POST", "/api/change", &marked).await, 403, "{site}");
+        }
+    }
+
+    /// The browser's own word that the gateway's page made the request is
+    /// taken however a proxy rewrote the address, `X-Forwarded-Host` or not.
+    #[tokio::test]
+    async fn the_gateways_page_behind_a_proxy_that_rewrites_host_is_served() {
+        let proxied = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "https://swage.example"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        assert_eq!(status("POST", "/api/change", &proxied).await, 200);
+        let socket = [
+            ("host", "127.0.0.1:3000"),
+            ("origin", "https://swage.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("upgrade", "websocket"),
+        ];
+        assert_eq!(status("GET", "/api/read", &socket).await, 200);
     }
 
     /// Every way in that is the gateway's own address is served: the page
