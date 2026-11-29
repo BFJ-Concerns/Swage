@@ -373,3 +373,52 @@ async fn a_run_the_gateway_stops_under_resumes_at_the_next_start() {
         run.final_output
     );
 }
+
+/// A script that had already failed when the gateway began stopping keeps
+/// its failure: only an engine the stop halted is left to resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_failed_before_the_gateway_stopped_keeps_its_failure() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let round_opened = Arc::new(tokio::sync::Notify::new());
+    let stopping = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(GatedRoundProvider {
+            round_opened: round_opened.clone(),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let Json(started) = start_inline_run(
+        State(stopping.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: "await Promise.all([agent('work'), Promise.reject(new Error('deliberate workflow failure'))]);".into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("launch");
+    round_opened.notified().await;
+    // The script has thrown; its worker's call is still outstanding.
+    wait_for_workflow_thread_exit(started.id).await;
+
+    crate::shutdown::shutdown_active_turns(&stopping).await;
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_run_state_in(&storage, started.id, &["failed"]),
+    )
+    .await
+    .expect("the run settles with its own failure, not left to resume");
+    assert!(
+        run.error_message
+            .as_deref()
+            .is_some_and(|error| error.contains("deliberate workflow failure")),
+        "{:?}",
+        run.error_message
+    );
+}

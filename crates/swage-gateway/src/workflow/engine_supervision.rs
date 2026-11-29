@@ -208,6 +208,10 @@ pub(super) async fn launch_existing_run(
     let shutdown = state.workflow_shutdown.clone();
     tokio::spawn(async move {
         let engine_result = result_rx.await;
+        // Read before the drain below: an engine that had already returned,
+        // an error included, ended on its own even if the gateway stops
+        // while its outstanding calls drain.
+        let halted_by_shutdown = shutdown.is_cancelled();
         // The engine drops its host sender before producing the result. Drain the
         // command loop so fire-and-forget log/phase records are durable before the
         // run becomes terminal and visible to trace readers.
@@ -235,11 +239,9 @@ pub(super) async fn launch_existing_run(
         // A run the gateway's shutdown halted has not ended: it stays
         // `running`, its in-flight entries `started`, and the next start
         // marks it interrupted and resumes it from the journal, as it would
-        // after a hard stop. A person's Stop, or an engine that had already
-        // returned, still settles below.
-        if shutdown.is_cancelled()
-            && !cancellation.is_cancelled()
-            && !matches!(engine_result, Ok(Ok(_)))
+        // after a hard stop. A person's Stop, or an engine that returned
+        // before the gateway began stopping, still settles below.
+        if halted_by_shutdown && !cancellation.is_cancelled() && !matches!(engine_result, Ok(Ok(_)))
         {
             tracing::info!(%run_id, "workflow run left to resume after the gateway stopped");
             remove_active_workflow_generation(&active, run_id, &cancellation).await;
