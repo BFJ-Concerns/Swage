@@ -140,16 +140,17 @@ pub async fn evaluate_transfer_async(
             };
 
             match provider.complete(request).await {
-                // A summary cut at the output limit stops mid-account, and
-                // nothing in it says so: the agent is told it has none.
-                Ok(response) if response.finish_reason == swage_core::FinishReason::Length => {
-                    unavailable_summary_context("the summary was cut short at its output limit")
-                }
-                Ok(response) => TransferredContext {
-                    messages: vec![ChatMessage::new(
-                        Role::System,
-                        format!("{SUMMARY_FRAME}\n\n{}", response.content),
-                    )],
+                // A reply that cannot stand in for the conversation — cut,
+                // refused, filtered or empty — is not handed on: the agent is
+                // told it has no summary, and why.
+                Ok(response) => match crate::compaction::unusable_summary(&response) {
+                    Some(reason) => unavailable_summary_context(reason),
+                    None => TransferredContext {
+                        messages: vec![ChatMessage::new(
+                            Role::System,
+                            format!("{SUMMARY_FRAME}\n\n{}", response.content),
+                        )],
+                    },
                 },
                 Err(e) => {
                     tracing::warn!(
@@ -488,6 +489,46 @@ mod tests {
         let text = result.messages[0].text_content();
         assert!(text.contains("cut short at its output limit"), "{text}");
         assert!(!text.contains("The user requires"), "{text}");
+    }
+
+    /// A refused, filtered or empty summary is not handed on either: the
+    /// delegated agent is told why it has none.
+    #[tokio::test]
+    async fn mode_summary_async_unusable_summary_transfers_diagnostic() {
+        for (summary, finish_reason, reason) in [
+            (
+                "PROBE_REFUSAL",
+                FinishReason::Refusal,
+                "refused to write it",
+            ),
+            (
+                "PROBE_FILTERED",
+                FinishReason::ContentFilter,
+                "a content filter stopped the summary",
+            ),
+            ("  \n", FinishReason::Stop, "the summary came back empty"),
+        ] {
+            let provider = MockSummaryProvider {
+                summary: summary.into(),
+                finish_reason,
+                captured: None,
+            };
+            let result = evaluate_transfer_async(
+                &ContextTransferMode::Summary,
+                &[],
+                None,
+                &sample_context(),
+                Some(&provider),
+            )
+            .await;
+            assert_eq!(result.messages.len(), 1);
+            let text = result.messages[0].text_content();
+            assert!(text.contains(reason), "{text}");
+            assert!(!text.contains(SUMMARY_FRAME), "{text}");
+            if !summary.trim().is_empty() {
+                assert!(!text.contains(summary), "{text}");
+            }
+        }
     }
 
     #[tokio::test]

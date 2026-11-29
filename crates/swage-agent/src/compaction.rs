@@ -344,7 +344,7 @@ async fn try_summarise(
     };
 
     match provider.complete(summarise_request).await {
-        Ok(response) if summary_stands_in(&response) => {
+        Ok(response) if unusable_summary(&response).is_none() => {
             let summary = ChatMessage::new(
                 Role::System,
                 format!("Summary of earlier conversation: {}", response.content),
@@ -360,17 +360,23 @@ async fn try_summarise(
     }
 }
 
-/// Whether a summary reply can stand in for the messages it summarises.
+/// Why a summary reply cannot stand in for the conversation it summarises,
+/// when it cannot.
 ///
 /// A reply cut at the output limit stops mid-account, and nothing in it says
 /// so; a refusal's or a content filter's words read as a summary and say
 /// nothing of the conversation; an empty reply carries nothing. None of them
-/// replaces the conversation.
-fn summary_stands_in(response: &CompletionResponse) -> bool {
-    !matches!(
-        response.finish_reason,
-        FinishReason::Length | FinishReason::Refusal | FinishReason::ContentFilter
-    ) && !response.content.trim().is_empty()
+/// replaces the conversation. The reason completes the sentence "A summary
+/// … could not be written: …", which a delegated agent reads when its
+/// task arrives without the summary it was meant to bring.
+pub(crate) fn unusable_summary(response: &CompletionResponse) -> Option<&'static str> {
+    match response.finish_reason {
+        FinishReason::Length => Some("the summary was cut short at its output limit"),
+        FinishReason::Refusal => Some("the summariser refused to write it"),
+        FinishReason::ContentFilter => Some("a content filter stopped the summary"),
+        _ if response.content.trim().is_empty() => Some("the summary came back empty"),
+        _ => None,
+    }
 }
 
 fn estimated_tokens(messages: &[ChatMessage]) -> usize {
