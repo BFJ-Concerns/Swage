@@ -408,10 +408,14 @@ impl DelegationExecutor {
         agent_config.max_output_retries = delegation_output.max_retries;
 
         // 5. Construct and execute the target agent.
+        // Nothing but the child's own agent settles its turn, so the agent
+        // records why the turn failed before marking it failed: the
+        // conversation and the detached start reply read it there.
         let mut builder = AgentBuilder::new()
             .config(agent_config)
             .provider(self.provider.clone())
-            .storage(self.storage.clone());
+            .storage(self.storage.clone())
+            .records_failure_explanation();
 
         if let Some(dispatcher) = target_tool_dispatcher {
             builder = builder.tool_dispatcher(dispatcher);
@@ -635,23 +639,6 @@ impl DelegationExecutor {
                         .is_some_and(|parent| parent.resume_delegation)
                 {
                     return Err(e);
-                }
-                // A child that failed keeps why on its own turn, so its
-                // conversation says what happened, as a conversation's own
-                // failed turn does. A cancelled child needs no explanation.
-                if self
-                    .storage
-                    .get_turn(turn_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|turn| turn.state == TurnState::Failed)
-                    && let Err(error) = self
-                        .storage
-                        .record_turn_failure_message(turn_id, &e.to_string())
-                        .await
-                {
-                    tracing::warn!(%turn_id, %error, "failed to record the delegated turn's failure");
                 }
                 let mut failure_payload = serde_json::json!({
                     "error": e.to_string(),
