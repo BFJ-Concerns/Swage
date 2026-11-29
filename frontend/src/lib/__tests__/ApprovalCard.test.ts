@@ -80,8 +80,30 @@ describe("offered answers", () => {
     flushSync();
     expect(labels()).toEqual([
       "Allow once",
-      "Allow for this session",
-      "Allow everywhere",
+      "Allow reading here for this session",
+      "Allow reading here everywhere",
+      "Deny",
+    ]);
+  });
+
+  it("names the tool an answer to a tool's call would allow", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: {
+        approval: {
+          ...approval,
+          subject: { kind: "tool_call", tool: "shell" },
+          offered: ["once", "session", "topic", "everywhere"],
+          tool_name: "shell",
+        },
+      },
+    });
+    flushSync();
+    expect(labels()).toEqual([
+      "Allow once",
+      "Allow shell for this session",
+      "Allow shell in this topic",
+      "Allow shell everywhere",
       "Deny",
     ]);
   });
@@ -99,7 +121,7 @@ describe("offered answers", () => {
       },
     });
     flushSync();
-    expect(labels()).toEqual(["Allow for this session", "Deny"]);
+    expect(labels()).toEqual(["Run without the sandbox for this session", "Deny"]);
   });
 
   it("sends the scope of the answer the person chose", async () => {
@@ -113,7 +135,7 @@ describe("offered answers", () => {
     flushSync();
 
     const forTopic = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Allow for this topic",
+      (button) => button.textContent?.trim() === "Allow reading here in this topic",
     );
     forTopic!.click();
 

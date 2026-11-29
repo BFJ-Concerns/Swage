@@ -436,6 +436,19 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, subject, session_id, topic_id, approval_id, created_at
+                 FROM remembered_answers
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_remembered_answer)?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;

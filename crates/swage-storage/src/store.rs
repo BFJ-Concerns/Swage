@@ -1122,6 +1122,10 @@ pub trait ApprovalStore: Send + Sync {
         place: QuestionPlace,
     ) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
 
+    /// Every answer the install remembers, wherever it applies, oldest
+    /// first: the list a person reads to forget one.
+    async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
+
     /// Stop remembering an answer, so that what it allowed is asked about
     /// again. Returns whether an answer was kept under `id`.
     async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError>;
@@ -3161,6 +3165,11 @@ mod tests {
         async fn remembered_answers(
             &self,
             _: QuestionPlace,
+        ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
+            unimplemented!()
+        }
+        async fn every_remembered_answer(
+            &self,
         ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
             unimplemented!()
         }

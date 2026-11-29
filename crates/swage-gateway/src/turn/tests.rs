@@ -5976,6 +5976,12 @@ impl ApprovalStore for MockStorage {
             .collect())
     }
 
+    async fn every_remembered_answer(
+        &self,
+    ) -> Result<Vec<swage_storage::StoredRememberedAnswer>, StorageError> {
+        Ok(self.db.lock().await.remembered_answers.clone())
+    }
+
     async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
         let mut db = self.db.lock().await;
         let kept = db.remembered_answers.len();

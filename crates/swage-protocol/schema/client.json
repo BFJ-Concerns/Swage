@@ -4601,6 +4601,100 @@
       ],
       "type": "object"
     },
+    "RememberedAnswerEntry": {
+      "description": "A remembered answer as a person reads it in the list they forget one\nfrom.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "remembered_at": {
+          "description": "When it was given, ISO 8601.",
+          "type": "string"
+        },
+        "remembered_for": {
+          "$ref": "#/$defs/RememberedFor",
+          "description": "The sessions it allows it in."
+        },
+        "subject": {
+          "$ref": "#/$defs/QuestionSubject",
+          "description": "What the answer allows."
+        }
+      },
+      "required": [
+        "id",
+        "subject",
+        "remembered_for",
+        "remembered_at"
+      ],
+      "type": "object"
+    },
+    "RememberedAnswerListResponse": {
+      "description": "The answers remembered where a list was asked for, oldest first.",
+      "properties": {
+        "answers": {
+          "items": {
+            "$ref": "#/$defs/RememberedAnswerEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "answers"
+      ],
+      "type": "object"
+    },
+    "RememberedFor": {
+      "description": "The sessions a remembered answer applies to.",
+      "oneOf": [
+        {
+          "properties": {
+            "scope": {
+              "const": "session",
+              "type": "string"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "session_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "scope": {
+              "const": "topic",
+              "type": "string"
+            },
+            "topic_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "topic_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "scope": {
+              "const": "everywhere",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RenameSurfaceRequest": {
       "description": "Rename only this session's surface, leaving its saved origin untouched.",
       "properties": {
@@ -11852,6 +11946,9 @@
     "relink_workspace_attachment_request": {
       "$ref": "#/$defs/RelinkWorkspaceAttachmentRequest"
     },
+    "remembered_answers": {
+      "$ref": "#/$defs/RememberedAnswerListResponse"
+    },
     "rename_surface_request": {
       "$ref": "#/$defs/RenameSurfaceRequest"
     },
@@ -12095,6 +12192,7 @@
     "turn_graph_diff",
     "save_settings",
     "security_settings",
+    "remembered_answers",
     "access_status",
     "pairing_code",
     "pair_client_request",

@@ -229,6 +229,25 @@ impl RememberedAnswer {
     }
 }
 
+/// A remembered answer as a person reads it in the list they forget one
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct RememberedAnswerEntry {
+    pub id: Uuid,
+    /// What the answer allows.
+    pub subject: QuestionSubject,
+    /// The sessions it allows it in.
+    pub remembered_for: RememberedFor,
+    /// When it was given, ISO 8601.
+    pub remembered_at: String,
+}
+
+/// The answers remembered where a list was asked for, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct RememberedAnswerListResponse {
+    pub answers: Vec<RememberedAnswerEntry>,
+}
+
 impl QuestionSubject {
     pub fn kind(&self) -> QuestionKind {
         match self {

@@ -592,7 +592,11 @@ An allowing answer with a scope other than `once` is remembered
 never remembered. Remembered answers of every kind are rows of the
 `remembered_answers` table, written by `question::remember_answer` in the
 gateway and audited as `answer_remembered`; `forget_answer` removes one and
-audits `answer_forgotten`. A session answer goes with its session and
+audits `answer_forgotten`. `GET /api/remembered-answers` lists every one,
+`GET /api/topics/{id}/remembered-answers` those given for a topic, and
+`DELETE /api/remembered-answers/{id}` forgets one; the Security panel shows
+the list (`RememberedAnswers.svelte`), in the words `question-words.ts`
+gives a subject and its reach, which the approval card's buttons share. A session answer goes with its session and
 survives a gateway restart.
 
 A remembered answer covers a later question only by the subject's own rule

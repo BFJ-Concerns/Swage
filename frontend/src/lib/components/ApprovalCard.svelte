@@ -11,20 +11,13 @@
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
+  import { allowLabel } from "../question-words";
 
   interface Props {
     approval: PendingApproval;
   }
 
   let { approval }: Props = $props();
-
-  /** What an allowing answer of each scope is called on the card. */
-  const scopeLabels: Record<AnswerScope, string> = {
-    once: "Allow once",
-    session: "Allow for this session",
-    topic: "Allow for this topic",
-    everywhere: "Allow everywhere",
-  };
 
   let busy = $state<AnswerScope | "deny" | null>(null);
   let error = $state<string | null>(null);
@@ -79,7 +72,7 @@
         onclick={() => allow(scope)}
         disabled={busy !== null}
       >
-        {busy === scope ? "Allowing…" : scopeLabels[scope]}
+        {busy === scope ? "Allowing…" : allowLabel(approval.subject, scope)}
       </button>
     {/each}
 

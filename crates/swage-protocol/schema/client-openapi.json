@@ -4614,6 +4614,100 @@
         ],
         "type": "object"
       },
+      "RememberedAnswerEntry": {
+        "description": "A remembered answer as a person reads it in the list they forget one\nfrom.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "remembered_at": {
+            "description": "When it was given, ISO 8601.",
+            "type": "string"
+          },
+          "remembered_for": {
+            "$ref": "#/components/schemas/RememberedFor",
+            "description": "The sessions it allows it in."
+          },
+          "subject": {
+            "$ref": "#/components/schemas/QuestionSubject",
+            "description": "What the answer allows."
+          }
+        },
+        "required": [
+          "id",
+          "subject",
+          "remembered_for",
+          "remembered_at"
+        ],
+        "type": "object"
+      },
+      "RememberedAnswerListResponse": {
+        "description": "The answers remembered where a list was asked for, oldest first.",
+        "properties": {
+          "answers": {
+            "items": {
+              "$ref": "#/components/schemas/RememberedAnswerEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "type": "object"
+      },
+      "RememberedFor": {
+        "description": "The sessions a remembered answer applies to.",
+        "oneOf": [
+          {
+            "properties": {
+              "scope": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "scope": {
+                "const": "topic",
+                "type": "string"
+              },
+              "topic_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "topic_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "scope": {
+                "const": "everywhere",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "RenameSurfaceRequest": {
         "description": "Rename only this session's surface, leaving its saved origin untouched.",
         "properties": {
@@ -12312,6 +12406,53 @@
         "summary": "Enable or disable a plugin for the install, or for one topic."
       }
     },
+    "/api/remembered-answers": {
+      "get": {
+        "operationId": "list_remembered_answers",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RememberedAnswerListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List every answer the install remembers, wherever it applies."
+      }
+    },
+    "/api/remembered-answers/{id}": {
+      "delete": {
+        "operationId": "forget_remembered_answer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget a remembered answer, so that what it allowed is asked about again."
+      }
+    },
     "/api/secrets": {
       "get": {
         "operationId": "list_secrets",
@@ -13477,6 +13618,38 @@
           }
         },
         "summary": "Update a topic's name or description."
+      }
+    },
+    "/api/topics/{id}/remembered-answers": {
+      "get": {
+        "operationId": "list_topic_remembered_answers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RememberedAnswerListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the answers remembered for a topic."
       }
     },
     "/api/topics/{id}/settings/security": {

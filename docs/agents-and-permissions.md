@@ -612,6 +612,11 @@ for commands the agent runs in the sandbox as well as for its file tools.
 A denial is never remembered. Every question, every answer, and every
 remembered answer is in the audit trail.
 
+**Settings → Security** lists every answer the install remembers under
+**Allowed without asking**, with where each applies; a topic's own Security
+tab lists those given for that topic. **Forget** removes one, and from the
+next turn Swage asks again.
+
 ### Timeout behaviour
 
 A question has no timer by default: it waits until you answer it or stop

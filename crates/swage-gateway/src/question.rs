@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use swage_core::GatewayError;
 use swage_protocol::client::question::{
     AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
+    RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
 use swage_storage::model::ApprovalRequest;
 use uuid::Uuid;
@@ -90,6 +91,63 @@ pub(crate) async fn remember_answer(
     Ok(())
 }
 
+/// Every answer the install remembers, for the person to read and forget.
+pub(crate) async fn list_remembered_answers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
+    remembered_answer_list(&state, |_| true).await
+}
+
+/// The answers remembered for one topic.
+pub(crate) async fn list_topic_remembered_answers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(topic_id): axum::extract::Path<Uuid>,
+) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
+    remembered_answer_list(&state, |remembered_for| {
+        *remembered_for == RememberedFor::Topic { topic_id }
+    })
+    .await
+}
+
+async fn remembered_answer_list(
+    state: &AppState,
+    listed: impl Fn(&RememberedFor) -> bool,
+) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
+    let answers = state
+        .storage
+        .every_remembered_answer()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .into_iter()
+        .filter(|stored| listed(&stored.answer.remembered_for))
+        .map(|stored| RememberedAnswerEntry {
+            id: stored.id,
+            subject: stored.answer.subject,
+            remembered_for: stored.answer.remembered_for,
+            remembered_at: stored.created_at.to_rfc3339(),
+        })
+        .collect();
+    Ok(axum::Json(RememberedAnswerListResponse { answers }))
+}
+
+/// Forget a remembered answer: what it allowed is asked about again from
+/// the next turn on. The store audits it.
+pub(crate) async fn forget_remembered_answer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    if state
+        .storage
+        .forget_answer(id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    {
+        Ok(axum::http::StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("remembered answer", id))
+    }
+}
+
 /// The remembered answers that apply to one session's questions, as read
 /// when a turn is configured.
 #[derive(Debug, Clone, Default)]
@@ -166,13 +224,123 @@ impl SessionAnswers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swage_protocol::client::question::RememberedFor;
 
     fn read_of(path: &str) -> QuestionSubject {
         QuestionSubject::Location {
             path: path.to_string(),
             access: LocationAccess::Read,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_lists_what_is_remembered_and_forgets_it() {
+        use std::sync::Arc;
+        use swage_storage::{ApprovalStore, SessionStore, SqliteStorage, TopicStore};
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let general = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(general.id))
+            .await
+            .unwrap();
+        let topic_id = TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "research".into(),
+                slug: "research".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            std::env::temp_dir(),
+        );
+        let shell = storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: "shell".into(),
+                    },
+                    remembered_for: RememberedFor::Everywhere,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: read_of("/srv/notes"),
+                    remembered_for: RememberedFor::Topic { topic_id },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let place = QuestionPlace {
+            session_id: session.id,
+            topic_id: None,
+        };
+        assert!(SessionAnswers::load(&state, Some(session.id)).await.cover(
+            &QuestionSubject::ToolCall {
+                tool: "shell".into()
+            }
+        ));
+
+        let every = list_remembered_answers(axum::extract::State(state.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(every.answers.len(), 2);
+        let topic = list_topic_remembered_answers(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(topic_id),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            topic
+                .answers
+                .iter()
+                .map(|entry| entry.subject.clone())
+                .collect::<Vec<_>>(),
+            [read_of("/srv/notes")]
+        );
+
+        forget_remembered_answer(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(shell.id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !SessionAnswers::applying(
+                storage
+                    .remembered_answers(place)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|stored| stored.answer),
+                &place,
+            )
+            .cover(&QuestionSubject::ToolCall {
+                tool: "shell".into()
+            }),
+            "a forgotten answer is asked about again"
+        );
+        assert!(
+            forget_remembered_answer(axum::extract::State(state), axum::extract::Path(shell.id))
+                .await
+                .is_err()
+        );
     }
 
     #[test]
