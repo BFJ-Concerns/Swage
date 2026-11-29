@@ -138,7 +138,10 @@ impl Renderer {
                     | "banner"
                     | "note"
             );
-        let starts_opening = in_main && role == "paragraph" && !self.opening_started;
+        // A paragraph holding only a space or a line break is spacing, not the
+        // lead, so the opening's protection waits for one with text.
+        let starts_opening =
+            in_main && role == "paragraph" && !self.opening_started && has_text(nodes, node);
         self.opening_started |= starts_opening;
         let in_opening = in_opening || starts_opening;
         let name = ax_value_string(node.name.as_ref())
@@ -295,6 +298,13 @@ fn child_nodes<'a>(nodes: &'a [AxNode], node: &AxNode) -> Vec<&'a AxNode> {
         .iter()
         .filter(|candidate| candidate.parent_id.as_ref() == Some(&node.node_id))
         .collect()
+}
+
+fn has_text(nodes: &[AxNode], node: &AxNode) -> bool {
+    ax_value_string(node.name.as_ref()).is_some_and(|name| !name.trim().is_empty())
+        || child_nodes(nodes, node)
+            .into_iter()
+            .any(|child| has_text(nodes, child))
 }
 
 fn should_drop(node: &AxNode) -> bool {
@@ -618,6 +628,37 @@ mod tests {
         assert!(
             rendered.full_output.is_some(),
             "full snapshot should still spill"
+        );
+    }
+
+    #[test]
+    fn over_budget_opening_skips_paragraphs_without_text() {
+        // Chromium exposes `<p>&nbsp;</p>` and `<p><br></p>` as paragraphs.
+        let lead = "Herons are long-legged freshwater and coastal birds.";
+        let nodes = vec![
+            node("1", None, "RootWebArea", "Heron", None, &["2"]),
+            node("2", Some("1"), "main", "", None, &["3", "5", "7", "9"]),
+            node("3", Some("2"), "paragraph", "", None, &["4"]),
+            node("4", Some("3"), "StaticText", " ", None, &[]),
+            node("5", Some("2"), "paragraph", "", None, &["6"]),
+            node("6", Some("5"), "LineBreak", "\n", None, &[]),
+            node("7", Some("2"), "paragraph", "", None, &["8"]),
+            node("8", Some("7"), "StaticText", lead, None, &[]),
+            node("9", Some("2"), "paragraph", "", None, &["10"]),
+            node(
+                "10",
+                Some("9"),
+                "StaticText",
+                &"Later discussion. ".repeat(40),
+                None,
+                &[],
+            ),
+        ];
+        let rendered = render_snapshot(&nodes, "http://fixture/", "Heron", 1, 300, &HashSet::new());
+        assert!(
+            rendered.output.contains(lead),
+            "the lead was elided behind an empty paragraph:\n{}",
+            rendered.output
         );
     }
 
