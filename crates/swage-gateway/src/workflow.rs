@@ -103,9 +103,6 @@ pub(crate) use run_projection::ending_notice;
 pub(crate) use scripts::list_scripts_for_session;
 pub(crate) use start::run_saved_workflow_for_slot;
 
-#[cfg(test)]
-pub(crate) use staged_pauses::workflow_pause_test_hook;
-
 fn internal(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal(error.to_string())
 }
