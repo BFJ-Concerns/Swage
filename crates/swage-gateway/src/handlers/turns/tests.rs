@@ -1,0 +1,920 @@
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    http::{Request, StatusCode},
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use swage_provider::LlmProvider;
+use swage_storage::store::{SessionStore, Storage, TopicStore, TurnStore};
+
+use crate::{
+    handlers::test_support::{
+        body_json, make_router, make_router_with_provider_and_config, spawn_live_server,
+    },
+    server::build_router,
+    state::AppState,
+    turn::tests::{CapturingMultiRoundProvider, MockProvider, MockStorage},
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+
+    use futures::{Stream, stream};
+    use swage_client::http::GatewayClient;
+    use swage_core::{
+        CompletionRequest, CompletionResponse, FinishReason, ProviderError, Role, StreamChunk,
+        ToolCompletionRequest, ToolCompletionResponse,
+    };
+    use swage_storage::model::AppendMessage;
+    use swage_storage::store::{MessageStore, ThreadStore};
+
+    struct CompactionCapturingProvider {
+        compaction_requests: StdMutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CompactionCapturingProvider {
+        fn model_id(&self) -> &str {
+            "compaction-capturing"
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.compaction_requests
+                .lock()
+                .expect("compaction request lock")
+                .push(request);
+            Ok(CompletionResponse {
+                content: "Compacted history".to_string(),
+                input_tokens: 10,
+                output_tokens: 2,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("focused turn uses streaming completion")
+        }
+
+        fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(stream::iter(vec![
+                StreamChunk::Delta {
+                    content: "Focused reply".to_string(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ]))
+        }
+    }
+
+    let provider = Arc::new(CompactionCapturingProvider {
+        compaction_requests: StdMutex::new(Vec::new()),
+    });
+    let storage = Arc::new(MockStorage::new());
+    let (base_url, server, storage) =
+        spawn_live_server(Arc::clone(&provider) as Arc<dyn LlmProvider>, storage).await;
+    let client = GatewayClient::new(&base_url);
+    let conversation = client
+        .create_conversation()
+        .await
+        .expect("create conversation through live gateway");
+    let thread = storage
+        .list_by_session(conversation.id)
+        .await
+        .expect("list conversation threads")
+        .into_iter()
+        .next()
+        .expect("default thread exists");
+
+    for index in 0..101 {
+        storage
+            .append_message(AppendMessage {
+                thread_id: thread.id,
+                attachments: Vec::new(),
+                turn_id: None,
+                role: if index % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                origin: if index % 2 == 0 {
+                    swage_storage::MessageOrigin::User
+                } else {
+                    swage_storage::MessageOrigin::Assistant
+                },
+                delivered: false,
+                content: format!("history message {index}"),
+                agent_id: "gateway".to_string(),
+            })
+            .await
+            .expect("seed history message");
+    }
+
+    let focus = "Preserve dates and named decisions";
+    let turn_id = client
+        .submit_turn_with_compaction_focus(
+            conversation.id,
+            Some(thread.id),
+            "continue",
+            None,
+            Some(focus.to_string()),
+        )
+        .await
+        .expect("submit focused async turn")
+        .turn_id
+        .expect("the turn opened");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let turn = client.poll_turn(turn_id).await.expect("poll focused turn");
+        if matches!(turn.state.as_str(), "completed" | "failed" | "interrupted") {
+            assert_eq!(turn.state, "completed");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "focused turn should finish before the deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let requests = provider
+        .compaction_requests
+        .lock()
+        .expect("compaction request lock");
+    assert_eq!(requests.len(), 1, "history should trigger one compaction");
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|message| message.text_content().contains(focus)),
+        "the focus reaches the summarising request"
+    );
+    drop(requests);
+
+    let context = reqwest::get(format!("{base_url}/api/turns/{turn_id}/context"))
+        .await
+        .expect("fetch focused turn context")
+        .error_for_status()
+        .expect("focused context response succeeds")
+        .json::<swage_protocol::client::context::TurnContextResponse>()
+        .await
+        .expect("focused context matches protocol");
+    assert_eq!(context.report.compaction_applied.len(), 1);
+    assert_eq!(
+        context.report.compaction_applied[0].focus.as_deref(),
+        Some(focus)
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn post_turns_queues_a_message_behind_a_pending_turn() {
+    use swage_storage::model::{NewTurn, TurnState};
+    use swage_storage::store::{SessionStore, ThreadStore, TurnQueueStore, TurnStore};
+
+    let (router, storage) = make_router();
+
+    let create_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let create_body = body_json(create_resp).await;
+    let conversation_id = create_body["id"]
+        .as_str()
+        .expect("conversation id")
+        .parse::<Uuid>()
+        .expect("conversation uuid");
+
+    let session = storage
+        .get_session(conversation_id)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    let thread = storage
+        .list_by_session(session.id)
+        .await
+        .expect("list threads")
+        .into_iter()
+        .next()
+        .expect("root thread exists");
+
+    storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Pending,
+            user_input: Some("first message".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("seed pending placeholder turn");
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "message": "second message",
+                        "thread_id": null,
+                        "output_schema": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Never refused: accepted, held for the next turn, and named as such.
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = body_json(resp).await;
+    assert_eq!(body["status"], "queued");
+    assert_eq!(body["queued"]["content"], "second message");
+    assert_eq!(body["queued"]["origin"], "user");
+    let queued = storage
+        .list_queued_turn_inputs(conversation_id)
+        .await
+        .expect("list queue");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].content, "second message");
+}
+
+#[tokio::test]
+async fn post_turns_rejects_unknown_model_before_creating_a_pending_turn() {
+    use swage_storage::store::{SessionStore, ThreadStore, TurnStore};
+
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "first".to_string();
+    config.models.entries.insert(
+        "first".to_string(),
+        swage_config::ModelEndpointConfig::default(),
+    );
+    config.models.entries.insert(
+        "second".to_string(),
+        swage_config::ModelEndpointConfig::default(),
+    );
+    let (router, storage) = make_router_with_provider_and_config(
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        storage,
+        config,
+    );
+
+    let create = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("create conversation response");
+    let create_body = body_json(create).await;
+    let conversation_id = create_body["id"]
+        .as_str()
+        .expect("conversation id")
+        .parse::<Uuid>()
+        .expect("valid conversation id");
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "message": "hello",
+                        "model": "missing"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("unknown-model response");
+
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(response).await;
+    let message = body["message"].as_str().expect("validation message");
+    assert!(message.contains("missing"));
+    assert!(message.contains("first"));
+    assert!(message.contains("second"));
+
+    let session = storage
+        .get_session(conversation_id)
+        .await
+        .expect("get conversation")
+        .expect("conversation exists");
+    let thread = storage
+        .list_by_session(session.id)
+        .await
+        .expect("list threads")
+        .into_iter()
+        .next()
+        .expect("root thread");
+    assert!(
+        storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("list turns")
+            .is_empty(),
+        "an invalid requested model must not create a pending turn"
+    );
+}
+
+#[tokio::test]
+async fn post_turns_admits_an_image_for_the_selected_openai_provider() {
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "google".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::Google,
+            ..Default::default()
+        },
+    );
+    config.providers.entries.insert(
+        "openai".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            ..Default::default()
+        },
+    );
+    config.models.default = "gemini".into();
+    config.models.entries.insert(
+        "gemini".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "google".into(),
+            model_id: "gemini-wire".into(),
+            ..Default::default()
+        },
+    );
+    config.models.entries.insert(
+        "gpt".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "openai".into(),
+            model_id: "gpt-wire".into(),
+            ..Default::default()
+        },
+    );
+    let (router, _storage) = make_router_with_provider_and_config(
+        Arc::new(MockProvider::new(vec![
+            swage_core::StreamChunk::Delta {
+                content: "a cat".into(),
+            },
+            swage_core::StreamChunk::Done {
+                finish_reason: None,
+            },
+        ])) as Arc<dyn LlmProvider>,
+        storage,
+        config,
+    );
+
+    let create = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("create conversation response");
+    let conversation_id = body_json(create).await["id"]
+        .as_str()
+        .expect("conversation id")
+        .to_string();
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "message": "what is this?",
+                        "model": "gpt",
+                        "attachments": [{"kind": "image_url", "url": "https://example.test/cat.png"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("turn response");
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = body_json(response).await;
+    let turn_id: Uuid = body["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .parse()
+        .expect("turn UUID");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/turns/{turn_id}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("turn poll response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let turn = body_json(response).await;
+            if turn["state"] == "completed" {
+                break;
+            }
+            assert_ne!(turn["state"], "failed", "{turn}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("selected-provider turn completes");
+}
+
+#[tokio::test]
+async fn image_scheme_rest_preflight_uses_topic_and_agent_policy() {
+    use swage_storage::store::{SessionStore, TopicStore};
+
+    for agent_override in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let topic_dir = root.path().join("topics/images");
+        std::fs::create_dir_all(&topic_dir).unwrap();
+        std::fs::write(
+            topic_dir.join("config.toml"),
+            "[attachments]\naccepted_schemes = ['http']\n",
+        )
+        .unwrap();
+        if agent_override {
+            let agent_dir = topic_dir.join("agents/gateway");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                agent_dir.join("config.toml"),
+                "[attachments]\naccepted_schemes = ['ftp']\n",
+            )
+            .unwrap();
+        }
+        let storage = Arc::new(MockStorage::new());
+        let topic = storage
+            .create(swage_storage::model::NewTopic {
+                name: "Images".into(),
+                slug: "images".into(),
+            })
+            .await
+            .unwrap();
+        let session = storage
+            .create_session(swage_storage::NewSession {
+                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        swage_storage::ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let (provider, requests) = CapturingMultiRoundProvider::new(vec![vec![
+            swage_core::StreamChunk::Delta {
+                content: "seen".into(),
+            },
+            swage_core::StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]]);
+        let state = AppState::new_with_config_root(
+            storage.clone() as Arc<dyn Storage>,
+            storage.clone() as Arc<dyn TopicStore>,
+            Arc::new(provider),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_owned(),
+        );
+        let router = build_router(state);
+        let url = if agent_override {
+            "ftp://example.test/a.png"
+        } else {
+            "http://example.test/a.png"
+        };
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/turns")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "conversation_id": session.id,
+                            "message": "look",
+                            "attachments": [{"kind": "image_url", "url": url}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "scoped policy must admit {url}: {body}"
+        );
+        let turn_id = body["turn_id"].as_str().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/turns/{turn_id}"))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let turn = body_json(response).await;
+                assert_ne!(
+                    turn["state"], "failed",
+                    "scoped execution must agree: {turn}"
+                );
+                if turn["state"] == "completed" {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scoped turn completes");
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.messages.iter().any(|message| message
+                    .content()
+                    .contains(&swage_core::ContentPart::ImageUrl { url: url.into() }))),
+            "the provider receives the admitted reference intact"
+        );
+
+        // The install default allows HTTPS, but this scope does not.
+        let refused = router.oneshot(
+            Request::builder().method("POST").uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::json!({
+                    "conversation_id": session.id,
+                    "message": "look again",
+                    "attachments": [{"kind": "image_url", "url": "https://example.test/a.png"}]
+                }).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = body_json(refused).await;
+        assert!(
+            body["message"].as_str().unwrap().contains("https"),
+            "{body}"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "the refused send never calls the provider"
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_turns_refuses_a_selected_codex_image_before_persistence() {
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "openai".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            ..Default::default()
+        },
+    );
+    config.providers.entries.insert(
+        "codex".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::Codex,
+            ..Default::default()
+        },
+    );
+    config.models.default = "gpt".into();
+    config.models.entries.insert(
+        "gpt".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "openai".into(),
+            model_id: "gpt-wire".into(),
+            ..Default::default()
+        },
+    );
+    config.models.entries.insert(
+        "codex".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "codex".into(),
+            model_id: "codex-wire".into(),
+            ..Default::default()
+        },
+    );
+    let (router, storage) = make_router_with_provider_and_config(
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        storage,
+        config,
+    );
+
+    let create = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("create conversation response");
+    let conversation_id = body_json(create).await["id"]
+        .as_str()
+        .expect("conversation id")
+        .to_string();
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "message": "what is this?",
+                        "model": "codex",
+                        "attachments": [{"kind": "image_url", "url": "https://example.test/cat.png"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("refused response");
+
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "validation_error");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("image")),
+        "{body}"
+    );
+    let session = storage
+        .get_session(
+            conversation_id
+                .parse()
+                .expect("conversation id remains a UUID"),
+        )
+        .await
+        .expect("read conversation")
+        .expect("conversation exists");
+    let thread = swage_storage::store::ThreadStore::list_by_session(storage.as_ref(), session.id)
+        .await
+        .expect("list threads")
+        .into_iter()
+        .next()
+        .expect("root thread");
+    assert!(
+        storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("list turns")
+            .is_empty(),
+        "a refused attachment must not create a turn record"
+    );
+}
+
+#[tokio::test]
+async fn cancel_conversation_turn_stops_the_running_turn_without_a_socket() {
+    let storage = Arc::new(MockStorage::new());
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let session_id = Uuid::new_v4();
+    let token = tokio_util::sync::CancellationToken::new();
+    state
+        .active_turns
+        .lock()
+        .await
+        .insert(session_id, token.clone());
+
+    let resp = build_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{session_id}/cancel"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(token.is_cancelled());
+}
+
+#[tokio::test]
+async fn cancel_conversation_turn_refuses_when_nothing_runs() {
+    let (router, _) = make_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{}/cancel", Uuid::new_v4()))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    assert_eq!(body["code"].as_str().unwrap(), "conflict");
+}
+
+#[tokio::test]
+async fn get_turn_context_returns_404_for_unknown_turn() {
+    let (router, _) = make_router();
+    let unknown_id = Uuid::new_v4();
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/turns/{unknown_id}/context"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body = body_json(resp).await;
+    assert_eq!(body["code"].as_str().unwrap(), "not_found");
+}
+
+#[tokio::test]
+async fn a_running_turns_context_says_its_record_is_still_being_written() {
+    use swage_storage::model::{NewSession, NewTurn, TurnState};
+    use swage_storage::store::{ContextSnapshotStore, TurnStore};
+
+    let (router, storage) = make_router();
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "operator".into(),
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = swage_storage::ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: session.id,
+            agent_id: "operator".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "operator".into(),
+            state: TurnState::Processing,
+            user_input: Some("still going".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .store_snapshot(
+            turn.id,
+            &serde_json::to_string(&swage_protocol::client::context::AssemblyReport::default())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let context = |router: Router| async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/turns/{}/context", turn.id))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        body_json(response).await
+    };
+
+    assert_eq!(context(router.clone()).await["running"], true);
+    storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    assert_eq!(context(router).await["running"], false);
+}
+
+#[tokio::test]
+async fn get_turn_context_returns_200_with_report() {
+    use swage_storage::store::ContextSnapshotStore;
+
+    let (router, storage) = make_router();
+    let turn_id = Uuid::new_v4();
+    let report = swage_protocol::client::context::AssemblyReport {
+        total_tokens: 1024,
+        tool_scope: Some(serde_json::json!({
+            "effective_root": "/var/lib/swage/scratch/topics/example/sessions/example",
+        })),
+        ..Default::default()
+    };
+    let report_json = serde_json::to_string(&report).unwrap();
+
+    // Store a snapshot directly — simulates what the context engine writes.
+    storage.store_snapshot(turn_id, &report_json).await.unwrap();
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/turns/{turn_id}/context"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["turn_id"].as_str().unwrap(), turn_id.to_string());
+    assert_eq!(body["report"]["total_tokens"].as_i64().unwrap(), 1024);
+    assert_eq!(
+        body["running"], false,
+        "a turn with no live record has ended"
+    );
+    assert_eq!(
+        body["report"]["tool_scope"]["effective_root"],
+        "/var/lib/swage/scratch/topics/example/sessions/example"
+    );
+}

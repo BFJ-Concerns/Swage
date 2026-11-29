@@ -106,7 +106,7 @@ a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
 Each assistant message with a `turn_id` shows a "context" button
 (`MessageDisplay.svelte:273`). Clicking it sets the reactive `inspectedTurnId`
 and opens `TurnContextInspector.svelte`, which fetches
-`GET /api/turns/{id}/context` (`handlers.rs:1239`, route at `server.rs:246`).
+`GET /api/turns/{id}/context`, served by `handlers::turns::get_turn_context`.
 
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,

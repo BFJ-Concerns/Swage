@@ -1,0 +1,689 @@
+use std::sync::Arc;
+
+use axum::http::{Request, StatusCode};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use swage_core::GatewayError;
+use swage_provider::LlmProvider;
+use swage_storage::store::{SessionStore, Storage, TopicStore};
+
+use super::{deliver_external_delegate_completion, execute_external_delegate_message};
+use crate::{
+    handlers::test_support::{
+        body_json, make_router, spawn_live_server, wait_for_terminal_message_status,
+    },
+    server::build_router,
+    state::AppState,
+    test_support::SwageHomeGuard,
+    turn::tests::{CapturingMultiRoundProvider, MockProvider, MockStorage},
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_stream_error_fails_original_message() {
+    use swage_client::http::GatewayClient;
+    use swage_core::StreamChunk;
+    use swage_storage::store::AgentMessageStore;
+
+    let provider = Arc::new(MockProvider::new(vec![StreamChunk::Error {
+        message: "delegate stream failed".into(),
+    }]));
+    let storage = Arc::new(MockStorage::new());
+    let (base_url, server, storage) =
+        spawn_live_server(provider as Arc<dyn LlmProvider>, storage).await;
+
+    let client = GatewayClient::new(&base_url);
+    let default_topic = storage.general_scope().await.expect("get default topic");
+    let sent_message = client
+        .send_agent_message_in_topic(
+            default_topic.id,
+            "agent-a",
+            "agent-b",
+            "delegate",
+            None,
+            serde_json::json!({ "task": "fail during delegated work" }),
+        )
+        .await
+        .expect("send delegate message through live gateway");
+    let message_id = sent_message.id;
+
+    let message_status = wait_for_terminal_message_status(&client, message_id).await;
+
+    assert_eq!(message_status.status, "failed");
+    let stored = storage
+        .get_agent_message(message_id)
+        .await
+        .expect("message lookup")
+        .expect("message exists");
+    assert!(
+        stored
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("delegate stream failed")),
+        "failure reason should include provider stream failure: {:?}",
+        stored.failure_reason
+    );
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_provisioning() {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::Storage;
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    // The injected failure is consumed at build_gateway_dispatcher entry.
+    // Non-consumption therefore proves the builder was never entered.
+    state.fail_next_dispatcher_builds(1);
+    let router = MessageRouter::new(state.storage.clone(), None);
+    let malformed = router
+        .send_message(swage_storage::NewAgentMessage {
+            sender_agent_id: "agent-a".into(),
+            recipient_agent_id: "agent-b".into(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({"task": "inspect", "assembly": ["invalid"]}),
+        })
+        .await
+        .expect("malformed delegate message");
+
+    let error = Box::pin(execute_external_delegate_message(
+        state.clone(),
+        malformed,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect_err("malformed composition must be rejected");
+    assert!(matches!(
+        error.cause(),
+        Some(GatewayError::ValidationError(_))
+    ));
+
+    let valid = router
+        .send_message(swage_storage::NewAgentMessage {
+            sender_agent_id: "agent-a".into(),
+            recipient_agent_id: "agent-b".into(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({"task": "inspect", "assembly": "focused"}),
+        })
+        .await
+        .expect("valid delegate message");
+    let error = Box::pin(execute_external_delegate_message(
+        state, valid, topic.id, None,
+    ))
+    .await
+    .expect_err("unconsumed dispatcher failure proves malformed input provisioned nothing");
+    assert!(
+        error
+            .message()
+            .contains("injected dispatcher build failure")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_post_executes_granted_approval_gated_tool_without_parking() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use swage_core::{FinishReason, StreamChunk};
+    use swage_storage::store::{AgentMessageStore, ApprovalStore};
+
+    let _swage_home = SwageHomeGuard::new();
+
+    struct CountingEchoTool(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for CountingEchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "Echo the input back"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            })
+        }
+
+        async fn execute(
+            &self,
+            arguments: serde_json::Value,
+            _ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, swage_core::ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({ "output": arguments["text"] }))
+        }
+    }
+
+    let (provider, _) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "external-delegate-echo".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({ "text": "delegated" }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "External delegated tool completed".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]);
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.expect("create default topic");
+    let executions = Arc::new(AtomicUsize::new(0));
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval =
+        vec![swage_config::RequireApprovalEntry::Simple("echo".into())];
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(CountingEchoTool(Arc::clone(
+            &executions,
+        ))) as Arc<dyn crate::tool::Tool>]),
+        None,
+    );
+    let router = build_router(state);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "sender_agent_id": "agent-a",
+                        "recipient_agent_id": "agent-b",
+                        "kind": "delegate",
+                        "topic_id": topic.id,
+                        "payload": { "task": "Use echo" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    let message_id = body["id"]
+        .as_str()
+        .expect("message id string")
+        .parse::<Uuid>()
+        .expect("message id uuid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let message = storage
+            .get_agent_message(message_id)
+            .await
+            .expect("message lookup")
+            .expect("message exists");
+        if matches!(
+            message.status,
+            swage_core::MessageStatus::Delivered | swage_core::MessageStatus::Failed
+        ) {
+            assert_eq!(message.status, swage_core::MessageStatus::Delivered);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "external delegate should complete without waiting for approval"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert!(
+        storage.list_approvals().await.unwrap().is_empty(),
+        "an external unattended delegate must not create approval rows"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_message_uses_shared_context_assembly() {
+    use swage_agent::MessageRouter;
+    use swage_core::{FinishReason, MessageKind, StreamChunk};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::{AuditStore, ContextSnapshotStore, ThreadStore, TurnStore};
+
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "External delegate answer".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]]);
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("get default topic");
+    let swage_home = SwageHomeGuard::new();
+    let target_skill_dir = swage_home
+        .path()
+        .join("general/agents/agent-b/skills/external-specialist");
+    std::fs::create_dir_all(&target_skill_dir).expect("create target skill directory");
+    std::fs::write(
+        target_skill_dir.join("SKILL.md"),
+        "---\ndescription: External specialist behaviour\n---\nUse the external specialist skill.\n",
+    )
+    .expect("write target skill");
+    let topic_element = swage_home.path().join("elements/current-work.md");
+    std::fs::create_dir_all(topic_element.parent().unwrap())
+        .expect("create topic element directory");
+    std::fs::write(&topic_element, "Shared child grounding; task is {{task}}.")
+        .expect("write topic context element");
+    let config = swage_config::ResolvedConfig {
+        instructions: "Use the external delegated specialist instructions.".to_string(),
+        ..swage_config::ResolvedConfig::default()
+    };
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    let router = MessageRouter::new(state.storage.clone(), None);
+    let delegate_msg = router
+        .send_message(NewAgentMessage {
+            sender_agent_id: "agent-a".to_string(),
+            recipient_agent_id: "agent-b".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "summarise externally" }),
+        })
+        .await
+        .expect("create external delegate message");
+
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("external delegation should complete");
+
+    let child_sessions = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list child sessions");
+    assert_eq!(child_sessions.len(), 1, "expected one child session");
+    let child_threads = storage
+        .list_by_session(child_sessions[0].id)
+        .await
+        .expect("list child threads");
+    assert_eq!(child_threads.len(), 1, "expected one child thread");
+    let child_turns = storage
+        .list_turns_by_thread(child_threads[0].id)
+        .await
+        .expect("list child turns");
+    assert_eq!(child_turns.len(), 1, "expected one child turn");
+    let child_snapshot = storage
+        .get_snapshot(child_turns[0].id)
+        .await
+        .expect("read child context snapshot")
+        .expect("external delegated assembly report should be persisted");
+    let child_snapshot: serde_json::Value = serde_json::from_str(&child_snapshot)
+        .expect("external delegated context snapshot should be JSON");
+    assert!(
+        child_snapshot["elements"].is_array(),
+        "external delegated assembly report should contain its element decisions"
+    );
+    assert!(
+        child_snapshot["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|element| element["name"] == "current-work"),
+        "external delegated assembly report should identify the topic context element"
+    );
+    let child_audit = storage
+        .list_audit_events_by_session(child_sessions[0].id)
+        .await
+        .expect("list child audit events");
+    assert!(
+        child_audit.iter().any(|event| {
+            event.entity_id == crate::experimentation::LOCATION_CONTEXT_ASSEMBLY
+                && event.event_kind == "variant_selected"
+                && event.metadata["turn_id"] == serde_json::json!(child_turns[0].id)
+        }),
+        "external delegated assembly selection should be recorded against the child turn"
+    );
+
+    let captured_requests = captured_requests.lock().unwrap();
+    assert_eq!(captured_requests.len(), 1);
+    let request_text = captured_requests[0]
+        .messages
+        .iter()
+        .map(|message| message.text_content())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(
+        request_text.contains("Use the external delegated specialist instructions."),
+        "external delegated provider request should include target agent instructions: {request_text}"
+    );
+    assert!(
+        request_text.contains("You are an agent running on Swage"),
+        "external delegated provider request should include platform identity: {request_text}"
+    );
+    assert!(
+        request_text.contains("Topic: none — this session was started without a topic")
+            && request_text.contains("No workspace is attached. Tool paths resolve at ")
+            && request_text.contains("/scratch/general/sessions/")
+            && !request_text.contains("Working directory:")
+            && request_text.contains("Session started:"),
+        "external delegated provider request should include the child session's place: {request_text}"
+    );
+    assert!(
+        request_text.contains("## Skills available in this session")
+            && request_text.contains("external-specialist — External specialist behaviour"),
+        "external delegated provider request should include the target skill catalogue: {request_text}"
+    );
+    assert!(
+        request_text.contains("Shared child grounding; task is ⟦unset:task⟧."),
+        "external delegated provider request should include the rendered topic context element: {request_text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_message_confines_child_to_sender_grants() {
+    use swage_agent::MessageRouter;
+    use swage_core::{FinishReason, MessageKind, StreamChunk};
+    use swage_storage::{
+        model::NewAgentMessage,
+        store::{ThreadStore, ToolCallStore, TurnStore},
+    };
+
+    use crate::test_support::NamedTool;
+
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "excluded-target-tool".into(),
+                name: "target_only".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "External delegate remained confined".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]);
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("get default topic");
+    let swage_home = SwageHomeGuard::new();
+    for (agent_id, allowed_tools) in [
+        ("agent-a", "[\"shared\"]"),
+        ("agent-b", "[\"shared\", \"target_only\"]"),
+    ] {
+        let agent_dir = swage_home.path().join("general/agents").join(agent_id);
+        std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
+        std::fs::write(
+            agent_dir.join("config.toml"),
+            format!(
+                "[tools]\nallow = {allowed_tools}\ndeny = []\nbundles = {{}}\nrequire_approval = []\n"
+            ),
+        )
+        .expect("write agent permissions");
+    }
+
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(NamedTool::new("shared")) as Arc<dyn crate::tool::Tool>,
+            Arc::new(NamedTool::new("target_only")) as Arc<dyn crate::tool::Tool>,
+        ]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    let router = MessageRouter::new(state.storage.clone(), None);
+    let delegate_msg = router
+        .send_message(NewAgentMessage {
+            sender_agent_id: "agent-a".to_string(),
+            recipient_agent_id: "agent-b".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "exercise external confinement" }),
+        })
+        .await
+        .expect("create external delegate message");
+
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("external delegation should complete");
+
+    let child_sessions = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list child sessions");
+    assert_eq!(child_sessions.len(), 1, "expected one child session");
+    assert_eq!(
+        child_sessions[0]
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(crate::turn::DISPATCH_BOUND_METADATA_KEY))
+            .and_then(serde_json::Value::as_array),
+        Some(&vec![serde_json::Value::String("agent-a".into())]),
+        "external delegated child should persist its dispatching agent bound"
+    );
+
+    let captured_requests = captured_requests.lock().unwrap();
+    assert_eq!(captured_requests.len(), 2);
+    for request in captured_requests.iter() {
+        assert!(
+            request
+                .tool_definitions
+                .iter()
+                .any(|definition| definition["name"] == "shared"),
+            "the sender/target intersection should retain their shared tool: {:?}",
+            request.tool_definitions
+        );
+        assert!(
+            request
+                .tool_definitions
+                .iter()
+                .all(|definition| definition["name"] != "target_only"),
+            "the sender/target intersection should exclude the target-only tool: {:?}",
+            request.tool_definitions
+        );
+    }
+    drop(captured_requests);
+
+    let child_threads = storage
+        .list_by_session(child_sessions[0].id)
+        .await
+        .expect("list child threads");
+    let child_turns = storage
+        .list_turns_by_thread(child_threads[0].id)
+        .await
+        .expect("list child turns");
+    let tool_calls = storage
+        .list_tool_calls_by_turn(child_turns[0].id)
+        .await
+        .expect("list child tool calls");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].tool, "target_only");
+    assert_eq!(tool_calls[0].status.as_deref(), Some("error"));
+    assert!(
+        tool_calls[0]
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains("not permitted")),
+        "the excluded tool call should leave a denied audit record: {tool_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn post_delegate_message_requires_topic_id_before_persisting() {
+    use swage_storage::store::AgentMessageStore;
+
+    let (router, storage) = make_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "sender_agent_id": "agent-a",
+                        "recipient_agent_id": "agent-b",
+                        "kind": "delegate",
+                        "payload": { "task": "summarise" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(resp).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("require topic_id")),
+        "validation error should explain the missing topic context: {body:?}"
+    );
+    assert!(
+        storage
+            .list_pending_for_agent("agent-b")
+            .await
+            .expect("list pending messages")
+            .is_empty(),
+        "ambiguous delegate requests should fail before persistence"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
+    use swage_agent::MessageRouter;
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_hook::{Hook, HookEvent, HookOutcome, HookRegistration};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentMessageStore;
+
+    struct BlockResultDeliveryHook;
+
+    #[async_trait::async_trait]
+    impl Hook for BlockResultDeliveryHook {
+        fn name(&self) -> &str {
+            "block-result-delivery"
+        }
+
+        async fn execute(&self, _event: &HookEvent) -> HookOutcome {
+            HookOutcome::Block("result delivery failed".to_string())
+        }
+    }
+
+    fn is_result_delivery(event: &HookEvent) -> bool {
+        matches!(
+            event,
+            HookEvent::MessageDeliver { kind, .. } if kind == &MessageKind::Result.to_string()
+        )
+    }
+
+    let storage = Arc::new(MockStorage::new());
+    let storage_for_router = Arc::clone(&storage) as Arc<dyn Storage>;
+    let normal_router = MessageRouter::new(storage_for_router.clone(), None);
+    let delegate_msg = normal_router
+        .send_message(NewAgentMessage {
+            sender_agent_id: "agent-a".to_string(),
+            recipient_agent_id: "agent-b".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "summarise" }),
+        })
+        .await
+        .expect("create delegate message");
+    let result_msg = normal_router
+        .send_message(NewAgentMessage {
+            sender_agent_id: "agent-b".to_string(),
+            recipient_agent_id: "agent-a".to_string(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate_msg.id),
+            payload: serde_json::json!({ "result": "done" }),
+        })
+        .await
+        .expect("create result message");
+
+    let mut registry = swage_hook::HookRegistry::new();
+    let mut registration = HookRegistration::new(Arc::new(BlockResultDeliveryHook));
+    registration.event_filter = Some(is_result_delivery);
+    registry.register(registration);
+    let blocking_router = MessageRouter::new(storage_for_router.clone(), Some(Arc::new(registry)));
+
+    let err = deliver_external_delegate_completion(
+        storage_for_router,
+        &blocking_router,
+        delegate_msg.id,
+        &result_msg,
+    )
+    .await
+    .expect_err("result delivery failure should surface");
+    assert!(
+        err.message().contains("result delivery failed"),
+        "error should explain the result delivery failure: {:?}",
+        err
+    );
+
+    let delegate = storage
+        .get_agent_message(delegate_msg.id)
+        .await
+        .expect("get delegate")
+        .expect("delegate exists");
+    assert_eq!(delegate.status, MessageStatus::Pending);
+    assert_eq!(delegate.failure_reason, None);
+
+    let result = storage
+        .get_agent_message(result_msg.id)
+        .await
+        .expect("get result")
+        .expect("result exists");
+    assert_eq!(result.status, MessageStatus::Failed);
+}
