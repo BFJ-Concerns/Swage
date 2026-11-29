@@ -1260,7 +1260,7 @@ fn validate_named_list(label: &str, values: &[String]) -> Result<(), ApiError> {
 
 /// A pasted API key, ready to store once the configuration is written.
 enum CredentialWrite {
-    Create(swage_storage::NewSecretRecord),
+    Create(Box<swage_storage::NewSecretRecord>),
     Rotate { id: uuid::Uuid, value: String },
 }
 
@@ -1269,7 +1269,7 @@ impl CredentialWrite {
         match self {
             Self::Create(record) => state
                 .secret_manager
-                .create_prepared(record)
+                .create_prepared(*record)
                 .await
                 .map(|_| ()),
             Self::Rotate { id, value } => state
@@ -1321,8 +1321,8 @@ async fn provider_credential_write(
             value: value.to_string(),
         }));
     }
-    Ok(Some(CredentialWrite::Create(prepare_secret_creation(
-        CreateSecretRequest {
+    Ok(Some(CredentialWrite::Create(Box::new(
+        prepare_secret_creation(CreateSecretRequest {
             name: format!("provider:{provider_id}:api-key"),
             material_kind: "provider_key".into(),
             owner_kind: "provider".into(),
@@ -1332,8 +1332,8 @@ async fn provider_credential_write(
             metadata: Some(json!({ "provider_id": provider_id })),
             value: Some(value.to_string()),
             external_reference: None,
-        },
-    )?)))
+        })?,
+    ))))
 }
 
 fn global_config_path(config_root: &std::path::Path) -> PathBuf {
