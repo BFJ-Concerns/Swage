@@ -122,14 +122,6 @@ pub(crate) async fn record_relaxations_set_in_files(
         }
     }
     let _config_update = state.config_updates.lock().await;
-    // An install file edited while the gateway runs is not in force until a
-    // restart, and every turn meanwhile runs on the configuration that is;
-    // one that does not read, mid-edit or mistyped, is left for the restart
-    // to report rather than stopping those turns here.
-    if let Err(error) = read_partial(&state.config_root.join("config.toml")).await {
-        tracing::warn!(%error, "install configuration file does not read; its security settings are compared once it does");
-        return Ok(());
-    }
     for scope in scopes {
         record_file_change(state, &scope)
             .await
@@ -140,7 +132,19 @@ pub(crate) async fn record_relaxations_set_in_files(
 
 async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(), ApiError> {
     let resolved = ResolvedScope::resolve(state, scope).await?;
-    let (current, current_gated) = resolved.reading(state).await?;
+    // A scope whose settings do not read here — an install file mistyped
+    // while the gateway runs, not in force until a restart that reports it,
+    // or a topic leaning on an agent's catalogue that this reading leaves
+    // out — is left for a turn that can read it: the turn runs on the
+    // configuration it resolved for itself, and only a record that cannot
+    // be written stops it.
+    let (current, current_gated) = match resolved.reading(state).await {
+        Ok(reading) => reading,
+        Err(error) => {
+            tracing::warn!(%error, scope = %resolved.describe(), "security settings do not read; compared once they do");
+            return Ok(());
+        }
+    };
     let entity_id = resolved.entity_id();
     let last = state
         .storage
@@ -1523,6 +1527,35 @@ mod tests {
         record_relaxations_set_in_files(&state, None)
             .await
             .expect("a file not yet in force does not stop the turn");
+        assert!(security_summaries(&storage).await.is_empty());
+    }
+
+    /// A topic naming a default model only its agent's catalogue supplies
+    /// does not read without the agent; its turns still run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_that_does_not_read_without_its_agent_leaves_turns_running() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .expect("topic");
+        let topic_config = topic.location().data_dir(root.path()).join("config.toml");
+        std::fs::create_dir_all(topic_config.parent().unwrap()).unwrap();
+        std::fs::write(&topic_config, "[models]\ndefault = \"agent-only\"\n").unwrap();
+        assert!(
+            read_security_settings(&state, SettingsScope::Topic { topic_id: topic.id })
+                .await
+                .is_err(),
+            "the topic's reading leaves the agent's catalogue out"
+        );
+        record_relaxations_set_in_files(&state, Some(topic.id))
+            .await
+            .expect("a reading that fails does not stop the turn");
         assert!(security_summaries(&storage).await.is_empty());
     }
 
