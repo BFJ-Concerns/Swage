@@ -11,6 +11,8 @@
 //!    it alone exceeds the budget. This is the minimum viable conversational
 //!    context for a continued response.
 //! 3. All other non-system messages are candidates for removal, oldest first.
+//!    A message that raised tool calls is removed together with the results
+//!    that follow it, so no result is left without its call.
 //! 4. Removal stops as soon as the total token count is within budget.
 
 use crate::report::CompactionRecord;
@@ -75,31 +77,36 @@ impl TruncationCompactor {
         let protected_start = find_protected_start(&messages);
 
         // Collect droppable candidates: non-system messages before the protected
-        // region, ordered oldest-first (they appear earlier in the slice).
-        let droppable: Vec<usize> = (0..protected_start)
-            .filter(|&i| messages[i].role() != Role::System)
-            .collect();
+        // region, oldest first, as rounds. A tool's result joins the message
+        // before it that raised the call, and the two are dropped together:
+        // a result left without its call is a request providers refuse.
+        let mut rounds: Vec<Vec<usize>> = Vec::new();
+        for index in (0..protected_start).filter(|&i| messages[i].role() != Role::System) {
+            match rounds.last_mut() {
+                Some(round) if messages[index].carries_tool_result() => round.push(index),
+                _ => rounds.push(vec![index]),
+            }
+        }
 
-        // Iteratively drop the oldest candidate until within budget or exhausted.
+        // Iteratively drop the oldest round until within budget or exhausted.
         let mut removed: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
-        // Pre-compute the token cost of each droppable message so the loop runs in
-        // O(N) rather than O(N²). Per-message counts may slightly undercount framing
-        // overhead that only appears in a full list, but the approximation is acceptable
-        // for truncation and the difference is at most a handful of tokens per message.
-        let droppable_costs: Vec<usize> = droppable
-            .iter()
-            .map(|&i| tokeniser.count_messages(std::slice::from_ref(&messages[i])))
-            .collect();
-
+        // Each message's cost is counted alone, so the loop runs in O(N) rather
+        // than O(N²). Per-message counts may slightly undercount framing
+        // overhead that only appears in a full list, but the approximation is
+        // acceptable for truncation and the difference is at most a handful of
+        // tokens per message.
         let mut running_total = tokens_before;
 
-        for (&idx, &cost) in droppable.iter().zip(droppable_costs.iter()) {
+        for round in rounds {
             if running_total <= budget {
                 break;
             }
-            running_total = running_total.saturating_sub(cost);
-            removed.insert(idx);
+            for index in round {
+                let cost = tokeniser.count_messages(std::slice::from_ref(&messages[index]));
+                running_total = running_total.saturating_sub(cost);
+                removed.insert(index);
+            }
         }
 
         // Build the final list in original order.
@@ -338,6 +345,38 @@ mod tests {
         assert_eq!(record.actual_strategy, "truncation");
         assert_eq!(record.requested_strategy, "truncation");
         assert_eq!(record.element, "history");
+    }
+
+    // ── Tool rounds ───────────────────────────────────────────────────────────
+
+    /// A budget met once a tool call is dropped does not leave its result:
+    /// the call and its result go together.
+    #[test]
+    fn a_dropped_tool_call_takes_its_result_with_it() {
+        let compactor = TruncationCompactor::new();
+        let t = tokeniser();
+        let call = swage_core::ToolCall {
+            call_id: "c1".into(),
+            name: "file_list".into(),
+            arguments: serde_json::json!({}),
+        };
+        let msgs = vec![
+            make(Role::User, "List the files."),
+            ChatMessage::assistant_tool_calls("Let me look.", vec![call]),
+            ChatMessage::tool_result("c1", "a.txt b.txt c.txt ".repeat(50)),
+            make(Role::Assistant, "There are three files."),
+            make(Role::User, "Read the first."),
+            make(Role::Assistant, "It is empty."),
+        ];
+        let cost = |i: usize| t.count_messages(std::slice::from_ref(&msgs[i]));
+        // Met by dropping the opening message and the call, not the result.
+        let budget = t.count_messages(&msgs) - cost(0) - cost(1);
+
+        let (result, record) = compactor.compact(msgs, budget, &t);
+
+        assert_eq!(swage_core::tool_result_without_its_call(&result), None);
+        assert_eq!(record.messages_removed, 3);
+        assert_eq!(result[0].text_content(), "There are three files.");
     }
 
     // ── Budget already exceeded by protected content ──────────────────────────
