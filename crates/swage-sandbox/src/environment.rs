@@ -3,7 +3,7 @@
 //! A command never inherits the gateway's own environment, which holds the
 //! secret store's key, provider keys and whatever else the gateway was
 //! started with. It is built from nothing: the development settings named
-//! here, the operator's proxy where the command reaches the host's network,
+//! here, the operator's proxy and SSH agent where the command runs on the host,
 //! the operator's session for the operator's own programs, the variables
 //! the install lists in `[sandbox] environment_passthrough`,
 //! and what the caller adds for the command itself.
@@ -62,11 +62,14 @@ pub const PROXY_VARIABLES: &[&str] = &[
     "no_proxy",
 ];
 
+/// The operator's SSH agent, which a command on the host authenticates
+/// through as a sandboxed one does, without reading a key.
+const SSH_AGENT_VARIABLE: &str = "SSH_AUTH_SOCK";
+
 /// What the operator's own programs on the host — their git credential
-/// helpers and signing programs — also need: the agents and session bus a
+/// helpers and signing programs — also need: the session bus and agents a
 /// keyring or a signing key is reached through.
 const OPERATOR_SESSION_VARIABLES: &[&str] = &[
-    "SSH_AUTH_SOCK",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
     "GNUPGHOME",
@@ -79,10 +82,12 @@ const OPERATOR_SESSION_VARIABLES: &[&str] = &[
 pub enum CommandPlacement {
     /// Inside the sandbox, whose policy names what else it is given.
     Sandboxed,
-    /// On the host's network without the sandbox: the operator's proxy too.
+    /// On the host without the sandbox: the operator's proxy and SSH agent
+    /// too.
     Host,
     /// One of the operator's own programs the gateway runs on the host for
-    /// an agent's request: the proxy and the operator's session too.
+    /// an agent's request: the proxy, the SSH agent and the operator's
+    /// session too.
     OperatorProgram,
 }
 
@@ -91,7 +96,7 @@ static PASSTHROUGH: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 /// Set the names every command is also given from the gateway's
 /// environment: the install's `[sandbox] environment_passthrough`, set once
-/// the gateway or a device has loaded its configuration.
+/// the gateway has loaded its configuration.
 pub fn configure_environment_passthrough(names: Vec<String>) {
     *PASSTHROUGH
         .write()
@@ -106,6 +111,10 @@ pub fn constructed_environment(placement: CommandPlacement) -> Vec<(OsString, Os
         CommandPlacement::Sandboxed => &[],
         CommandPlacement::Host | CommandPlacement::OperatorProgram => PROXY_VARIABLES,
     };
+    let ssh_agent: &[&str] = match placement {
+        CommandPlacement::Sandboxed => &[],
+        CommandPlacement::Host | CommandPlacement::OperatorProgram => &[SSH_AGENT_VARIABLE],
+    };
     let session: &[&str] = match placement {
         CommandPlacement::OperatorProgram => OPERATOR_SESSION_VARIABLES,
         CommandPlacement::Sandboxed | CommandPlacement::Host => &[],
@@ -118,6 +127,7 @@ pub fn constructed_environment(placement: CommandPlacement) -> Vec<(OsString, Os
     let names = DEVELOPMENT_VARIABLES
         .iter()
         .chain(proxy)
+        .chain(ssh_agent)
         .chain(session)
         .copied()
         .chain(passthrough.iter().map(String::as_str));
@@ -166,5 +176,30 @@ mod tests {
         if std::env::var_os("PATH").is_some() {
             assert!(names.contains(&"PATH".into()));
         }
+    }
+
+    /// A command on the host reaches the operator's SSH agent, as a
+    /// sandboxed one is given it by its policy.
+    #[test]
+    fn a_host_command_reaches_the_ssh_agent() {
+        let _lock = crate::SANDBOX_TEST_ENV_LOCK.blocking_lock();
+        let previous = std::env::var_os(SSH_AGENT_VARIABLE);
+        // SAFETY: tests that change the process environment hold the lock.
+        unsafe { std::env::set_var(SSH_AGENT_VARIABLE, "/run/user/1000/ssh-agent.socket") };
+        let has_agent = |placement| {
+            constructed_environment(placement)
+                .iter()
+                .any(|(name, _)| name == SSH_AGENT_VARIABLE)
+        };
+        let host = has_agent(CommandPlacement::Host);
+        let operator = has_agent(CommandPlacement::OperatorProgram);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(SSH_AGENT_VARIABLE, value),
+                None => std::env::remove_var(SSH_AGENT_VARIABLE),
+            }
+        }
+        assert!(host, "an unsandboxed command reaches the agent");
+        assert!(operator, "the operator's programs reach the agent");
     }
 }
