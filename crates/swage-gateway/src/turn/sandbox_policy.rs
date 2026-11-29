@@ -611,6 +611,118 @@ mod tests {
         build.sandbox_guard.unwrap().shutdown().await.unwrap();
     }
 
+    /// A location the person allows with a remembered scope while a turn
+    /// runs reaches that turn's next command with the access allowed, and
+    /// leaves it again once forgotten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_remembered_while_a_turn_runs_reaches_its_next_command() {
+        use swage_protocol::client::question::{AnswerScope, LocationAccess, QuestionSubject};
+        use swage_storage::model::{NewApprovalRequest, NewThread, NewTurn, TurnState};
+        use swage_storage::store::ThreadStore;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("folder");
+        let reference = fixture.path().join("reference");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&reference).unwrap();
+        let reference = reference.canonicalize().unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(fixture.path(), config.clone(), Vec::new()).await;
+        let session = state
+            .storage
+            .create_session(swage_storage::fixtures::new_session(topic_id))
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            state.storage.as_ref(),
+            NewThread {
+                session_id: session.id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = state
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::AwaitingApproval,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let agent_config =
+            AgentConfig::new("gateway").with_workspace(&folder, vec![folder.clone()]);
+        let credentials = crate::git_credential::CredentialServer::start(
+            state.storage.clone(),
+            Some(session.id),
+            Some(turn.id),
+            Some(folder.clone()),
+        )
+        .unwrap();
+        let sandbox = TurnSandbox::start(
+            PolicySource {
+                state: state.clone(),
+                config,
+                agent_config,
+                session_metadata: None,
+                topic_id: Some(topic_id),
+                active_workspace_attachment_id: None,
+                session_id: Some(session.id),
+                turn_id: Some(turn.id),
+                credentials,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let reaches = |policy: &TurnPolicy| policy.reach().read_only_paths.contains(&reference);
+        assert!(!reaches(&sandbox.policy().await.unwrap().unwrap()));
+
+        // The person allows reading the reference directory for the session.
+        let subject = QuestionSubject::Location {
+            path: reference.to_string_lossy().into_owned(),
+            access: LocationAccess::Read,
+        };
+        let approval = state
+            .storage
+            .create_approval(NewApprovalRequest {
+                turn_id: turn.id,
+                agent_id: "gateway".into(),
+                offered: vec![AnswerScope::Once, AnswerScope::Session],
+                subject,
+                tool_name: Some("file_read".into()),
+                tool_arguments: None,
+                hook_name: None,
+                prompt: "Approval required to read location".into(),
+                context: None,
+                timeout_at: None,
+                timeout_policy: Default::default(),
+            })
+            .await
+            .unwrap();
+        crate::question::remember_answer(&state, &approval, AnswerScope::Session)
+            .await
+            .unwrap();
+        let allowed = sandbox.policy().await.unwrap().unwrap();
+        assert!(reaches(&allowed), "{:?}", allowed.reach());
+        assert!(!allowed.reach().write_paths.contains(&reference));
+
+        // Forgotten, it leaves the turn's next command.
+        let kept = state.storage.every_remembered_answer().await.unwrap();
+        crate::question::forget_remembered_answer(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(kept[0].id),
+        )
+        .await
+        .unwrap();
+        assert!(!reaches(&sandbox.policy().await.unwrap().unwrap()));
+
+        sandbox.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_that_leaves_the_reach_as_it_was_replaces_nothing() {
         let fixture = tempfile::tempdir().unwrap();

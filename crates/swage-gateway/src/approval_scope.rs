@@ -146,15 +146,19 @@ pub(crate) async fn decide_approval(
             current.state
         )));
     }
-    let value = decision.decision;
-    let scope = decision.scope;
+    // An answer to be remembered is kept before the gate hears it, so that
+    // the call it allows already runs under the turn's sandbox policy with
+    // it (`SandboxGrants::changed` in `remember_answer`). An answer that
+    // cannot be kept still settles the question it was given to.
+    let remembered = if decision.decision == ApprovalDecisionValue::Approved {
+        crate::question::remember_answer(state, approval, decision.scope).await
+    } else {
+        Ok(())
+    };
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
-    if value == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, scope).await?;
-    }
-    Ok(())
+    remembered
 }
 
 /// Unactionable gates may expire only a pending row.

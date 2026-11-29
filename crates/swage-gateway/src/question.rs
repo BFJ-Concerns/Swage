@@ -88,6 +88,8 @@ pub(crate) async fn remember_answer(
         .remember_answer(answer, Some(approval.id))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    // A remembered location is a grant the turn's sandbox is derived from.
+    state.sandbox_grants.changed();
     Ok(())
 }
 
@@ -175,6 +177,9 @@ pub(crate) async fn forget_remembered_answer(
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
     {
+        // A forgotten location leaves the turns' sandboxes from their next
+        // call.
+        state.sandbox_grants.changed();
         Ok(axum::http::StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found("remembered answer", id))
