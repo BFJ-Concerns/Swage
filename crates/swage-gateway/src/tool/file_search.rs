@@ -50,8 +50,8 @@ impl Tool for FileSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Find the lines that contain a piece of text, in every text file under a directory \
-         and the directories below it. The text is matched as written, ignoring case: it is \
+        "Find the lines that contain a piece of text, in one text file or in every text file \
+         under a directory and the directories below it. The text is matched as written, ignoring case: it is \
          a plain substring, not a pattern language. Each match comes back as a line of \
          `output` giving the file's path, the line number and the line. Directories whose \
          names begin with a dot are passed over, as are dependency and build directories \
@@ -76,7 +76,7 @@ impl Tool for FileSearchTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "The directory to search: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach. Omit to search the working directory."
+                    "description": "The file or directory to search: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach. Omit to search the working directory."
                 },
                 "offset_bytes": {
                     "type": "integer",
@@ -292,8 +292,32 @@ fn search_tree(
     window: &mut SearchWindow,
     control: &SearchControl,
 ) -> Result<(), String> {
+    if let Ok(canonical) = root.canonicalize()
+        && canonical.starts_with(workspace_root)
+        && canonical.is_file()
+    {
+        return search_file(root, &canonical, workspace_root, pattern, window, control);
+    }
     let mut visited = std::collections::HashSet::new();
     search_dir(root, workspace_root, pattern, window, control, &mut visited)
+}
+
+fn search_file(
+    path: &Path,
+    canonical: &Path,
+    workspace_root: &Path,
+    pattern: &str,
+    window: &mut SearchWindow,
+    control: &SearchControl,
+) -> Result<(), String> {
+    let Ok(file) = File::open(canonical) else {
+        return Ok(());
+    };
+    let rel = path
+        .strip_prefix(workspace_root)
+        .unwrap_or(path)
+        .to_string_lossy();
+    search_into(file, &rel, pattern, window, control)
 }
 
 fn search_dir(
@@ -340,14 +364,7 @@ fn search_dir(
                 search_dir(&path, workspace_root, pattern, window, control, visited)?;
             }
         } else if metadata.is_file() {
-            let Ok(file) = File::open(&canonical) else {
-                continue;
-            };
-            let rel = path
-                .strip_prefix(workspace_root)
-                .unwrap_or(&path)
-                .to_string_lossy();
-            search_into(file, &rel, pattern, window, control)?;
+            search_file(&path, &canonical, workspace_root, pattern, window, control)?;
         }
     }
     Ok(())
@@ -681,6 +698,22 @@ mod tests {
         assert!(output.contains("inside.txt"), "got: {output}");
         // The outside file should not appear in a scoped search.
         assert!(!output.contains("outside.txt"), "got: {output}");
+    }
+
+    #[tokio::test]
+    async fn a_file_path_searches_that_file() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/notes.txt"), b"first\ntarget here\n").unwrap();
+        std::fs::write(dir.path().join("sub/other.txt"), b"target too\n").unwrap();
+        let val = tool(&dir)
+            .execute(
+                json!({ "pattern": "target", "path": "sub/notes.txt" }),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val["output"], "sub/notes.txt:2: target here");
     }
 
     #[tokio::test]
