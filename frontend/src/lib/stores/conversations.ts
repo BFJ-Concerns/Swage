@@ -177,6 +177,32 @@ export function createConversationStore(): ConversationStore {
     }
   }
 
+  // Give a settled request that the live view never saw recorded its
+  // recorded row's identity, keeping everything else the view settled.
+  async function adoptRecordedRequest(conversationId: string, settled: MessageView): Promise<void> {
+    const threadId = get(activeThreadIdStore);
+    const recorded = threadId !== null
+      ? (await api.getThread(threadId)).messages
+      : (await api.getConversation(conversationId)).messages;
+    const row = recorded.findLast((message) =>
+      message.role === "user" && message.turn_id !== undefined && message.turn_id !== null &&
+      message.content === settled.content);
+    const current = get(activeConversationStore);
+    if (!row || current?.id !== conversationId) return;
+    const index = current.messages.findLastIndex((message) =>
+      message === settled ||
+      (message.role === "user" && message.turn_id === undefined && message.content === settled.content));
+    if (index < 0) return;
+    const messages = [...current.messages];
+    messages[index] = {
+      ...messages[index],
+      ...(row.id === undefined ? {} : { id: row.id }),
+      turn_id: row.turn_id,
+      ...(row.thread_id === undefined ? {} : { thread_id: row.thread_id }),
+    };
+    activeConversationStore.set({ ...current, messages });
+  }
+
   function rememberDrained(conversationId: string, ids: string[]): void {
     const seen = drainedQueueIds.get(conversationId) ?? new Set<string>();
     for (const id of ids) seen.add(id);
@@ -425,6 +451,15 @@ export function createConversationStore(): ConversationStore {
       };
       messages[index] = settledMessage;
       activeConversationStore.set({ ...activeConversation, messages });
+      // No live event names a turn that ended before any reply, so the
+      // request takes its recorded identity from the gateway's record —
+      // its turn's record and a branch both open from there.
+      if (settledMessage.turn_id === undefined) {
+        void adoptRecordedRequest(activeConversation.id, settledMessage).catch(() => {
+          // A failed read leaves the request as it was settled; a reload
+          // shows its record.
+        });
+      }
     },
 
     appendQueuedMessage(queued, conversationId) {

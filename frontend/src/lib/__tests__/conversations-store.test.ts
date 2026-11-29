@@ -994,3 +994,25 @@ describe("queued thread replies", () => {
     expect(conversations.activeConversation?.messages.map(message => message.content)).toEqual(["main reply"]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// settleUnansweredRequest
+// ---------------------------------------------------------------------------
+
+describe("settleUnansweredRequest", () => {
+  it("gives a request that ended without a reply its recorded turn", async () => {
+    const store = createConversationStore();
+    vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
+    await store.selectConversation("conv-1");
+    store.appendOptimisticUserMessage({ content: "Hello", timestamp: "2026-11-29T22:00:00Z" }, "conv-1");
+    vi.mocked(api.getConversation).mockResolvedValueOnce({
+      ...makeDetail("conv-1"),
+      messages: [{ id: "msg-1", role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "turn-1", turn_state: "failed", failure_message: "config error" }],
+    });
+
+    store.settleUnansweredRequest!({ turn_state: "failed", tool_calls: [], failure_message: "config error" }, "conv-1");
+
+    await vi.waitFor(() => expect(store.activeConversation?.messages.at(-1)?.turn_id).toBe("turn-1"));
+    expect(store.activeConversation?.messages.at(-1)).toMatchObject({ id: "msg-1", turn_state: "failed", failure_message: "config error" });
+  });
+});
