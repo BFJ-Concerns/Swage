@@ -161,7 +161,18 @@ pub(crate) async fn apply_provider_snapshot_event(
                 }
             }
         }
-        AgentEvent::ProviderResponseCaptured { round, witness, .. } => {
+        AgentEvent::ProviderResponseCaptured {
+            round, mut witness, ..
+        } => {
+            if let Some(mut reason) = witness.stop_reason.take() {
+                match known_secret_values(state).await {
+                    Ok(secrets) => {
+                        mask_text(&mut reason, &secrets);
+                        witness.stop_reason = Some(reason);
+                    }
+                    Err(_) => append_provider_visible_capture_error(report_json, round),
+                }
+            }
             append_provider_visible_response(report_json, round, witness);
         }
         AgentEvent::ProviderReasoningCaptured {

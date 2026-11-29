@@ -26,9 +26,6 @@ use crate::openai::{model_effort_capability, openai_reasoning_effort};
 use crate::http::{HttpClient, SseEvent, recorded_endpoint};
 use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
 
-/// Enumerated divergences from the native GPT harness's Responses request,
-/// recorded in the provider snapshot so every capture comparison reads them
-/// beside the body. Each entry names its permitted category.
 const RESPONSES_PATH: &str = "/responses";
 
 /// What a response's output items carried: the reply's text, the function
@@ -40,6 +37,9 @@ struct ResponseOutput {
     refused: bool,
 }
 
+/// Enumerated divergences from the native GPT harness's Responses request,
+/// recorded in the provider snapshot so every capture comparison reads them
+/// beside the body. Each entry names its permitted category.
 const RESPONSES_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
     (
         "vendor_dynamic_context",
@@ -215,11 +215,12 @@ impl ResponsesProvider {
         headers
     }
 
-    fn make_http_client(&self) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> HttpClient {
         HttpClient::new(
             self.config.provider_id_or("openai-responses"),
             self.config.base_url.clone(),
             self.build_headers(),
+            stream,
         )
     }
 
@@ -724,7 +725,7 @@ impl LlmProvider for ResponsesProvider {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         let body = self.build_request(&request, false);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
 
         let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
         if let Some(error) = response.error {
@@ -761,7 +762,7 @@ impl LlmProvider for ResponsesProvider {
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
         let body = self.build_tool_request(&request, false);
-        let client = self.make_http_client();
+        let client = self.make_http_client(false);
 
         let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
         if let Some(error) = response.error {
@@ -798,7 +799,7 @@ impl LlmProvider for ResponsesProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         let body = self.build_request(&request, true);
-        let client = self.make_http_client();
+        let client = self.make_http_client(true);
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client

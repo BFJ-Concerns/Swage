@@ -1,0 +1,422 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::{Value, json};
+use swage_core::{ChatMessage, CompletionRequest, FinishReason, Role, StreamChunk, TokenUsage};
+use swage_provider::{
+    LlmProvider, ProviderConfig, anthropic::AnthropicProvider, google::GoogleProvider,
+    openai::OpenAiProvider, responses::ResponsesProvider,
+};
+
+fn request() -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![ChatMessage::new(Role::User, "Hello")],
+        model: None,
+        effort: None,
+        max_tokens: None,
+        temperature: None,
+        stop_sequences: None,
+        metadata: None,
+        tool_definitions: vec![],
+    }
+}
+
+fn server(
+    content_type: &'static str,
+    body: String,
+) -> (ProviderConfig, std::thread::JoinHandle<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; content_length];
+        reader.read_exact(&mut request).unwrap();
+        drop(reader);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+        serde_json::from_slice(&request).unwrap()
+    });
+    (
+        ProviderConfig::new("test-key", "test-model", format!("http://{address}")),
+        server,
+    )
+}
+
+fn events(frames: &[Value], named: bool) -> String {
+    frames
+        .iter()
+        .map(|frame| {
+            if named {
+                format!(
+                    "event: {}\ndata: {frame}\n\n",
+                    frame["type"].as_str().unwrap()
+                )
+            } else {
+                format!("data: {frame}\n\n")
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn chat_completions_keeps_usage_after_the_finish_choice() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        chunks.ends_with(&[
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4
+            }),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop)
+            },
+        ]),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_rejects_truncated_tool_arguments() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"search","arguments":"{\"query\":"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
+    );
+}
+
+#[tokio::test]
+async fn anthropic_reports_both_token_counts_once() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}),
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    let usage: Vec<_> = chunks
+        .into_iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        [TokenUsage {
+            input_tokens: 12,
+            output_tokens: 4
+        }]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_rejects_malformed_tool_arguments() {
+    let body = events(
+        &[
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"call_1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}),
+            json!({"type":"content_block_stop"}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
+    );
+}
+
+#[tokio::test]
+async fn anthropic_rejects_an_unfinished_tool_block_at_eof() {
+    let body = events(
+        &[
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"Searching"}}),
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"call_1","name":"search","input":{}}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
+    );
+}
+
+#[tokio::test]
+async fn anthropic_accepts_a_redacted_thinking_block_in_a_whole_reply() {
+    let body = json!({
+        "content":[{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"hello"}],
+        "stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":4}
+    });
+    let (config, server) = server("application/json", body.to_string());
+    let result = AnthropicProvider::from_config(config)
+        .complete(request())
+        .await;
+    server.join().unwrap();
+    assert_eq!(result.unwrap().content, "hello");
+}
+
+#[tokio::test]
+async fn anthropic_sends_configured_sampling_and_stop_sequences() {
+    let body = json!({
+        "content":[{"type":"text","text":"hello"}],
+        "stop_reason":"stop_sequence","usage":{"input_tokens":12,"output_tokens":4}
+    });
+    let (config, server) = server("application/json", body.to_string());
+    let mut request = request();
+    request.model = Some("claude-haiku-4-5".into());
+    request.temperature = Some(0.3);
+    request.stop_sequences = Some(vec!["END".into()]);
+    AnthropicProvider::from_config(config)
+        .complete(request)
+        .await
+        .unwrap();
+    let body = server.join().unwrap();
+    assert_eq!(
+        (body["temperature"].clone(), body["stop_sequences"].clone()),
+        (json!(0.3), json!(["END"]))
+    );
+}
+
+#[tokio::test]
+async fn gemini_delivers_text_both_calls_and_usage_from_one_event() {
+    let body = events(
+        &[json!({
+            "candidates":[{"content":{"parts":[
+                {"text":"Searching"},
+                {"functionCall":{"name":"search","args":{"query":"one"}}},
+                {"functionCall":{"id":"provider-call-2","name":"search","args":{"query":"two"}}}
+            ]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4}
+        })],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = GoogleProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_eq!(
+        chunks.first(),
+        Some(&StreamChunk::Delta {
+            content: "Searching".into()
+        })
+    );
+    let calls: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolUse {
+                call_id, arguments, ..
+            } => Some((call_id, &arguments["query"])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].0, calls[1].0);
+    assert_eq!(calls[1].0, "provider-call-2");
+    assert_eq!((calls[0].1, calls[1].1), (&json!("one"), &json!("two")));
+    assert!(
+        chunks.ends_with(&[
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4
+            }),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse)
+            },
+        ]),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_delivers_text_and_length_from_the_same_event() {
+    let body = events(
+        &[json!({
+            "candidates":[{"content":{"parts":[{"text":"Partial answer"}]},"finishReason":"MAX_TOKENS"}]
+        })],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = GoogleProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(chunks.contains(&StreamChunk::Delta {
+        content: "Partial answer".into()
+    }));
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Length)
+        })
+    );
+}
+
+#[tokio::test]
+async fn gemini_reports_the_reason_for_a_blocked_streaming_prompt() {
+    let body = events(
+        &[json!({
+            "promptFeedback":{"blockReason":"PROHIBITED_CONTENT","blockReasonMessage":"Blocked by provider."}
+        })],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = GoogleProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::ContentFilter)
+        })
+    );
+    assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::ProviderResponseWitness(witness)
+        if witness.stop_reason.as_deref() == Some("prompt blocked (PROHIBITED_CONTENT): Blocked by provider.")
+    )));
+}
+
+#[test]
+fn adapters_keep_the_array_item_schema_in_tool_requests() {
+    let mut request = request();
+    request.tool_definitions.push(json!({
+        "name":"file_edit",
+        "parameters":{"type":"object","properties":{"changes":{"type":"array","items":{
+            "type":"object","properties":{"edits":{"type":"array","items":{
+                "type":"object","properties":{"old_text":{"type":"string"}},"required":["old_text"],"additionalProperties":false
+            }}}
+        }}}}
+    }));
+    let config = ProviderConfig::new("test-key", "test-model", "http://localhost");
+    let providers: [(&str, Box<dyn LlmProvider>); 4] = [
+        (
+            "/tools/0/function/parameters",
+            Box::new(OpenAiProvider::from_config(config.clone())),
+        ),
+        (
+            "/tools/0/input_schema",
+            Box::new(AnthropicProvider::from_config(config.clone())),
+        ),
+        (
+            "/tools/0/functionDeclarations/0/parametersJsonSchema",
+            Box::new(GoogleProvider::from_config(config.clone())),
+        ),
+        (
+            "/tools/0/parameters",
+            Box::new(ResponsesProvider::from_config(config)),
+        ),
+    ];
+    for (path, provider) in providers {
+        let snapshot = provider.provider_request_snapshot(&request, true);
+        let schema = snapshot["body"]
+            .pointer(path)
+            .unwrap_or_else(|| panic!("{path} absent: {snapshot}"));
+        assert_eq!(
+            schema.pointer("/properties/changes/items/properties/edits/items/required"),
+            Some(&json!(["old_text"])),
+            "{snapshot}"
+        );
+        assert_eq!(
+            schema.pointer("/properties/changes/items/properties/edits/items/additionalProperties"),
+            Some(&json!(false))
+        );
+    }
+}
+
+#[test]
+fn responses_recognises_the_deployed_gpt_6_reasoning_model() {
+    let provider = ResponsesProvider::from_config(ProviderConfig::new(
+        "test-key",
+        "gpt-6.1-sol",
+        "http://localhost",
+    ));
+    assert!(provider.effort_capability("gpt-6.1-sol").is_some());
+}

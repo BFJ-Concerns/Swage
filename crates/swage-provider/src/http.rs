@@ -7,6 +7,16 @@ use swage_core::ProviderError;
 
 use crate::provider::spawn_stream_forwarder;
 
+pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    if stream {
+        // Bound the idle time between reads throughout the response.
+        builder.read_timeout(Duration::from_secs(300))
+    } else {
+        builder
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SseEvent
 // ---------------------------------------------------------------------------
@@ -29,8 +39,8 @@ pub struct StreamResponseMetadata {
 /// path as written and reads the result as a URL, without any credentials
 /// it carries or the fragment, which is never sent. A query is part of the
 /// destination and stays; registered secret values in it are masked with
-/// the rest of the request record. A URL that does not parse is left out
-/// rather than recorded as written, since nothing says what it holds.
+/// the rest of the request record. If the URL fails to parse, the record
+/// contains only the supplied path.
 pub(crate) fn recorded_endpoint(base_url: &str, path: &str) -> String {
     let Ok(mut url) = url::Url::parse(&format!("{base_url}{path}")) else {
         return path.to_owned();
@@ -54,8 +64,13 @@ pub struct HttpClient {
 
 impl HttpClient {
     /// Build a client for the provider with its base URL and default headers.
-    pub fn new(provider_id: &str, base_url: String, default_headers: HeaderMap) -> Self {
-        let client = reqwest::Client::builder()
+    pub fn new(
+        provider_id: &str,
+        base_url: String,
+        default_headers: HeaderMap,
+        stream: bool,
+    ) -> Self {
+        let client = provider_client_builder(stream)
             .default_headers(default_headers)
             .build()
             .expect("failed to build reqwest client");
@@ -159,14 +174,13 @@ impl HttpClient {
 
 /// Convert a raw byte stream into a stream of parsed SSE events.
 ///
-/// Runs a background task that buffers bytes, splits on `\n\n`, and sends
-/// complete events to an unbounded channel. The channel receiver is returned
-/// as the stream.
-fn sse_stream_from_bytes(
+/// Frame events before decoding UTF-8, since network chunks can end anywhere.
+pub(crate) fn sse_stream_from_bytes(
     byte_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send + 'static {
     spawn_stream_forwarder(move |tx| async move {
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
+        let mut line_start = 0;
         tokio::pin!(byte_stream);
 
         'outer: while let Some(chunk) = byte_stream.next().await {
@@ -178,24 +192,29 @@ fn sse_stream_from_bytes(
                 Ok(b) => b,
             };
 
-            let text = match std::str::from_utf8(&bytes) {
-                Ok(s) => s.to_owned(),
-                Err(e) => {
-                    let _ = tx.send(Err(ProviderError::StreamError(format!(
-                        "invalid UTF-8 in stream: {e}"
-                    ))));
-                    break;
+            for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
+                buffer.extend_from_slice(segment);
+                if !segment.ends_with(b"\n") {
+                    continue;
                 }
-            };
+                if !matches!(&buffer[line_start..], b"\n" | b"\r\n") {
+                    line_start = buffer.len();
+                    continue;
+                }
 
-            buffer.push_str(&text);
-
-            // Emit all complete events in the buffer (delimited by \n\n).
-            while let Some(idx) = buffer.find("\n\n") {
-                let block = buffer[..idx].to_string();
-                buffer = buffer[idx + 2..].to_string();
-
-                if let Some(event) = parse_sse_block(&block) {
+                let block = match std::str::from_utf8(&buffer[..line_start]) {
+                    Ok(block) => block,
+                    Err(error) => {
+                        let _ = tx.send(Err(ProviderError::StreamError(format!(
+                            "invalid UTF-8 in stream: {error}"
+                        ))));
+                        break 'outer;
+                    }
+                };
+                let event = parse_sse_block(block);
+                buffer.clear();
+                line_start = 0;
+                if let Some(event) = event {
                     // [DONE] is the standard LLM stream termination sentinel.
                     if event.data == "[DONE]" {
                         break 'outer;
@@ -433,6 +452,71 @@ mod tests {
         })
         .await
         .expect("dropping the SSE stream must cancel its pending byte stream");
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_utf8_split_inside_a_character() {
+        let chunks = [
+            Ok(Bytes::from_static(b"data: caf\xc3")),
+            Ok(Bytes::from_static(b"\xa9\n\n")),
+        ];
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks))
+            .collect()
+            .await;
+        assert_eq!(events.into_iter().next().unwrap().unwrap().data, "café");
+    }
+
+    #[tokio::test]
+    async fn stream_dispatches_crlf_frames_even_when_the_delimiter_is_split() {
+        let chunks = [
+            Ok(Bytes::from_static(b"data: first\r\n\r")),
+            Ok(Bytes::from_static(b"\ndata: second\r\n\r\n")),
+        ];
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks))
+            .map(|event| event.unwrap().data)
+            .collect()
+            .await;
+        assert_eq!(events, ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn silent_stream_returns_a_provider_error() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            let _ = hold.recv();
+        });
+        let client = HttpClient::new("test", format!("http://{address}"), HeaderMap::new(), true);
+        let body = serde_json::json!({});
+        let (_, stream) = client
+            .post_stream("/", &body, HeaderMap::new())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::pin!(stream);
+        let result = tokio::time::timeout(Duration::from_secs(310), stream.next()).await;
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(result, Ok(Some(Err(ProviderError::StreamError(_))))),
+            "{result:?}"
+        );
     }
 
     // --- HTTP error mapping ---

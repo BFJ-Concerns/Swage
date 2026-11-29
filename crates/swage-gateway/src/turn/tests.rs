@@ -235,11 +235,10 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     );
 }
 
-/// A succession call's request, reply and the provider's stated stop reason
-/// are masked of registered secret values, and left out when the secrets
-/// cannot be read.
+/// Provider stop reasons and succession call texts are masked of registered
+/// secret values, and left out when the secrets cannot be read.
 #[tokio::test]
-async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
+async fn provider_reply_texts_are_masked_or_left_out() {
     use swage_protocol::client::context::{
         AssemblyReport, CompactionRecord, SuccessionCall, SuccessionStage,
     };
@@ -262,6 +261,15 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
         })
         .await
         .unwrap();
+    let witness_event = || AgentEvent::ProviderResponseCaptured {
+        turn_id: Uuid::new_v4(),
+        round: 1,
+        witness: swage_core::ProviderResponseWitness {
+            http_status: 200,
+            stop_reason: Some(format!("blocked because of {secret}")),
+            ..Default::default()
+        },
+    };
     let report = || {
         let mut report = AssemblyReport::default();
         report.compaction_applied.push(CompactionRecord {
@@ -301,7 +309,34 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
     );
     assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
 
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
+        "blocked because of [REDACTED_SECRET]"
+    );
+
     storage.fail_secret_reads();
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
+    assert_eq!(
+        visible["provider_visible"]["capture_errors"][0]["kind"],
+        "secret_redaction_unavailable"
+    );
+
     let mut omitted = report();
     redact_report_texts(&state, &mut omitted).await;
     let call = &omitted.compaction_applied[0].calls[0];
@@ -20380,6 +20415,85 @@ async fn assembly_report_persisted_as_context_snapshot() {
         provider_request["request"]["body"]["messages"].is_array(),
         "provider-visible snapshot should include converted request messages"
     );
+}
+
+#[tokio::test]
+async fn provider_reply_usage_reaches_the_turn_record() {
+    use axum::{Router, http::header::CONTENT_TYPE, routing::post};
+    use swage_provider::{ProviderConfig, anthropic::AnthropicProvider, openai::OpenAiProvider};
+
+    let anthropic_sse = concat!(
+        "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":19,\"output_tokens\":1}}}\n\n",
+        "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {}\n\n",
+    );
+    let openai_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for (is_anthropic, path, sse) in [
+        (true, "/v1/messages", anthropic_sse),
+        (false, "/chat/completions", openai_sse),
+    ] {
+        let router = Router::new()
+            .route(
+                path,
+                post(move || async move { ([(CONTENT_TYPE, "text/event-stream")], sse) }),
+            )
+            .route(
+                "/v1/messages/count_tokens",
+                post(|| async { axum::Json(serde_json::json!({"input_tokens": 19})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ProviderConfig::new(
+            "test-key",
+            "test-model",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider: Arc<dyn LlmProvider> = if is_anthropic {
+            Arc::new(AnthropicProvider::from_config(config))
+        } else {
+            Arc::new(OpenAiProvider::from_config(config))
+        };
+        let storage = Arc::new(MockStorage::new());
+        let (state, session_id) = make_state_with_provider_and_root(provider, storage, None).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("Hi"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+        let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+        assert_eq!(turn.assistant_response.as_deref(), Some("Hello"), "{path}");
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens),
+            (Some(19), Some(3)),
+            "{path}"
+        );
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event,
+                ServerEvent::TurnComplete {
+                    input_tokens: Some(19),
+                    output_tokens: Some(3),
+                    ..
+                }
+            )),
+            "{path} must publish the stored counts on turn completion"
+        );
+    }
 }
 
 #[tokio::test]
