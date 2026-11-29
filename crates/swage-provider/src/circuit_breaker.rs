@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
+    ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
 };
 
 use crate::provider::LlmProvider;
@@ -236,6 +236,14 @@ impl LlmProvider for CircuitBreakerProvider {
         stream: bool,
     ) -> serde_json::Value {
         self.inner.provider_request_snapshot(request, stream)
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        self.inner.provider_request_destination(request, stream)
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
@@ -953,6 +961,16 @@ mod tests {
             serde_json::json!({"provider": "probe", "stream": stream})
         }
 
+        fn provider_request_destination(
+            &self,
+            _: &CompletionRequest,
+            _: bool,
+        ) -> Option<ProviderAttemptDestination> {
+            Some(ProviderAttemptDestination {
+                url: "https://probe.example/v1".into(),
+            })
+        }
+
         fn effort_capability(&self, _: &str) -> Option<EffortCapability> {
             Some(EffortCapability::Levels {
                 levels: vec![swage_core::Effort::Low],
@@ -1030,6 +1048,19 @@ mod tests {
         assert_eq!(
             provider.provider_request_snapshot(&count_req(), true),
             serde_json::json!({"provider": "probe", "stream": true})
+        );
+    }
+
+    #[test]
+    fn provider_request_destination_delegates_to_the_wrapped_provider() {
+        let provider =
+            CircuitBreakerProvider::new(Box::new(CountingProbe), CircuitBreakerConfig::default());
+        assert_eq!(
+            provider
+                .provider_request_destination(&count_req(), true)
+                .map(|d| d.url)
+                .as_deref(),
+            Some("https://probe.example/v1")
         );
     }
 }

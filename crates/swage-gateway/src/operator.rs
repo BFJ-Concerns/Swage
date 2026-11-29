@@ -10,7 +10,7 @@ use swage_storage::{ApprovalState, SessionListing, SessionOrigin, TurnState};
 use crate::{
     channel_gateway::{ChannelStatusListResponse, list_channel_statuses},
     device::list_devices,
-    handlers::{ApprovalListResponse, ApprovalSummary},
+    handlers::approvals::{ApprovalListResponse, ApprovalSummary},
     presence::snapshot_presence,
     schedule::list_schedules,
     state::AppState,

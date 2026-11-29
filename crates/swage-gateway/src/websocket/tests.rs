@@ -1525,7 +1525,10 @@ async fn resuming_a_session_updates_open_recent_lists_over_the_socket() {
     );
     let router = axum::Router::new()
         .route("/api/work-surface/ws", get(super::work_surface_ws_handler))
-        .route("/api/sessions", get(crate::handlers::list_recent_sessions))
+        .route(
+            "/api/sessions",
+            get(crate::handlers::conversations::list_recent_sessions),
+        )
         .route("/api/conversations/{id}/ws", get(super::ws_handler))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

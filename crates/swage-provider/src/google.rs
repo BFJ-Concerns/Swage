@@ -4,6 +4,7 @@
 //! Google-specific conventions: `system_instruction` field, `parts` structure,
 //! and API key authentication via a request header.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 
 use async_trait::async_trait;
@@ -12,11 +13,12 @@ use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
-    EffortControl, FinishReason, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
+    EffortControl, FinishReason, ProviderAttemptDestination, ProviderError,
+    ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::recorded_endpoint;
+use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
 use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
 
 // ---------------------------------------------------------------------------
@@ -119,14 +121,38 @@ struct GeminiFileData {
 /// A function call issued by the model.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct GeminiFunctionCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     name: String,
     #[serde(default)]
     args: serde_json::Value,
 }
 
+// Calls without a Gemini ID still need unique Swage IDs for tool replay.
+const LOCAL_CALL_ID_PREFIX: &str = "swage-gemini-";
+
+impl GeminiFunctionCall {
+    fn to_tool_call(&self) -> ToolCall {
+        ToolCall {
+            call_id: self
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("{LOCAL_CALL_ID_PREFIX}{}", uuid::Uuid::new_v4())),
+            name: self.name.clone(),
+            arguments: self.args.clone(),
+        }
+    }
+}
+
+fn replay_call_id(id: &str) -> Option<String> {
+    (!id.starts_with(LOCAL_CALL_ID_PREFIX)).then(|| id.to_owned())
+}
+
 /// A function response provided by the caller.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct GeminiFunctionResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     name: String,
     response: serde_json::Value,
 }
@@ -154,10 +180,11 @@ struct GeminiTool {
 
 /// A function declaration within a tool.
 #[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
 struct GeminiFunctionDeclaration {
     name: String,
     description: String,
-    parameters: serde_json::Value,
+    parameters_json_schema: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +301,7 @@ struct UsageMetadata {
 /// LLM provider for the Google Gemini API.
 ///
 /// Key differences from OpenAI:
-/// - API key is passed as a URL query parameter, not a header
+/// - API key uses the `x-goog-api-key` header
 /// - System messages go in a dedicated `system_instruction` field
 /// - Streaming uses a separate endpoint (`streamGenerateContent`)
 /// - The response format uses `candidates[].content.parts[]` instead of `choices[].message`
@@ -312,7 +339,7 @@ impl GoogleProvider {
         let api_key = self.config.api_key.as_deref();
         let authenticated = api_key.is_some();
         // reqwest does not strip custom auth headers on cross-origin redirects.
-        let client = reqwest::Client::builder()
+        let client = provider_client_builder(stream)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if authenticated
                     && attempt
@@ -399,6 +426,7 @@ impl GoogleProvider {
 
     /// Convert non-system ChatMessages to Gemini contents array.
     fn convert_messages(messages: &[&ChatMessage]) -> Vec<GeminiContent> {
+        let mut call_names = HashMap::new();
         messages
             .iter()
             .map(|msg| {
@@ -411,7 +439,7 @@ impl GoogleProvider {
                 let mut parts = Vec::new();
 
                 if let Some(replay) = msg.tool_replay() {
-                    parts.extend(Self::convert_tool_replay_parts(replay));
+                    parts.extend(Self::convert_tool_replay_parts(replay, &mut call_names));
                 } else {
                     // `data:` URLs supply the base64 bytes Gemini needs for
                     // `inlineData`; URI references use its `fileData` form.
@@ -453,7 +481,10 @@ impl GoogleProvider {
             .collect()
     }
 
-    fn convert_tool_replay_parts(replay: &[ToolReplayPart]) -> Vec<GeminiPart> {
+    fn convert_tool_replay_parts<'a>(
+        replay: &'a [ToolReplayPart],
+        call_names: &mut HashMap<&'a str, &'a str>,
+    ) -> Vec<GeminiPart> {
         replay
             .iter()
             .map(|part| match part {
@@ -472,17 +503,23 @@ impl GoogleProvider {
                     function_response: None,
                 },
                 ToolReplayPart::ToolCall {
-                    name, arguments, ..
-                } => GeminiPart {
-                    text: None,
-                    inline_data: None,
-                    file_data: None,
-                    function_call: Some(GeminiFunctionCall {
-                        name: name.clone(),
-                        args: arguments.clone(),
-                    }),
-                    function_response: None,
-                },
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    call_names.insert(call_id, name);
+                    GeminiPart {
+                        text: None,
+                        inline_data: None,
+                        file_data: None,
+                        function_call: Some(GeminiFunctionCall {
+                            id: replay_call_id(call_id),
+                            name: name.clone(),
+                            args: arguments.clone(),
+                        }),
+                        function_response: None,
+                    }
+                }
                 ToolReplayPart::ToolResult {
                     call_id, content, ..
                 } => GeminiPart {
@@ -491,7 +528,12 @@ impl GoogleProvider {
                     file_data: None,
                     function_call: None,
                     function_response: Some(GeminiFunctionResponse {
-                        name: call_id.clone(),
+                        id: replay_call_id(call_id),
+                        name: call_names
+                            .get(call_id.as_str())
+                            .copied()
+                            .unwrap_or(call_id)
+                            .to_owned(),
                         response: serde_json::json!({ "result": content }),
                     }),
                 },
@@ -575,7 +617,7 @@ impl GoogleProvider {
                 Some(GeminiFunctionDeclaration {
                     name,
                     description,
-                    parameters,
+                    parameters_json_schema: parameters,
                 })
             })
             .collect();
@@ -630,7 +672,7 @@ impl GoogleProvider {
                 Some(GeminiFunctionDeclaration {
                     name,
                     description,
-                    parameters,
+                    parameters_json_schema: parameters,
                 })
             })
             .collect();
@@ -684,22 +726,15 @@ impl GoogleProvider {
                     text_parts.push(text.as_str());
                 }
                 if let Some(ref fc) = part.function_call {
-                    tool_calls.push(ToolCall {
-                        // Gemini doesn't provide call IDs — generate a
-                        // deterministic one from the function name.
-                        call_id: format!("gemini_{}", fc.name),
-                        name: fc.name.clone(),
-                        arguments: fc.args.clone(),
-                    });
+                    tool_calls.push(fc.to_tool_call());
                 }
             }
         }
 
         let finish_reason = Self::parse_finish_reason(candidate.finish_reason.as_deref());
 
-        // If there are tool calls but finish_reason isn't already ToolUse,
-        // override it — Gemini uses STOP even when issuing function calls.
-        let finish_reason = if !tool_calls.is_empty() && finish_reason != FinishReason::ToolUse {
+        // Gemini uses STOP for a successful reply that includes tool calls.
+        let finish_reason = if !tool_calls.is_empty() && finish_reason == FinishReason::Stop {
             FinishReason::ToolUse
         } else {
             finish_reason
@@ -707,61 +742,67 @@ impl GoogleProvider {
 
         Ok((text_parts.join(""), tool_calls, finish_reason))
     }
+}
 
-    /// Parse a streaming SSE event from the Gemini API.
-    fn parse_stream_event(data: &str) -> Option<StreamChunk> {
-        let response: GenerateContentResponse = match serde_json::from_str(data) {
-            Ok(response) => response,
-            Err(error) => {
-                return Some(StreamChunk::Error {
-                    message: format!("failed to parse Gemini SSE payload: {error}"),
-                });
+#[derive(Default)]
+struct GeminiStream {
+    saw_tool_call: bool,
+    finish_reason: Option<FinishReason>,
+    stop_reason: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+impl GeminiStream {
+    fn parse_event(&mut self, data: &str) -> Result<Vec<StreamChunk>, ProviderError> {
+        let response: GenerateContentResponse = serde_json::from_str(data).map_err(|error| {
+            ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
+        })?;
+
+        if let Some(reason) = response.stop_reason() {
+            if response.candidates.is_empty() {
+                self.finish_reason = Some(FinishReason::ContentFilter);
             }
-        };
-
-        // Check for function calls first.
-        if let Some(candidate) = response.candidates.first() {
-            if let Some(ref content) = candidate.content {
-                for part in &content.parts {
-                    if let Some(ref fc) = part.function_call {
-                        return Some(StreamChunk::ToolUse {
-                            call_id: format!("gemini_{}", fc.name),
-                            name: fc.name.clone(),
-                            arguments: fc.args.clone(),
-                        });
-                    }
-                }
-
-                // Text delta.
-                for part in &content.parts {
-                    if let Some(ref text) = part.text
-                        && !text.is_empty()
-                    {
-                        return Some(StreamChunk::Delta {
-                            content: text.clone(),
-                        });
-                    }
-                }
-            }
-
-            // Check for finish reason with no content.
-            if let Some(ref reason) = candidate.finish_reason {
-                let finish = Self::parse_finish_reason(Some(reason));
-                return Some(StreamChunk::Done {
-                    finish_reason: Some(finish),
-                });
-            }
+            self.stop_reason = Some(reason);
         }
-
-        // Usage metadata (may arrive without candidates).
-        if let Some(ref usage) = response.usage_metadata {
-            return Some(StreamChunk::Usage(swage_core::TokenUsage {
+        if let Some(usage) = response.usage_metadata {
+            self.usage = Some(TokenUsage {
                 input_tokens: usage.prompt_token_count,
                 output_tokens: usage.candidates_token_count,
-            }));
+            });
         }
 
-        None
+        let mut chunks = Vec::new();
+        if let Some(candidate) = response.candidates.into_iter().next() {
+            if let Some(content) = candidate.content {
+                for part in content.parts {
+                    if let Some(text) = part.text.filter(|text| !text.is_empty()) {
+                        chunks.push(StreamChunk::Delta { content: text });
+                    }
+                    if let Some(function) = part.function_call {
+                        let call = function.to_tool_call();
+                        self.saw_tool_call = true;
+                        chunks.push(StreamChunk::ToolUse {
+                            call_id: call.call_id,
+                            name: call.name,
+                            arguments: call.arguments,
+                        });
+                    }
+                }
+            }
+
+            if let Some(reason) = candidate.finish_reason.as_deref() {
+                self.finish_reason = Some(GoogleProvider::parse_finish_reason(Some(reason)));
+            }
+        }
+        Ok(chunks)
+    }
+
+    fn take_finish_reason(&mut self) -> FinishReason {
+        match self.finish_reason.take() {
+            Some(FinishReason::Stop) if self.saw_tool_call => FinishReason::ToolUse,
+            Some(reason) => reason,
+            None => FinishReason::Unknown,
+        }
     }
 }
 
@@ -787,16 +828,18 @@ impl LlmProvider for GoogleProvider {
         serde_json::json!({
             "provider": "google",
             "protocol": "generate_content",
-            "endpoint": recorded_endpoint(
-                &self.config.base_url,
-                &generate_content_path(
-                    request.model.as_deref().unwrap_or(&self.config.model),
-                    stream,
-                ),
-            ),
             "stream": stream,
             "body": self.build_request(request),
         })
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        let model = request.model.as_deref().unwrap_or(&self.config.model);
+        request_destination(&self.config.base_url, &generate_content_path(model, stream))
     }
 
     async fn complete(
@@ -924,69 +967,50 @@ impl LlmProvider for GoogleProvider {
                 return;
             }
 
-            // Parse the SSE stream. Gemini uses the standard SSE format with
-            // data: lines containing JSON.
-            let mut buffer = String::new();
-            let mut byte_stream = response.bytes_stream();
+            let http_status = response.status().as_u16();
+            let events = sse_stream_from_bytes(response.bytes_stream());
+            tokio::pin!(events);
+            let mut stream = GeminiStream::default();
 
-            while let Some(chunk) = byte_stream.next().await {
-                let bytes = match chunk {
-                    Err(e) => {
+            while let Some(event) = events.next().await {
+                let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
+                    Ok(chunks) => chunks,
+                    Err(error) => {
                         let _ = tx.send(StreamChunk::Error {
-                            message: e.to_string(),
+                            message: GoogleProvider::redact_api_key(
+                                &error.to_string(),
+                                api_key.as_deref(),
+                            ),
                         });
-                        break;
-                    }
-                    Ok(b) => b,
-                };
-
-                let text = match std::str::from_utf8(&bytes) {
-                    Ok(s) => s.to_owned(),
-                    Err(e) => {
-                        let _ = tx.send(StreamChunk::Error {
-                            message: format!("invalid UTF-8: {e}"),
-                        });
-                        break;
+                        return;
                     }
                 };
-
-                buffer.push_str(&text);
-
-                // Process complete SSE events (delimited by blank lines).
-                while let Some(idx) = buffer.find("\n\n") {
-                    let block = buffer[..idx].to_string();
-                    buffer = buffer[idx + 2..].to_string();
-
-                    // Extract data lines from the SSE block.
-                    let data: String = block
-                        .lines()
-                        .filter_map(|line| {
-                            if let Some(val) = line.strip_prefix("data:") {
-                                Some(val.strip_prefix(' ').unwrap_or(val))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
-
-                    if let Some(chunk) = GoogleProvider::parse_stream_event(&data) {
-                        let is_done = matches!(chunk, StreamChunk::Done { .. });
-                        let _ = tx.send(chunk);
-                        if is_done {
-                            return;
-                        }
+                for chunk in chunks {
+                    if tx.send(chunk).is_err() {
+                        return;
                     }
                 }
             }
 
-            // If we exit the loop without a Done chunk, emit one.
+            let finish_reason = stream.take_finish_reason();
+            if let Some(reason) = stream.stop_reason {
+                let _ = tx.send(StreamChunk::ProviderResponseWitness(
+                    ProviderResponseWitness {
+                        http_status,
+                        stop_reason: Some(GoogleProvider::redact_api_key(
+                            &reason,
+                            api_key.as_deref(),
+                        )),
+                        usage: stream.usage.clone(),
+                        ..ProviderResponseWitness::default()
+                    },
+                ));
+            }
+            if let Some(usage) = stream.usage {
+                let _ = tx.send(StreamChunk::Usage(usage));
+            }
             let _ = tx.send(StreamChunk::Done {
-                finish_reason: Some(FinishReason::Unknown),
+                finish_reason: Some(finish_reason),
             });
         })
     }
@@ -1138,7 +1162,8 @@ mod tests {
             .iter()
             .find_map(|part| part.function_response.as_ref())
             .expect("function response should be present");
-        assert_eq!(fr.name, "call_1");
+        assert_eq!(fr.name, "search");
+        assert_eq!(fr.id.as_deref(), fc.id.as_deref());
         assert_eq!(fr.response["result"], "found rust");
     }
 
@@ -1207,9 +1232,24 @@ mod tests {
 
         assert_eq!(snapshot["provider"], "google");
         assert_eq!(snapshot["protocol"], "generate_content");
+        assert!(snapshot.get("endpoint").is_none());
+        let stream_destination = provider.provider_request_destination(&request, true);
         assert_eq!(
-            snapshot["endpoint"],
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+            stream_destination.map(|d| d.url).as_deref(),
+            Some(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+            )
+        );
+        let whole_request = CompletionRequest {
+            model: Some("gemini-flash".into()),
+            ..request
+        };
+        let destination = provider.provider_request_destination(&whole_request, false);
+        assert_eq!(
+            destination.map(|d| d.url).as_deref(),
+            Some(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash:generateContent"
+            )
         );
         assert_eq!(snapshot["stream"], true);
         assert_eq!(
@@ -1423,7 +1463,7 @@ mod tests {
         };
 
         let body = provider.build_tool_request(&request);
-        let schema = &body.tools[0].function_declarations[0].parameters;
+        let schema = &body.tools[0].function_declarations[0].parameters_json_schema;
 
         assert_eq!(schema["type"], "object");
         assert!(schema.get("oneOf").is_none());
@@ -1681,6 +1721,7 @@ mod tests {
                         inline_data: None,
                         file_data: None,
                         function_call: Some(GeminiFunctionCall {
+                            id: None,
                             name: "get_weather".into(),
                             args: serde_json::json!({"location": "London"}),
                         }),
@@ -1715,80 +1756,15 @@ mod tests {
     // --- Streaming event parsing ---
 
     #[test]
-    fn parse_stream_event_text_delta() {
-        let data = r#"{
-            "candidates": [{
-                "content": {
-                    "role": "model",
-                    "parts": [{"text": "Hello"}]
-                }
-            }]
-        }"#;
-        let chunk = GoogleProvider::parse_stream_event(data);
-        assert!(matches!(chunk, Some(StreamChunk::Delta { content }) if content == "Hello"));
-    }
-
-    #[test]
-    fn parse_stream_event_function_call() {
-        let data = r#"{
-            "candidates": [{
-                "content": {
-                    "role": "model",
-                    "parts": [{
-                        "functionCall": {
-                            "name": "get_weather",
-                            "args": {"location": "London"}
-                        }
-                    }]
-                }
-            }]
-        }"#;
-        let chunk = GoogleProvider::parse_stream_event(data);
-        assert!(matches!(
-            chunk,
-            Some(StreamChunk::ToolUse { name, .. }) if name == "get_weather"
-        ));
-    }
-
-    #[test]
-    fn parse_stream_event_done() {
-        let data = r#"{
-            "candidates": [{
-                "content": { "role": "model", "parts": [] },
-                "finishReason": "STOP"
-            }]
-        }"#;
-        let chunk = GoogleProvider::parse_stream_event(data);
-        assert!(matches!(
-            chunk,
-            Some(StreamChunk::Done {
-                finish_reason: Some(FinishReason::Stop)
-            })
-        ));
-    }
-
-    #[test]
-    fn parse_stream_event_usage_metadata() {
-        let data = r#"{
-            "usageMetadata": {
-                "promptTokenCount": 20,
-                "candidatesTokenCount": 10
-            }
-        }"#;
-        let chunk = GoogleProvider::parse_stream_event(data);
-        assert!(matches!(
-            chunk,
-            Some(StreamChunk::Usage(usage)) if usage.input_tokens == 20 && usage.output_tokens == 10
-        ));
-    }
-
-    #[test]
     fn parse_stream_event_reports_malformed_payload() {
-        let chunk = GoogleProvider::parse_stream_event("{not-json");
-        assert!(matches!(
-            chunk,
-            Some(StreamChunk::Error { message }) if message.contains("failed to parse Gemini SSE payload")
-        ));
+        let error = GeminiStream::default()
+            .parse_event("{not-json")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse Gemini SSE payload")
+        );
     }
 
     // --- Wire format deserialisation ---

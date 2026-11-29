@@ -1395,14 +1395,13 @@ mod tests {
     async fn model_discovery_follows_the_plaintext_credential_policy() {
         use swage_storage::store::AuditStore;
 
-        let Some(address) =
-            crate::handlers::local_interface_addresses()
-                .ok()
-                .and_then(|addresses| {
-                    addresses.into_iter().find(
-                        |address| matches!(address, std::net::IpAddr::V4(v4) if !v4.is_loopback()),
-                    )
-                })
+        let Some(address) = crate::handlers::gateway::local_interface_addresses()
+            .ok()
+            .and_then(|addresses| {
+                addresses.into_iter().find(
+                    |address| matches!(address, std::net::IpAddr::V4(v4) if !v4.is_loopback()),
+                )
+            })
         else {
             eprintln!("no non-loopback interface: discovery under the policy not exercised");
             return;
