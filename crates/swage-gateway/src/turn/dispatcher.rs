@@ -610,6 +610,10 @@ fn names_workspace(gitdir: &Path, workspace: &Path) -> bool {
         return sandbox_path(&gitdir.join(back.trim())) == workspace.join(".git");
     }
     std::process::Command::new("git")
+        .env_clear()
+        .envs(swage_sandbox::constructed_environment(
+            swage_sandbox::CommandPlacement::OperatorProgram,
+        ))
         .arg("config")
         .arg("--file")
         .arg(gitdir.join("config"))
