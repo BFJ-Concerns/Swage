@@ -211,6 +211,7 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A branch taken from a failed reply says why the turn failed, as the conversation it was taken from does.
 - The readers that diagnose a stalled conversation, and the synthesis of their reports, are no longer asked for up to 300 words under a 1,024-token output limit. They set no output limit of their own, so a model that spends output on reasoning has room to answer.
 - The turn context inspector shows what a turn actually ran: the model selected apart from the attempt that served it, the endpoint each request went to (the URL requested, without any credentials in its base URL), a request prepared before its round labelled as not yet sent, the tool permissions and workspace root the turn ran with, an element's tool calls and results in its full text, and each succession summary's request and reply; a running turn's record refreshes until the turn ends. A summary the provider refuses or filters fails the succession pass as a cut one does, with the reason recorded, instead of standing in for the older history. An attempt whose settlement cannot be redacted keeps the request recorded when it left.
 - Session previews in the recent list, sidebar, conversation selector, delete controls and Operator deck show plain text without Markdown formatting or link destinations. Operator session summaries are limited to three lines.
