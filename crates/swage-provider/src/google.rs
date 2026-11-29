@@ -172,6 +172,42 @@ struct GenerateContentResponse {
     candidates: Vec<Candidate>,
     #[serde(default)]
     usage_metadata: Option<UsageMetadata>,
+    /// Present when Google blocked the prompt itself, in which case there
+    /// are no candidates.
+    #[serde(default)]
+    prompt_feedback: Option<PromptFeedback>,
+}
+
+/// Google's account of a prompt it would not answer.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct PromptFeedback {
+    #[serde(default)]
+    block_reason: Option<String>,
+    #[serde(default)]
+    block_reason_message: Option<String>,
+}
+
+impl GenerateContentResponse {
+    /// Why the prompt was blocked, in Google's words, when it was.
+    fn prompt_block(&self) -> Option<String> {
+        let feedback = self.prompt_feedback.as_ref()?;
+        let reason = feedback.block_reason.as_deref()?;
+        Some(match feedback.block_reason_message.as_deref() {
+            Some(message) if !message.trim().is_empty() => {
+                format!("prompt blocked ({reason}): {message}")
+            }
+            _ => format!("prompt blocked ({reason})"),
+        })
+    }
+
+    /// The provider's own words on why the reply stopped: the prompt's
+    /// block, or the first candidate's finish message and blocking
+    /// categories.
+    fn stop_reason(&self) -> Option<String> {
+        self.prompt_block()
+            .or_else(|| self.candidates.first().and_then(Candidate::stop_reason))
+    }
 }
 
 /// A single candidate response.
@@ -630,6 +666,11 @@ impl GoogleProvider {
     fn parse_response(
         response: &GenerateContentResponse,
     ) -> Result<(String, Vec<ToolCall>, FinishReason), ProviderError> {
+        // A prompt Google blocked has no candidates: it is filtered, not
+        // malformed.
+        if response.candidates.is_empty() && response.prompt_block().is_some() {
+            return Ok((String::new(), Vec::new(), FinishReason::ContentFilter));
+        }
         let candidate = response.candidates.first().ok_or_else(|| {
             ProviderError::InvalidResponse("no candidates in response".to_string())
         })?;
@@ -794,10 +835,7 @@ impl LlmProvider for GoogleProvider {
             input_tokens: usage.map_or(0, |u| u.prompt_token_count),
             output_tokens: usage.map_or(0, |u| u.candidates_token_count),
             finish_reason,
-            provider_stop_reason: gemini_response
-                .candidates
-                .first()
-                .and_then(Candidate::stop_reason),
+            provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
         })
     }
@@ -1583,6 +1621,25 @@ mod tests {
         assert_eq!(plain.candidates[0].stop_reason(), None);
     }
 
+    /// A prompt Google blocks has no candidates; it is filtered, with the
+    /// block reason and message as the provider's stop reason.
+    #[test]
+    fn a_blocked_prompt_is_filtered_with_its_block_reason() {
+        let response: GenerateContentResponse = serde_json::from_str(
+            r#"{"promptFeedback":{"blockReason":"SAFETY",
+                "blockReasonMessage":"Review prompt blocked by provider safety policy"}}"#,
+        )
+        .unwrap();
+        let (content, calls, finish) = GoogleProvider::parse_response(&response).unwrap();
+        assert_eq!(content, "");
+        assert!(calls.is_empty());
+        assert_eq!(finish, FinishReason::ContentFilter);
+        assert_eq!(
+            response.stop_reason().as_deref(),
+            Some("prompt blocked (SAFETY): Review prompt blocked by provider safety policy")
+        );
+    }
+
     #[test]
     fn parse_response_extracts_text() {
         let response = GenerateContentResponse {
@@ -1605,6 +1662,7 @@ mod tests {
                 prompt_token_count: 10,
                 candidates_token_count: 5,
             }),
+            prompt_feedback: None,
         };
         let (content, tool_calls, finish) = GoogleProvider::parse_response(&response).unwrap();
         assert_eq!(content, "Hello!");
@@ -1634,6 +1692,7 @@ mod tests {
                 safety_ratings: Vec::new(),
             }],
             usage_metadata: None,
+            prompt_feedback: None,
         };
         let (content, tool_calls, finish) = GoogleProvider::parse_response(&response).unwrap();
         assert!(content.is_empty());
@@ -1648,6 +1707,7 @@ mod tests {
         let response = GenerateContentResponse {
             candidates: vec![],
             usage_metadata: None,
+            prompt_feedback: None,
         };
         assert!(GoogleProvider::parse_response(&response).is_err());
     }
