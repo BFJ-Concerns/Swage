@@ -194,11 +194,15 @@ async fn execute_external_delegate_message(
     .map_err(|error| ApiError::internal(error.to_string()))?;
 
     let router = Arc::new(state.message_router());
+    // Served by the provider the target agent's catalogue entry names, as a
+    // delegation from a conversation is: two entries may share an upstream
+    // model id on two providers.
+    let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
 
     let executor = DelegationExecutor {
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
-        provider: state.active_provider(),
+        provider,
         hook_registry: state.hook_registry.clone(),
         leak_detector: None,
         approval_registrar: Some(crate::turn::build_approval_registrar(

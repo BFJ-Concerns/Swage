@@ -687,3 +687,129 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
         .expect("result exists");
     assert_eq!(result.status, MessageStatus::Failed);
 }
+
+/// Serves one streamed chat completion on a fresh local port and counts the
+/// requests it answers.
+async fn spawn_counting_chat_endpoint() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::{Router, http::header, routing::post};
+
+    const BODY: &str = concat!(
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"served\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&served);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ([(header::CONTENT_TYPE, "text/event-stream")], BODY)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chat endpoint");
+    let addr = listener.local_addr().expect("chat endpoint address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve chat endpoint");
+    });
+    (format!("http://{addr}/v1"), served)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names() {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+
+    let (first_url, first_served) = spawn_counting_chat_endpoint().await;
+    let (second_url, second_served) = spawn_counting_chat_endpoint().await;
+    let mut config = swage_config::ResolvedConfig::default();
+    for (provider_id, base_url) in [("first", first_url), ("second", second_url)] {
+        config.providers.entries.insert(
+            provider_id.into(),
+            swage_config::ProviderEndpointConfig {
+                display_name: None,
+                worker_staleness_threshold_ms: None,
+                protocol: swage_config::Protocol::OpenAi,
+                api_key_secret_ref: None,
+                api_key_env: None,
+                base_url: Some(base_url),
+                command: None,
+                state_dir: None,
+                plaintext_credentials: Default::default(),
+            },
+        );
+        // Both entries serve the same upstream model id.
+        config.models.entries.insert(
+            format!("{provider_id}-entry"),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider_id.into(),
+                model_id: "shared-model".into(),
+                ..Default::default()
+            },
+        );
+    }
+    config.providers.default = "first".into();
+    config.models.default = "first-entry".into();
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("get default topic");
+    let swage_home = SwageHomeGuard::new();
+    let agent_dir = swage_home.path().join("general/agents/routed");
+    std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
+    std::fs::write(
+        agent_dir.join("config.toml"),
+        "[models]\ndefault = \"second-entry\"\n",
+    )
+    .expect("write the agent's model");
+    let secret_manager =
+        crate::secret::SecretManager::new(Arc::clone(&storage) as Arc<dyn Storage>);
+    let runtime_provider = crate::startup::create_provider(
+        &config,
+        &secret_manager,
+        &(Arc::clone(&storage) as Arc<dyn Storage>),
+    )
+    .await;
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        runtime_provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    let delegate_msg = MessageRouter::new(state.storage.clone(), None)
+        .send_message(NewAgentMessage {
+            sender_agent_id: "external".to_string(),
+            recipient_agent_id: "routed".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "say hello" }),
+        })
+        .await
+        .expect("create external delegate message");
+
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("external delegation should complete");
+
+    assert_eq!(
+        second_served.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the agent's entry's provider serves the delegated turn"
+    );
+    assert_eq!(first_served.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
