@@ -13,6 +13,7 @@ pub mod knowledge;
 pub mod material;
 pub mod memory;
 pub mod openapi;
+pub mod page_token;
 pub mod plugin;
 pub mod provider_signin;
 pub mod question;
@@ -118,6 +119,8 @@ pub struct ClientSurface {
     pairing_code: access::PairingCodeResponse,
     pair_client_request: access::PairClientRequest,
     pair_client_response: access::PairClientResponse,
+    page_token: page_token::PageTokenResponse,
+    page_token_query: page_token::PageTokenQuery,
     save_security_settings: security_settings::SaveSecuritySettingsRequest,
     model_discovery: settings::ModelDiscoveryResponse,
     save_provider_settings: settings::SaveProviderSettings,

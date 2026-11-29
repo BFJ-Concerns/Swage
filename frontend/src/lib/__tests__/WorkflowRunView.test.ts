@@ -78,7 +78,7 @@ describe("WorkflowRunView", () => {
         get detail() { return current.current; }, loadState: "loaded", errorMessage: "",
       } });
       flushSync(() => document.querySelector<HTMLButtonElement>("header button")!.click());
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/cancel", { method: "POST" }));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));
       await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>("header button")?.disabled).toBe(true));
       expect(document.querySelector("header button")?.textContent).toBe("Cancelling…");
       flushSync(() => { updates.set(detail(run(emptyAccount({ ending: "cancelled" })))); });

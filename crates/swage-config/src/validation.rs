@@ -199,6 +199,7 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "allow_degraded_execution",
             "network",
             "egress_hosts",
+            "environment_passthrough",
         ],
         "logging" => &["level"],
         // Scalar tool settings plus flattened permission fields (allow, deny,
@@ -320,7 +321,9 @@ fn check_field_type(
             ("boolean", matches!(value, Value::Boolean(_)))
         }
         ("sandbox", "network") => ("string", matches!(value, Value::String(_))),
-        ("sandbox", "egress_hosts") => ("array", matches!(value, Value::Array(_))),
+        ("sandbox", "egress_hosts" | "environment_passthrough") => {
+            ("array", matches!(value, Value::Array(_)))
+        }
         ("logging", "level") => ("string", matches!(value, Value::String(_))),
         ("tools", "max_identical_failures") => ("integer", matches!(value, Value::Integer(_))),
         ("tools", "shell_timeout_secs") => ("integer", matches!(value, Value::Integer(_))),

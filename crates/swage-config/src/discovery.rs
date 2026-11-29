@@ -25,9 +25,11 @@ pub fn effective_root_path() -> PathBuf {
 }
 
 /// Returns the effective Swage root directory, creating it when needed.
+/// A root this makes is private to the account, as the conversations,
+/// secrets and token it will hold are.
 pub fn resolve_root() -> Result<PathBuf, ConfigProblem> {
     let root = effective_root_path();
-    if let Err(error) = fs::create_dir_all(&root) {
+    if let Err(error) = create_private_dir_all(&root) {
         return Err(ConfigProblem {
             file_path: root.clone(),
             field_path: None,
@@ -52,6 +54,20 @@ pub fn resolve_root() -> Result<PathBuf, ConfigProblem> {
         });
     }
     Ok(root)
+}
+
+#[cfg(unix)]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 fn subdirectory_names(dir: &Path) -> Vec<String> {
@@ -95,4 +111,20 @@ pub fn discover_topics(root: &Path) -> Vec<DiscoveredTopic> {
 /// Full discovery: returns all topics and their agents under `root`.
 pub fn discover(root: &Path) -> Vec<DiscoveredTopic> {
     discover_topics(root)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A data root made where none was is the account's alone.
+    #[test]
+    fn a_made_root_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("made").join("root");
+        create_private_dir_all(&root).unwrap();
+        let mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 }

@@ -404,6 +404,13 @@ pub struct SandboxConfig {
     /// judge and fails closed without its yes. Read only when `network` is
     /// `proxy`.
     pub egress_hosts: Vec<String>,
+    /// Names of the gateway's environment variables a command started for
+    /// an agent is also given, sandboxed or not. Every other variable of the
+    /// gateway's own stays out of a command's environment, which carries
+    /// only the development settings (path, home, locale, terminal, tool
+    /// caches, git configuration), the proxy on the host's network, and
+    /// these.
+    pub environment_passthrough: Vec<String>,
 }
 
 /// What a sandboxed command can reach on the network.
@@ -431,6 +438,7 @@ impl Default for SandboxConfig {
             allow_degraded_execution: false,
             network: SandboxNetwork::Open,
             egress_hosts: Vec::new(),
+            environment_passthrough: Vec::new(),
         }
     }
 }

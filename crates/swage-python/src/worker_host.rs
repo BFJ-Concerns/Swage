@@ -619,6 +619,7 @@ fn build_unsandboxed_command(
     worker_dir: &WorkerDirectory,
 ) -> Command {
     let mut command = Command::new(&runtime.executable_path);
+    swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
     command.args(worker_python_startup_args(runtime));
     command.current_dir(worker_dir.work_dir());
     apply_environment(&mut command, &runtime.environment);

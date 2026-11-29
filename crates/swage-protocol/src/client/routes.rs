@@ -30,6 +30,7 @@ use super::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageResponse,
     },
+    page_token::PageTokenResponse,
     plugin::{InstallPluginRequest, PluginEnablementRequest, PluginListResponse, PluginSummary},
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -58,6 +59,8 @@ use super::{
     },
 };
 
+/// Where the gateway's page reads its page token ([`super::page_token`]).
+pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
 pub const WORKFLOW_RUN_CANCEL_PATH: &str = "/api/workflow-runs/{id}/cancel";
@@ -1285,6 +1288,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PairClientResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_page_token",
+            method: Method::Get,
+            path: PAGE_TOKEN_PATH,
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "The page token the gateway's own page presents on each WebSocket it opens; made anew each time the gateway starts.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<PageTokenResponse>(),
             },
         },
         Route {

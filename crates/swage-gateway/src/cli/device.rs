@@ -81,8 +81,10 @@ pub async fn connect(args: &ConnectArgs) -> Result<(), ClientError> {
         .map_err(|error| failed(format!("workspace {}: {error}", workspace.display())))?;
 
     let config = swage_config::ResolvedConfig::default();
-    let dispatcher =
-        crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(&config));
+    let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+        &config,
+        crate::tool::shell::ShellEnvironment::Inherited,
+    ));
     let connection = Arc::new(DeviceConnection {
         gateway_url: args.gateway.clone(),
         device_id: args.device_id.clone(),

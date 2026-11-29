@@ -77,7 +77,10 @@ async fn recovery_continues_past_an_uninspectable_candidate_and_reclaims_the_lat
     tokio::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\n# Recovery invokes git as -C <candidate>; argv[2] is that inspected path.\nprintf '%s\\n' \"$2\" >> \"$SWAGE_RECOVERY_GIT_LOG\"\nexec \"{real_git}\" \"$@\"\n"
+            // Host git runs in the constructed environment, so the log's
+            // path is written in rather than read from a variable.
+            "#!/bin/sh\n# Recovery invokes git as -C <candidate>; argv[2] is that inspected path.\nprintf '%s\\n' \"$2\" >> \"{}\"\nexec \"{real_git}\" \"$@\"\n",
+            command_log.display()
         ),
     )
     .await
@@ -86,7 +89,6 @@ async fn recovery_continues_past_an_uninspectable_candidate_and_reclaims_the_lat
         .await
         .unwrap();
     let mut environment = ProcessEnvGuard::new();
-    environment.set_var("SWAGE_RECOVERY_GIT_LOG", &command_log);
     environment.set_var(
         "PATH",
         format!(

@@ -586,6 +586,12 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::access::issue_pairing_code),
         )
         .route("/api/pair", post(handlers::access::pair_client))
+        // What the gateway's own page reads before it opens a WebSocket and
+        // presents on it (crate::page_token).
+        .route(
+            swage_protocol::client::routes::PAGE_TOKEN_PATH,
+            get(crate::page_token::get_page_token),
+        )
         // Security checks per scope: the install here, a topic under
         // /api/topics/{id}/settings/security.
         .route(
@@ -658,6 +664,12 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::access_gate::access_gate_middleware,
+        ))
+        // Refuse a socket, or a request that changes anything, made by a page
+        // on another site (crate::same_origin).
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::clone(&state.page_token),
+            crate::same_origin::same_origin_middleware,
         ))
         // Emit a tracing span for every inbound request.
         .layer(TraceLayer::new_for_http())

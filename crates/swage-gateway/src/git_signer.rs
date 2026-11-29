@@ -229,9 +229,21 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// One of the operator's programs run on the host — their git, signing
+/// program or ssh-keygen — in the constructed environment with the
+/// operator's session, never the gateway's own.
+fn operator_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    swage_sandbox::construct_environment(
+        &mut command,
+        swage_sandbox::CommandPlacement::OperatorProgram,
+    );
+    command
+}
+
 /// `Name <email>`, as git names the committer to `gpg -u`.
 async fn host_committer_identity(workspace: &Path) -> Option<String> {
-    let output = tokio::process::Command::new("git")
+    let output = operator_command("git")
         .arg("-C")
         .arg(workspace)
         .args(["var", "GIT_COMMITTER_IDENT"])
@@ -331,7 +343,7 @@ impl KeyMaterial {
 
 /// One value of the host's git configuration as the workspace sees it.
 async fn host_git_config(workspace: &Path, args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
+    let output = operator_command("git")
         .arg("-C")
         .arg(workspace)
         .arg("config")
@@ -659,7 +671,7 @@ async fn sign(signing: &SigningConfig, request: &GitSignRequest) -> GitSignRespo
 /// would call it. Git reads the status lines for the signature's creation;
 /// a signer that wrote none did not sign.
 async fn sign_openpgp(key: &OpenPgpKey, payload: &[u8]) -> Result<(String, String), String> {
-    let mut child = tokio::process::Command::new(&key.program)
+    let mut child = operator_command(&key.program)
         .args(["--status-fd=2", "-bsau", &key.key])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -735,7 +747,7 @@ async fn sign_in(
     };
     // The signing is the host's for exactly as long as the exchange is:
     // a signing abandoned by its timeout takes ssh-keygen with it.
-    let output = tokio::process::Command::new("ssh-keygen")
+    let output = operator_command("ssh-keygen")
         .args(["-Y", "sign", "-n", namespace, "-f"])
         .arg(&key_path)
         .arg(&payload_path)
@@ -922,6 +934,26 @@ async fn run_gpg_signer(args: &[std::ffi::OsString], text: &[String]) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operator's programs the host runs for a sandboxed git are given
+    /// the constructed environment with the operator's session: the
+    /// secret store's key stays with the gateway, the SSH agent is reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operator_program_gets_the_operator_environment() {
+        // SAFETY: the variables are this test's own, and nextest runs each
+        // test in a process of its own.
+        unsafe {
+            std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, "store-key-kept-out");
+            std::env::set_var("SSH_AUTH_SOCK", "/run/test-agent.sock");
+        }
+        let output = operator_command("env").output().await.unwrap();
+        let environment = String::from_utf8_lossy(&output.stdout);
+        assert!(!environment.contains("store-key-kept-out"), "{environment}");
+        assert!(
+            environment.contains("SSH_AUTH_SOCK=/run/test-agent.sock"),
+            "{environment}"
+        );
+    }
 
     fn ssh(key: SigningKey) -> KeyMaterial {
         match key {

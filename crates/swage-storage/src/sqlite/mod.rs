@@ -51,9 +51,34 @@ pub struct SqliteStorage {
     secret_values: swage_core::RegisteredSecretValues,
 }
 
+/// Create `path` readable and writable by the account alone, when it does
+/// not exist yet; an existing file keeps its permissions.
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_private_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 impl SqliteStorage {
     /// Open a file-backed database, creating a fresh schema or refusing an incompatible one.
+    /// A database this creates is readable by the account alone; SQLite
+    /// gives its journal files the database's permissions.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
+        create_private_file(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
         let conn =
             Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
         Self::configure_and_open(conn)
@@ -490,6 +515,21 @@ mod tests {
 
         SqliteStorage::open(&path).expect("open should succeed");
         assert!(path.exists(), "database file should be created");
+    }
+
+    /// A database the store creates, and the journal beside it, are the
+    /// account's alone.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_created_database_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("private.db");
+        let _storage = SqliteStorage::open(&path).expect("open");
+        for file in [path.clone(), dir.path().join("private.db-wal")] {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

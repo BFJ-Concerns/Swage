@@ -1609,6 +1609,7 @@ mod output_scratch_regressions {
         let result = crate::tool::shell::ShellTool {
             timeout: std::time::Duration::from_secs(5),
             max_output_bytes: 4,
+            environment: crate::tool::shell::ShellEnvironment::Inherited,
         }
         .execute(
             serde_json::json!({"command": "printf 'delegated artifact'"}),
@@ -1686,6 +1687,7 @@ mod output_scratch_regressions {
         let result = crate::tool::shell::ShellTool {
             timeout: std::time::Duration::from_secs(5),
             max_output_bytes: 4,
+            environment: crate::tool::shell::ShellEnvironment::Inherited,
         }
         .execute(
             serde_json::json!({"command": "printf 'artifact text'"}),
