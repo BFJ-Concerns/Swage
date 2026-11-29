@@ -14,7 +14,7 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -57,6 +57,8 @@
     topics?: Topic[];
     // The memory page a notice link names, opened on the memory tab.
     memoryPage?: MemoryPageAddress | null;
+    // The provider a failed turn's link names, brought into view on Providers.
+    provider?: string | null;
     onSettingsSaved?: () => void | Promise<void>;
     onNavigate?: (path: string) => void;
   }
@@ -66,68 +68,39 @@
     topicId = null,
     topics = [],
     memoryPage = null,
+    provider = null,
     onSettingsSaved,
     onNavigate,
   }: Props = $props();
 
-  // settings is the working copy — bind:value mutates it freely. saveSettings
-  // returns a fresh server snapshot which we replace it with. Null until the
-  // initial fetch resolves.
+  // settings is the working copy the panels edit. A save sends the fields a
+  // save takes, built from it; the answer marks what was sent as saved and
+  // leaves whatever was typed meanwhile as typed. saved is the gateway's last
+  // answer: a field the page refuses is sent as it stands there.
   let settings = $state<SettingsResponse | null>(null);
-  let savedProviderIds = $state<Set<string>>(new Set());
+  let saved = $state<SettingsResponse | null>(null);
+  let savedRequest = $state("");
   let isPersisting = $state(false);
   let saveFailed = $state(false);
-  let providerSaveInFlight = $state(false);
-  let lastPersistedProviderFingerprint = $state("");
-  let lastRejectedSettingsFingerprint = $state<string | null>(null);
-  let hasLoadedSettings = $state(false);
-  let leaving = false;
-  let previousTab: SettingsTabId | null = null;
-  $effect(() => {
-    const current = tab;
-    const leavingProviders = previousTab === "providers" && current !== "providers";
-    previousTab = current;
-    if (leavingProviders) untrack(() => {
-      leaving = true;
-      if (hasLoadedSettings && settingsFingerprint() !== lastPersistedSettingsFingerprint && settingsFingerprint() !== lastRejectedSettingsFingerprint && !isPersisting) void persist();
-    });
-  });
+  const savedProviderIds = $derived(new Set(Object.keys(saved?.providers ?? {})));
+
+  const refusals = $derived(settings ? fieldRefusals(settings) : {});
+  const pendingRequest = $derived(settings && saved ? JSON.stringify(saveRequest(settings, saved)) : "");
+  const editsPending = $derived(pendingRequest !== "" && pendingRequest !== savedRequest);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
-    if (!providerEditsPending && !providerSaveInFlight) return;
+    if (!editsPending && !isPersisting) return;
     event.preventDefault();
     event.returnValue = "";
   }
 
+  // Closing Settings sends what is still waiting for the autosave timer.
+  let closed = false;
   onDestroy(() => {
-    leaving = true;
-    if (providerEditsPending && !isPersisting && settingsFingerprint() !== lastRejectedSettingsFingerprint) void persist();
+    if (editsPending && !isPersisting && !saveFailed) void persist();
+    closed = true;
   });
-  let lastPersistedSettingsFingerprint = $state("");
-  const providerEditsPending = $derived(hasLoadedSettings && providerFingerprint() !== lastPersistedProviderFingerprint);
 
-  let lastSavedSearch: SettingsResponse["tool_runtime"]["search"] = null;
-  let hasInvalidBundlesJson = $state(false);
-  let lastSavedArchiveDelay = $state(7);
-  const archiveDelayError = $derived(
-    settings && (nullableNumber(settings.sessions.archive_after_days) == null || settings.sessions.archive_after_days < 1)
-      ? "Archive delay must be at least 1 day."
-      : null,
-  );
-  const delegationDepthError = $derived(
-    settings && (nullableNumber(settings.sessions.max_delegation_depth) == null
-      || !Number.isInteger(settings.sessions.max_delegation_depth)
-      || settings.sessions.max_delegation_depth < 1)
-      ? "Delegation depth must be a whole number of at least 1."
-      : null,
-  );
-  const curatorIdleError = $derived(
-    settings && (nullableNumber(settings.memory.curator_idle_minutes) == null
-      || !Number.isInteger(settings.memory.curator_idle_minutes)
-      || settings.memory.curator_idle_minutes < 1)
-      ? "Memory curation idle minutes must be a whole number of at least 1."
-      : null,
-  );
   let status = $state("");
   let saveSucceeded = $state(false);
   $effect(() => {
@@ -138,43 +111,14 @@
     }, 4000);
     return () => window.clearTimeout(timer);
   });
-  const AUTOMATION_JSON_SAVE_ERROR = "Fix the invalid automation JSON before saving.";
-  const ARCHIVE_SAVE_ERROR = "Fix the archive delay in Automation before saving. It must be at least 1 day.";
   let error = $state<string | null>(null);
-  $effect(() => {
-    const currentTab = tab;
-    const invalidArchive = archiveDelayError;
-    untrack(() => {
-      if (currentTab !== "automation" && invalidArchive && settings) {
-        settings.sessions.archive_after_days = lastSavedArchiveDelay;
-      }
-      if (error === ARCHIVE_SAVE_ERROR && (!invalidArchive || currentTab !== "automation")) error = null;
-    });
-  });
-  $effect(() => {
-    if (tab !== "automation") {
-      // The panel discards invalid editor text when it unmounts. Its guard
-      // must describe the valid settings that remain, not the lost draft.
-      if (error === AUTOMATION_JSON_SAVE_ERROR) error = null;
-      hasInvalidBundlesJson = false;
-    }
-  });
-  const HOT_AUTOSAVE_TABS: ReadonlySet<SettingsTabId> = new Set([
-    "providers",
-    "generation",
-    "automation",
-    "voice",
-  ]);
 
   onMount(async () => {
     try {
-      settings = await fetchSettings();
-      lastSavedArchiveDelay = settings.sessions.archive_after_days;
-      lastSavedSearch = settings.tool_runtime.search ? { ...settings.tool_runtime.search } : null;
-      savedProviderIds = new Set(Object.keys(settings.providers));
-      lastPersistedSettingsFingerprint = settingsFingerprint() ?? "";
-      lastPersistedProviderFingerprint = providerFingerprint() ?? "";
-      hasLoadedSettings = true;
+      const loaded = await fetchSettings();
+      saved = structuredClone(loaded);
+      settings = loaded;
+      savedRequest = JSON.stringify(saveRequest(loaded, loaded));
     } catch (err) {
       error = err instanceof Error ? err.message : "Failed to load settings.";
     }
@@ -191,6 +135,82 @@
     return Number.isFinite(value) ? value : null;
   }
 
+  function wholeNumberAtLeastOne(value: number | null | undefined): boolean {
+    const number = nullableNumber(value);
+    return number != null && Number.isInteger(number) && number >= 1;
+  }
+
+  // The values the page refuses to send, each with what it says beside its
+  // field. A refused field is sent as it was last saved, so it never blocks
+  // a save of anything else.
+  function fieldRefusals(current: SettingsResponse): Partial<Record<RefusedField, string>> {
+    const found: Partial<Record<RefusedField, string>> = {};
+    const archive = nullableNumber(current.sessions.archive_after_days);
+    if (archive == null || archive < 1) found.archive_after_days = "Archive delay must be at least 1 day.";
+    if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
+    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes)) found.curator_idle_minutes = "Memory curation idle minutes must be a whole number of at least 1.";
+    const search = current.tool_runtime.search;
+    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
+    return found;
+  }
+
+  function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
+    const presets: SettingsPayload["generation_presets"] = {};
+    for (const [id, preset] of Object.entries(current.generation_presets)) {
+      if (id.trim() && !presetIsEmpty(preset)) {
+        presets[id] = { ...preset, max_tokens: nullableNumber(preset.max_tokens), temperature: nullableNumber(preset.temperature) };
+      } else if (last.generation_presets[id]) {
+        presets[id] = last.generation_presets[id];
+      }
+    }
+    return presets;
+  }
+
+  // The request a save sends: the fields a save takes, read from the working
+  // copy, with each refused field as it was last saved.
+  function saveRequest(current: SettingsResponse, last: SettingsResponse): SettingsPayload {
+    const refused = fieldRefusals(current);
+    const providers: SettingsPayload["providers"] = {};
+    for (const [id, provider] of Object.entries(current.providers)) {
+      providers[id] = {
+        display_name: provider.display_name,
+        protocol: provider.protocol,
+        worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
+        base_url: provider.base_url,
+        api_key_secret_ref: provider.api_key_secret_ref,
+        api_key_env: provider.api_key_env,
+        api_key: provider.api_key,
+        command: provider.command,
+        state_dir: provider.state_dir,
+        plaintext_credentials: provider.plaintext_credentials,
+      };
+    }
+    const { require_approval: _securityOwned, ...grants } = current.tool_permissions;
+    return JSON.parse(JSON.stringify({
+      default_provider: current.default_provider,
+      providers,
+      default_model: current.default_model,
+      models: current.models,
+      generation_presets: presetsForSave(current, last),
+      tool_runtime: { ...current.tool_runtime, search: refused.search ? last.tool_runtime.search : current.tool_runtime.search },
+      tool_permissions: grants,
+      hitl: { ...current.hitl, timeout: nullableNumber(current.hitl.timeout) ?? 0 },
+      context: { ...current.context, timeout: nullableNumber(current.context.timeout) ?? 0, budget: nullableNumber(current.context.budget) },
+      pricing: current.pricing,
+      observability: current.observability,
+      communication: current.communication,
+      sessions: {
+        ...current.sessions,
+        archive_after_days: refused.archive_after_days ? last.sessions.archive_after_days : current.sessions.archive_after_days,
+        max_delegation_depth: refused.max_delegation_depth ? last.sessions.max_delegation_depth : current.sessions.max_delegation_depth,
+      },
+      memory: { ...current.memory, curator_idle_minutes: refused.curator_idle_minutes ? last.memory.curator_idle_minutes : current.memory.curator_idle_minutes },
+      judge: current.judge,
+      attachments: current.attachments,
+      voice: current.voice,
+    } satisfies SettingsPayload)) as SettingsPayload;
+  }
+
   function normaliseDefaultModel(): void {
     if (!settings) return;
     if (settings.default_model && settings.models[settings.default_model]) {
@@ -202,142 +222,53 @@
     settings.default_provider = replacement ? settings.models[replacement].provider_id : "";
   }
 
-  function searchIsIncomplete(search: SettingsResponse["tool_runtime"]["search"]): boolean {
-    return search != null && (!search.provider_type.trim() || !search.base_url.trim());
-  }
-
-  function toolRuntimeForSave(runtime: SettingsResponse["tool_runtime"]): SettingsResponse["tool_runtime"] {
-    return { ...runtime, search: searchIsIncomplete(runtime.search) ? lastSavedSearch : runtime.search };
-  }
-
-  function providerFingerprint(): string | null {
-    if (!settings) return null;
-    return JSON.stringify({ providers: settings.providers, models: settings.models, default_provider: settings.default_provider, default_model: settings.default_model });
-  }
-
-  function settingsFingerprint(): string | null {
-    if (!settings) return null;
-    return JSON.stringify({
-      providers: settings.providers,
-      default_provider: settings.default_provider,
-      models: settings.models,
-      default_model: settings.default_model,
-      generation_presets: settings.generation_presets,
-      tool_runtime: toolRuntimeForSave(settings.tool_runtime),
-      tool_permissions: settings.tool_permissions,
-      hitl: settings.hitl,
-      sandbox: settings.sandbox,
-      judge: settings.judge,
-      context: settings.context,
-      pricing: settings.pricing,
-      observability: settings.observability,
-      communication: settings.communication,
-      sessions: settings.sessions,
-      memory: settings.memory,
-      attachments: settings.attachments,
-      voice: settings.voice,
-    });
-  }
-
-  async function persist(options: { message?: string } = {}): Promise<boolean> {
-    if (!settings || isPersisting) return false;
+  async function persist(): Promise<boolean> {
+    if (!settings || !saved || isPersisting) return false;
+    normaliseDefaultModel();
+    const request = saveRequest(settings, saved);
+    const archiveDelay = request.sessions?.archive_after_days;
+    const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
+    isPersisting = true;
     saveFailed = false;
     error = null;
     status = "";
     saveSucceeded = false;
-    if (archiveDelayError) {
-      error = ARCHIVE_SAVE_ERROR;
-      lastRejectedSettingsFingerprint = settingsFingerprint();
-      return false;
-    }
-    if (delegationDepthError) {
-      error = delegationDepthError;
-      return false;
-    }
-    if (curatorIdleError) {
-      error = curatorIdleError;
-      return false;
-    }
-    const archiveDelayChanged = settings.sessions.archive_after_days !== lastSavedArchiveDelay;
-    const holdSearchDraft = searchIsIncomplete(settings.tool_runtime.search);
-    const submittedSearchDraft = JSON.stringify(settings.tool_runtime.search);
-    if (hasInvalidBundlesJson) {
-      error = AUTOMATION_JSON_SAVE_ERROR;
-      return false;
-    }
-    for (const [id, preset] of Object.entries(settings.generation_presets)) {
-      if (!id.trim() || presetIsEmpty(preset)) {
-        error = "Generation presets need a name and at least one parameter.";
-        return false;
-      }
-      // Normalise NaN-from-empty-input to null so the wire format is valid.
-      preset.max_tokens = nullableNumber(preset.max_tokens);
-      preset.temperature = nullableNumber(preset.temperature);
-    }
-    settings.hitl.timeout = nullableNumber(settings.hitl.timeout) ?? 0;
-    settings.context.timeout = nullableNumber(settings.context.timeout) ?? 0;
-    settings.context.budget = nullableNumber(settings.context.budget);
-    let submittedFingerprint: string | null = null;
     try {
-      isPersisting = true;
-      normaliseDefaultModel();
-      submittedFingerprint = settingsFingerprint();
-      providerSaveInFlight = providerEditsPending;
-      // The sandbox and approval-gated tools are saved from the Security tab,
-      // and the restart flags are the server's to report: the request carries
-      // neither, and the gateway refuses a field it does not take.
-      const {
-        sandbox: _sandbox, tool_permissions, restart_required: _restartRequired, can_restart: _canRestart,
-        ...general
-      } = settings;
-      const { require_approval: _approvals, ...grants } = tool_permissions;
-      const submitted = JSON.parse(JSON.stringify({ ...general, tool_permissions: grants, tool_runtime: toolRuntimeForSave(settings.tool_runtime) })) as SettingsPayload;
-      const saved = await saveSettings(submitted);
-      const editedDuringSave = settingsFingerprint() !== submittedFingerprint
-        || JSON.stringify(settings.tool_runtime.search) !== submittedSearchDraft;
-      const pendingSettings = settings;
-      const searchDraft = settings.tool_runtime.search;
-      settings = saved;
-      lastSavedArchiveDelay = saved.sessions.archive_after_days;
-      lastSavedSearch = saved.tool_runtime.search ? { ...saved.tool_runtime.search } : null;
-      savedProviderIds = new Set(Object.keys(settings.providers));
-      // The server never echoes raw credentials; clear the input so the
-      // password field returns to the "Stored credential" placeholder.
-      for (const provider of Object.values(settings.providers)) provider.api_key = "";
-      lastPersistedSettingsFingerprint = settingsFingerprint() ?? "";
-      lastPersistedProviderFingerprint = providerFingerprint() ?? "";
-      if (editedDuringSave) {
-        for (const [id, provider] of Object.entries(pendingSettings.providers)) {
-          const savedProvider = saved.providers[id];
-          if (!savedProvider) continue;
-          if (provider.api_key === submitted.providers[id]?.api_key) provider.api_key = "";
-          if (provider.api_key_secret_ref === submitted.providers[id]?.api_key_secret_ref) {
-            provider.api_key_secret_ref = savedProvider.api_key_secret_ref;
-            provider.has_credential = savedProvider.has_credential;
-          }
+      const answer = await saveSettings(request);
+      // A pasted key is stored now: the field returns to naming the stored
+      // credential, unless another key was typed while it was saving.
+      const stored: SettingsPayload = structuredClone(request);
+      for (const [id, sent] of Object.entries(stored.providers)) {
+        const provider = settings.providers[id];
+        const answered = answer.providers[id];
+        if (!provider || !answered) continue;
+        if (sent.api_key && provider.api_key === sent.api_key) provider.api_key = "";
+        if (provider.api_key_secret_ref === sent.api_key_secret_ref) {
+          provider.api_key_secret_ref = answered.api_key_secret_ref;
+          provider.has_credential = answered.has_credential;
         }
-        pendingSettings.restart_required = saved.restart_required;
-        pendingSettings.can_restart = saved.can_restart;
-        settings = pendingSettings;
+        if (sent.api_key) sent.api_key = "";
+        sent.api_key_secret_ref = answered.api_key_secret_ref;
       }
-      if (holdSearchDraft) settings.tool_runtime.search = searchDraft;
+      settings.restart_required = answer.restart_required;
+      settings.can_restart = answer.can_restart;
+      saved = answer;
+      savedRequest = JSON.stringify(stored);
       await onSettingsSaved?.();
-      status = hasInvalidBundlesJson
-        ? ""
-        : archiveDelayChanged
-          ? `Archive delay saved as ${saved.sessions.archive_after_days} ${saved.sessions.archive_after_days === 1 ? "day" : "days"}. Changes apply to new turns.`
-          : options.message ?? "Saved. Changes apply to new turns.";
-      saveSucceeded = Boolean(status);
+      status = archiveDelayChanged
+        ? `Archive delay saved as ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}. Changes apply to new turns.`
+        : "Saved automatically. Changes apply to new turns.";
+      saveSucceeded = true;
       return true;
     } catch (err) {
-      lastRejectedSettingsFingerprint = submittedFingerprint;
       saveFailed = true;
       error = err instanceof Error ? err.message : "Failed to save settings.";
       return false;
     } finally {
-      providerSaveInFlight = false;
       isPersisting = false;
-      if (leaving && !error && settingsFingerprint() !== lastPersistedSettingsFingerprint) void persist();
+      // An edit typed while this save ran found it busy; send it now. A
+      // page already closed sends nothing more.
+      if (!closed && !saveFailed && settings && saved && JSON.stringify(saveRequest(settings, saved)) !== savedRequest) void persist();
     }
   }
 
@@ -346,15 +277,11 @@
   // still unsaved where it was unsaved.
   async function securitySaved(): Promise<void> {
     const fresh = await fetchSettings();
-    if (settings) {
+    if (settings && saved) {
       settings.sandbox = fresh.sandbox;
       settings.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
-      if (lastPersistedSettingsFingerprint) {
-        const persisted = JSON.parse(lastPersistedSettingsFingerprint) as Pick<SettingsResponse, "sandbox" | "tool_permissions">;
-        persisted.sandbox = fresh.sandbox;
-        persisted.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
-        lastPersistedSettingsFingerprint = JSON.stringify(persisted);
-      }
+      saved.sandbox = fresh.sandbox;
+      saved.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
     }
     await onSettingsSaved?.();
   }
@@ -457,17 +384,17 @@
 
   const isShellTab = $derived(SHELL_LAYOUT_TABS.has(tab));
   const isNonFunctionalTab = $derived(NON_FUNCTIONAL_TABS.has(tab));
-  const shouldAutosaveSettings = $derived(HOT_AUTOSAVE_TABS.has(tab));
+  // The pages whose fields this page saves.
+  const SAVE_STATE_TABS: ReadonlySet<SettingsTabId> = new Set(["providers", "generation", "automation", "voice"]);
+  const showsSaveState = $derived(SAVE_STATE_TABS.has(tab));
 
+  // An edit saves itself once typing pauses; a save already running is
+  // followed by another when it succeeds. A failed save waits for an edit
+  // or Retry.
   $effect(() => {
-    if (!hasLoadedSettings || !shouldAutosaveSettings || isPersisting) return;
-    const fingerprint = settingsFingerprint();
-    if (!fingerprint || fingerprint === lastPersistedSettingsFingerprint || fingerprint === lastRejectedSettingsFingerprint) return;
-
-    const timer = window.setTimeout(() => {
-      void persist({ message: "Saved automatically. Changes apply to new turns." });
-    }, 650);
-
+    const pending = pendingRequest;
+    if (!pending || pending === untrack(() => savedRequest)) return;
+    const timer = window.setTimeout(() => void persist(), 650);
     return () => window.clearTimeout(timer);
   });
 </script>
@@ -476,7 +403,7 @@
 
 {#snippet saveStatus()}
 <span class="autosave-state" class:saving={isPersisting}>
-            {tab === "providers" ? isPersisting ? "Saving…" : providerEditsPending ? saveFailed ? "Save failed" : "Changes not saved" : "Saved" : isPersisting ? "Autosaving" : "Autosave"}
+            {isPersisting ? "Saving…" : saveFailed ? "Save failed" : editsPending ? "Changes not saved" : "Saved"}
           </span>
 {/snippet}
 
@@ -496,7 +423,7 @@
         <h1 class="title">{heading.title}</h1>
         <p class="sub">{heading.sub}</p>
       </div>
-      {#if shouldAutosaveSettings}
+      {#if showsSaveState}
         <div class="head-actions">{@render saveStatus()}</div>
       {/if}
     </div>
@@ -514,11 +441,14 @@
     {#if error}
       <div class="notice error" role="alert">
         <span>{error}</span>
+        {#if saveFailed}
+          <button type="button" class="notice-action" onclick={() => persist()} disabled={isPersisting}>Retry</button>
+        {/if}
         <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
       </div>
     {/if}
 
-    {#if status && !archiveDelayError}
+    {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
       </div>
@@ -574,12 +504,8 @@
         <p class="sub">{heading.sub}</p>
       </div>
       <div class="head-actions">
-        {#if shouldAutosaveSettings && tab !== "automation"}
+        {#if tab !== "automation"}
           {@render saveStatus()}
-        {:else if !shouldAutosaveSettings}
-          <button type="button" class="btn primary" onclick={() => persist()} disabled={isPersisting}>
-            {isPersisting ? "Saving..." : "Save"}
-          </button>
         {/if}
       </div>
     </div>
@@ -587,11 +513,14 @@
     {#if error}
       <div class="notice error" role="alert">
         <span>{error}</span>
+        {#if saveFailed}
+          <button type="button" class="notice-action" onclick={() => persist()} disabled={isPersisting}>Retry</button>
+        {/if}
         <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
       </div>
     {/if}
 
-    {#if status && !archiveDelayError}
+    {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
         {#if settings.can_restart && !saveSucceeded}
@@ -612,6 +541,7 @@
         <ProviderSettingsPanel
           bind:settings
           {savedProviderIds}
+          focusProvider={provider}
           {isPersisting}
           bind:error
         />
@@ -624,16 +554,7 @@
             <h3>Automation settings</h3>
             {@render saveStatus()}
           </div>
-          <AutomationSettingsPanel
-            bind:settings
-            {onNavigate}
-            {archiveDelayError}
-            onValidation={(bundlesInvalid) => {
-              hasInvalidBundlesJson = bundlesInvalid;
-              if (bundlesInvalid) status = "";
-              error = null;
-            }}
-          />
+          <AutomationSettingsPanel bind:settings {onNavigate} {refusals} />
         </section>
       {/if}
     </div>
@@ -843,41 +764,6 @@
     font-size: 14px;
   }
 
-
-  /* Action buttons — riso flat-rect, primary fills with fluoro orange. */
-  .btn {
-    background: var(--paper);
-    color: var(--ink);
-    border: 1px solid var(--ink);
-    padding: 8px 16px;
-    font-family: var(--font-display);
-    font-size: 14px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-
-  .btn:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .btn.primary {
-    background: var(--accent);
-    color: var(--paper);
-    border-color: var(--accent);
-  }
-
-  .btn.primary:hover:not(:disabled) {
-    background: var(--ink);
-    border-color: var(--ink);
-  }
-
-  .btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
 
   @media (max-width: 760px) {
     .settings-pane {

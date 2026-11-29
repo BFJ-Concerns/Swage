@@ -6710,54 +6710,6 @@ impl swage_storage::store::SecretStore for MockStorage {
         Ok(std::collections::HashSet::new())
     }
 
-    async fn write_credentials_with_audit(
-        &self,
-        creations: Vec<swage_storage::NewSecretRecord>,
-        rotations: Vec<(Uuid, String)>,
-        events: Vec<swage_storage::NewAuditEvent>,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        if self.fail_audit_writes.load(Ordering::SeqCst) {
-            return Err(StorageError::QueryFailed(
-                "injected audit write failure".into(),
-            ));
-        }
-        for (id, _) in &rotations {
-            if !db.secrets.contains_key(id) && !creations.iter().any(|secret| secret.id == *id) {
-                return Err(StorageError::NotFound {
-                    entity: "secret".into(),
-                    id: id.to_string(),
-                });
-            }
-        }
-        for secret in creations {
-            let (record, value) = mock_secret_record(secret);
-            if let Some(value) = value {
-                db.managed_secret_values.insert(record.id, value);
-            }
-            db.secrets.insert(record.id, record);
-        }
-        for (id, value) in rotations {
-            db.secrets
-                .get_mut(&id)
-                .expect("rotation was validated")
-                .updated_at = chrono::Utc::now();
-            db.managed_secret_values.insert(id, value);
-        }
-        db.audit_events
-            .extend(events.into_iter().map(|event| swage_storage::AuditEvent {
-                id: event.id,
-                session_id: event.session_id,
-                entity_kind: event.entity_kind,
-                entity_id: event.entity_id,
-                event_kind: event.event_kind,
-                summary: event.summary,
-                metadata: event.metadata,
-                created_at: chrono::Utc::now(),
-            }));
-        Ok(())
-    }
-
     async fn create_secret(
         &self,
         secret: swage_storage::NewSecretRecord,

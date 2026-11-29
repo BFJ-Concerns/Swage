@@ -481,6 +481,10 @@ pub struct SecretResponse {
     pub scope_kind: String,
     pub scope_id: Option<String>,
     pub reference: String,
+    /// Where an `env` or `file` secret's value is read from: the
+    /// environment variable's name or the file's path on the gateway host.
+    /// Absent for a managed secret, whose value the gateway holds.
+    pub external_reference: Option<String>,
     #[ts(type = "unknown")]
     pub metadata: Value,
     pub status: String,

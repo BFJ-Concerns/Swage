@@ -36,6 +36,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -51,6 +52,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -66,6 +68,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -81,6 +84,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -96,6 +100,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -111,6 +116,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -126,6 +132,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -136,10 +143,12 @@ describe("parseRoute", () => {
 
   it("maps the memory settings route and the page its notice link names", () => {
     expect(parseRoute("/settings/memory")).toMatchObject({ settingsTab: "memory", settingsMemoryPage: null });
+    expect(parseRoute("/settings/providers?provider=openai-2")).toMatchObject({ settingsTab: "providers", settingsProvider: "openai-2" });
     expect(parseRoute("/settings/memory?reference=general%2Fpeople%2Falice")).toMatchObject({
       path: "/settings/memory",
       settingsTab: "memory",
       settingsMemoryPage: { scope: null, reference: "general/people/alice" },
+      settingsProvider: null,
     });
     expect(parseRoute("/settings/memory?scope=topic-1&reference=topic%2Fconventions").settingsMemoryPage).toEqual({
       scope: "topic-1",
@@ -164,6 +173,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: "research",
       settingsTopicTab: "workspaces",
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
     expect(parseRoute("/settings/topic/research/security").settingsTopicTab).toBe("security");
@@ -177,6 +187,7 @@ describe("parseRoute", () => {
       settingsTopicSlug: "research",
       settingsTopicTab: "surfaces",
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
@@ -480,6 +491,7 @@ describe("init with conversation store", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
 
@@ -527,6 +539,7 @@ describe("init with conversation store", () => {
       settingsTopicSlug: null,
       settingsTopicTab: null,
       settingsMemoryPage: null,
+      settingsProvider: null,
       notFound: false,
     });
   });
