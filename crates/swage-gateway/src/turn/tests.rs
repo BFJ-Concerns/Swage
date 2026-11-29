@@ -12795,6 +12795,10 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         }),
         "the upstream bound must keep shell out even though both immediate sender and child grant it"
     );
+    assert!(
+        child_snapshot["tool_scope"]["effective_root"].is_string(),
+        "a delegated turn's diagnostics must record the root passed to its tools"
+    );
     assert_eq!(
         child_snapshot["provider_visible"]["requests"][0]["request"]["provider"],
         serde_json::json!("capturing-multi-round"),
@@ -16395,6 +16399,54 @@ async fn unknown_forced_context_assembly_rejects_call_scoped_override() {
     assert!(
         !state.active_turns.lock().await.contains_key(&session_id),
         "context-assembly selection failure must release the turn guard"
+    );
+}
+
+#[tokio::test]
+async fn the_delivered_material_frame_draw_follows_the_turns_own_configuration() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(7);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.experimentation.enabled = false;
+
+    crate::experimentation::select_delivered_material_frame(
+        &state,
+        &config.experimentation,
+        session_id,
+        None,
+    )
+    .await
+    .expect("the authored frame serves");
+
+    let audit = state
+        .storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    assert!(audit.iter().any(|event| {
+        event.entity_id == crate::experimentation::LOCATION_DELIVERED_MATERIAL_FRAME
+            && event.metadata["reason"] == serde_json::json!("disabled")
+    }));
+}
+
+#[tokio::test]
+async fn a_session_that_drew_no_frame_reads_back_under_the_authored_frame_and_draws_none() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(8);
+
+    let frame = crate::experimentation::served_delivered_material_frame(&state, session_id).await;
+
+    assert_eq!(frame, swage_core::DeliveredMaterialFrame::authored());
+    assert!(
+        state
+            .storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "reading the served frame must not draw one"
     );
 }
 
@@ -20432,6 +20484,11 @@ async fn assembly_report_persisted_as_context_snapshot() {
         parsed["tool_scope"]["effective_root"],
         serde_json::json!(expected),
         "turn diagnostics must record the root passed to tools"
+    );
+    assert_eq!(
+        parsed["effective_tool_permissions"],
+        crate::turn::effective_tool_permissions_record(&state.active_config()),
+        "an ordinary turn's diagnostics must record what its tools may do"
     );
     let provider_request = &parsed["provider_visible"]["requests"][0];
     assert_eq!(provider_request["round"], serde_json::json!(1));

@@ -362,6 +362,42 @@ it("labels a request prepared before its round as not yet sent, and an attempt's
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Provider requests"] summary')?.textContent).toContain("Sent request"));
 });
 
+it("credits no model when the turn's last round was answered by no attempt", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_attempts: [
+    { ...report.provider_attempts[0], id: "first-round", outcome: "succeeded" as const, error: null, model_id: "earlier-model" },
+    { ...report.provider_attempts[0], id: "last-round", round: 2, outcome: "failed" as const, model_id: "later-model" },
+  ] }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "last-round-failed", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
+  const effective = document.querySelector('[aria-label="Effective request"]')!.textContent!;
+  expect(effective).toContain("Served by: no attempt answered round 2");
+  expect(effective).not.toContain("earlier-model");
+});
+
+it("names the serving model of a turn that recorded neither its model nor its effort", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, budget: null, budget_remaining: null,
+    provider_visible: { requests: report.provider_visible.requests },
+    provider_attempts: [{ ...report.provider_attempts[0], outcome: "succeeded" as const, error: null }],
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "delegated", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Served by: openai · serving-model · route direct");
+});
+
+it("labels a request whose attempt sent nothing as not sent", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,
+    provider_visible: { ...report.provider_visible, requests: [{ ...report.provider_visible.requests[0], attempt_id: "recorded-attempt" }] },
+    provider_attempts: [{ ...report.provider_attempts[0], outcome: "not_sent" as const, error: "refuses to send its credential in plaintext" }],
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "not-sent", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Provider requests"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Provider requests"] summary')?.textContent).toContain("Request not sent");
+  expect(document.querySelector('[aria-label="Provider attempts"]')?.textContent).toContain("attempt 1: not sent");
+});
+
 it("shows the tool permissions and workspace root the turn ran with", async () => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     effective_tool_permissions: { allow: ["file_read", "shell"], deny: ["web_fetch"], require_approval: ["shell", { tool: "file_write", timeout: 30 }] },
@@ -398,6 +434,20 @@ it("opens a succession summary's request and reply, with why it failed", async (
   expect(calls).toContain("Summarise the older turns");
   expect(calls).toContain("I can't help with that.");
   expect(calls).toContain("Provider said: Provider policy: summaries withheld.");
+});
+
+it("says why a compaction failed before it made any call", async () => {
+  const reason = "experimentation location 'prompts.succession_summary' forced unknown variant 'missing-variant'";
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    compaction_applied: [{
+      element: "history", requested_strategy: "succession", actual_strategy: "none",
+      messages_removed: 0, tokens_before: 199, tokens_after: 199, source_message_range: null, budget: null,
+      failure_reason: reason, calls: [],
+    }],
+  }, running: false });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "no-call", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain("history via none"));
+  expect(document.body.textContent).toContain(reason);
 });
 
 it("fetches a running turn's record again until the turn ends, and once after", async () => {

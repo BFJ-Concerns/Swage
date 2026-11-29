@@ -3867,13 +3867,22 @@
         "type": "object"
       },
       "ProviderAttemptOutcome": {
-        "enum": [
-          "outstanding",
-          "succeeded",
-          "failed",
-          "interrupted"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "outstanding",
+              "succeeded",
+              "failed",
+              "interrupted"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "not_sent",
+            "description": "Nothing left the gateway: the provider answers every request with\nthe reason it cannot send, recorded as the attempt's error.",
+            "type": "string"
+          }
+        ]
       },
       "ProviderAttemptRecord": {
         "description": "One actual stream attempt, including the initial request and any retries.",

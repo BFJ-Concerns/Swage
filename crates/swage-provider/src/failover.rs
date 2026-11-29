@@ -205,6 +205,14 @@ impl LlmProvider for FailoverProvider {
         self.providers[first].provider_request_destination(request, stream)
     }
 
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        // As for the destination: the provider a request would try first.
+        let order = self.compute_try_order(request.model.as_deref());
+        order
+            .first()
+            .is_none_or(|&first| self.providers[first].sends_requests(request))
+    }
+
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
         // The capability of the provider a completion would try first —
         // the one whose control the resolved effort will reach.

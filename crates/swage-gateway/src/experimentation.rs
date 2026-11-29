@@ -16,7 +16,8 @@
 //!
 //! The first location is context assembly (`context.assembly`). A new
 //! session-scoped location is a location-id constant and a
-//! `select_session_variant` call at the choice point. A delegated task draws
+//! `select_session_value` call at the choice point, given the asking turn's
+//! configuration and each variant's name with its value. A delegated task draws
 //! once at delegation through `select_variant` and `record_selection`.
 //! Neither path needs new tables or config shapes.
 
@@ -74,28 +75,74 @@ fn delivered_material_frames() -> [(&'static str, swage_core::DeliveredMaterialF
     [("authored", swage_core::DeliveredMaterialFrame::authored())]
 }
 
-/// Select and record the delivered-material frame a session's turn serves.
+/// Select and record the delivered-material frame a session's turn serves,
+/// under the turn's own experimentation configuration.
 pub async fn select_delivered_material_frame(
     state: &AppState,
+    config: &ExperimentationConfig,
     session_id: Uuid,
     turn_id: Option<Uuid>,
 ) -> Result<swage_core::DeliveredMaterialFrame, VariantSelectionError> {
+    select_session_value(
+        state,
+        config,
+        LOCATION_DELIVERED_MATERIAL_FRAME,
+        &delivered_material_frames(),
+        session_id,
+        turn_id,
+    )
+    .await
+}
+
+/// The delivered-material frame a session's turns already serve, read from
+/// its recorded choice without drawing. A session with no choice recorded —
+/// a delegated child's, which draws none — serves the authored frame, as one
+/// whose record cannot be read does.
+pub async fn served_delivered_material_frame(
+    state: &AppState,
+    session_id: Uuid,
+) -> swage_core::DeliveredMaterialFrame {
     let frames = delivered_material_frames();
-    let names = frames.each_ref().map(|(name, _)| *name);
+    match recorded_session_variant(state, LOCATION_DELIVERED_MATERIAL_FRAME, session_id).await {
+        Ok(Some(decision)) => value_of(&frames, &decision.variant),
+        Ok(None) | Err(RecordUnavailable) => frames[0].1.clone(),
+    }
+}
+
+/// Serve a session's value at one location: the value registered under its
+/// recorded choice, or under a first-use draw made with `config` — the
+/// configuration of the turn that asks, its topic's switches and pins
+/// included. `variants` lists each registered name with its value, the
+/// authored default first; a choice naming none of them serves the default.
+pub async fn select_session_value<T: Clone>(
+    state: &AppState,
+    config: &ExperimentationConfig,
+    location_id: &str,
+    variants: &[(&str, T)],
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+) -> Result<T, VariantSelectionError> {
+    let names: Vec<&str> = variants.iter().map(|(name, _)| *name).collect();
     let decision = select_session_variant(
         state,
-        &state.active_config().experimentation,
-        LOCATION_DELIVERED_MATERIAL_FRAME,
+        config,
+        location_id,
         &names,
-        frames[0].0,
+        names[0],
         session_id,
         turn_id,
     )
     .await?;
-    Ok(frames
-        .into_iter()
-        .find_map(|(name, frame)| (name == decision.variant).then_some(frame))
-        .unwrap_or_default())
+    Ok(value_of(variants, &decision.variant))
+}
+
+fn value_of<T: Clone>(variants: &[(&str, T)], name: &str) -> T {
+    variants
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .unwrap_or(&variants[0])
+        .1
+        .clone()
 }
 
 /// Why the selected variant was selected. Recorded verbatim; the reasons are
@@ -139,8 +186,9 @@ pub struct VariantSelectionError {
 ///
 /// `registered` lists the alternatives (the default may be among them);
 /// `default` is what serves when experimentation cannot or need not choose.
-/// The draw is seeded by `draw_seed`; session-scoped callers use the session
-/// id, so a recorded decision is reproducible from the audit trail alone.
+/// The draw is seeded by `draw_seed` and the location; session-scoped callers
+/// use the session id, so a recorded decision is reproducible from the audit
+/// trail alone.
 pub fn select_variant(
     config: &ExperimentationConfig,
     location_id: &str,
@@ -183,14 +231,28 @@ pub fn select_variant(
         });
     }
 
-    // Uniform draw, seeded from the caller-supplied id: deterministic given
-    // the seed, unbiased across seeds. Allocation strategy (bandits) is a
-    // deliberate later replacement for this one line.
-    let index = (draw_seed.as_u128() % pool.len() as u128) as usize;
+    // Uniform draw from the caller-supplied id and the location together:
+    // deterministic given both, unbiased across seeds, and independent
+    // between locations, so two locations with pools of one size do not
+    // always move together. Allocation strategy (bandits) is a deliberate
+    // later replacement for this one line.
+    let index = (draw_value(draw_seed, location_id) % pool.len() as u128) as usize;
     Ok(VariantDecision {
         variant: pool[index].to_owned(),
         reason: SelectionReason::Drawn,
     })
+}
+
+/// The number a draw at `location_id` takes for `draw_seed`.
+fn draw_value(draw_seed: Uuid, location_id: &str) -> u128 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(draw_seed.as_bytes())
+        .chain_update(location_id.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    u128::from_be_bytes(bytes)
 }
 
 /// Serve a session's recorded choice, or draw and record its first use.
@@ -209,6 +271,30 @@ pub async fn select_session_variant(
         variant: default.to_owned(),
         reason: SelectionReason::RecordUnavailable,
     };
+    match recorded_session_variant(state, location_id, session_id).await {
+        Ok(Some(decision)) => return Ok(decision),
+        Ok(None) => {}
+        Err(RecordUnavailable) => return Ok(fallback()),
+    }
+    let decision = select_variant(config, location_id, registered, default, session_id)?;
+    if let Err(error) =
+        record_selection(state, location_id, &decision, Some(session_id), turn_id).await
+    {
+        tracing::error!(%error, location_id, "session variant record unavailable; serving the default");
+        return Ok(fallback());
+    }
+    Ok(decision)
+}
+
+/// A session's recorded choice could not be looked up or read.
+struct RecordUnavailable;
+
+/// The choice a session recorded at a location, if it has made one.
+async fn recorded_session_variant(
+    state: &AppState,
+    location_id: &str,
+    session_id: Uuid,
+) -> Result<Option<VariantDecision>, RecordUnavailable> {
     let events = match state
         .storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
@@ -224,40 +310,31 @@ pub async fn select_session_variant(
         Ok(events) => events,
         Err(error) => {
             tracing::error!(%error, location_id, "session variant lookup unavailable; serving the default");
-            return Ok(fallback());
+            return Err(RecordUnavailable);
         }
     };
-    if let Some(event) = events.first() {
-        match (
-            event
-                .metadata
-                .get("variant")
-                .and_then(serde_json::Value::as_str),
-            serde_json::from_value::<SelectionReason>(event.metadata["reason"].clone()),
-        ) {
-            (Some(variant), Ok(reason)) => {
-                return Ok(VariantDecision {
-                    variant: variant.to_owned(),
-                    reason,
-                });
-            }
-            _ => {
-                tracing::error!(
-                    location_id,
-                    "session variant record unreadable; serving the default"
-                );
-                return Ok(fallback());
-            }
+    let Some(event) = events.first() else {
+        return Ok(None);
+    };
+    match (
+        event
+            .metadata
+            .get("variant")
+            .and_then(serde_json::Value::as_str),
+        serde_json::from_value::<SelectionReason>(event.metadata["reason"].clone()),
+    ) {
+        (Some(variant), Ok(reason)) => Ok(Some(VariantDecision {
+            variant: variant.to_owned(),
+            reason,
+        })),
+        _ => {
+            tracing::error!(
+                location_id,
+                "session variant record unreadable; serving the default"
+            );
+            Err(RecordUnavailable)
         }
     }
-    let decision = select_variant(config, location_id, registered, default, session_id)?;
-    if let Err(error) =
-        record_selection(state, location_id, &decision, Some(session_id), turn_id).await
-    {
-        tracing::error!(%error, location_id, "session variant record unavailable; serving the default");
-        return Ok(fallback());
-    }
-    Ok(decision)
 }
 
 /// Record a selection to the audit trail. Every decision is recorded — the
@@ -447,6 +524,26 @@ mod tests {
         assert!(
             seen.contains("default") && seen.contains("a") && seen.contains("b"),
             "every pool member should be reachable: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn locations_with_pools_of_one_size_draw_independently() {
+        let config = ExperimentationConfig::default();
+        let draw = |location: &str, seed: Uuid| {
+            select_variant(&config, location, &["a"], "default", seed)
+                .expect("draw should succeed")
+                .variant
+        };
+        let differing = (0..64u128)
+            .map(Uuid::from_u128)
+            .filter(|seed| {
+                draw(LOCATION_CONTEXT_ASSEMBLY, *seed) != draw(LOCATION_WORKING_NORMS, *seed)
+            })
+            .count();
+        assert!(
+            differing > 0,
+            "one session's draws at two locations always agreed"
         );
     }
 }

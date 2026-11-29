@@ -401,6 +401,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         let mut assembly_report = output.report;
         super::redact_report_texts(&self.state, &mut assembly_report).await;
         assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
+        assembly_report.tool_scope = Some(serde_json::json!({
+            "effective_root": self.tool_root.path,
+        }));
         let mut report = serde_json::to_value(&assembly_report).unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
