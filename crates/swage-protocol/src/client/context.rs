@@ -176,6 +176,24 @@ pub struct SuccessionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub failure_reason: Option<String>,
+    /// A summary call's request as the summariser sent it:
+    /// `{ messages: [{ role, content }], model, max_tokens, temperature }`,
+    /// masked of every registered secret value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "unknown")]
+    pub request: Option<serde_json::Value>,
+    /// The text a summary call's reply carried, as it came back — a refusal's
+    /// words or a cut reply included — masked of every registered secret
+    /// value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub response: Option<String>,
+    /// The provider's own words on why a summary call's reply stopped, when
+    /// it gave any (a filter's explanation, a blocked prompt's reason),
+    /// masked of every registered secret value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub provider_stop_reason: Option<String>,
 }
 
 /// Which part of succession a model call was.
@@ -204,6 +222,9 @@ pub struct AssemblyError {
 pub struct TurnContextResponse {
     pub turn_id: Uuid,
     pub report: AssemblyReport,
+    /// The turn has not yet ended, so its record is still being written:
+    /// further provider attempts and their settlements may follow.
+    pub running: bool,
 }
 
 /// One actual stream attempt, including the initial request and any retries.
@@ -220,7 +241,7 @@ pub struct ProviderAttemptRecord {
     /// cooldown order. A standalone provider uses `direct`.
     pub route_id: String,
     /// Concrete provider-visible request for this attempt, omitted if secret
-    /// redaction could not be completed.
+    /// redaction could not be completed when the attempt left.
     #[ts(optional, type = "unknown")]
     pub request: Option<serde_json::Value>,
     #[ts(type = "number")]

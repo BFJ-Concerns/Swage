@@ -235,6 +235,140 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     );
 }
 
+/// A succession call's request, reply and the provider's stated stop reason
+/// are masked of registered secret values, and left out when the secrets
+/// cannot be read.
+#[tokio::test]
+async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
+    use swage_protocol::client::context::{
+        AssemblyReport, CompactionRecord, SuccessionCall, SuccessionStage,
+    };
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "sk-stop-reason-secret";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Stop reason test secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("stop-reason-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    let report = || {
+        let mut report = AssemblyReport::default();
+        report.compaction_applied.push(CompactionRecord {
+            element: "history".into(),
+            requested_strategy: "succession".into(),
+            actual_strategy: "none".into(),
+            messages_removed: 0,
+            tokens_before: 0,
+            tokens_after: 0,
+            source_message_range: None,
+            budget: None,
+            failure_reason: None,
+            focus: None,
+            calls: vec![SuccessionCall {
+                stage: SuccessionStage::Summary,
+                model: "m".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cost: None,
+                report: None,
+                failure_reason: Some("filtered".into()),
+                request: Some(serde_json::json!({ "messages": [{ "content": secret }] })),
+                response: Some(format!("echo {secret}")),
+                provider_stop_reason: Some(format!("blocked because of {secret}")),
+            }],
+            diagnosis: None,
+        });
+        report
+    };
+
+    let mut masked = report();
+    redact_report_texts(&state, &mut masked).await;
+    let call = &masked.compaction_applied[0].calls[0];
+    assert_eq!(
+        call.provider_stop_reason.as_deref(),
+        Some("blocked because of [REDACTED_SECRET]")
+    );
+    assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
+
+    storage.fail_secret_reads();
+    let mut omitted = report();
+    redact_report_texts(&state, &mut omitted).await;
+    let call = &omitted.compaction_applied[0].calls[0];
+    assert_eq!(call.provider_stop_reason, None);
+    assert_eq!(call.response, None);
+    assert_eq!(call.request, None);
+}
+
+/// The request an attempt was recorded with when it left stays in the record
+/// when its settlement cannot be redacted: the failure is named beside it,
+/// and the redacted request already held is not replaced with nothing.
+#[tokio::test]
+async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it_left() {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = Uuid::new_v4();
+    let mut report = serde_json::json!({});
+    let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
+    let mut record = ProviderAttemptRecord {
+        id: "attempt-1".into(),
+        round: 2,
+        attempt: 1,
+        provider: "anthropic".into(),
+        model_id: "m".into(),
+        route_id: "direct".into(),
+        request: Some(request.clone()),
+        started_at_ms: 1,
+        ended_at_ms: None,
+        outcome: ProviderAttemptOutcome::Outstanding,
+        error: None,
+    };
+    apply_provider_snapshot_event(
+        &state,
+        &mut report,
+        AgentEvent::ProviderAttempt {
+            turn_id,
+            record: record.clone(),
+        },
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+
+    storage.fail_secret_reads();
+    record.ended_at_ms = Some(2);
+    record.outcome = ProviderAttemptOutcome::Succeeded;
+    apply_provider_snapshot_event(
+        &state,
+        &mut report,
+        AgentEvent::ProviderAttempt { turn_id, record },
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+
+    assert_eq!(
+        report["provider_visible"]["requests"][0]["request"],
+        request
+    );
+    assert_eq!(report["provider_attempts"][0]["request"], request);
+    assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
+    assert_eq!(
+        report["provider_visible"]["capture_errors"],
+        serde_json::json!([{ "round": 2, "kind": "secret_redaction_unavailable" }])
+    );
+}
+
 #[test]
 fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
     use swage_agent::fixtures::MessageRecorder;
@@ -843,6 +977,24 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             (*state.secret_manager).clone(),
         ));
     seed_history(&storage, session_id, 90).await;
+    // A registered value the summarised history holds is masked in the
+    // summary's recorded request as everywhere else in the report.
+    let secret = "history message 1";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Summary record test secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("summary-record-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
     process_turn(
         &state,
@@ -890,6 +1042,20 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             .any(|record| { record["actual_strategy"] == "succession" }),
         "token threshold should cause succession: {report}"
     );
+    // The summary's own request and what came back are recorded against
+    // the turn the succession served.
+    let summary_call = report["compaction_applied"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .flat_map(|record| record["calls"].as_array().cloned().unwrap_or_default())
+        .find(|call| call["stage"] == "summary")
+        .expect("the summary call is recorded");
+    let request = summary_call["request"].to_string();
+    assert!(request.contains("history message 0"), "{request}");
+    assert!(request.contains("[REDACTED_SECRET]"), "{request}");
+    assert!(summary_call["response"].is_string(), "{summary_call}");
+    assert!(!report_json.contains(secret), "{report_json}");
 }
 
 #[tokio::test]
@@ -1470,6 +1636,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
             input_tokens: 10,
             output_tokens: 10,
             finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
             cost: None,
         })
     }
@@ -1835,6 +2002,7 @@ impl LlmProvider for SummarisingCapturingProvider {
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
             cost: None,
         })
     }
@@ -2080,6 +2248,7 @@ impl LlmProvider for MockProvider {
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
             cost: None,
         })
     }

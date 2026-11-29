@@ -1059,6 +1059,17 @@ async fn succeed_on_degradation(
     (outcome, diagnosis, calls)
 }
 
+/// Why a provider withheld a diagnosis call's reply, when it did: a refusal's
+/// or a filter's words read as a report and say nothing of the history, so
+/// the call fails as an empty one does.
+fn withheld(finish_reason: &swage_core::FinishReason) -> Option<&'static str> {
+    match finish_reason {
+        swage_core::FinishReason::Refusal => Some("the provider refused to write it"),
+        swage_core::FinishReason::ContentFilter => Some("the provider's content filter stopped it"),
+        _ => None,
+    }
+}
+
 /// A fresh diagnosis of `history`, with each model call appended to `calls`
 /// for the compaction record.
 async fn diagnose(
@@ -1102,13 +1113,17 @@ async fn diagnose(
             &finding,
         );
         match finding {
-            Ok(response) if !response.content.trim().is_empty() => {
-                call.report = Some(response.content.clone());
-                reports.push(response.content);
-            }
-            Ok(_) => {
-                call.failure_reason = Some("the reader returned an empty report".to_string());
-                failed_reader = true;
+            Ok(response) => {
+                if let Some(why) = withheld(&response.finish_reason) {
+                    call.failure_reason = Some(format!("the reader's report was withheld: {why}"));
+                    failed_reader = true;
+                } else if response.content.trim().is_empty() {
+                    call.failure_reason = Some("the reader returned an empty report".to_string());
+                    failed_reader = true;
+                } else {
+                    call.report = Some(response.content.clone());
+                    reports.push(response.content);
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "a blind reader failed");
@@ -1159,6 +1174,14 @@ async fn diagnose(
         &synthesis,
     ));
     let synthesis = synthesis?;
+    if let Some(why) = withheld(&synthesis.finish_reason) {
+        let reason = format!("the diagnosis synthesis was withheld: {why}");
+        calls
+            .last_mut()
+            .expect("synthesis call was recorded")
+            .failure_reason = Some(reason.clone());
+        return Err(SuccessionError::Diagnosis(reason));
+    }
     if synthesis.finish_reason == swage_core::FinishReason::Length {
         let reason = "the diagnosis synthesis reached its output limit";
         calls
@@ -1752,7 +1775,10 @@ mod tests {
         requests: std::sync::Mutex<Vec<CompletionRequest>>,
         failing_reader: Option<usize>,
         blank_reader: Option<usize>,
+        /// The reader at this index is refused by its provider.
+        refused_reader: Option<usize>,
         failing_synthesis: bool,
+        refused_synthesis: bool,
         blank_synthesis: bool,
         truncated_synthesis: bool,
         summary_mode: Option<&'static str>,
@@ -1800,9 +1826,14 @@ mod tests {
                     || (is_summary && self.summary_mode == Some("truncated"))
                 {
                     swage_core::FinishReason::Length
+                } else if self.refused_reader == Some(index)
+                    || (self.refused_synthesis && index == LOCATOR_COUNT)
+                {
+                    swage_core::FinishReason::Refusal
                 } else {
                     swage_core::FinishReason::Stop
                 },
+                provider_stop_reason: None,
                 cost: Some(0.25),
             })
         }
@@ -1959,6 +1990,9 @@ mod tests {
             cost: Some(0.25),
             report: report.map(str::to_owned),
             failure_reason: None,
+            request: None,
+            response: None,
+            provider_stop_reason: None,
         };
         let reader = call(SuccessionStage::Reader, "reader-model", Some(reply));
         assert_eq!(
@@ -1978,10 +2012,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_reader_report_fails_the_diagnosis_and_records_the_failure() {
-        for blank in [false, true] {
+        for mode in ["failed", "blank", "refused"] {
             let provider = RecordingProvider {
-                failing_reader: (!blank).then_some(1),
-                blank_reader: blank.then_some(1),
+                failing_reader: (mode == "failed").then_some(1),
+                blank_reader: (mode == "blank").then_some(1),
+                refused_reader: (mode == "refused").then_some(1),
                 ..Default::default()
             };
             let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
@@ -2121,12 +2156,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_blank_or_truncated_synthesis_records_the_call_and_uses_threshold_succession() {
-        for mode in ["failed", "blank", "truncated"] {
+    async fn a_failed_blank_truncated_or_refused_synthesis_records_the_call_and_uses_threshold_succession()
+     {
+        for mode in ["failed", "blank", "truncated", "refused"] {
             let provider = RecordingProvider {
                 failing_synthesis: mode == "failed",
                 blank_synthesis: mode == "blank",
                 truncated_synthesis: mode == "truncated",
+                refused_synthesis: mode == "refused",
                 ..Default::default()
             };
             let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");

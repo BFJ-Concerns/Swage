@@ -15,6 +15,13 @@ import { ApiError } from "./error";
 
 export type TurnContextReport = AssemblyReport;
 
+/** A turn's recorded context report, and whether the turn is still running. */
+export interface TurnContextRecord {
+  report: TurnContextReport;
+  // The turn has not ended, so its record is still being written.
+  running: boolean;
+}
+
 /**
  * Fetch the assembled-context report recorded for a turn.
  *
@@ -24,9 +31,10 @@ export type TurnContextReport = AssemblyReport;
  */
 export async function fetchTurnContext(
   turnId: string,
-): Promise<TurnContextReport | null> {
+): Promise<TurnContextRecord | null> {
   try {
-    return (await generated.getTurnContext(turnId)).report;
+    const { report, running } = await generated.getTurnContext(turnId);
+    return { report, running };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return null;
