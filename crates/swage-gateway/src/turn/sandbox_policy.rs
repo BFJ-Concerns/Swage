@@ -727,6 +727,105 @@ mod tests {
         sandbox.shutdown().await.unwrap();
     }
 
+    /// A turn whose working folder loses its grant while it runs — detached,
+    /// no longer trusted, or relinked elsewhere — has its next command
+    /// refused, never run in that folder with write access it was not given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_working_folder_whose_grant_goes_refuses_the_turn_s_next_command() {
+        use swage_protocol::client::topic::{
+            RelinkWorkspaceAttachmentRequest, UpdateWorkspaceTrustRequest,
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Revoked {
+            Detached,
+            Untrusted,
+            Relinked,
+        }
+        for revoked in [Revoked::Detached, Revoked::Untrusted, Revoked::Relinked] {
+            let fixture = tempfile::tempdir().unwrap();
+            let folder = fixture.path().join("folder");
+            let elsewhere = fixture.path().join("elsewhere");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&elsewhere).unwrap();
+            let config = sandboxed_turn_config();
+            let (state, topic_id) =
+                sandboxed_gateway(fixture.path(), config.clone(), Vec::new()).await;
+            attach_working_folder(&state, topic_id, &folder, &["read"]).await;
+            let attachments = WorkspaceAttachmentService::from_state(state.clone());
+            let attached = attachments
+                .list_workspaces(topic_id)
+                .await
+                .unwrap()
+                .workspaces
+                .remove(0);
+            let agent_config =
+                AgentConfig::new("gateway").with_workspace(&folder, vec![folder.clone()]);
+            let credentials = crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(folder.clone()),
+            )
+            .unwrap();
+            let sandbox = TurnSandbox::start(
+                PolicySource {
+                    state: state.clone(),
+                    config,
+                    agent_config,
+                    session_metadata: None,
+                    topic_id: Some(topic_id),
+                    active_workspace_attachment_id: None,
+                    session_id: None,
+                    turn_id: None,
+                    credentials,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let started = sandbox.policy().await.unwrap().unwrap();
+            assert!(!started.reach().working_directory_is_writable());
+
+            match revoked {
+                Revoked::Detached => attachments
+                    .detach_workspace(topic_id, attached.id)
+                    .await
+                    .unwrap(),
+                Revoked::Untrusted => {
+                    attachments
+                        .set_trust(
+                            topic_id,
+                            attached.id,
+                            UpdateWorkspaceTrustRequest { is_trusted: false },
+                        )
+                        .await
+                        .unwrap();
+                }
+                Revoked::Relinked => {
+                    attachments
+                        .relink_workspace(
+                            topic_id,
+                            attached.id,
+                            RelinkWorkspaceAttachmentRequest {
+                                path: elsewhere.to_string_lossy().into_owned(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            for _ in 0..2 {
+                let refused = sandbox.policy().await;
+                assert!(
+                    refused.is_err(),
+                    "{revoked:?}: the next command ran under {:?}",
+                    refused.ok().flatten().map(|policy| policy.reach().clone())
+                );
+            }
+            sandbox.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_that_leaves_the_reach_as_it_was_replaces_nothing() {
         let fixture = tempfile::tempdir().unwrap();
