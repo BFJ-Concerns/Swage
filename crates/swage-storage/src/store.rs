@@ -9,14 +9,14 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, Message, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition,
-    NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob,
-    NewChannelInboundMessage, NewChannelLink, NewCurationAssertion, NewDeliveryRecord,
-    NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule,
-    NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    LibrarySeeding, Material, Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement,
+    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
+    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
+    NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry,
+    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
+    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
+    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
+    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, ProviderRoundRecord, RemovedSurfaceModule, Schedule, ScheduleRun,
@@ -699,7 +699,17 @@ pub trait MessageStore: Send + Sync {
     ///
     /// The storage layer allocates the next monotonic `position` atomically so
     /// concurrent writers cannot race on client-side `len()` calculations.
-    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError>;
+    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError> {
+        self.append_message_with_history(message, MessageHistory::Replay)
+            .await
+    }
+
+    /// Append the message and its replay policy together at the next position.
+    async fn append_message_with_history(
+        &self,
+        message: AppendMessage,
+        history: MessageHistory,
+    ) -> Result<Message, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -2917,7 +2927,11 @@ mod tests {
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
             unimplemented!()
         }
-        async fn append_message(&self, _: AppendMessage) -> Result<Message, StorageError> {
+        async fn append_message_with_history(
+            &self,
+            _: AppendMessage,
+            _: MessageHistory,
+        ) -> Result<Message, StorageError> {
             unimplemented!()
         }
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {

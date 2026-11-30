@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use swage_core::{Role, StorageError};
 
-use crate::model::{AppendMessage, Message, MessageOrigin, NewMessage};
+use crate::model::{AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage};
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
 
@@ -14,11 +14,9 @@ use crate::store::MessageStore;
 // Row mapping
 // ---------------------------------------------------------------------------
 
-/// Column order: id, thread_id, turn_id, role, content, position, agent_id,
-/// tool_call_id, tool_name, created_at, attachments, origin, delivered (13
-/// columns, matching every SELECT).
+/// Column order consumed by `row_to_message`.
 const MESSAGE_COLUMNS: &str = "id, thread_id, turn_id, role, content, position, agent_id,
-                        tool_call_id, tool_name, created_at, attachments, origin, delivered";
+                        tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only";
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let id: String = row.get(0)?;
@@ -42,6 +40,11 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
             rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, err.into())
         })?,
         delivered,
+        history: if row.get::<_, bool>(13)? {
+            MessageHistory::TranscriptOnly
+        } else {
+            MessageHistory::Replay
+        },
         content: row.get(4)?,
         attachments: parse_attachments(&attachments)?,
         position: row.get(5)?,
@@ -122,6 +125,7 @@ impl MessageStore for SqliteStorage {
                 role: message.role,
                 origin: message.origin,
                 delivered: message.delivered,
+                history: MessageHistory::Replay,
                 content: message.content,
                 position: message.position,
                 agent_id: message.agent_id,
@@ -133,7 +137,11 @@ impl MessageStore for SqliteStorage {
         .await
     }
 
-    async fn append_message(&self, mut message: AppendMessage) -> Result<Message, StorageError> {
+    async fn append_message_with_history(
+        &self,
+        mut message: AppendMessage,
+        history: MessageHistory,
+    ) -> Result<Message, StorageError> {
         self.mask(&mut message.content);
         self.with_conn(|conn| {
             let id = Uuid::new_v4();
@@ -149,8 +157,8 @@ impl MessageStore for SqliteStorage {
 
             conn.execute(
                 "INSERT INTO messages
-                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     id.to_string(),
                     message.thread_id.to_string(),
@@ -165,6 +173,7 @@ impl MessageStore for SqliteStorage {
                     encode_attachments(&message.attachments)?,
                     message.origin.as_str(),
                     message.delivered,
+                    history == MessageHistory::TranscriptOnly,
                 ],
             )?;
 
@@ -176,6 +185,7 @@ impl MessageStore for SqliteStorage {
                 role: message.role,
                 origin: message.origin,
                 delivered: message.delivered,
+                history,
                 content: message.content,
                 position,
                 agent_id: message.agent_id,
@@ -210,7 +220,7 @@ impl MessageStore for SqliteStorage {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT m.id, m.thread_id, m.turn_id, m.role, m.content, m.position, m.agent_id,
-                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered
+                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered, m.transcript_only
                  FROM messages m
                  JOIN threads t ON m.thread_id = t.id
                  WHERE t.session_id = ?1
@@ -385,6 +395,22 @@ mod tests {
             })
             .await;
         assert!(error.is_err(), "an unknown origin must not be stored");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transcript_only_input_keeps_its_author_and_replay_policy() {
+        let (storage, _, thread_id) = make_thread().await;
+        let input = append_msg(thread_id, Role::User, "read this document");
+
+        storage
+            .append_message_with_history(input, MessageHistory::TranscriptOnly)
+            .await
+            .unwrap();
+
+        let transcript = storage.list_messages_by_thread(thread_id).await.unwrap();
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].origin, MessageOrigin::User);
+        assert_eq!(transcript[0].history, MessageHistory::TranscriptOnly);
     }
 
     // --- attachments ---

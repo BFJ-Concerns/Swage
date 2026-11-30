@@ -28,11 +28,11 @@ const BRANCH_PREVIEW_CHARS: usize = 80;
 /// It needs no agent-definition row, so selector validation always admits it.
 const DEFAULT_AGENT_ID: &str = "gateway";
 
-/// The wire view of a stored message: every field the record holds, the
-/// attachments parsed against the contract (a value outside it is refused as
-/// corruption), the turn state and tool calls the caller resolved. Every
-/// projection and every live announcement maps through here, so the view a
-/// client receives live is byte-for-byte the view it would load.
+/// Conversation reads and live announcements use the same wire projection.
+/// A transcript-only row keeps its recorded role and author. Replay eligibility
+/// belongs to the model history rebuild and stays off the wire.
+/// Attachments are parsed against the wire contract. The caller resolves the
+/// turn state and tool calls.
 pub(crate) fn message_view(
     message: swage_storage::model::Message,
     turn_state: Option<WireTurnState>,

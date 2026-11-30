@@ -1530,6 +1530,15 @@ pub enum LibrarySeeding {
     ShapeOnly,
 }
 
+/// Whether a recorded message participates in the model's rebuilt history.
+/// Both kinds appear in the conversation with their recorded author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageHistory {
+    Replay,
+    TranscriptOnly,
+}
+
 /// A message within a thread.
 ///
 /// Messages are scoped to a thread and may optionally reference the turn that
@@ -1556,6 +1565,7 @@ pub struct Message {
     /// that writes the row, so the history rebuild frames every delivered row
     /// for the model without guessing from role or origin.
     pub delivered: bool,
+    pub history: MessageHistory,
     pub content: String,
     /// Content parts submitted beside the text, one generic JSON value per
     /// part exactly as the client wire carried it. Storage keeps them
@@ -3313,6 +3323,7 @@ mod tests {
             role: Role::User,
             origin: MessageOrigin::User,
             delivered: false,
+            history: MessageHistory::Replay,
             content: "hello".to_string(),
             position: 0,
             agent_id: "agent-1".to_string(),
@@ -3347,6 +3358,7 @@ mod tests {
             role: Role::Assistant,
             origin: MessageOrigin::User,
             delivered: false,
+            history: MessageHistory::Replay,
             content: "sure".to_string(),
             position: 1,
             agent_id: "agent-1".to_string(),

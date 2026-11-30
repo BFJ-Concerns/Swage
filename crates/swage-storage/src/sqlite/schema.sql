@@ -304,6 +304,7 @@ CREATE TABLE messages (
     -- than typed or addressed to it. The history rebuild frames delivered
     -- rows for the model; views show the content as stored either way.
     delivered    INTEGER NOT NULL DEFAULT 0,
+    transcript_only INTEGER NOT NULL DEFAULT 0 CHECK (transcript_only IN (0, 1)),
     content      TEXT    NOT NULL,
     -- Content parts submitted beside the text, as a JSON array of the
     -- client wire's tagged attachment values; '[]' for text-only rows.
