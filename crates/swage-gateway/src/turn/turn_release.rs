@@ -125,8 +125,9 @@ pub(super) async fn record_inbound_refusal_and_release(
 /// leaves reads after a reload, on a branch and in the API's poll as it did
 /// when it happened. A turn still open is failed and its session released;
 /// a failed turn keeps `error` as its explanation unless one was recorded
-/// already, and the message it was asked, `input`, when it ended before that
-/// message was recorded — a turn refused at admission, say. A turn that
+/// already, and the text it was asked, `input`, when it ended before that
+/// message was recorded — a turn refused at admission, say — as a message
+/// the conversation shows and the model's history leaves out. A turn that
 /// ended in any other state was settled by its own path and is left alone.
 ///
 /// `TurnInProgress` is not this turn's failure: the session belongs to the
@@ -172,19 +173,26 @@ async fn settle_failed_turn_records(
             .await?
             .iter()
             .any(|message| message.turn_id == Some(turn_id));
+        // The turn records an input it admitted itself, so one recorded here
+        // never passed admission or the inbound hooks: the person sees it,
+        // and the model's history never replays it. Its attachments are
+        // what admission may have refused, so only the text is kept.
         if !recorded {
             state
                 .storage
-                .append_message(swage_storage::model::AppendMessage {
-                    thread_id: turn.thread_id,
-                    attachments: super::attachment_records(&input.attachments),
-                    turn_id: Some(turn_id),
-                    role: swage_core::Role::User,
-                    origin: input.origin,
-                    delivered: false,
-                    content: input.text.clone(),
-                    agent_id: turn.agent_id.clone(),
-                })
+                .append_message_with_history(
+                    swage_storage::model::AppendMessage {
+                        thread_id: turn.thread_id,
+                        attachments: Vec::new(),
+                        turn_id: Some(turn_id),
+                        role: swage_core::Role::User,
+                        origin: input.origin,
+                        delivered: false,
+                        content: input.text.clone(),
+                        agent_id: turn.agent_id.clone(),
+                    },
+                    swage_storage::MessageHistory::TranscriptOnly,
+                )
                 .await?;
         }
     }

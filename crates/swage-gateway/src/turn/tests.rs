@@ -24275,6 +24275,42 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
     );
     assert_eq!(view.failure_message, Some(error.to_string()));
     assert!(state.active_turns.lock().await.is_empty());
+
+    // Once the file is mended, the next turn's request leaves the refused
+    // input out: it never passed admission or the inbound hooks.
+    std::fs::remove_file(agent_dir.join("config.toml")).unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Hi".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]]);
+    let (state, _) = make_state_with_provider_and_root(
+        Arc::new(provider),
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Again"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect("the mended configuration admits the next turn");
+    let requests = captured.lock().unwrap();
+    let sent: Vec<String> = requests[0]
+        .messages
+        .iter()
+        .filter(|message| message.role() == Role::User)
+        .map(ChatMessage::text_content)
+        .collect();
+    assert!(sent.iter().any(|text| text.contains("Again")), "{sent:?}");
+    assert!(!sent.iter().any(|text| text.contains("Hello")), "{sent:?}");
 }
 
 #[tokio::test]
