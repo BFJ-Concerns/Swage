@@ -5144,6 +5144,7 @@ impl ThreadStore for MockStorage {
                 role: message.role,
                 origin: message.origin,
                 delivered: message.delivered,
+                history: message.history,
                 content: message.content,
                 position: message.position,
                 agent_id: message.agent_id,
@@ -5636,6 +5637,7 @@ impl MessageStore for MockStorage {
             role: message.role,
             origin: message.origin,
             delivered: message.delivered,
+            history: swage_storage::MessageHistory::Replay,
             content: message.content,
             position: message.position,
             agent_id: message.agent_id,
@@ -5647,7 +5649,11 @@ impl MessageStore for MockStorage {
         Ok(m)
     }
 
-    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError> {
+    async fn append_message_with_history(
+        &self,
+        message: AppendMessage,
+        history: swage_storage::MessageHistory,
+    ) -> Result<Message, StorageError> {
         let call = self.append_message_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_append_message_at.load(Ordering::SeqCst) == call {
             return Err(StorageError::QueryFailed(
@@ -5670,6 +5676,7 @@ impl MessageStore for MockStorage {
             role: message.role,
             origin: message.origin,
             delivered: message.delivered,
+            history,
             content: message.content,
             position,
             agent_id: message.agent_id,

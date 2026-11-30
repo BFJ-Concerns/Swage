@@ -349,6 +349,7 @@ impl TurnQueueStore for SqliteStorage {
                     role: Role::User,
                     origin: item.origin,
                     delivered: false,
+                    history: crate::model::MessageHistory::Replay,
                     content: item.content.clone(),
                     position,
                     agent_id: agent_id.clone(),
