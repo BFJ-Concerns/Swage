@@ -484,9 +484,12 @@ pub async fn curate_attended_session(
         .await?
         .into_iter()
         // What was said: the operator's words and the assistant's. A brief or
-        // notice the platform composed is not a statement of either.
+        // notice the platform composed is not a statement of either, and an
+        // input kept only for the transcript was never admitted to the
+        // conversation, so memory must not carry it to later turns.
         .filter(|message| {
             message.position > read_through
+                && message.history != swage_storage::MessageHistory::TranscriptOnly
                 && matches!(
                     message.origin,
                     MessageOrigin::User | MessageOrigin::Assistant
@@ -895,6 +898,43 @@ mod tests {
             sessions.len(),
             1,
             "no curator session was opened for nothing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_kept_only_for_the_transcript_is_not_curated() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(Vec::new(), root.path()).await;
+        let attended = attended_conversation(&storage, &[]).await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            storage.as_ref(),
+            attended.id,
+            None,
+        )
+        .await
+        .unwrap();
+        storage
+            .append_message_with_history(
+                AppendMessage {
+                    thread_id: thread.id,
+                    turn_id: None,
+                    role: Role::User,
+                    origin: MessageOrigin::User,
+                    delivered: false,
+                    content: "text an inbound hook refused".into(),
+                    attachments: Vec::new(),
+                    agent_id: "gateway".into(),
+                },
+                swage_storage::MessageHistory::TranscriptOnly,
+            )
+            .await
+            .unwrap();
+        assert!(
+            curate_attended_session(&state, &attended)
+                .await
+                .expect("pass")
+                .is_none(),
+            "the refused input is nothing new to curate"
         );
     }
 
