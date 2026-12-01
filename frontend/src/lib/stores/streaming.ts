@@ -7,8 +7,10 @@ import { fromStore, get, writable, type Writable } from "svelte/store";
 
 import { isPersonsMessage } from "../message-authorship";
 import { randomUuid } from "../random-uuid";
+import type { AnswerScope } from "../protocol/AnswerScope";
 import type { Effort } from "../protocol/Effort";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
+import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView } from "../types";
 import type { ConversationStore } from "./conversations";
@@ -20,10 +22,16 @@ export interface PendingApproval {
   approval_id: string;
   turn_id: string;
   agent_id: string;
-  kind: string;
+  /** What the person is asked to allow. */
+  subject: QuestionSubject;
+  /** The scopes an allowing answer may be given; the card offers these. */
+  offered: AnswerScope[];
   tool_name: string | null;
+  /** The arguments of the call the question asks about, shown with it. */
+  tool_arguments: Record<string, unknown> | null;
   prompt: string;
-  timeout_at: string;
+  /** When the question's timer runs out; null where it waits until answered. */
+  timeout_at: string | null;
   timeout_policy: string;
 }
 
@@ -68,8 +76,8 @@ export interface StreamingStore {
   readonly providerRetry: ProviderRetryState | null;
   // The most recently raised approval still awaiting a decision. Cleared
   // when an approval_confirmed/expired/decision_error event arrives.
-  // The ApprovalCard reads this and replaces the input box while it is set,
-  // matching the approval UI.
+  // The ApprovalCard reads this and shows above the input box while it is
+  // set.
   readonly pendingApproval: PendingApproval | null;
   handleServerEvent(event: ServerEvent, conversationId?: string): void;
   /** Clear an ownership refusal once that conversation connects successfully. */
@@ -611,17 +619,19 @@ export function createStreamingStore(
           break;
 
         case "approval_required":
-          // Surface the request so MessageInput can swap itself out for the
-          // ApprovalCard. We retain only the latest active approval;
+          // Surface the request for the ApprovalCard. We retain only the
+          // latest active approval;
           // cross-conversation approval queues are not modelled here.
           stream.pendingApprovalStore.set({
             approval_id: event.approval_id,
             turn_id: event.turn_id,
             agent_id: event.agent_id,
-            kind: event.kind,
+            subject: event.subject,
+            offered: event.offered,
             tool_name: event.tool_name ?? null,
+            tool_arguments: event.tool_arguments ?? null,
             prompt: event.prompt,
-            timeout_at: event.timeout_at,
+            timeout_at: event.timeout_at ?? null,
             timeout_policy: event.timeout_policy,
           });
           break;
@@ -629,10 +639,13 @@ export function createStreamingStore(
         case "approval_confirmed":
         case "approval_expired":
         case "approval_decision_error":
-          // Approval resolved or aborted — clear the pending state so the
-          // input returns. The approval API responds via fetch; the WS event
-          // is an authoritative signal that the gate has closed.
-          stream.pendingApprovalStore.set(null);
+          // The question this event names is settled: its card goes and the
+          // input returns. An event for another question — a late or repeated
+          // one for a question already gone — leaves the card that is showing,
+          // which may be the next question of the same turn.
+          stream.pendingApprovalStore.update((pending) =>
+            pending?.approval_id === event.approval_id ? null : pending,
+          );
           break;
 
         case "message_queued":

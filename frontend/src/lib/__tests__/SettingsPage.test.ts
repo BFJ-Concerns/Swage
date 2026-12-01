@@ -179,7 +179,7 @@ describe("SettingsPage", () => {
           input.value = "added-model";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "automation") {
-          const input = document.querySelector<HTMLInputElement>('input[placeholder="300"]')!;
+          const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
           input.value = "301";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "voice") {
@@ -200,6 +200,23 @@ describe("SettingsPage", () => {
       expect(document.querySelector(".notice")).toBeNull();
     },
   );
+
+  it("saves a cleared approval timeout as no timer", async () => {
+    const settings = configuredProvider();
+    settings.hitl = { timeout: 1, timeout_policy: "reject" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].hitl?.timeout).toBeNull();
+  });
 
   function configuredProvider(source: "environment" | "stored" | "none" = "none"): SettingsResponse {
     const settings = emptySettings();
@@ -1482,7 +1499,7 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 
-  it("sends cleared approval and context controls as last saved so another edit still saves", async () => {
+  it.each(["0", "1.5"])("keeps the last saved values for approval timeout %s and invalid context controls", async (approvalTimeout) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
     const field = (label: string) => Array.from(document.querySelectorAll<HTMLInputElement>("label input")).find((input) => input.parentElement?.textContent?.startsWith(label))!;
@@ -1490,7 +1507,7 @@ describe("SettingsPage", () => {
     const timeout = field("Context assembly timeout");
     const budget = field("Context token budget");
     const approval = field("Approval timeout");
-    for (const [input, value] of [[approval, ""], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
+    for (const [input, value] of [[approval, approvalTimeout], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }

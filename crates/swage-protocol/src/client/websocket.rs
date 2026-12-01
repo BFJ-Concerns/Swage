@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::context::AssemblyReport;
 
-use super::approval::ApprovalDecisionScope;
+use super::question::{AnswerScope, QuestionSubject};
 
 // ---------------------------------------------------------------------------
 // Client → Server event types
@@ -44,9 +44,9 @@ pub enum ClientEvent {
         /// The human's verdict: `"approved"` or `"rejected"`.
         decision: String,
         /// How widely an approved decision should apply.
-        #[serde(default, skip_serializing_if = "ApprovalDecisionScope::is_once")]
+        #[serde(default, skip_serializing_if = "AnswerScope::is_once")]
         #[ts(optional, as = "Option<_>")]
-        scope: ApprovalDecisionScope,
+        scope: AnswerScope,
         /// Optional explanation from the human reviewer.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -330,7 +330,8 @@ pub enum ServerEvent {
     ///
     /// Delivered when the agent's dispatch pipeline raises an approval gate.
     /// The client should present the approval UI and respond with a
-    /// `ClientEvent::ApprovalDecision` before `timeout_at` elapses.
+    /// `ClientEvent::ApprovalDecision`, before `timeout_at` where the
+    /// question has a timer.
     ApprovalRequired {
         /// Unique identifier for this approval request.
         approval_id: Uuid,
@@ -338,12 +339,15 @@ pub enum ServerEvent {
         turn_id: Uuid,
         /// Agent that raised the gate.
         agent_id: String,
-        /// Category of the action requiring approval (e.g. `"tool_call"`).
-        kind: String,
-        /// Name of the tool involved, if the approval is for a tool call.
+        /// What the person is asked to allow.
+        subject: QuestionSubject,
+        /// The scopes an allowing answer may be given, narrowest first. The
+        /// client offers exactly these; a refusal is always open as well.
+        offered: Vec<AnswerScope>,
+        /// The tool whose call raised the question, where a call did.
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_name: Option<String>,
-        /// Parsed arguments of the tool call, for display in the approval UI.
+        /// That call's parsed arguments, for display with the question.
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "Record<string, unknown>")]
         tool_arguments: Option<serde_json::Value>,
@@ -353,8 +357,11 @@ pub enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "Record<string, unknown>")]
         context: Option<serde_json::Value>,
-        /// ISO 8601 timestamp after which the approval is considered expired.
-        timeout_at: String,
+        /// ISO 8601 timestamp at which the question's timer runs out; absent
+        /// where it has none and waits until answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timeout_at: Option<String>,
         /// Policy applied on expiry: `"reject"` or `"interrupt"`.
         timeout_policy: String,
     },

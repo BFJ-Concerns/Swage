@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use swage_core::StorageError;
+use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
 
 use crate::model::{
     ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
@@ -21,12 +22,12 @@ use crate::model::{
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, ProviderRoundRecord, RemovedSurfaceModule, Schedule, ScheduleRun,
     ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionListing, SessionVariable,
-    SourceCapture, SourceObservation, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition,
-    Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
+    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -1077,25 +1078,32 @@ pub trait ApprovalStore: Send + Sync {
     /// killed with approvals in flight. Returns the number of rows updated.
     async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError>;
 
-    /// Persist approval memory for a specific session and tool request fingerprint.
-    ///
-    /// Used for session-scoped auto-approval: once a user approves a matching
-    /// request, subsequent identical tool invocations in the same session can
-    /// skip the explicit approval gate.
-    async fn remember_approval(
+    /// Keep an allowing answer the person asked to be remembered, with the
+    /// question it was given to. This is the one place a remembered answer
+    /// is kept, whatever kind of question it answers. Remembering an answer
+    /// that is already kept returns the kept one.
+    async fn remember_answer(
         &self,
-        session_id: Uuid,
-        tool_name: &str,
-        request_fingerprint: &str,
-    ) -> Result<(), StorageError>;
+        answer: RememberedAnswer,
+        approval_id: Option<Uuid>,
+    ) -> Result<StoredRememberedAnswer, StorageError>;
 
-    /// Return whether a matching approval memory entry exists for this session.
-    async fn has_approval_memory(
+    /// Every remembered answer that applies to a question asked at `place`:
+    /// those remembered for its session, for its topic, and for every
+    /// session. A caller asks each whether it covers the question
+    /// (`RememberedAnswer::covers`).
+    async fn remembered_answers(
         &self,
-        session_id: Uuid,
-        tool_name: &str,
-        request_fingerprint: &str,
-    ) -> Result<bool, StorageError>;
+        place: QuestionPlace,
+    ) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
+
+    /// Every answer the install remembers, wherever it applies, oldest
+    /// first: the list a person reads to forget one.
+    async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
+
+    /// Stop remembering an answer, so that what it allowed is asked about
+    /// again. Returns whether an answer was kept under `id`.
+    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError>;
 }
 
 /// Persistent mailbox for inter-agent messages.
@@ -3107,15 +3115,25 @@ mod tests {
         async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
-        async fn remember_approval(&self, _: Uuid, _: &str, _: &str) -> Result<(), StorageError> {
+        async fn remember_answer(
+            &self,
+            _: RememberedAnswer,
+            _: Option<Uuid>,
+        ) -> Result<StoredRememberedAnswer, StorageError> {
             unimplemented!()
         }
-        async fn has_approval_memory(
+        async fn remembered_answers(
             &self,
-            _: Uuid,
-            _: &str,
-            _: &str,
-        ) -> Result<bool, StorageError> {
+            _: QuestionPlace,
+        ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
+            unimplemented!()
+        }
+        async fn every_remembered_answer(
+            &self,
+        ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
+            unimplemented!()
+        }
+        async fn forget_answer(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
     }

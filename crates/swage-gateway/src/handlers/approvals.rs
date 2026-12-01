@@ -40,10 +40,12 @@ pub async fn list_approvals(
             id: a.id,
             turn_id: a.turn_id,
             agent_id: a.agent_id,
-            kind: a.kind.to_string(),
+            subject: a.subject,
+            offered: a.offered,
             tool_name: a.tool_name,
+            tool_arguments: a.tool_arguments,
             prompt: a.prompt,
-            timeout_at: Some(a.timeout_at.to_rfc3339()),
+            timeout_at: a.timeout_at.map(|at| at.to_rfc3339()),
         })
         .collect();
 

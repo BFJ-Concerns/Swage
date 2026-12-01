@@ -2,9 +2,10 @@
 //! degraded isolation when the sandbox the configuration asked for cannot be
 //! built. Raised only on an attended turn — an unattended one refuses the
 //! fallback outright (the coordinator's decision, made before this is
-//! reached) — it is an ordinary hook-kind approval row, so the client sees it
-//! through the same `ApprovalRequired` event and answers it through the same
-//! decision route as a tool approval. The turn rests in `AwaitingApproval`
+//! reached) — it is an ordinary question row whose subject is running
+//! without the sandbox, so the client sees it through the same
+//! `ApprovalRequired` event and answers it through the same decision route
+//! as a tool approval. The turn rests in `AwaitingApproval`
 //! while the person decides and returns to `Processing` on any decision that
 //! lets it continue; a timeout follows the configured timeout policy and a
 //! cancelled wait leaves the turn interrupted.
@@ -15,9 +16,10 @@
 //! loudly — never a warn-and-continue.
 
 use super::{
-    AppState, ApprovalKind, ApprovalState, ApprovalTimeoutPolicy, CancellationToken, GatewayError,
+    AppState, ApprovalState, ApprovalTimeoutPolicy, CancellationToken, GatewayError,
     NewApprovalRequest, ServerEvent, TurnState, Uuid, mpsc,
 };
+use swage_protocol::client::question::QuestionSubject;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SandboxDegradationApproval {
@@ -52,18 +54,37 @@ pub(super) async fn request_sandbox_degradation_approval(
         context,
         cancel_token,
     } = request;
-    let timeout = std::time::Duration::from_secs(config.hitl.timeout);
-    let timeout_at = chrono::Utc::now()
-        + chrono::Duration::from_std(timeout)
-            .unwrap_or_else(|_| chrono::Duration::seconds(config.hitl.timeout as i64));
-    let timeout_policy = config.hitl.timeout_policy.clone();
+    let subject = QuestionSubject::Unsandboxed;
+    // A question with no timer waits until it is answered or the turn is
+    // stopped. A timer too long to end on a date is no timer.
+    let timer = config.hitl.timer_for(subject.kind()).and_then(|timer| {
+        let deadline =
+            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
+        Some((timer, deadline))
+    });
+    let timeout_at = timer.as_ref().map(|(_, deadline)| *deadline);
+    let timeout_policy = timer
+        .as_ref()
+        .map(|(timer, _)| timer.policy.clone())
+        .unwrap_or_default();
 
+    // The person has already chosen this for the session: the question is
+    // not put again.
+    if crate::question::SessionAnswers::load(state, Some(session_id), None)
+        .await
+        .cover(&subject)
+    {
+        return Ok(SandboxDegradationApproval::Approved);
+    }
+    let offered =
+        subject.offered_scopes(&crate::question::question_place(state, session_id).await?);
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
             turn_id,
             agent_id: agent_id.to_owned(),
-            kind: ApprovalKind::Hook,
+            subject: subject.clone(),
+            offered: offered.clone(),
             tool_name: None,
             tool_arguments: None,
             hook_name: Some("sandbox_degradation".to_string()),
@@ -88,12 +109,13 @@ pub(super) async fn request_sandbox_degradation_approval(
         approval_id: approval.id,
         turn_id,
         agent_id: agent_id.to_owned(),
-        kind: "hook".to_string(),
+        subject,
+        offered,
         tool_name: None,
         tool_arguments: None,
         prompt,
         context: Some(context),
-        timeout_at: timeout_at.to_rfc3339(),
+        timeout_at: timeout_at.map(|at| at.to_rfc3339()),
         timeout_policy: timeout_policy.to_string(),
     });
     crate::service::announce_session_updated(&state.broadcast, session_id);
@@ -109,7 +131,12 @@ pub(super) async fn request_sandbox_degradation_approval(
             Ok(decision) => ApprovalWait::Decision(decision),
             Err(_) => ApprovalWait::Timeout,
         },
-        _ = tokio::time::sleep(timeout) => ApprovalWait::Timeout,
+        _ = async {
+            match &timer {
+                Some((timer, _)) => tokio::time::sleep(timer.after).await,
+                None => std::future::pending().await,
+            }
+        } => ApprovalWait::Timeout,
         _ = cancel_token.cancelled() => ApprovalWait::Cancelled,
     };
 

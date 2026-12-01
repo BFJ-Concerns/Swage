@@ -687,6 +687,41 @@ describe("AppLayout shell navigation", () => {
     layout.$destroy();
   });
 
+  it("keeps the composer and Stop beside a question the turn waits on", () => {
+    const component = mountLayout({
+      streamingStore: {
+        ...mockStreamingStore(),
+        get isStreaming() {
+          return true;
+        },
+        get pendingApproval() {
+          return {
+            approval_id: "approval-1",
+            turn_id: "turn-1",
+            agent_id: "gateway",
+            subject: { kind: "tool_call" as const, tool: "shell" },
+            offered: ["once" as const],
+            tool_name: "shell",
+            tool_arguments: { command: "make" },
+            prompt: "Approval required to execute tool: shell",
+            timeout_at: null,
+            timeout_policy: "reject",
+          };
+        },
+      },
+    });
+    flushSync();
+
+    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')).not.toBeNull();
+    expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
+    expect(
+      Array.from(document.querySelectorAll("button")).some(
+        (button) => button.textContent?.trim() === "Stop",
+      ),
+    ).toBe(true);
+    unmount(component);
+  });
+
   it("passes the selected agent when the first message creates a conversation", () => {
     const startTurn = vi.fn();
     component = mountLayout({

@@ -1,0 +1,61 @@
+// What a question to the person is about, and how far an answer to it
+// reaches, in the words the page shows: the approval card's answers and the
+// list of remembered answers both read them from here.
+import type { AnswerScope } from "./protocol/AnswerScope";
+import type { QuestionSubject } from "./protocol/QuestionSubject";
+import type { RememberedFor } from "./protocol/RememberedFor";
+
+/** Where an answer of a remembered scope reaches, as the card says it. */
+const REACH: Record<Exclude<AnswerScope, "once">, string> = {
+  session: "for this session",
+  topic: "in this topic",
+  everywhere: "everywhere",
+};
+
+/** The card's button for allowing `subject` with `scope`. */
+export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string {
+  if (scope === "once") return "Allow once";
+  const reach = REACH[scope];
+  switch (subject.kind) {
+    case "tool_call":
+      return `Allow ${subject.tool} ${reach}`;
+    case "location":
+      return `Allow ${subject.access === "write" ? "writing" : "reading"} here ${reach}`;
+    case "site":
+      return `Allow ${subject.host} ${reach}`;
+    case "unsandboxed":
+      return `Run without the sandbox ${reach}`;
+  }
+}
+
+/** What a remembered answer allows, in a line of the list. */
+export function allowedWords(subject: QuestionSubject): string {
+  switch (subject.kind) {
+    case "tool_call":
+      return `Run ${subject.tool}`;
+    case "location":
+      return `${subject.access === "write" ? "Read and write" : "Read"} ${subject.path}`;
+    case "site":
+      return `Use the browser on ${subject.host}`;
+    case "unsandboxed":
+      return "Run commands without the sandbox";
+  }
+}
+
+/** Where a remembered answer applies, in a line of the list. `topicName`
+ *  names a topic by its id where the list knows it. */
+export function rememberedForWords(
+  rememberedFor: RememberedFor,
+  topicName: (topicId: string) => string | undefined = () => undefined,
+): string {
+  switch (rememberedFor.scope) {
+    case "session":
+      return "in one session";
+    case "topic": {
+      const name = topicName(rememberedFor.topic_id);
+      return name ? `in the topic ${name}` : "in one topic";
+    }
+    case "everywhere":
+      return "everywhere";
+  }
+}
