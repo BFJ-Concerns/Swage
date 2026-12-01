@@ -848,6 +848,57 @@ mod tests {
         drop(stream);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_streams_that_end_early_record_usage_and_distinguish_partial_output() {
+        use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+
+        for (content, expected_error) in [
+            ("Visible text", "the reply was cut off"),
+            ("", "returned no Chat Completions model output"),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                json!({"choices": [{"delta": {"content": content}}]}),
+                json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 2}}),
+                json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4}}),
+            );
+            let router = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || async move {
+                    ([("content-type", "text/event-stream")], body)
+                }),
+            );
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+            let provider = RecordingProvider::new(
+                Arc::new(OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "fixture-model",
+                    format!("http://{address}/v1"),
+                ))),
+                Arc::clone(&backend),
+                SecretManager::new(backend),
+            );
+            let chunks: Vec<_> = provider.stream(request(None)).collect().await;
+            server.abort();
+
+            let events = completions(&storage, 1).await;
+            let metadata = &events[0].metadata;
+            assert_eq!(metadata["outcome"], "failed");
+            assert_eq!(metadata["content"], content);
+            assert!(
+                metadata["error"].as_str().unwrap().contains(expected_error),
+                "{chunks:?}"
+            );
+            assert_eq!(metadata["input_tokens"], 12);
+            assert_eq!(metadata["output_tokens"], 4);
+            assert!(metadata.get("usage_unavailable_reason").is_none());
+        }
+    }
+
     #[test]
     fn completion_audit_reconciles_usage_in_either_chunk_order() {
         let usage = StreamChunk::Usage(swage_core::TokenUsage {

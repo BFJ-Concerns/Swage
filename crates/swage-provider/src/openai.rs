@@ -697,9 +697,9 @@ impl OpenAiProvider {
                     });
                 }
                 chunks.extend(refusal);
-                // A call the output limit cut off mid-arguments was never
-                // finished; the turn reads as cut short, not as a bad call.
-                let calls = if finish == FinishReason::Length {
+                // A limit or filter can cut off a call mid-arguments.
+                let calls = if matches!(finish, FinishReason::Length | FinishReason::ContentFilter)
+                {
                     Ok(tool_acc.take_finished())
                 } else {
                     tool_acc.take()
@@ -994,15 +994,19 @@ impl LlmProvider for OpenAiProvider {
             let mut finish = None;
             let mut usage = None;
 
-            while let Some(result) = sse_stream.next().await {
-                let event = match result {
-                    Err(e) => {
-                        let _ = tx.send(StreamChunk::Error {
-                            message: e.to_string(),
-                        });
-                        return;
+            let terminal = 'events: loop {
+                let event = match sse_stream.next().await {
+                    Some(Ok(event)) => event,
+                    Some(Err(error)) => {
+                        break StreamChunk::Error {
+                            message: error.to_string(),
+                        };
                     }
-                    Ok(event) => event,
+                    None => {
+                        break finish
+                            .and_then(|chunk| output.observe(chunk))
+                            .unwrap_or_else(|| output.anomaly("Chat Completions"));
+                    }
                 };
 
                 for chunk in
@@ -1011,10 +1015,7 @@ impl LlmProvider for OpenAiProvider {
                     match chunk {
                         StreamChunk::Done { .. } => finish = Some(chunk),
                         StreamChunk::Usage(_) => usage = Some(chunk),
-                        StreamChunk::Error { .. } => {
-                            let _ = tx.send(chunk);
-                            return;
-                        }
+                        StreamChunk::Error { .. } => break 'events chunk,
                         _ => {
                             if let Some(chunk) = output.observe(chunk)
                                 && tx.send(chunk).is_err()
@@ -1024,17 +1025,14 @@ impl LlmProvider for OpenAiProvider {
                         }
                     }
                 }
+            };
+
+            // Chat Completions can report usage after the finish frame. Send
+            // the latest count once, before the terminal result.
+            if let Some(usage) = usage {
+                let _ = tx.send(usage);
             }
-            // Chat Completions can send its final usage in a separate frame.
-            if let Some(done) = finish.and_then(|chunk| output.observe(chunk)) {
-                if let Some(usage) = usage {
-                    let _ = tx.send(usage);
-                }
-                let _ = tx.send(done);
-            }
-            if !output.completed {
-                let _ = tx.send(output.anomaly("Chat Completions"));
-            }
+            let _ = tx.send(terminal);
         })
     }
 }

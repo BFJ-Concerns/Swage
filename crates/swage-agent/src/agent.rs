@@ -2447,7 +2447,12 @@ impl Agent {
                         }
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
-                            active_attempt = record.ended_at_ms.is_none().then(|| record.clone());
+                            active_attempt = if record.ended_at_ms.is_none() {
+                                provider_stop_reason = None;
+                                Some(record.clone())
+                            } else {
+                                None
+                            };
                             let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                         }
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {

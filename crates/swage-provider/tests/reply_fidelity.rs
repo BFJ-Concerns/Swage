@@ -466,6 +466,36 @@ async fn chat_completions_reports_a_tool_call_cut_by_the_output_limit_as_cut_sho
 }
 
 #[tokio::test]
+async fn chat_completions_preserves_the_filter_that_cuts_off_tool_arguments() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":75,"completion_tokens":30}}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_eq!(
+        chunks,
+        [
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 75,
+                output_tokens: 30,
+            }),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ContentFilter),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
 async fn responses_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
     let cut_call = json!({"type":"function_call","status":"incomplete","call_id":"call_1","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
     let body = events(
