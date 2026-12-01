@@ -642,9 +642,10 @@ pub trait TurnStore: Send + Sync {
         id: Uuid,
         inbound_audit: &InboundAudit,
     ) -> Result<(), StorageError>;
-    /// Replace the turn's token totals with the counts reported so far. A
-    /// running turn calls this as each provider round reports usage, with
-    /// cumulative totals, so the stored counts survive however it ends.
+    /// Replace the turn's token totals with the cumulative counts given.
+    /// When to call it is the caller's: the agent loop calls it each time a
+    /// provider round reports usage, so its turns keep their counts however
+    /// they end.
     async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError>;
     /// Fold a completed delegated child's spend (the child's own tokens plus
     /// its own delegated aggregate, so roll-up is transitive) into this
