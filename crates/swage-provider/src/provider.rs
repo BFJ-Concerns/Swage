@@ -94,15 +94,25 @@ impl ModelOutputWitness {
         Some(chunk)
     }
 
-    /// The failure a stream without model output settles with.
+    /// The failure a stream that never completed settles with.
     pub(crate) fn anomaly(&self, protocol: &str) -> StreamChunk {
-        StreamChunk::ProviderAnomaly {
-            message: format!(
-                "the endpoint returned no {protocol} model output; \
-                 check that its URL and protocol serve this model"
-            ),
-        }
+        stream_ended_early(protocol, self.saw_output)
     }
+}
+
+/// The failure a stream settles with when it ends without its protocol's
+/// closing signal: a reply cut off where model output had arrived, else an
+/// endpoint that sent none.
+pub(crate) fn stream_ended_early(protocol: &str, saw_output: bool) -> StreamChunk {
+    let message = if saw_output {
+        format!("the {protocol} stream ended before the reply finished; the reply was cut off")
+    } else {
+        format!(
+            "the endpoint returned no {protocol} model output; \
+             check that its URL and protocol serve this model"
+        )
+    };
+    StreamChunk::ProviderAnomaly { message }
 }
 
 /// Start a forwarding task when its returned stream is first polled.

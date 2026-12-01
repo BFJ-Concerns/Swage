@@ -697,7 +697,14 @@ impl OpenAiProvider {
                     });
                 }
                 chunks.extend(refusal);
-                match tool_acc.take() {
+                // A call the output limit cut off mid-arguments was never
+                // finished; the turn reads as cut short, not as a bad call.
+                let calls = if finish == FinishReason::Length {
+                    Ok(tool_acc.take_finished())
+                } else {
+                    tool_acc.take()
+                };
+                match calls {
                     Ok(calls) => {
                         chunks.extend(calls.into_iter().map(|call| StreamChunk::ToolUse {
                             call_id: call.call_id,
@@ -827,6 +834,14 @@ impl ToolCallAccumulator {
         self.calls
             .drain(..)
             .map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments))
+            .collect()
+    }
+
+    /// Drain the accumulated tool calls whose arguments arrived whole.
+    fn take_finished(&mut self) -> Vec<ToolCall> {
+        self.calls
+            .drain(..)
+            .filter_map(|acc| parse_tool_call(acc.id, acc.name, &acc.arguments).ok())
             .collect()
     }
 }

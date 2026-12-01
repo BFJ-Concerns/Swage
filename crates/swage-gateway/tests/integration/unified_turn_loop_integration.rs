@@ -949,6 +949,50 @@ async fn content_filter_stop_without_output_marks_the_turn_incomplete_with_its_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn content_filter_account_carries_the_providers_explanation() {
+    let provider = MockProvider::new(vec![vec![
+        StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
+            http_status: 200,
+            stop_reason: Some(
+                "prompt blocked (SAFETY): Specific provider policy explanation.".into(),
+            ),
+            ..Default::default()
+        }),
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ContentFilter),
+        },
+    ]]);
+    let (gateway, _) = start_test_server_with_config(
+        provider,
+        ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+    )
+    .await;
+    let (_, created) = http(&gateway, "POST", "/api/conversations").await;
+    let id = created["id"].as_str().unwrap();
+    let (mut sink, mut stream) = connect_ws(gateway.address, id).await;
+    ws_send(
+        &mut sink,
+        json!({"type":"send_message", "content":"Describe it"}),
+    )
+    .await;
+    ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(10)).await;
+    let (_, detail) = http(&gateway, "GET", &format!("/api/conversations/{id}")).await;
+    let account = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["origin"] == "platform")
+        .unwrap();
+    assert!(
+        account["content"].as_str().unwrap().ends_with(
+            "(content_filter). The provider said: prompt blocked (SAFETY): Specific provider policy explanation."
+        ),
+        "{account}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn output_limit_marks_a_delegated_reply_and_parent_event_incomplete() {
     use swage_storage::store::{
         AgentDefinitionStore, MessageStore, ThreadStore, ToolCallStore, TurnStore,
