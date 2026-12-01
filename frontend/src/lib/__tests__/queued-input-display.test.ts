@@ -121,9 +121,9 @@ describe("queued input display", () => {
     flushSync();
 
     // The client that sent it is another tab; this one only knows the row.
-    const call = { call_id: "call-1", tool: "shell", arguments: {}, result: "exit 1", status: "error", truncated: false } as MessageView["tool_calls"][number];
+    const failedCall = { call_id: "call-1", tool: "shell", arguments: {}, result: "exit 1", status: "error", truncated: false } as MessageView["tool_calls"][number];
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: "the-sending-tab", message: {
-      ...loaded, turn_state: "failed", tool_calls: [call], failure_message: "provider error: upstream returned 500",
+      ...loaded, turn_state: "failed", tool_calls: [failedCall], failure_message: "provider error: upstream returned 500",
     } }, "conv-1"));
     const [row] = conversation.activeConversation!.messages;
     expect({ id: row!.id, turn_state: row!.turn_state, failure_message: row!.failure_message, calls: row!.tool_calls?.map((c) => c.call_id) })
