@@ -209,11 +209,9 @@ pub async fn start_inline_run(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
-    let task = swage_workflow::script_meta(&request.source)
-        .map_err(|error| {
-            ApiError::validation(format!("inline workflow has invalid metadata: {error}"))
-        })?
-        .task;
+    let meta = swage_workflow::script_meta(&request.source).map_err(|error| {
+        ApiError::validation(format!("inline workflow has invalid metadata: {error}"))
+    })?;
     Ok(Json(
         start_run(
             state,
@@ -222,8 +220,8 @@ pub async fn start_inline_run(
             None,
             None,
             request.source,
-            None,
-            task,
+            meta.argument_schema,
+            meta.task,
             request.args,
             request.budget.unwrap_or_default(),
             None,

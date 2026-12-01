@@ -368,3 +368,42 @@ async fn run_accounts_start_with_wait_returns_the_settled_run() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversations_inline_start_checks_its_header_schema() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, _) = scripted_state(&storage, vec![]);
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    let launcher = GatewayWorkflowLauncher::new(state);
+    let source = r#"export const meta = { argumentSchema: {"type":"object","required":["task"],"properties":{"task":{"type":"string"}}} }; return args.task;"#;
+
+    let error = launcher
+        .start_inline(
+            session.id,
+            source,
+            serde_json::json!({ "task": 42 }),
+            None,
+            true,
+        )
+        .await
+        .expect_err("arguments the header refuses must be rejected");
+    assert!(
+        error.contains("/task"),
+        "the refusal names the failing field: {error}"
+    );
+    let result = launcher
+        .start_inline(
+            session.id,
+            source,
+            serde_json::json!({ "task": "go" }),
+            None,
+            true,
+        )
+        .await
+        .expect("conforming arguments start");
+    assert_eq!(result["final_output"], "go");
+}

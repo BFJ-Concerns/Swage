@@ -113,9 +113,8 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("session {session_id} was not found"))?;
-        let task = swage_workflow::script_meta(source)
-            .map_err(|error| format!("inline workflow has invalid metadata: {error}"))?
-            .task;
+        let meta = swage_workflow::script_meta(source)
+            .map_err(|error| format!("inline workflow has invalid metadata: {error}"))?;
         self.start_for_session(
             session,
             &[],
@@ -124,8 +123,8 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             source.to_owned(),
             None,
             None,
-            None,
-            task,
+            meta.argument_schema,
+            meta.task,
             args,
             budget,
             wait,
