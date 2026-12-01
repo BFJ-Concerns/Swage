@@ -6,7 +6,7 @@
 //! files are recognised from their leading bytes and never read in full.
 
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -292,14 +292,37 @@ fn search_tree(
     window: &mut SearchWindow,
     control: &SearchControl,
 ) -> Result<(), String> {
-    if let Ok(canonical) = root.canonicalize()
-        && canonical.starts_with(workspace_root)
-        && canonical.is_file()
-    {
-        return search_file(root, &canonical, workspace_root, pattern, window, control);
+    control.check()?;
+    let path_error = |error: io::Error| format!("Cannot search {}: {error}", root.display());
+    let canonical = root.canonicalize().map_err(path_error)?;
+    if !canonical.starts_with(workspace_root) {
+        return Err(format!(
+            "Search path is outside the workspace: {}",
+            root.display()
+        ));
+    }
+    let metadata = canonical.metadata().map_err(path_error)?;
+    if metadata.is_file() {
+        return match search_file(root, &canonical, workspace_root, pattern, window, control)? {
+            FileSearchOutcome::Searched => Ok(()),
+            FileSearchOutcome::NotText => Err(format!("Not a UTF-8 text file: {}", root.display())),
+            FileSearchOutcome::Unreadable(error) => Err(path_error(error)),
+        };
+    }
+    if !metadata.is_dir() {
+        return Err(format!(
+            "Search path is not a file or directory: {}",
+            root.display()
+        ));
     }
     let mut visited = std::collections::HashSet::new();
     search_dir(root, workspace_root, pattern, window, control, &mut visited)
+}
+
+enum FileSearchOutcome {
+    Searched,
+    NotText,
+    Unreadable(io::Error),
 }
 
 fn search_file(
@@ -309,9 +332,10 @@ fn search_file(
     pattern: &str,
     window: &mut SearchWindow,
     control: &SearchControl,
-) -> Result<(), String> {
-    let Ok(file) = File::open(canonical) else {
-        return Ok(());
+) -> Result<FileSearchOutcome, String> {
+    let file = match File::open(canonical) {
+        Ok(file) => file,
+        Err(error) => return Ok(FileSearchOutcome::Unreadable(error)),
     };
     let rel = path
         .strip_prefix(workspace_root)
@@ -364,7 +388,7 @@ fn search_dir(
                 search_dir(&path, workspace_root, pattern, window, control, visited)?;
             }
         } else if metadata.is_file() {
-            search_file(&path, &canonical, workspace_root, pattern, window, control)?;
+            let _ = search_file(&path, &canonical, workspace_root, pattern, window, control)?;
         }
     }
     Ok(())
@@ -378,10 +402,12 @@ fn search_into(
     pattern: &str,
     window: &mut SearchWindow,
     control: &SearchControl,
-) -> Result<(), String> {
+) -> Result<FileSearchOutcome, String> {
     control.check()?;
-    let Some(sample) = read_text_sample(&mut source).ok().flatten() else {
-        return Ok(());
+    let sample = match read_text_sample(&mut source) {
+        Ok(Some(sample)) => sample,
+        Ok(None) => return Ok(FileSearchOutcome::NotText),
+        Err(error) => return Ok(FileSearchOutcome::Unreadable(error)),
     };
     let mut source = Cursor::new(sample).chain(source);
     let mut file_window = window.clone();
@@ -396,13 +422,13 @@ fn search_into(
         control.check()?;
         let n = match source.read(&mut chunk) {
             Ok(n) => n,
-            Err(_) => return Ok(()),
+            Err(error) => return Ok(FileSearchOutcome::Unreadable(error)),
         };
         pending.extend_from_slice(&chunk[..n]);
-        let (valid, incomplete) = match std::str::from_utf8(&pending) {
-            Ok(text) => (text.len(), false),
-            Err(error) if error.error_len().is_none() && n != 0 => (error.valid_up_to(), true),
-            Err(_) => return Ok(()),
+        let valid = match std::str::from_utf8(&pending) {
+            Ok(text) => text.len(),
+            Err(error) if error.error_len().is_none() && n != 0 => error.valid_up_to(),
+            Err(_) => return Ok(FileSearchOutcome::NotText),
         };
         let text = std::str::from_utf8(&pending[..valid]).expect("validated prefix");
         for ch in text.chars() {
@@ -436,9 +462,6 @@ fn search_into(
         }
         pending.drain(..valid);
         if n == 0 {
-            if incomplete || !pending.is_empty() {
-                return Ok(());
-            }
             break;
         }
     }
@@ -449,7 +472,7 @@ fn search_into(
         file_window.commit_line(&line_window);
     }
     *window = file_window;
-    Ok(())
+    Ok(FileSearchOutcome::Searched)
 }
 
 fn push_search_character(ch: char, window: &mut SearchWindow, matcher: &mut LineMatcher) {
@@ -714,6 +737,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(val["output"], "sub/notes.txt:2: target here");
+    }
+
+    #[tokio::test]
+    async fn explicitly_named_files_report_missing_and_non_text_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("binary.bin"), b"\0needle").unwrap();
+        for (path, expected) in [
+            ("absent.txt", "Cannot search"),
+            ("binary.bin", "Not a UTF-8 text file"),
+        ] {
+            let error = tool(&dir)
+                .execute(json!({"path": path, "pattern": "needle"}), &ctx(&dir))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected) && error.contains(path), "{error}");
+        }
     }
 
     #[tokio::test]
