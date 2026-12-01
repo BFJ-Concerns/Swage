@@ -344,12 +344,16 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
             .await;
-    let (tool_root, allowed_paths) = resolve_agent_tool_root_from_policy(
+    let (tool_root, mut allowed_paths) = resolve_agent_tool_root_from_policy(
         &state.config_root,
         &workspace_policy,
         &topic.location(),
         session_id,
     );
+    // Work in the topic with no session of its own yet takes what the person
+    // allowed for the topic's sessions and for every session.
+    let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
+    append_remembered_write_locations(&mut allowed_paths, &answers, None);
     let mut agent_config = build_agent_config_with_workspace(
         agent_id,
         config,
@@ -357,6 +361,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         &tool_root,
         allowed_paths,
     );
+    agent_config.remembered_answers = answers.subjects();
     agent_config.tool_output_directory = Some(managed_scratch_workspace(
         &state.config_root,
         &topic.location(),

@@ -1258,6 +1258,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                 vec![tool_root.path.clone()],
                 tool_root.source,
             );
+            // A placed worker's directory is its whole filesystem authority.
+            target_agent_config.remembered_answers.retain(|subject| {
+                subject.kind() != swage_protocol::client::question::QuestionKind::Location
+            });
         }
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
