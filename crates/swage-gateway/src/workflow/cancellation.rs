@@ -2,9 +2,7 @@
 //!
 //! A cancellation is claimed in the record before it takes effect, so a
 //! cancellation and a wake that race settle one way. It settles the entries
-//! it caught in flight and writes the run's terminal records. A parked
-//! run's claim records the request in the same write as its settlement, so
-//! a cancellation is never recorded without its request, nor the reverse.
+//! it caught in flight and writes the run's terminal records.
 
 use axum::extract::State;
 use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunEnding};
@@ -56,30 +54,21 @@ pub(super) async fn recorded_cancellation(
         .transpose()
 }
 
-/// The audit event that records a cancellation request: what
-/// `recorded_cancellation` reads back.
-fn cancellation_request_event(
-    id: Uuid,
-    cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
-) -> NewAuditEvent {
-    NewAuditEvent {
-        id: Uuid::new_v4().to_string(),
-        session_id: None,
-        entity_kind: "workflow_run".into(),
-        entity_id: id.to_string(),
-        event_kind: "cancellation_requested".into(),
-        summary: "Workflow cancellation requested through the API".into(),
-        metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
-    }
-}
-
 async fn record_cancellation_request(
     storage: &dyn Storage,
     id: Uuid,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> Result<(), ApiError> {
     storage
-        .create_audit_event(cancellation_request_event(id, cancellation))
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "workflow_run".into(),
+            entity_id: id.to_string(),
+            event_kind: "cancellation_requested".into(),
+            summary: "Workflow cancellation requested through the API".into(),
+            metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
+        })
         .await
         .map_err(internal)?;
     Ok(())
@@ -158,13 +147,7 @@ pub async fn cancel_run(
         let account = serde_json::to_value(account).expect("terminal account serialises to JSON");
         let claimed = state
             .storage
-            .try_cancel_parked_workflow_run(
-                id,
-                account,
-                journal_error,
-                journal_termination,
-                cancellation_request_event(id, &cancellation),
-            )
+            .try_cancel_parked_workflow_run(id, account, journal_error, journal_termination)
             .await
             .map_err(internal)?;
         if !claimed {
@@ -188,6 +171,7 @@ pub async fn cancel_run(
                 "workflow run {id} is no longer parked; not cancelling"
             )));
         }
+        record_cancellation_request(state.storage.as_ref(), id, &cancellation).await?;
         if placements.is_empty() {
             state.worktree_host.release(id).await;
         }
