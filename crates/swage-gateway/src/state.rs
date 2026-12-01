@@ -554,6 +554,16 @@ impl AppState {
         self.clear_restart_required();
     }
 
+    /// Swap the live provider alone — once installed plugins have loaded
+    /// and can serve the provider entries they speak for — leaving the
+    /// configuration and tool dispatcher as they are.
+    pub fn replace_provider(&self, provider: Arc<dyn LlmProvider>) {
+        *self
+            .runtime_provider
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = provider;
+    }
+
     /// Swap the live tool dispatcher alone — after a plugin install adds
     /// tools — leaving the configuration and provider as they are.
     pub fn replace_tool_dispatcher(&self, tool_dispatcher: ToolDispatcher) {

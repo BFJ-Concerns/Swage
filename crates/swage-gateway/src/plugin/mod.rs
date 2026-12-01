@@ -17,6 +17,7 @@ mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
 pub mod process;
+pub mod provider;
 pub mod slot;
 pub mod tool;
 

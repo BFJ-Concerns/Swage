@@ -44,6 +44,9 @@ pub enum Protocol {
     Google,
     OpenRouter,
     Codex,
+    /// An endpoint an installed plugin's provider adapter speaks for; the
+    /// entry's `adapter` names it.
+    Plugin,
 }
 
 /// What a provider does with a request that would carry its credential over
@@ -75,6 +78,10 @@ pub struct ProviderEndpointConfig {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// For a `plugin` provider, the installed adapter that speaks the
+    /// endpoint's request shape, as `<plugin>/<provider>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<PathBuf>,
     /// How long a held worker's session may sit idle on this route before a
@@ -101,6 +108,7 @@ impl Default for ProviderEndpointConfig {
             api_key_env: None,
             base_url: None,
             command: None,
+            adapter: None,
             state_dir: None,
             worker_staleness_threshold_ms: None,
             plaintext_credentials: PlaintextCredentialPolicy::Warn,

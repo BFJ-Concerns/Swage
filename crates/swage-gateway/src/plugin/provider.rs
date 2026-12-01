@@ -1,0 +1,228 @@
+//! An installed plugin's model provider, as a configured provider entry
+//! reaches it.
+//!
+//! A `plugin` provider entry names its adapter as `<plugin>/<provider>`.
+//! The plugin's isolate translates: it reads the endpoint's model listing
+//! into the catalogue Settings offers, turns each round's request into the
+//! endpoint's body and the endpoint's answer back into ordered output.
+//! Everything else is the gateway's, as for a built-in adapter: the address
+//! and credential come from the provider entry and the governed secret
+//! system, the request is sent by [`swage_provider::TranslatedProvider`]
+//! under the turn's cancellation, and the body sent is the one recorded.
+//!
+//! The adapter is looked up at each call, so an upgrade, a reload after a
+//! termination or a change of enablement takes effect at the next round
+//! without rebuilding the provider. A plugin not installed, not serving or
+//! not enabled for the install serves nothing and sends nothing.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use swage_core::{CompletionRequest, ProviderError};
+use swage_plugin::{PluginError, PluginRuntime, ProviderDeclaration};
+use swage_protocol::client::settings::DiscoveredModel;
+use swage_protocol::plugin::provider::ProviderReply;
+use swage_provider::EndpointTranslator;
+use swage_storage::store::Storage;
+
+use super::{Execution, PluginService};
+
+/// The adapter a `plugin` provider entry names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterRef {
+    pub plugin: String,
+    pub provider: String,
+}
+
+impl AdapterRef {
+    /// Read `<plugin>/<provider>`; configuration validation refuses any
+    /// other form, so `None` here is an entry that did not validate.
+    pub fn parse(adapter: &str) -> Option<Self> {
+        let (plugin, provider) = adapter.split_once('/')?;
+        (!plugin.is_empty() && !provider.is_empty()).then(|| Self {
+            plugin: plugin.to_owned(),
+            provider: provider.to_owned(),
+        })
+    }
+
+    fn label(&self) -> String {
+        format!("{}/{}", self.plugin, self.provider)
+    }
+}
+
+impl PluginService {
+    /// The isolate and declaration serving `adapter`, when its plugin is
+    /// installed, serving, enabled for the install, and declares it. A
+    /// provider entry is install-wide, so the install's enablement is the
+    /// one that governs it.
+    pub fn provider_adapter(
+        &self,
+        adapter: &AdapterRef,
+    ) -> Option<(Arc<PluginRuntime>, ProviderDeclaration)> {
+        let Execution::Isolate(runtime) = self.execution_of(&adapter.plugin, None)? else {
+            return None;
+        };
+        let declaration = self
+            .read()
+            .get(&adapter.plugin)?
+            .manifest
+            .provides
+            .providers
+            .iter()
+            .find(|declared| declared.name == adapter.provider)?
+            .clone();
+        Some((runtime, declaration))
+    }
+}
+
+/// Translates through an installed plugin's isolate.
+pub struct PluginEndpointTranslator {
+    plugins: Arc<PluginService>,
+    storage: Arc<dyn Storage>,
+    adapter: AdapterRef,
+    label: String,
+}
+
+impl PluginEndpointTranslator {
+    pub fn new(
+        plugins: Arc<PluginService>,
+        storage: Arc<dyn Storage>,
+        adapter: AdapterRef,
+    ) -> Self {
+        let label = adapter.label();
+        Self {
+            plugins,
+            storage,
+            adapter,
+            label,
+        }
+    }
+
+    fn runtime(&self) -> Result<Arc<PluginRuntime>, ProviderError> {
+        self.plugins
+            .provider_adapter(&self.adapter)
+            .map(|(runtime, _)| runtime)
+            .ok_or_else(|| unavailable(&self.adapter))
+    }
+
+    /// A failed translation, recorded as a termination where the isolate
+    /// hit a limit, as for any other door into the plugin.
+    async fn failed(&self, step: &str, error: PluginError) -> ProviderError {
+        if let PluginError::Terminated(termination) = &error {
+            super::record_termination(
+                self.storage.as_ref(),
+                swage_provider::attribution::current_attribution()
+                    .map(|attribution| attribution.session_id),
+                &self.adapter.plugin,
+                &self.adapter.provider,
+                termination.reason(),
+                serde_json::json!({ "provider": self.adapter.provider, "step": step }),
+            )
+            .await;
+        }
+        ProviderError::ProviderAnomaly(format!(
+            "the adapter '{}' could not {step}: {error}",
+            self.label
+        ))
+    }
+}
+
+fn unavailable(adapter: &AdapterRef) -> ProviderError {
+    ProviderError::InvalidConfig {
+        message: format!(
+            "the plugin '{}' that serves provider '{}' is not installed, enabled and serving",
+            adapter.plugin, adapter.provider
+        ),
+    }
+}
+
+#[async_trait]
+impl EndpointTranslator for PluginEndpointTranslator {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn completion_path(&self) -> Option<String> {
+        self.plugins
+            .provider_adapter(&self.adapter)
+            .map(|(_, declaration)| declaration.completion_path)
+    }
+
+    async fn prepare(
+        &self,
+        default_model: &str,
+        request: &CompletionRequest,
+    ) -> Result<Value, ProviderError> {
+        match self
+            .runtime()?
+            .provider_request(&self.adapter.provider, default_model, request)
+            .await
+        {
+            Ok(body) => Ok(body),
+            Err(error) => Err(self.failed("prepare the request", error).await),
+        }
+    }
+
+    async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError> {
+        match self
+            .runtime()?
+            .provider_reply(&self.adapter.provider, answer)
+            .await
+        {
+            Ok(reply) => Ok(reply),
+            Err(error) => Err(self.failed("read the reply", error).await),
+        }
+    }
+}
+
+/// The models the endpoint lists, read through the plugin's adapter: GET
+/// the declared listing route under `base_url`, with the provider's
+/// credential where it has one, and hand the document to the isolate.
+pub async fn discover_models(
+    plugins: &PluginService,
+    adapter: &AdapterRef,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    let (runtime, declaration) = plugins
+        .provider_adapter(adapter)
+        .ok_or_else(|| unavailable(adapter))?;
+    let url = format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        declaration.models_path
+    );
+    let mut get = reqwest::Client::new()
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(30));
+    if let Some(key) = api_key {
+        get = get.bearer_auth(key);
+    }
+    let response = get
+        .send()
+        .await
+        .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ProviderError::HttpError {
+            status: status.as_u16(),
+            body: response.text().await.unwrap_or_default(),
+        });
+    }
+    let listing: Value = response.json().await.map_err(|error| {
+        ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
+    })?;
+    runtime
+        .provider_models(&adapter.provider, &listing)
+        .await
+        .map_err(|error| {
+            ProviderError::InvalidResponse(format!(
+                "the adapter '{}' could not read the model listing: {error}",
+                adapter.label()
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests;

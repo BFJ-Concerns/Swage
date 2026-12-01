@@ -54,6 +54,6 @@ pub fn documented_effort_capability(
             openai::model_effort_capability(model)
         }
         Protocol::Google => google::google_effort_capability(model),
-        Protocol::Codex => None,
+        Protocol::Codex | Protocol::Plugin => None,
     }
 }

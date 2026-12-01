@@ -254,7 +254,7 @@ fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
         swage_config::Protocol::Google => "https://generativelanguage.googleapis.com",
         swage_config::Protocol::OpenRouter => "https://openrouter.ai/api/v1",
         // Harness-backed providers never construct ProviderConfig.
-        swage_config::Protocol::Codex => "",
+        swage_config::Protocol::Codex | swage_config::Protocol::Plugin => "",
     }
 }
 
@@ -642,6 +642,7 @@ mod tests {
     fn provider_config_try_from_missing_env_var() {
         // Use a name that is extremely unlikely to be set.
         let provider = swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             protocol: swage_config::Protocol::Anthropic,
             api_key_secret_ref: None,
@@ -673,6 +674,7 @@ mod tests {
     #[test]
     fn provider_config_try_from_resolves_env_var() {
         let provider = swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             protocol: swage_config::Protocol::Anthropic,
             api_key_secret_ref: None,

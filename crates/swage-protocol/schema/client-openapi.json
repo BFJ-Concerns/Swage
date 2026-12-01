@@ -3984,11 +3984,24 @@
             "const": "openai-responses",
             "description": "The OpenAI Responses API — the envelope GPT-family models are\naddressed with by their native harness.",
             "type": "string"
+          },
+          {
+            "const": "plugin",
+            "description": "An endpoint an installed plugin's provider adapter speaks for.",
+            "type": "string"
           }
         ]
       },
       "ProviderSettings": {
         "properties": {
+          "adapter": {
+            "default": null,
+            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "api_key_env": {
             "type": [
               "string",
@@ -4653,6 +4666,14 @@
       },
       "SaveProviderSettings": {
         "properties": {
+          "adapter": {
+            "default": null,
+            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "api_key": {
             "default": null,
             "type": [
