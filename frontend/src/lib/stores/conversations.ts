@@ -86,6 +86,12 @@ export interface ConversationStore {
     },
     conversationId?: string | null,
   ): void;
+  /**
+   * Put the gateway's record of a request that ended before any reply in
+   * place of the pending copy the client sent under `clientId`: its id, its
+   * turn and why that turn failed.
+   */
+  adoptSettledRequest?(message: WireMessageView, clientId: string, conversationId: string): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
   refreshActiveConversation(): Promise<void>;
@@ -175,40 +181,6 @@ export function createConversationStore(): ConversationStore {
     if (get(activeConversationStore)?.id === conversation.id) {
       activeConversationStore.set(conversation);
     }
-  }
-
-  // Give a settled request that the live view never saw recorded its
-  // recorded row's identity, keeping everything else the view settled. The
-  // row must be one this view has not shown — neither its id nor its turn
-  // on any message here — and a turn that ended with no reply, so a send
-  // that never reached the gateway cannot take an earlier request's turn.
-  async function adoptRecordedRequest(conversationId: string, settled: MessageView): Promise<void> {
-    const threadId = get(activeThreadIdStore);
-    const recorded = threadId !== null
-      ? (await api.getThread(threadId)).messages
-      : (await api.getConversation(conversationId)).messages;
-    const current = get(activeConversationStore);
-    if (current?.id !== conversationId || get(activeThreadIdStore) !== threadId) return;
-    const index = current.messages.indexOf(settled);
-    if (index < 0) return;
-    const shownIds = new Set(current.messages.map((message) => message.id).filter(Boolean));
-    const shownTurns = new Set(current.messages.map((message) => message.turn_id).filter(Boolean));
-    const repliedTurns = new Set(recorded
-      .filter((message) => message.role === "assistant")
-      .map((message) => message.turn_id));
-    const row = recorded.findLast((message) =>
-      message.role === "user" && message.content === settled.content &&
-      !!message.turn_id && !shownTurns.has(message.turn_id) &&
-      !(message.id && shownIds.has(message.id)) && !repliedTurns.has(message.turn_id));
-    if (!row) return;
-    const messages = [...current.messages];
-    messages[index] = {
-      ...settled,
-      ...(row.id === undefined ? {} : { id: row.id }),
-      turn_id: row.turn_id,
-      ...(row.thread_id === undefined ? {} : { thread_id: row.thread_id }),
-    };
-    activeConversationStore.set({ ...current, messages });
   }
 
   function rememberDrained(conversationId: string, ids: string[]): void {
@@ -459,15 +431,27 @@ export function createConversationStore(): ConversationStore {
       };
       messages[index] = settledMessage;
       activeConversationStore.set({ ...activeConversation, messages });
-      // No live event names a turn that ended before any reply, so the
-      // request takes its recorded identity from the gateway's record —
-      // its turn's record and a branch both open from there.
-      if (settledMessage.turn_id === undefined) {
-        void adoptRecordedRequest(activeConversation.id, settledMessage).catch(() => {
-          // A failed read leaves the request as it was settled; a reload
-          // shows its record.
-        });
-      }
+    },
+
+    adoptSettledRequest(message, clientId, conversationId) {
+      const activeConversation = get(activeConversationStore);
+      if (!activeConversation || activeConversation.id !== conversationId) return;
+      const index = activeConversation.messages.findLastIndex((shown) => shown.client_id === clientId);
+      if (index < 0) return;
+      const { attachments: _shown, ...pending } = activeConversation.messages[index]!;
+      const messages = [...activeConversation.messages];
+      // The recorded row's identity, text, attachments and cause; the live
+      // turn state stays the view's, settled by the turn's own ending.
+      messages[index] = {
+        ...pending,
+        id: message.id,
+        content: message.content,
+        thread_id: message.thread_id,
+        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+        ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
+        ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
+      };
+      activeConversationStore.set({ ...activeConversation, messages });
     },
 
     appendQueuedMessage(queued, conversationId) {

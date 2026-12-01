@@ -177,6 +177,15 @@ pub enum ServerEvent {
         client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
+    /// A message a client sent ended its turn before any reply: the message
+    /// as the conversation records it — its own id, its turn, and why the
+    /// turn failed — so the view that sent it, found by the client id it
+    /// carried, shows what a reload would and can open the turn's record.
+    RequestSettled {
+        session_id: Uuid,
+        client_id: Uuid,
+        message: super::conversation::MessageView,
+    },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.
     QueueDrained {

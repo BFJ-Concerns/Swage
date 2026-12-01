@@ -88,6 +88,36 @@ describe("queued input display", () => {
       .toEqual({ messages: ["ping"], queued: ["ping"], labelled: true });
   });
 
+  it("gives a request that failed before any reply its recorded identity and cause", async () => {
+    const { streaming, connection } = await openConversation();
+    streaming.startTurn("/review the plan");
+    const clientId = connection.sendMessage.mock.calls[0][5];
+    const recorded: MessageView = {
+      id: "recorded", thread_id: "root-1", turn_id: "refused-turn", role: "user", origin: "user",
+      content: "the plan", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed",
+      tool_calls: [], failure_message: "config error: unreadable agent config",
+    };
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "request_settled", session_id: "conv-1", client_id: clientId, message: recorded }, "conv-1");
+      streaming.handleServerEvent({ type: "error", code: "invalid_config", message: "config error: unreadable agent config" }, "conv-1");
+    });
+    const rows = Array.from(document.querySelectorAll('[aria-label="Your message"]'));
+    expect(rows.map((row) => row.querySelector(".message-content")?.textContent?.trim())).toEqual(["the plan"]);
+    expect(document.body.textContent).toContain("config error: unreadable agent config");
+    expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
+  });
+
+  it("leaves a pending send alone when another client's request settles", async () => {
+    const { conversation, streaming } = await openConversation();
+    streaming.startTurn("mine");
+    flushSync(() => streaming.handleServerEvent({ type: "request_settled", session_id: "conv-1", client_id: "someone-else", message: {
+      id: "theirs", thread_id: "root-1", turn_id: "their-turn", role: "user", origin: "user", content: "theirs",
+      attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", tool_calls: [],
+    } }, "conv-1"));
+    expect(conversation.activeConversation?.messages.map(({ content, turn_id }) => ({ content, turn_id })))
+      .toEqual([{ content: "mine", turn_id: undefined }]);
+  });
+
   it("replaces the optimistic send when its queued acknowledgement arrives after drain", async () => {
     const { streaming, connection } = await openConversation();
     streaming.startTurn("a late acknowledgement");

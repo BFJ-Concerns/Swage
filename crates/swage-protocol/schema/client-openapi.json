@@ -5920,6 +5920,33 @@
             "type": "object"
           },
           {
+            "description": "A message a client sent ended its turn before any reply: the message\nas the conversation records it — its own id, its turn, and why the\nturn failed — so the view that sent it, found by the client id it\ncarried, shows what a reload would and can open the turn's record.",
+            "properties": {
+              "client_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "message": {
+                "$ref": "#/components/schemas/MessageView"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "request_settled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "client_id",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A batch of queued messages became a turn. A view joining while\nthat turn is active receives this event before its live output.",
             "properties": {
               "queued_ids": {

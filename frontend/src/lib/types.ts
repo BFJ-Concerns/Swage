@@ -250,6 +250,7 @@ const serverEventKinds = {
   message_queued: true,
   queue_drained: true,
   queued_message_sent: true,
+  request_settled: true,
   message_appended: true,
 } satisfies Record<KnownServerEventType, true>;
 

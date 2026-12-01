@@ -24263,6 +24263,51 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
     );
 }
 
+/// The client that sent a refused request learns what it became — the message
+/// as recorded, with its turn and cause — since no live event names a turn
+/// that ended before any reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_request_tells_its_client_what_was_recorded() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::new(MockStorage::new()),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+
+    let error = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello").with_client_id(Some(client_id)),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect_err("an unreadable agent configuration refuses the turn");
+
+    let settled = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::RequestSettled {
+                session_id: settled_session,
+                client_id: settled_client,
+                message,
+            } => Some((settled_session, settled_client, message)),
+            _ => None,
+        })
+        .expect("the client learns what its request became");
+    assert_eq!((settled.0, settled.1), (session_id, client_id));
+    assert_eq!(settled.2.content, "Hello");
+    assert!(settled.2.turn_id.is_some());
+    assert_eq!(settled.2.failure_message, Some(error.to_string()));
+}
+
 /// A person's message refused at admission — here by an agent configuration
 /// file that cannot be read — reads after a reload as it did live: the
 /// message stays in the conversation, and its turn carries the cause.
