@@ -233,7 +233,11 @@ impl SearchWindow {
                 self.boundary = true;
             }
             let end = self.total_bytes + ch.len_utf8();
-            if self.total_bytes >= self.offset && end <= self.offset.saturating_add(self.limit) {
+            // A page beginning at a wide character includes it whole even
+            // when that character alone exceeds the byte budget.
+            if self.total_bytes == self.offset
+                || (self.total_bytes > self.offset && end <= self.offset.saturating_add(self.limit))
+            {
                 self.output.push(ch);
             }
             self.total_bytes = end;
@@ -737,6 +741,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(val["output"], "sub/notes.txt:2: target here");
+    }
+
+    #[tokio::test]
+    async fn continuation_advances_when_a_character_is_wider_than_the_budget() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("x"), "match 😀\nmatch again\n").unwrap();
+        let tool = tool_with_limit(&dir, 3);
+        let ctx = ctx(&dir);
+        let mut arguments = json!({"path": "x", "pattern": "match"});
+        let mut offset = 0;
+        let mut output = String::new();
+        loop {
+            let result = tool.execute(arguments, &ctx).await.unwrap();
+            output.push_str(result["output"].as_str().unwrap());
+            let Some(next) = result["next_offset_bytes"].as_u64() else {
+                break;
+            };
+            assert!(next > offset, "continuation stalled: {result}");
+            assert_eq!(next as usize, output.len());
+            offset = next;
+            arguments = result["follow_up"]["arguments"].clone();
+        }
+        assert_eq!(output, "x:1: match 😀\nx:2: match again");
     }
 
     #[tokio::test]
