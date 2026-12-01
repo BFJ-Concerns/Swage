@@ -72,7 +72,7 @@ async fn resumed_run_reapplies_its_persisted_dispatch_bound_after_a_grant_change
     )
     .expect("write original grant");
     let source =
-        r#"return await agent("continue bounded work", {agent: "default", maxAttempts: 1});"#;
+        r#"return await agent("continue bounded work", {agent: "gateway", maxAttempts: 1});"#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {
             source: Some(source.into()),
@@ -217,6 +217,7 @@ async fn workflow_agent_call_records_requested_skills_in_its_child_report() {
 
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
+    crate::turn::tests::register_test_agent(storage.as_ref(), "workflow-worker").await;
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -490,7 +491,7 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
         rx,
     ));
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         elements: Some(vec!["current-work".into()]),
         variables: Some(std::collections::BTreeMap::from([(
             "owner".into(),
@@ -676,6 +677,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
     )
     .expect("write workflow skill");
     for (agent, allow) in [("lead", "shell"), ("worker", "shell")] {
+        crate::turn::tests::register_test_agent(storage.as_ref(), agent).await;
         let agent_dir = swage_home.path().join("general/agents").join(agent);
         std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
         std::fs::write(
@@ -1777,7 +1779,7 @@ async fn a_continuation_cannot_change_its_task_definition() {
 
 async fn run_declared_fallback(state: &AppState, topic_id: Uuid, model: &str) -> Uuid {
     let source = format!(
-        r#"return await agent("answer", {{ agent: "default", model: {model:?}, fallbackModel: "fallback" }});"#
+        r#"return await agent("answer", {{ agent: "gateway", model: {model:?}, fallbackModel: "fallback" }});"#
     );
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -1832,13 +1834,13 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         const refusals = [];
         for (const options of [{ effort: "max", minEffort: "xhigh" }, { minEffort: "low" }]) {
             try {
-                await agent("answer", { agent: "default", model: "pinned", ...options });
+                await agent("answer", { agent: "gateway", model: "pinned", ...options });
             } catch (error) {
                 refusals.push(`${error.name}: ${error.message}`);
             }
         }
         const answer = await agent("answer", {
-            agent: "default", model: "pinned", effort: "high", minEffort: "medium",
+            agent: "gateway", model: "pinned", effort: "high", minEffort: "medium",
         });
         return { refusals, answer };
     "#;
@@ -1887,7 +1889,7 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
     assert_eq!(refused, 2, "each refusal is journalled with its call");
     assert_eq!(
         storage
-            .list_sessions_by_agent_id("default")
+            .list_sessions_by_agent_id("gateway")
             .await
             .expect("worker sessions")
             .len(),
@@ -1944,9 +1946,9 @@ async fn successful_agent_calls_journal_the_effective_catalogue_model() {
         Path(topic_id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
-                const pinned = await agent("pinned", { agent: "default", model: "pinned" });
-                const defaultModel = await agent("default", { agent: "default" });
-                const task = await agent("task", { agent: "default", task: "task-overlay" });
+                const pinned = await agent("pinned", { agent: "gateway", model: "pinned" });
+                const defaultModel = await agent("default", { agent: "gateway" });
+                const task = await agent("task", { agent: "gateway", task: "task-overlay" });
                 return { pinned, defaultModel, task };
             "#
             .into(),
@@ -2198,7 +2200,7 @@ async fn declared_fallback_spends_only_its_provider_route() {
         State(state.clone()),
         Path(topic_id),
         Json(StartInlineWorkflowRunRequest {
-            source: r#"return await agent("answer", { agent: "default", model: "pinned", fallbackModel: "fallback" });"#.into(),
+            source: r#"return await agent("answer", { agent: "gateway", model: "pinned", fallbackModel: "fallback" });"#.into(),
             args: Value::Null,
             budget: Some(budget),
         }),
@@ -2243,7 +2245,7 @@ async fn declared_fallback_refuses_an_exhausted_provider_route_before_dispatch()
             source: r#"
                 try {
                     await agent("answer", {
-                        agent: "default", model: "pinned", fallbackModel: "fallback"
+                        agent: "gateway", model: "pinned", fallbackModel: "fallback"
                     });
                 } catch (error) {
                     return error.name;
@@ -2297,7 +2299,7 @@ async fn declared_fallback_on_an_unconfigured_route_uses_the_fallback_ledger() {
             source: r#"
                 try {
                     await agent("answer", {
-                        agent: "default", model: "pinned", fallbackModel: "fallback"
+                        agent: "gateway", model: "pinned", fallbackModel: "fallback"
                     });
                 } catch (error) {
                     return error.name;
@@ -2333,7 +2335,7 @@ async fn declared_fallback_does_not_retry_a_call_rejected_before_dispatch() {
     let (state, storage, provider, topic_id) =
         fallback_test_state(vec![scripted_text_output("fallback answer")]).await;
     let source = r#"return await agent("answer", {
-        agent: "default", model: "pinned", fallbackModel: "fallback",
+        agent: "gateway", model: "pinned", fallbackModel: "fallback",
         schema: {type: 17}
     });"#;
     let Json(started) = start_inline_run(
@@ -2435,7 +2437,7 @@ async fn declared_fallback_retries_a_pre_output_failure_with_tools_configured() 
     )
     .await;
     let source = r#"return await agent("answer", {
-        agent: "default", model: "pinned", fallbackModel: "fallback", tools: ["echo"]
+        agent: "gateway", model: "pinned", fallbackModel: "fallback", tools: ["echo"]
     });"#;
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -2483,10 +2485,10 @@ async fn continuation_ignores_declared_fallback_and_keeps_its_creation_model() {
     ])
     .await;
     let source = r#"
-        const worker = agentStart("create", { agent: "default", model: "pinned" });
+        const worker = agentStart("create", { agent: "gateway", model: "pinned" });
         await worker.result;
         return await agent("continue", {
-            agent: "default", session: worker.session, fallbackModel: "fallback"
+            agent: "gateway", session: worker.session, fallbackModel: "fallback"
         });
     "#;
     let Json(started) = start_inline_run(
@@ -2838,7 +2840,7 @@ async fn a_worker_call_records_what_it_was_dispatched_with_and_what_it_resolved(
     let call = only_agent_call(&detail);
     let dispatch = call.dispatch.as_ref().expect("dispatch record");
     assert_eq!(dispatch.prompt, "read the briefing");
-    assert_eq!(dispatch.agent_definition_id.as_deref(), Some("default"));
+    assert_eq!(dispatch.agent_definition_id.as_deref(), Some("gateway"));
     assert_eq!(
         dispatch.requested_effort,
         Some(swage_protocol::client::settings::Effort::Low)
@@ -3021,4 +3023,61 @@ async fn session_agent_names_cover_platform_and_topic_definitions() {
             .expect("reload");
         assert_eq!(loaded.agent_display_name, expected);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_agent_call_admits_only_a_visible_selectable_agent() {
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const refusals = [];
+                for (const agentId of ["memory-curator", "../outside", "unregistered"]) {
+                    try { await agent("must not run", { agent: agentId }); refusals.push(null); }
+                    catch (error) { refusals.push(error.message); }
+                }
+                return refusals;
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    crate::workflow::test_support::wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    let refusals = run.final_output.expect("refusals");
+    for (index, expected) in [
+        "platform's own agent",
+        "is not an agent id",
+        "no agent definition named 'unregistered'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            refusals[index]
+                .as_str()
+                .is_some_and(|message| message.contains(expected)),
+            "call {index} is refused with {expected:?}: {refusals}"
+        );
+    }
+    assert!(
+        storage
+            .list_sessions_by_agent_id("memory-curator")
+            .await
+            .expect("sessions")
+            .is_empty(),
+        "no worker session runs as the curator"
+    );
 }

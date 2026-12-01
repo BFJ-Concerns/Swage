@@ -150,7 +150,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .send_agent_message_in_topic(
             default_topic.id,
             "agent-a",
-            "agent-b",
+            "gateway",
             "delegate",
             None,
             serde_json::json!({ "task": "summarise" }),

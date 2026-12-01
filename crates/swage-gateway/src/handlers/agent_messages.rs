@@ -30,11 +30,21 @@ pub async fn send_agent_message(
         .map_err(|e| ApiError::validation(e.to_string()))?;
     let topic_id = req.topic_id;
 
-    if kind == MessageKind::Delegate && topic_id.is_none() {
-        return Err(ApiError::validation(
-            "delegate messages require topic_id so execution uses the correct topic configuration"
-                .to_string(),
-        ));
+    if kind == MessageKind::Delegate {
+        let Some(topic_id) = topic_id else {
+            return Err(ApiError::validation(
+                "delegate messages require topic_id so execution uses the correct topic configuration"
+                    .to_string(),
+            ));
+        };
+        // A delegate runs its recipient, so the recipient is admitted as any
+        // named agent is, before the message is stored or any file is read.
+        crate::service::admit_named_agent(
+            state.storage.as_ref(),
+            &req.recipient_agent_id,
+            topic_id,
+        )
+        .await?;
     }
 
     // Durable messages are persisted first; delegate messages then start

@@ -995,6 +995,25 @@ pub(super) async fn resolve_agent_budget_route(
     Ok(Some(FALLBACK_PROVIDER_ROUTE.into()))
 }
 
+/// The agent a new workflow worker runs as. A script that names one names
+/// an agent as any caller does, admitted before its files are read; one that
+/// names none runs the workflow's own bare worker.
+pub(super) async fn admitted_call_agent(
+    state: &AppState,
+    topic_id: Uuid,
+    agent: Option<&str>,
+) -> Result<String, String> {
+    match agent {
+        Some(agent) => {
+            crate::service::admit_named_agent(state.storage.as_ref(), agent, topic_id)
+                .await
+                .map_err(|error| format!("AgentCallError: {error}"))?;
+            Ok(agent.to_owned())
+        }
+        None => Ok(BARE_WORKFLOW_AGENT_ID.to_owned()),
+    }
+}
+
 async fn resolve_agent_call_config(
     state: &AppState,
     topic_id: Uuid,
@@ -1017,10 +1036,7 @@ async fn resolve_agent_call_config(
             (session.agent_id, session.selected_model_id, task_id)
         }
         None => (
-            request
-                .agent
-                .clone()
-                .unwrap_or_else(|| BARE_WORKFLOW_AGENT_ID.to_string()),
+            admitted_call_agent(state, topic_id, request.agent.as_deref()).await?,
             request.model.clone(),
             request.task.clone(),
         ),

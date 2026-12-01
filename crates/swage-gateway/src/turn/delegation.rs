@@ -921,6 +921,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         let topic = self.state.topic_store.get(topic_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegation topic {topic_id} no longer exists"))
         })?;
+        crate::service::admit_named_agent(self.state.storage.as_ref(), target_agent_id, topic_id)
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         let sender_filesystem_authority =
             self.filesystem_authority_for_turn(sender_turn_id).await?;
         let active_workspace_attachment_id =

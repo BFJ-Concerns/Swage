@@ -38,7 +38,7 @@ async fn external_delegate_stream_error_fails_original_message() {
         .send_agent_message_in_topic(
             default_topic.id,
             "agent-a",
-            "agent-b",
+            "gateway",
             "delegate",
             None,
             serde_json::json!({ "task": "fail during delegated work" }),
@@ -219,7 +219,7 @@ async fn external_delegate_post_executes_granted_approval_gated_tool_without_par
                 .body(axum::body::Body::from(
                     serde_json::json!({
                         "sender_agent_id": "agent-a",
-                        "recipient_agent_id": "agent-b",
+                        "recipient_agent_id": "gateway",
                         "kind": "delegate",
                         "topic_id": topic.id,
                         "payload": { "task": "Use echo" }
@@ -598,6 +598,60 @@ async fn post_delegate_message_requires_topic_id_before_persisting() {
             .is_empty(),
         "ambiguous delegate requests should fail before persistence"
     );
+}
+
+#[tokio::test]
+async fn post_delegate_message_admits_only_a_visible_selectable_recipient() {
+    use swage_storage::store::AgentMessageStore;
+
+    for (recipient, refusal) in [
+        ("memory-curator", "platform's own agent"),
+        ("../outside", "is not an agent id"),
+        ("unregistered", "no agent definition named 'unregistered'"),
+    ] {
+        let (router, storage) = make_router();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/messages")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "sender_agent_id": "agent-a",
+                            "recipient_agent_id": recipient,
+                            "kind": "delegate",
+                            "topic_id": Uuid::new_v4(),
+                            "payload": { "task": "summarise" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{recipient}"
+        );
+        let body = body_json(resp).await;
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(refusal)),
+            "{recipient}: the refusal says why: {body:?}"
+        );
+        assert!(
+            storage
+                .list_pending_for_agent(recipient)
+                .await
+                .expect("list pending messages")
+                .is_empty(),
+            "{recipient}: a refused delegate is never stored"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

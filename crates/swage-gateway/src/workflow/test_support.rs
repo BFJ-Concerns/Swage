@@ -957,7 +957,7 @@ pub(super) async fn worker_call_record_fixture(
 
 pub(super) fn worker_call_request(prompt: &str) -> AgentCallRequest {
     AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         tools: Some(vec!["file_read".into()]),
         effort: Some(swage_protocol::client::settings::Effort::Low),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())

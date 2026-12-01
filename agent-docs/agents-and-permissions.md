@@ -230,7 +230,13 @@ shadow global ones with the same id.
 `GET /api/topics/{topicId}/agent-definitions` lists a topic's effective
 registry. `POST /api/conversations` accepts `agent_id` for the default or a
 selectable authored definition visible to the target scope; other choices
-are refused.
+are refused. `service::admit_named_agent` is that admission, and every entry
+point that runs a caller-named agent applies it before reading the agent's
+files: conversation creation, conversational delegation, delegate messages on
+`POST /api/messages` (refused before the message is stored), and a
+workflow's named `agent()` call or held worker. A workflow call with no
+agent runs the reserved bare worker; the curator runs only through
+platform-origin memory curation.
 
 A shipped workflow's roles (the research sweep's researcher, organiser,
 and synthesist) are bare dispatches inside the workflow script, not

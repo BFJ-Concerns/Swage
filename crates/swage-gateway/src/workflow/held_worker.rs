@@ -12,7 +12,6 @@ use swage_storage::{NewWorkflowJournalIntent, Storage, WorkflowJournalRecord};
 use swage_workflow::{AgentCallRequest, HeldWorkerOpen, journal_args_hash};
 use uuid::Uuid;
 
-use super::agent_call::BARE_WORKFLOW_AGENT_ID;
 use super::journal::is_positional_journal_entry;
 
 use crate::state::AppState;
@@ -123,7 +122,8 @@ pub(super) async fn resolve_held_worker_open(
     topic_id: Uuid,
     mut open: HeldWorkerOpen,
 ) -> Result<HeldWorkerOpen, String> {
-    let agent_id = open.agent.as_deref().unwrap_or(BARE_WORKFLOW_AGENT_ID);
+    let agent_id =
+        &super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref()).await?;
     let topic = state
         .topic_store
         .get(topic_id)

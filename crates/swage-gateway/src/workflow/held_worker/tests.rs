@@ -127,6 +127,7 @@ async fn run_held_worker_run(
     let topic = storage.general_scope().await.expect("topic");
     let swage_home = crate::test_support::SwageHomeGuard::new();
     for agent in ["lead", "worker"] {
+        crate::turn::tests::register_test_agent(storage.as_ref(), agent).await;
         let agent_dir = swage_home.path().join("general/agents").join(agent);
         std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
         std::fs::write(
@@ -508,7 +509,7 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_opened_without_a_model_is_pinned_to_the_route_it_opened_against() {
     let source = r#"
-        const worker = await session({agent: "default"});
+        const worker = await session({agent: "gateway"});
         await send(worker, "first");
         await send(worker, "second");
         await close(worker);
@@ -633,7 +634,7 @@ async fn a_direct_call_on_a_worker_session_cannot_change_what_the_worker_was_ope
 async fn worker_staleness_counts_idle_time_from_the_turn_that_settled() {
     let turn_duration = std::time::Duration::from_millis(700);
     let source = r#"
-        const worker = await session({agent: "default"});
+        const worker = await session({agent: "gateway"});
         await send(worker, "take your time");
         const reading = await staleness(worker);
         await close(worker);
@@ -663,6 +664,7 @@ async fn worker_staleness_counts_idle_time_from_the_turn_that_settled() {
 async fn worker_staleness_uses_the_hot_applied_route_threshold() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
+    crate::turn::tests::register_test_agent(storage.as_ref(), "worker").await;
     let swage_home = crate::test_support::SwageHomeGuard::new();
     let worker_dir = swage_home.path().join("general/agents/worker");
     std::fs::create_dir_all(&worker_dir).expect("create worker config directory");
@@ -789,7 +791,7 @@ async fn held_worker_resolves_and_persists_the_fallback_model_for_continuation()
     .await;
     let source = r#"
         const worker = await session({
-            agent: "default", model: "pinned", fallbackModel: "fallback"
+            agent: "gateway", model: "pinned", fallbackModel: "fallback"
         });
         await send(worker, "create");
         const result = await send(worker, "continue");
