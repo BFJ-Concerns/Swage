@@ -45,6 +45,44 @@ use tokio_util::sync::CancellationToken;
 static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_reads_an_article_without_actionable_refs() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), fixture.host());
+    config.max_snapshot_bytes = 700;
+    let host = BrowserHost::new(config);
+
+    let observation = host
+        .navigate("article-session", &fixture.url("/article"))
+        .await
+        .expect("navigate to the article");
+    host.shutdown().await;
+    assert!(
+        observation
+            .refs
+            .values()
+            .all(|entry| entry.role == "RootWebArea")
+    );
+    assert!(
+        observation
+            .output
+            .contains("Herons are long-legged wading birds."),
+        "{}",
+        observation.output
+    );
+    let full = observation.full_snapshot.expect("full article snapshot");
+    assert!(full.contains("The last heron takes flight."), "{full}");
+    assert_eq!(
+        full.matches("Herons are long-legged wading birds.").count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -1217,6 +1255,7 @@ impl FixtureServer {
     async fn spawn() -> Self {
         let saw_login = Arc::new(AtomicBool::new(false));
         let app = Router::new()
+            .route("/article", get(read_only_article))
             .route("/login", get(login_page).post(login_post))
             .route("/prefilled", get(prefilled_form))
             .route("/prefilled-result", get(prefilled_result))
@@ -1262,6 +1301,13 @@ impl Drop for FixtureServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
+}
+
+async fn read_only_article() -> Html<String> {
+    let discussion = "<section><p>Herons find food in shallow water.</p></section>".repeat(60);
+    Html(format!(
+        "<title>Herons</title><main><article><h1>Herons</h1>         <p>Herons are long-legged wading birds.</p>{discussion}         <p>The last heron takes flight.</p></article></main>"
+    ))
 }
 
 async fn prefilled_form() -> Html<&'static str> {

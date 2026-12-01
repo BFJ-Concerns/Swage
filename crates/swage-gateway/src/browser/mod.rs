@@ -653,12 +653,7 @@ impl BrowserHost {
             self.config.max_snapshot_bytes,
             &page.masked_backend_nodes,
         );
-        if rendered.refs.is_empty()
-            || rendered
-                .refs
-                .values()
-                .all(|entry| entry.role.eq_ignore_ascii_case("RootWebArea"))
-        {
+        if !rendered.has_page_content {
             let rendered = dom_snapshot(
                 &page.page,
                 &url,
@@ -1283,6 +1278,7 @@ async fn dom_snapshot(
         full.clone()
     };
     Ok(RenderedSnapshot {
+        has_page_content: !refs.is_empty(),
         full_output: (output.len() < full.len()).then_some(full),
         output,
         refs,

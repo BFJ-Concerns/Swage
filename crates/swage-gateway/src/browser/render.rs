@@ -21,6 +21,7 @@ pub struct RenderedSnapshot {
     pub output: String,
     pub full_output: Option<String>,
     pub refs: RefTable,
+    pub(crate) has_page_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,14 +49,18 @@ pub fn render_snapshot(
     masked_backend_nodes: &HashSet<BackendNodeId>,
 ) -> RenderedSnapshot {
     let header = snapshot_header(url, title, snapshot_seq);
-    let mut renderer = Renderer::new(header.clone(), snapshot_seq, masked_backend_nodes);
+    let mut renderer = Renderer::new(header, snapshot_seq, masked_backend_nodes);
     let roots = root_nodes(nodes);
     for node in &roots {
         renderer.render_node(nodes, node, 0, false, false);
     }
-    if renderer.only_rendered_root_refs() && nodes.len() > roots.len() {
-        renderer = Renderer::new(header, snapshot_seq, masked_backend_nodes);
-        for node in nodes.iter().filter(|node| node.parent_id.is_some()) {
+    // A partial AX tree can omit the parent of a returned node.
+    if !renderer.has_page_content {
+        let ids: HashSet<_> = nodes.iter().map(|node| &node.node_id).collect();
+        for node in nodes
+            .iter()
+            .filter(|node| node.parent_id.as_ref().is_some_and(|id| !ids.contains(id)))
+        {
             renderer.render_node(nodes, node, 0, false, false);
         }
     }
@@ -66,6 +71,7 @@ pub fn render_snapshot(
         output,
         full_output: full_spill,
         refs: renderer.refs,
+        has_page_content: renderer.has_page_content,
     }
 }
 
@@ -76,6 +82,7 @@ struct Renderer {
     masked_backend_nodes: HashSet<BackendNodeId>,
     lines: Vec<RenderLine>,
     opening_started: bool,
+    has_page_content: bool,
 }
 
 impl Renderer {
@@ -91,15 +98,8 @@ impl Renderer {
             masked_backend_nodes: masked_backend_nodes.clone(),
             lines,
             opening_started: false,
+            has_page_content: false,
         }
-    }
-
-    fn only_rendered_root_refs(&self) -> bool {
-        self.refs.is_empty()
-            || self
-                .refs
-                .values()
-                .all(|entry| entry.role.eq_ignore_ascii_case("RootWebArea"))
     }
 
     fn render_node(
@@ -140,16 +140,21 @@ impl Renderer {
             );
         // A paragraph holding only a space or a line break is spacing, not the
         // lead, so the opening's protection waits for one with text.
-        let starts_opening =
-            in_main && role == "paragraph" && !self.opening_started && has_text(nodes, node);
+        let starts_opening = in_main
+            && role == "paragraph"
+            && !self.opening_started
+            && self.has_unmasked_text(nodes, node);
         self.opening_started |= starts_opening;
         let in_opening = in_opening || starts_opening;
         let name = ax_value_string(node.name.as_ref())
             .map(|name| name.trim().to_string())
             .unwrap_or_default();
+        let masked = self.is_masked(node);
         if role == "generic" && name.is_empty() && !has_interesting_state(node) {
-            for child in child_nodes(nodes, node) {
-                self.render_node(nodes, child, depth, in_main, in_opening);
+            if !masked {
+                for child in child_nodes(nodes, node) {
+                    self.render_node(nodes, child, depth, in_main, in_opening);
+                }
             }
             return;
         }
@@ -172,13 +177,16 @@ impl Renderer {
         if !name.is_empty() {
             line.push_str(&format!(" \"{}\"", escape_text(&name)));
         }
-        let masked = self.is_masked(node);
         let state_text = state_text(node, masked);
         if !state_text.is_empty() {
             line.push(' ');
             line.push_str(&state_text);
         }
         let actionable = is_actionable(node, &role);
+        if role != "RootWebArea" {
+            self.has_page_content |=
+                (!masked && !name.is_empty()) || (actionable && node.backend_dom_node_id.is_some());
+        }
         if actionable && let Some(backend_node_id) = node.backend_dom_node_id {
             // The reference token carries the snapshot that issued it, so the
             // action path can reject a ref from a superseded snapshot instead
@@ -211,6 +219,16 @@ impl Renderer {
             self.render_node(nodes, child, depth + 1, in_main, in_opening);
         }
         self.finish_render_line(line_index, actionable, in_opening);
+    }
+
+    fn has_unmasked_text(&self, nodes: &[AxNode], node: &AxNode) -> bool {
+        !should_drop(node)
+            && !self.is_masked(node)
+            && ((!node.ignored
+                && ax_value_string(node.name.as_ref()).is_some_and(|name| !name.trim().is_empty()))
+                || child_nodes(nodes, node)
+                    .into_iter()
+                    .any(|child| self.has_unmasked_text(nodes, child)))
     }
 
     fn is_masked(&self, node: &AxNode) -> bool {
@@ -298,13 +316,6 @@ fn child_nodes<'a>(nodes: &'a [AxNode], node: &AxNode) -> Vec<&'a AxNode> {
         .iter()
         .filter(|candidate| candidate.parent_id.as_ref() == Some(&node.node_id))
         .collect()
-}
-
-fn has_text(nodes: &[AxNode], node: &AxNode) -> bool {
-    ax_value_string(node.name.as_ref()).is_some_and(|name| !name.trim().is_empty())
-        || child_nodes(nodes, node)
-            .into_iter()
-            .any(|child| has_text(nodes, child))
 }
 
 fn should_drop(node: &AxNode) -> bool {
@@ -660,6 +671,41 @@ mod tests {
             "the lead was elided behind an empty paragraph:\n{}",
             rendered.output
         );
+    }
+
+    #[test]
+    fn masked_text_does_not_claim_the_opening() {
+        let lead = "Herons wait in shallow water.";
+        let nodes = vec![
+            node("1", None, "RootWebArea", "Herons", None, &["2"]),
+            node("2", Some("1"), "main", "", None, &["3", "6", "8"]),
+            node("3", Some("2"), "paragraph", "", None, &["4"]),
+            node("4", Some("3"), "generic", "", Some(15), &["5"]),
+            node("5", Some("4"), "StaticText", "Suppressed text", None, &[]),
+            node("6", Some("2"), "paragraph", "", None, &["7"]),
+            node("7", Some("6"), "StaticText", lead, None, &[]),
+            node("8", Some("2"), "paragraph", "", None, &["9"]),
+            node(
+                "9",
+                Some("8"),
+                "StaticText",
+                &"Later prose. ".repeat(80),
+                None,
+                &[],
+            ),
+        ];
+        let snapshot = render_snapshot(
+            &nodes,
+            "http://fixture/",
+            "Herons",
+            1,
+            260,
+            &HashSet::from([BackendNodeId::new(15)]),
+        );
+        assert!(snapshot.output.contains(lead), "{}", snapshot.output);
+        let full = snapshot.full_output.expect("full snapshot");
+        assert_eq!(full.matches(lead).count(), 1, "{full}");
+        assert!(!full.contains("Suppressed text"), "{full}");
     }
 
     #[test]
