@@ -19,7 +19,7 @@ use swage_core::{
 };
 
 use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
-use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder, stream_ended_early};
 
 // ---------------------------------------------------------------------------
 // Google Gemini wire types
@@ -971,6 +971,7 @@ impl LlmProvider for GoogleProvider {
             let events = sse_stream_from_bytes(response.bytes_stream());
             tokio::pin!(events);
             let mut stream = GeminiStream::default();
+            let mut saw_output = false;
 
             while let Some(event) = events.next().await {
                 let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
@@ -986,12 +987,32 @@ impl LlmProvider for GoogleProvider {
                     }
                 };
                 for chunk in chunks {
+                    saw_output |= matches!(
+                        &chunk,
+                        StreamChunk::Delta { content } if !content.is_empty()
+                    ) || matches!(chunk, StreamChunk::ToolUse { .. });
                     if tx.send(chunk).is_err() {
                         return;
                     }
                 }
             }
 
+            // A stream whose last candidate carried no finishReason was cut off.
+            // The usage it reported before ending still reaches the record.
+            if stream.finish_reason.is_none() {
+                let _ = tx.send(StreamChunk::ProviderResponseWitness(
+                    ProviderResponseWitness {
+                        http_status,
+                        usage: stream.usage.clone(),
+                        ..ProviderResponseWitness::default()
+                    },
+                ));
+                if let Some(usage) = stream.usage {
+                    let _ = tx.send(StreamChunk::Usage(usage));
+                }
+                let _ = tx.send(stream_ended_early("Gemini", saw_output));
+                return;
+            }
             let finish_reason = stream.take_finish_reason();
             if let Some(reason) = stream.stop_reason {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(

@@ -548,16 +548,21 @@ impl ResponsesProvider {
         has_tool_calls: bool,
         refused: bool,
     ) -> FinishReason {
+        // A response the output limit or the filter stopped says so even
+        // when it carries calls that finished before the stop.
+        match (status, incomplete_reason) {
+            (Some("incomplete"), Some("max_output_tokens")) => return FinishReason::Length,
+            (Some("incomplete"), Some("content_filter")) => return FinishReason::ContentFilter,
+            _ => {}
+        }
         if has_tool_calls {
             return FinishReason::ToolUse;
         }
         if refused {
             return FinishReason::Refusal;
         }
-        match (status, incomplete_reason) {
-            (Some("completed"), _) => FinishReason::Stop,
-            (Some("incomplete"), Some("max_output_tokens")) => FinishReason::Length,
-            (Some("incomplete"), Some("content_filter")) => FinishReason::ContentFilter,
+        match status {
+            Some("completed") => FinishReason::Stop,
             _ => FinishReason::Unknown,
         }
     }
@@ -612,6 +617,11 @@ impl ResponsesProvider {
                         return Vec::new();
                     };
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                        return Vec::new();
+                    }
+                    // The output limit leaves a call `incomplete`, its arguments cut
+                    // off; the `response.incomplete` that follows says why.
+                    if item.get("status").and_then(Value::as_str) == Some("incomplete") {
                         return Vec::new();
                     }
                     match Self::parse_function_call_item(item) {
