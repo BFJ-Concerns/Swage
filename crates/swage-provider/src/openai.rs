@@ -992,7 +992,7 @@ impl LlmProvider for OpenAiProvider {
             let mut output = ModelOutputWitness::default();
 
             let mut finish = None;
-            let mut usage = None;
+            let mut usage = ReportedUsage::default();
 
             let terminal = 'events: loop {
                 let event = match sse_stream.next().await {
@@ -1014,7 +1014,13 @@ impl LlmProvider for OpenAiProvider {
                 {
                     match chunk {
                         StreamChunk::Done { .. } => finish = Some(chunk),
-                        StreamChunk::Usage(_) => usage = Some(chunk),
+                        StreamChunk::Usage(reported) => {
+                            if let Some(growth) = usage.growth(reported)
+                                && tx.send(StreamChunk::Usage(growth)).is_err()
+                            {
+                                return;
+                            }
+                        }
                         StreamChunk::Error { .. } => break 'events chunk,
                         _ => {
                             if let Some(chunk) = output.observe(chunk)
@@ -1027,13 +1033,32 @@ impl LlmProvider for OpenAiProvider {
                 }
             };
 
-            // Chat Completions can report usage after the finish frame. Send
-            // the latest count once, before the terminal result.
-            if let Some(usage) = usage {
-                let _ = tx.send(usage);
-            }
             let _ = tx.send(terminal);
         })
+    }
+}
+
+/// Chat Completions reports usage as running totals for the response, in
+/// any frame, including after the finish frame. A caller sums the usage it
+/// is sent, so each report is forwarded as it arrives, as the growth over
+/// what has already been sent: counts reach the caller before an
+/// interruption, and are never counted twice.
+#[derive(Default)]
+struct ReportedUsage {
+    sent: Option<swage_core::TokenUsage>,
+}
+
+impl ReportedUsage {
+    fn growth(&mut self, reported: swage_core::TokenUsage) -> Option<swage_core::TokenUsage> {
+        let first = self.sent.is_none();
+        let sent = self.sent.get_or_insert_with(Default::default);
+        let growth = swage_core::TokenUsage {
+            input_tokens: reported.input_tokens.saturating_sub(sent.input_tokens),
+            output_tokens: reported.output_tokens.saturating_sub(sent.output_tokens),
+        };
+        sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
+        sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
+        (first || growth.input_tokens > 0 || growth.output_tokens > 0).then_some(growth)
     }
 }
 
