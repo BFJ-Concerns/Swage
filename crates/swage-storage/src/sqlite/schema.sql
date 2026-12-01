@@ -494,6 +494,43 @@ CREATE TRIGGER trg_turns_state_audit
         );
     END;
 
+-- A question is in the audit trail from the moment it is asked, with what
+-- the person was shown and the answers it offered; its settlement follows
+-- as a state transition.
+CREATE TRIGGER trg_approval_asked_audit
+    AFTER INSERT ON approval_requests
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (
+                SELECT th.session_id
+                FROM turns t
+                INNER JOIN threads th ON th.id = t.thread_id
+                WHERE t.id = NEW.turn_id
+            ),
+            'approval',
+            NEW.id,
+            'question_asked',
+            'question asked: ' || json_extract(NEW.subject, '$.kind'),
+            json_object(
+                'turn_id', NEW.turn_id,
+                'agent_id', NEW.agent_id,
+                'kind', json_extract(NEW.subject, '$.kind'),
+                'subject', json(NEW.subject),
+                'offered', json(NEW.offered),
+                'tool_name', NEW.tool_name,
+                'tool_arguments', json(NEW.tool_arguments),
+                'hook_name', NEW.hook_name,
+                'prompt', NEW.prompt,
+                'timeout_at', NEW.timeout_at,
+                'timeout_policy', NEW.timeout_policy
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
 CREATE TRIGGER trg_approval_state_audit
     AFTER UPDATE OF state ON approval_requests
     WHEN OLD.state <> NEW.state

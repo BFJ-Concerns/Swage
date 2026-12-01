@@ -1013,6 +1013,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn asking_a_question_is_in_the_audit_trail_while_it_waits() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let approval = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+
+        let events = storage.list_audit_events().await.unwrap();
+        let asked = events
+            .iter()
+            .find(|event| event.event_kind == "question_asked")
+            .expect("an audit event for the waiting question");
+        assert_eq!(asked.entity_id, approval.id.to_string());
+        assert!(asked.session_id.is_some());
+        assert_eq!(asked.metadata["kind"], "tool_call");
+        assert_eq!(asked.metadata["subject"]["tool"], "shell");
+        assert_eq!(
+            asked.metadata["offered"],
+            serde_json::json!(["once", "session"])
+        );
+        assert_eq!(asked.metadata["tool_arguments"]["cmd"], "rm -rf /tmp/test");
+        assert_eq!(asked.metadata["prompt"], "Approve shell command?");
+        assert!(asked.metadata["timeout_at"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn remembering_an_answer_is_in_the_audit_trail() {
         let storage = SqliteStorage::in_memory().unwrap();
         let (topic_id, session_id) = make_session(&storage, "p").await;
