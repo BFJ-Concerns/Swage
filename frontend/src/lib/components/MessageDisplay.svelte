@@ -561,8 +561,14 @@
             {inspectorTarget}
           />
         {/if}
-        {#if isReply && message.id !== undefined && conversationInView !== null && replyControls.length > 0}
-          <ReplyControls conversationId={conversationInView} messageId={message.id} controls={replyControls} />
+        {#if isReply && (message.id !== undefined || message.turn_id) && conversationInView !== null && replyControls.length > 0}
+          <ReplyControls
+            conversationId={conversationInView}
+            messageId={message.id}
+            turnId={message.turn_id}
+            threadId={message.thread_id ?? threadInView ?? null}
+            controls={replyControls}
+          />
         {/if}
         {#if message.id !== undefined && store?.branchFrom}
           <!-- Any recorded message is a point to branch from: the branch

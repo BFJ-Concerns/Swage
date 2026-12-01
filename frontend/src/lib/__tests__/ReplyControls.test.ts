@@ -71,6 +71,43 @@ describe("ReplyControls", () => {
   });
 });
 
+describe("ReplyControls on a reply that streamed in", () => {
+  let component: MountedComponent | undefined;
+
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    document.body.replaceChildren();
+    vi.restoreAllMocks();
+  });
+
+  it("runs on the reply the gateway recorded for its turn", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/threads/th1") {
+        return jsonResponse({
+          id: "th1", session_id: "c1", agent_id: "gateway", state: "active",
+          messages: [
+            { id: "m-old", thread_id: "th1", turn_id: "t0", role: "assistant", content: "Earlier.", timestamp: "2026-12-01T00:00:00Z" },
+            { id: "m-live", thread_id: "th1", turn_id: "t1", role: "assistant", content: "Paris.", timestamp: "2026-12-01T00:01:00Z" },
+          ],
+        });
+      }
+      return jsonResponse({ message: "12" });
+    });
+    component = mount(ReplyControls, {
+      target: document.body,
+      props: { conversationId: "c1", turnId: "t1", threadId: "th1", controls: [count] },
+    });
+    Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Count characters")!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toBe("12"));
+    expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual([
+      "/api/threads/th1",
+      "/api/conversations/c1/messages/m-live/reply-controls/reply-notes/count",
+    ]);
+  });
+});
+
 describe("listReplyControls", () => {
   afterEach(() => vi.restoreAllMocks());
 

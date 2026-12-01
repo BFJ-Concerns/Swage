@@ -2,18 +2,39 @@
   The controls installed plugins draw on one assistant reply. A control with a
   text label opens a short form for the optional text before it runs; one
   without runs when pressed. The plugin's answer, or why it failed, is shown
-  beside the controls.
+  beside the controls. A reply that streamed into this view has no recorded
+  id yet; its controls are drawn at once and address the reply the gateway
+  recorded for its turn, looked up on first use.
 -->
 <script lang="ts">
   import { invokeReplyControl, type AvailableReplyControl } from "../api/plugins";
+  import { getThread } from "../api/conversations";
 
   interface Props {
     conversationId: string;
-    messageId: string;
+    /** The reply's recorded id; absent on a reply that streamed in here. */
+    messageId?: string;
+    /** The turn that produced the reply, to find its recorded id. */
+    turnId?: string | null;
+    /** The thread the reply belongs to. */
+    threadId?: string | null;
     controls: AvailableReplyControl[];
   }
 
-  let { conversationId, messageId, controls }: Props = $props();
+  let { conversationId, messageId, turnId, threadId, controls }: Props = $props();
+  let recordedId = $state<string | null>(null);
+
+  /** The reply's recorded id: given, or the thread's reply for its turn. */
+  async function replyId(): Promise<string> {
+    const known = messageId ?? recordedId;
+    if (known) return known;
+    if (!turnId || !threadId) throw new Error("This reply has not been recorded yet.");
+    const thread = await getThread(threadId);
+    const recorded = thread.messages.findLast((message) => message.role === "assistant" && message.turn_id === turnId);
+    if (!recorded?.id) throw new Error("This reply has not been recorded yet; try again in a moment.");
+    recordedId = recorded.id;
+    return recorded.id;
+  }
   let open = $state<string | null>(null);
   let text = $state("");
   let running = $state<string | null>(null);
@@ -27,7 +48,7 @@
     running = key(available);
     outcome = null;
     try {
-      const result = await invokeReplyControl(conversationId, messageId, available, input);
+      const result = await invokeReplyControl(conversationId, await replyId(), available, input);
       outcome = { message: result.message, failed: false };
       open = null;
       text = "";
