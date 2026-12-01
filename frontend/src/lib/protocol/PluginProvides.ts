@@ -7,6 +7,10 @@ import type { ProvidedTool } from "./ProvidedTool";
  */
 export type PluginProvides = { tools: Array<ProvidedTool>,
 /**
+ * Model provider adapters, by the name declared in the package.
+ */
+providers?: Array<string>,
+/**
  * Turn slots the plugin fills, by the slot's name.
  */
 slots?: Array<string>,

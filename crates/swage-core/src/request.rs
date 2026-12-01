@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use swage_protocol::provider::{FinishReason, TokenUsage};
+
 use crate::message::ChatMessage;
 use crate::tool::{ToolCall, ToolDefinition};
 
@@ -97,13 +99,6 @@ impl LlmRequestBuilder {
             tools: self.tools,
         }
     }
-}
-
-/// Token usage statistics.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
 }
 
 /// Content-free evidence describing one provider streaming response.
@@ -299,24 +294,6 @@ pub struct ToolCompletionResponse {
     pub cost: Option<f64>,
     /// Tool calls requested by the model.
     pub tool_calls: Vec<ToolCall>,
-}
-
-/// Reason the model stopped generating tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    /// Natural end of response.
-    Stop,
-    /// Hit the max_tokens limit.
-    Length,
-    /// Model chose to invoke a tool.
-    ToolUse,
-    /// The provider explicitly refused the request.
-    Refusal,
-    /// Content was filtered by safety systems.
-    ContentFilter,
-    /// Reason not recognised or not provided.
-    Unknown,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.

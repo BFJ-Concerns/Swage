@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub use swage_protocol::provider::ToolCall;
+
 use crate::message::{ChatMessage, Role, ToolReplayPart};
 
 /// Describes a tool the agent can invoke.
@@ -21,19 +23,6 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema for the tool's input parameters.
     pub input_schema: serde_json::Value,
-}
-
-/// A specific invocation of a tool by the model.
-///
-/// `call_id` is assigned by the provider and used to correlate this call
-/// with its `ToolResult` across async execution boundaries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCall {
-    /// Provider-assigned identifier; links this call to its result.
-    pub call_id: String,
-    pub name: String,
-    /// Arguments the model supplied, matching the tool's `input_schema`.
-    pub arguments: serde_json::Value,
 }
 
 /// The outcome of executing a tool call.

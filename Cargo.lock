@@ -3599,6 +3599,7 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
+ "swage-core",
  "swage-isolate",
  "swage-protocol",
  "swage-sandbox",

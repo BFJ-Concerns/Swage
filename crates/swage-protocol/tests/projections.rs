@@ -28,6 +28,8 @@ fn repo_root() -> PathBuf {
 fn typescript_bindings_are_regenerated() {
     let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
 
+    plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
+    plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
     plugin::ContextOperation::export_all(&cfg).expect("export context operations");
     plugin::ContextProgramInput::export_all(&cfg).expect("export context input");
@@ -459,6 +461,11 @@ fn hosting_schema_is_regenerated() {
 fn plugin_process_schema_is_regenerated() {
     write_schema::<plugin::PluginProcessSurface>("plugin-process.json");
 }
+#[test]
+fn plugin_provider_schema_is_regenerated() {
+    write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");
+}
+
 fn write_schema<T: schemars::JsonSchema>(name: &str) {
     let schema = schemars::schema_for!(T);
     write_json_projection(

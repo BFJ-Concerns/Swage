@@ -113,6 +113,13 @@ impl InstalledPlugin {
                         description: tool.description.clone(),
                     })
                     .collect(),
+                providers: self
+                    .manifest
+                    .provides
+                    .providers
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect(),
                 slots: self
                     .manifest
                     .provides

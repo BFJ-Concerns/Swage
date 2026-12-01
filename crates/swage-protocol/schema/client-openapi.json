@@ -3489,6 +3489,14 @@
             },
             "type": "array"
           },
+          "providers": {
+            "default": [],
+            "description": "Model provider adapters, by the name declared in the package.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "slots": {
             "default": [],
             "description": "Turn slots the plugin fills, by the slot's name.",
