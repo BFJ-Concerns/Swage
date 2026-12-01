@@ -139,6 +139,36 @@ pub async fn invoke(
         session_tools: tokio::sync::Mutex::new(None),
         calls: Mutex::new(Vec::new()),
     });
+    // The invocation is on the record before the plugin can act, so an
+    // action cut short — a gateway stopped mid-way — still left a trace.
+    state
+        .storage
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session.id),
+            entity_kind: "plugin".to_owned(),
+            entity_id: call.plugin.to_owned(),
+            event_kind: "plugin_reply_control_started".to_owned(),
+            summary: format!(
+                "Reply control {} of plugin {} started on a reply",
+                call.control, call.plugin
+            ),
+            metadata: serde_json::json!({
+                "invocation_id": invocation_id,
+                "revision": target.revision,
+                "control": call.control,
+                "message_id": message.id,
+                "turn_id": message.turn_id,
+                "text": text,
+            }),
+        })
+        .await
+        .map_err(|error| {
+            ReplyControlError::Internal(format!(
+                "reply control '{}' was not run: its start could not be recorded ({error})",
+                call.control
+            ))
+        })?;
     let input = ReplyControlInput {
         message_id: message.id,
         content: message.content.clone(),
@@ -228,6 +258,8 @@ pub async fn invoke(
 /// record keeps it.
 #[derive(serde::Serialize)]
 struct RecordedCall {
+    /// Empty for a call refused before it was given an id.
+    call_id: String,
     tool: String,
     arguments: Value,
     status: &'static str,
@@ -384,6 +416,33 @@ impl ReplyControlHost {
         }
     }
 
+    /// Put a call the handler is about to make on the record.
+    async fn record_intent(
+        &self,
+        call_id: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<(), swage_core::StorageError> {
+        self.state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(self.session.id),
+                entity_kind: "plugin".to_owned(),
+                entity_id: self.plugin.clone(),
+                event_kind: "plugin_reply_control_call".to_owned(),
+                summary: format!("Plugin {} calls {tool} from a reply control", self.plugin),
+                metadata: serde_json::json!({
+                    "invocation_id": self.invocation_id,
+                    "call_id": call_id,
+                    "tool": tool,
+                    "arguments": arguments,
+                }),
+            })
+            .await
+            .map(drop)
+    }
+
     fn record(&self, call: RecordedCall) {
         self.calls
             .lock()
@@ -421,6 +480,7 @@ impl PluginHost for ReplyControlHost {
                     let message =
                         format!("the conversation's tools could not be prepared: {reason}");
                     self.record(RecordedCall {
+                        call_id: String::new(),
                         tool: name.to_owned(),
                         arguments,
                         status: "error",
@@ -431,8 +491,22 @@ impl PluginHost for ReplyControlHost {
             }
         }
         let tools = tools.as_ref().expect("built above");
+        let call_id = format!("{}:{}", self.invocation_id, Uuid::new_v4());
+        // As a turn's nested call is, the call is recorded before it can
+        // take effect; one whose record cannot be written does not run.
+        if let Err(error) = self.record_intent(&call_id, name, &arguments).await {
+            let message = format!("'{name}' was not run: its call could not be recorded ({error})");
+            self.record(RecordedCall {
+                call_id,
+                tool: name.to_owned(),
+                arguments,
+                status: "error",
+                result: Value::String(message.clone()),
+            });
+            return Err(refuse("HostUnavailableError", message));
+        }
         let context = SerializableToolContext {
-            call_id: Some(format!("{}:{}", self.invocation_id, Uuid::new_v4())),
+            call_id: Some(call_id.clone()),
             ..tools.context.clone()
         };
         let (ws_tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -452,6 +526,7 @@ impl PluginHost for ReplyControlHost {
                     == swage_protocol::client::conversation::ToolOutcome::Succeeded =>
             {
                 self.record(RecordedCall {
+                    call_id: call_id.clone(),
                     tool: name.to_owned(),
                     arguments,
                     status: "success",
@@ -461,6 +536,7 @@ impl PluginHost for ReplyControlHost {
             }
             Ok(output) => {
                 self.record(RecordedCall {
+                    call_id: call_id.clone(),
                     tool: name.to_owned(),
                     arguments,
                     status: "error",
@@ -471,6 +547,7 @@ impl PluginHost for ReplyControlHost {
             Err(error) => {
                 let message = error.to_string();
                 self.record(RecordedCall {
+                    call_id: call_id.clone(),
                     tool: name.to_owned(),
                     arguments,
                     status: "error",
@@ -752,6 +829,29 @@ mod tests {
         assert_eq!(
             event.metadata["tool_calls"][0]["arguments"]["path"],
             "kept.md"
+        );
+
+        // The start and the call were on the record before they took effect.
+        let all = fixture.storage.list_audit_events().await.unwrap();
+        let of_kind = |kind: &str| {
+            all.iter()
+                .filter(|event| event.event_kind == kind)
+                .collect::<Vec<_>>()
+        };
+        let started = of_kind("plugin_reply_control_started");
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            started[0].metadata["invocation_id"],
+            event.metadata["invocation_id"]
+        );
+        assert_eq!(started[0].metadata["text"], "worth keeping");
+        let intents = of_kind("plugin_reply_control_call");
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].metadata["tool"], "file_write");
+        assert_eq!(intents[0].metadata["arguments"]["path"], "kept.md");
+        assert_eq!(
+            intents[0].metadata["call_id"],
+            event.metadata["tool_calls"][0]["call_id"]
         );
 
         let settings_saved = fixture

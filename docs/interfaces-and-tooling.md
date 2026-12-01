@@ -1330,9 +1330,13 @@ approval for the calls it makes, so a tool such as `file_write` that asks
 for approval in a turn does not ask again. A path outside what the session
 may reach is still refused. The handler's returned `message` is shown
 beside the reply; a failure is shown there instead. Each invocation is
-recorded as a `plugin_reply_control_invoked` audit event of the session. The
-event carries the revision, control, message, text, every tool call with its
-arguments and outcome, and the handler's message or error.
+recorded in the session's audit trail before anything can take effect: a
+`plugin_reply_control_started` event, then a `plugin_reply_control_call`
+event for each tool call before it runs. A call whose record cannot be
+written does not run. When the handler finishes, a
+`plugin_reply_control_invoked` event carries the revision, control, message,
+text, every tool call with its arguments and outcome, and the handler's
+message or error.
 
 ### The turn graph
 
