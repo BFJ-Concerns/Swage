@@ -1262,12 +1262,21 @@ swage.provide.tool("echo", async (params, context) => {
 #### Reply controls and settings sections
 
 A reply control names an isolate handler and gives the button its label.
-Omit `text_label` for a button alone. Settings fields take their type and
-initial value from `default`, which can be text, a boolean or a 32-bit
-signed integer. The read and replacement bodies carry the same complete
-section. On save, validate the keys and values against the displayed
-revision and record the accepted values with the plugin, revision and
-section name.
+Omit `text_label` for a button alone; with it, the button opens a short form
+for optional text first. The web client draws the controls of every plugin
+serving and enabled in the conversation's topic on each assistant reply.
+
+Settings fields take their type and initial value from `default`, which can
+be text, a boolean or a 32-bit signed integer; the plugin's entry in
+Settings draws a text box, a checkbox or a whole-number box to match.
+`GET /api/plugins/{name}/settings/{section}` reads a section as the serving
+revision sees it, and `PUT` to the same path replaces it whole. The gateway
+refuses a save made against a revision that no longer serves (409), and one
+whose keys or value types do not match the declaration (400), naming the
+field. It records accepted values with the plugin, revision and section as a
+`plugin_settings_saved` audit event. A later revision keeps each saved value
+whose field it still declares with the same type, and reads its declared
+default for the rest.
 
 This package appends the selected reply and an optional note to a file
 chosen in settings.
@@ -1305,13 +1314,25 @@ swage.provide.replyControl("save_note", async ({ content, text, settings }) => {
 });
 ```
 
-The client addresses a control by conversation, message, plugin and control
-name and submits the displayed revision and optional text. The gateway must
-resolve the stored assistant reply in that conversation, check the revision
-and enablement in its topic, and supply the plugin's validated settings and
-the session's governed host to the invocation. Actions run through that host.
-The handler returns plain text for display. Its success or failure belongs in
-the local record with the revision, control and message that produced it.
+The client runs a control with
+`POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}`,
+sending the revision it displayed and the optional text. The gateway finds
+the stored assistant reply in that conversation, and checks that the plugin
+is enabled in the conversation's topic and still serving that revision. A
+revision that no longer serves is refused with 409. The gateway then calls
+the handler with the reply's `content`, the `text` and every section's
+`settings`.
+
+A `swage.callTool` from the handler runs on the reply's session with the
+session's registry, grants, deny list, sandbox and file-location checks,
+the same gates a turn's calls meet. Pressing the control counts as the
+approval for the calls it makes, so a tool such as `file_write` that asks
+for approval in a turn does not ask again. A path outside what the session
+may reach is still refused. The handler's returned `message` is shown
+beside the reply; a failure is shown there instead. Each invocation is
+recorded as a `plugin_reply_control_invoked` audit event of the session. The
+event carries the revision, control, message, text, every tool call with its
+arguments and outcome, and the handler's message or error.
 
 ### The turn graph
 
