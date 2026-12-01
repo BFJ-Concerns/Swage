@@ -489,7 +489,7 @@ pub(crate) async fn dispatch_client_message(
 }
 
 /// Map a `GatewayError` to a (code, message) pair suitable for a client Error event.
-pub(super) fn classify_gateway_error(err: &swage_core::GatewayError) -> (String, String) {
+pub(crate) fn classify_gateway_error(err: &swage_core::GatewayError) -> (String, String) {
     use swage_core::GatewayError;
     match err {
         GatewayError::TurnInProgress { .. } => {

@@ -195,9 +195,13 @@ pub(super) async fn process_turn_with_composition_and_focus(
             turn_release::settle_failed_turn(state, session_id, turn_id, error, asked.as_ref())
                 .await;
         }
-        if let Some(client_id) = asked.as_ref().and_then(|input| input.client_id) {
-            turn_release::announce_unanswered_request(state, session_id, turn_id, client_id).await;
-        }
+        turn_release::announce_unanswered_request(
+            state,
+            session_id,
+            turn_id,
+            asked.as_ref().and_then(|input| input.client_id),
+        )
+        .await;
     }
     result
 }
@@ -635,6 +639,19 @@ async fn coordinate_turn(
     }
 
     if !admitted.is_empty() {
+        // The views show each queued row as it was sent; one the hooks
+        // rewrote is announced as recorded, as a direct message's view
+        // shows the rewrite.
+        let rewritten: Vec<swage_storage::Message> = awaiting_admission
+            .iter()
+            .zip(&admitted)
+            .filter(|(message, (_, canonical))| message.content != *canonical)
+            .map(|(message, (_, canonical))| swage_storage::Message {
+                content: canonical.clone(),
+                history: swage_storage::MessageHistory::Replay,
+                ..message.clone()
+            })
+            .collect();
         record_failed_turn_and_release_on_error(
             state,
             session_id,
@@ -649,6 +666,13 @@ async fn coordinate_turn(
                 .map_err(GatewayError::from),
         )
         .await?;
+        for message in rewritten {
+            if let Err(error) =
+                turn_release::announce_recorded_message(state, session_id, None, message).await
+            {
+                tracing::warn!(%error, %prepared_turn_id, "a rewritten queued message could not be announced");
+            }
+        }
     }
     if !reuse_persisted_input {
         let recorded = record_failed_turn_and_release_on_error(

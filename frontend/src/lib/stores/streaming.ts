@@ -145,8 +145,8 @@ export interface StreamingStoreOptions {
     settleUnansweredRequest?: ConversationStore["settleUnansweredRequest"];
     /** Installs a message the gateway recorded and announced on its conversation. */
     appendRecordedMessage?: ConversationStore["appendRecordedMessage"];
-    /** Gives a request that ended before any reply its recorded identity and cause. */
-    adoptSettledRequest?: ConversationStore["adoptSettledRequest"];
+    /** Gives a person's message its recorded identity, text and cause. */
+    adoptRecordedRequest?: ConversationStore["adoptRecordedRequest"];
     /** Shows a message the gateway holds for the conversation's next turn. */
     appendQueuedMessage?(
       queued: import("../protocol/QueuedMessageView").QueuedMessageView,
@@ -669,8 +669,8 @@ export function createStreamingStore(
           });
           break;
 
-        case "request_settled":
-          options?.conversationStore?.adoptSettledRequest?.(event.message, event.client_id, event.session_id);
+        case "request_recorded":
+          options?.conversationStore?.adoptRecordedRequest?.(event.message, event.client_id, event.session_id);
           break;
 
         case "message_appended":

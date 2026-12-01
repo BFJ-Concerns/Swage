@@ -5907,11 +5907,14 @@
           "type": "object"
         },
         {
-          "description": "A message a client sent ended its turn before any reply: the message\nas the conversation records it — its own id, its turn, and why the\nturn failed — so the view that sent it, found by the client id it\ncarried, shows what a reload would and can open the turn's record.",
+          "description": "A person's message as the conversation now records it, for the view\nshowing it to put in place of its own copy: after its turn ended\nwithout a reply — with its own id, its turn and why the turn failed —\nor after the inbound hooks rewrote it. The view finds its copy by the\nclient id it was sent with, when there is one, and otherwise by the\nmessage's id.",
           "properties": {
             "client_id": {
               "format": "uuid",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "message": {
               "$ref": "#/$defs/MessageView"
@@ -5921,14 +5924,13 @@
               "type": "string"
             },
             "type": {
-              "const": "request_settled",
+              "const": "request_recorded",
               "type": "string"
             }
           },
           "required": [
             "type",
             "session_id",
-            "client_id",
             "message"
           ],
           "type": "object"

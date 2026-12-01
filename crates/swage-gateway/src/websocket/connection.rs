@@ -353,7 +353,7 @@ pub(super) fn broadcast_event_matches_session(session_id: Uuid, event: &ServerEv
         | ServerEvent::QueuedMessageSent {
             session_id: target, ..
         }
-        | ServerEvent::RequestSettled {
+        | ServerEvent::RequestRecorded {
             session_id: target, ..
         }
         | ServerEvent::QueueDrained {

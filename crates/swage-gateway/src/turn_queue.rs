@@ -419,6 +419,16 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
             delivery_error.get_or_insert(error);
         }
     }
+    // A queued turn has no sender's connection to answer: how it ended
+    // reaches the views on the session, as a direct turn's ending does.
+    if let Err(error) = &result
+        && !matches!(error, GatewayError::TurnInProgress { .. })
+    {
+        let (code, message) = crate::websocket::classify_gateway_error(error);
+        state
+            .send_to_session(session_id, &ServerEvent::Error { code, message })
+            .await;
+    }
     result?;
     if let Some(error) = delivery_error {
         return Err(error);
@@ -1446,6 +1456,8 @@ mod tests {
         let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
             .await
             .unwrap();
+        let (listener, mut session_events) = mpsc::unbounded_channel::<ServerEvent>();
+        state.listen_to_session(session_id, listener).await;
 
         // A rewrite is what the model reads and what the conversation keeps.
         let rewritten = queue_and_drain(
@@ -1518,6 +1530,50 @@ mod tests {
             assert_eq!(turn.state, TurnState::Failed);
             assert_eq!(turn.failure_message, Some(error.to_string()));
         }
+
+        // Open views learn what each queued row became, and how each failed
+        // queued turn ended, without a reload.
+        let events: Vec<ServerEvent> =
+            std::iter::from_fn(|| session_events.try_recv().ok()).collect();
+        let recorded: Vec<(Uuid, String, Option<String>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::RequestRecorded {
+                    client_id: None,
+                    message,
+                    ..
+                } => Some((
+                    message.id,
+                    message.content.clone(),
+                    message.failure_message.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                (users[0].id, "my [redacted] plan".to_owned(), None),
+                (
+                    users[1].id,
+                    "BLOCK this".to_owned(),
+                    Some(blocked.to_string())
+                ),
+                (
+                    users[2].id,
+                    "look at this".to_owned(),
+                    Some(refused.to_string())
+                ),
+            ]
+        );
+        let endings: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::Error { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(endings, [blocked.to_string(), refused.to_string()]);
 
         crate::turn::process_person_turn(
             &state,

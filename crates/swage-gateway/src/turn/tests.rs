@@ -24294,7 +24294,7 @@ async fn a_refused_request_tells_its_client_what_was_recorded() {
 
     let settled = std::iter::from_fn(|| events.try_recv().ok())
         .find_map(|event| match event {
-            ServerEvent::RequestSettled {
+            ServerEvent::RequestRecorded {
                 session_id: settled_session,
                 client_id: settled_client,
                 message,
@@ -24302,7 +24302,7 @@ async fn a_refused_request_tells_its_client_what_was_recorded() {
             _ => None,
         })
         .expect("the client learns what its request became");
-    assert_eq!((settled.0, settled.1), (session_id, client_id));
+    assert_eq!((settled.0, settled.1), (session_id, Some(client_id)));
     assert_eq!(settled.2.content, "Hello");
     assert!(settled.2.turn_id.is_some());
     assert_eq!(settled.2.failure_message, Some(error.to_string()));
@@ -24332,11 +24332,11 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
 
     let message = std::iter::from_fn(|| events.try_recv().ok())
         .find_map(|event| match event {
-            ServerEvent::RequestSettled {
+            ServerEvent::RequestRecorded {
                 client_id: settled,
                 message,
                 ..
-            } if settled == client_id => Some(message),
+            } if settled == Some(client_id) => Some(message),
             _ => None,
         })
         .expect("the client learns what its request became");

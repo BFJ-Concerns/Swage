@@ -177,13 +177,16 @@ pub enum ServerEvent {
         client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
-    /// A message a client sent ended its turn before any reply: the message
-    /// as the conversation records it — its own id, its turn, and why the
-    /// turn failed — so the view that sent it, found by the client id it
-    /// carried, shows what a reload would and can open the turn's record.
-    RequestSettled {
+    /// A person's message as the conversation now records it, for the view
+    /// showing it to put in place of its own copy: after its turn ended
+    /// without a reply — with its own id, its turn and why the turn failed —
+    /// or after the inbound hooks rewrote it. The view finds its copy by the
+    /// client id it was sent with, when there is one, and otherwise by the
+    /// message's id.
+    RequestRecorded {
         session_id: Uuid,
-        client_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
     /// A batch of queued messages became a turn. A view joining while

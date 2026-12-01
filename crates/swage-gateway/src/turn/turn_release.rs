@@ -217,16 +217,18 @@ async fn settle_failed_turn_records(
     Ok(())
 }
 
-/// Tell the views on the session what the client's request became, once its
-/// turn has ended without a reply: the person's message as recorded, with
-/// its identity, turn and cause, which no live event otherwise names. A turn
-/// that replied names itself as it completes, and a request refused outright,
-/// whose message was not kept, has none to announce.
+/// Tell the views on the session what a request became once its turn has
+/// ended without a reply: the person's messages as recorded, with their
+/// identity, turn and cause, which no live event otherwise names. A direct
+/// request is found by the client id it was sent with; queued input, which
+/// its views already show under its recorded id, is found by that. A turn
+/// that replied names itself as it completes, and a request refused
+/// outright, whose message was not kept, has none to announce.
 pub(crate) async fn announce_unanswered_request(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    client_id: Uuid,
+    client_id: Option<Uuid>,
 ) {
     if let Err(error) =
         announce_unanswered_request_records(state, session_id, turn_id, client_id).await
@@ -239,7 +241,7 @@ async fn announce_unanswered_request_records(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    client_id: Uuid,
+    client_id: Option<Uuid>,
 ) -> Result<(), GatewayError> {
     let Some(turn) = state.storage.get_turn(turn_id).await? else {
         return Ok(());
@@ -259,18 +261,41 @@ async fn announce_unanswered_request_records(
     {
         return Ok(());
     }
-    let Some(message) = messages.iter().filter(of_turn).rfind(|message| {
-        message.role == swage_core::Role::User
-            && message.origin == swage_storage::MessageOrigin::User
-    }) else {
-        return Ok(());
+    let requests: Vec<&swage_storage::Message> = messages
+        .iter()
+        .filter(of_turn)
+        .filter(|message| {
+            message.role == swage_core::Role::User
+                && message.origin == swage_storage::MessageOrigin::User
+        })
+        .collect();
+    // A direct request is one message; its client id names that one.
+    let requests = match client_id {
+        Some(_) => requests
+            .last()
+            .map(|message| vec![*message])
+            .unwrap_or_default(),
+        None => requests,
     };
-    let message =
-        crate::service::recorded_message_view(state.storage.as_ref(), message.clone()).await?;
+    for message in requests {
+        announce_recorded_message(state, session_id, client_id, message.clone()).await?;
+    }
+    Ok(())
+}
+
+/// Send the views on the session `message` as the conversation now records
+/// it, for the view showing it to put in place of its own copy.
+pub(crate) async fn announce_recorded_message(
+    state: &AppState,
+    session_id: Uuid,
+    client_id: Option<Uuid>,
+    message: swage_storage::Message,
+) -> Result<(), GatewayError> {
+    let message = crate::service::recorded_message_view(state.storage.as_ref(), message).await?;
     state
         .send_to_session(
             session_id,
-            &swage_protocol::client::websocket::ServerEvent::RequestSettled {
+            &swage_protocol::client::websocket::ServerEvent::RequestRecorded {
                 session_id,
                 client_id,
                 message,

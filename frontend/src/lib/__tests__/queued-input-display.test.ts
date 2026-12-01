@@ -98,7 +98,7 @@ describe("queued input display", () => {
       tool_calls: [], failure_message: "config error: unreadable agent config",
     };
     flushSync(() => {
-      streaming.handleServerEvent({ type: "request_settled", session_id: "conv-1", client_id: clientId, message: recorded }, "conv-1");
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: clientId, message: recorded }, "conv-1");
       streaming.handleServerEvent({ type: "error", code: "invalid_config", message: "config error: unreadable agent config" }, "conv-1");
     });
     const rows = Array.from(document.querySelectorAll('[aria-label="Your message"]'));
@@ -110,12 +110,39 @@ describe("queued input display", () => {
   it("leaves a pending send alone when another client's request settles", async () => {
     const { conversation, streaming } = await openConversation();
     streaming.startTurn("mine");
-    flushSync(() => streaming.handleServerEvent({ type: "request_settled", session_id: "conv-1", client_id: "someone-else", message: {
+    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: "someone-else", message: {
       id: "theirs", thread_id: "root-1", turn_id: "their-turn", role: "user", origin: "user", content: "theirs",
       attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", tool_calls: [],
     } }, "conv-1"));
     expect(conversation.activeConversation?.messages.map(({ content, turn_id }) => ({ content, turn_id })))
       .toEqual([{ content: "mine", turn_id: undefined }]);
+  });
+
+  it("shows a queued message as recorded once the hooks rewrite it, and how its failed turn ended", async () => {
+    const { streaming } = await openConversation();
+    const row: MessageView = {
+      id: "recorded", thread_id: "root-1", turn_id: "queued-turn", role: "user", origin: "user",
+      content: "RAW queued request", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
+    };
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "queued_message_sent", session_id: "conv-1", queued_id: "held", message: row }, "conv-1");
+      streaming.handleServerEvent({ type: "queue_drained", session_id: "conv-1", thread_id: "root-1", turn_id: "queued-turn", queued_ids: ["held"] }, "conv-1");
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { ...row, content: "CANONICAL queued request" } }, "conv-1");
+    });
+    const shown = () => Array.from(document.querySelectorAll('[aria-label="Your message"]')).map((r) => r.querySelector(".message-content")?.textContent?.trim());
+    expect(shown()).toEqual(["CANONICAL queued request"]);
+    expect(streaming.isStreaming).toBe(true);
+
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "error", code: "invalid_config", message: "config error: unreadable agent config" }, "conv-1");
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: {
+        ...row, content: "CANONICAL queued request", turn_state: "failed", failure_message: "config error: unreadable agent config",
+      } }, "conv-1");
+    });
+    expect(streaming.isStreaming).toBe(false);
+    expect(shown()).toEqual(["CANONICAL queued request"]);
+    expect(document.body.textContent).toContain("config error: unreadable agent config");
+    expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
   });
 
   it("replaces the optimistic send when its queued acknowledgement arrives after drain", async () => {

@@ -87,11 +87,12 @@ export interface ConversationStore {
     conversationId?: string | null,
   ): void;
   /**
-   * Put the gateway's record of a request that ended before any reply in
-   * place of the pending copy the client sent under `clientId`: its id, its
-   * turn and why that turn failed.
+   * Put the gateway's record of a person's message in place of the copy the
+   * view shows: found by the client id it was sent with, when there is one,
+   * else by the recorded id. Carries its text, turn and, for a turn that
+   * ended without a reply, why.
    */
-  adoptSettledRequest?(message: WireMessageView, clientId: string, conversationId: string): void;
+  adoptRecordedRequest?(message: WireMessageView, clientId: string | null | undefined, conversationId: string): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
   refreshActiveConversation(): Promise<void>;
@@ -433,10 +434,11 @@ export function createConversationStore(): ConversationStore {
       activeConversationStore.set({ ...activeConversation, messages });
     },
 
-    adoptSettledRequest(message, clientId, conversationId) {
+    adoptRecordedRequest(message, clientId, conversationId) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || activeConversation.id !== conversationId) return;
-      const index = activeConversation.messages.findLastIndex((shown) => shown.client_id === clientId);
+      const index = activeConversation.messages.findLastIndex((shown) =>
+        clientId ? shown.client_id === clientId : shown.id === message.id);
       if (index < 0) return;
       const { attachments: _shown, ...pending } = activeConversation.messages[index]!;
       const messages = [...activeConversation.messages];
