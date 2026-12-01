@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
+  import { listPlugins } from "../../api/plugins";
   import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
-  import ProviderCreation, { type ProviderKindDefinition } from "./ProviderCreation.svelte";
+  import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
 
   interface Props {
@@ -69,7 +70,25 @@
     { description: "Use the Google Gemini API.", id: "Google", label: "Google", protocol: "google" },
     { description: "Use OpenRouter to access its model catalogue.", id: "OpenRouter", label: "OpenRouter", protocol: "openrouter" },
     { description: "Use a proxy or local server offering the OpenAI Chat Completions API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
+    { description: "Use an installed plugin's adapter for an endpoint no other kind speaks.", id: "Plugin", label: "Plugin adapter", protocol: "plugin" },
   ] as const satisfies readonly ProviderKindDefinition[];
+  // The model provider adapters installed plugins declare. A plugin kind is
+  // offered only while there is one to choose.
+  let adapters = $state<ProviderAdapterChoice[]>([]);
+  const offeredKinds = $derived(PROVIDER_KINDS.filter((kind) => kind.id !== "Plugin" || adapters.length > 0));
+
+  async function loadAdapters(): Promise<void> {
+    try {
+      adapters = (await listPlugins()).flatMap((plugin) => (plugin.provides.providers ?? []).map((provider) => ({
+        value: `${plugin.name}/${provider}`,
+        label: `${provider} — ${plugin.name}`,
+      })));
+    } catch {
+      // Without the plugin list there is nothing to choose; a configured
+      // plugin provider still shows the adapter it names.
+      adapters = [];
+    }
+  }
   const providerIds = $derived(Object.keys(settings.providers).sort());
   const modelIds = $derived(Object.keys(settings.models).sort());
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
@@ -87,6 +106,7 @@
 
 
   onMount(() => {
+    void loadAdapters();
     const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
     selectedProvider = focused || settings.default_provider || providerIds[0] || "";
     if (selectedProvider) void loadModels();
@@ -272,23 +292,27 @@
     error = null;
   }
 
-  function commitCompatibleProvider(name: string, value: string): string | null {
-    const baseUrl = value.trim();
+  function commitEndpointProvider(kind: ProviderKindDefinition, draft: EndpointDraft): string | null {
+    if (kind.id === "Plugin" && !draft.adapter) {
+      return "Choose the adapter that translates this endpoint's requests.";
+    }
+    const baseUrl = draft.baseUrl.trim();
     if (!baseUrl) {
       return "Enter a base URL so Swage knows where to send requests.";
     }
     const urlError = providerBaseUrlError(baseUrl);
     if (urlError) return urlError;
-    const baseId = slugifyProviderName(name) || "openai-compatible";
+    const baseId = slugifyProviderName(draft.name) || slugifyProviderName(kind.label);
     const id = nextProviderId(baseId);
     settings.providers[id] = {
-      display_name: name.trim() || "OpenAI compatible",
-      protocol: "openai",
+      display_name: draft.name.trim() || kind.label,
+      protocol: kind.protocol,
       base_url: baseUrl,
       api_key_secret_ref: null,
       api_key_env: null,
       has_credential: false,
       api_key: "",
+      ...(kind.id === "Plugin" ? { adapter: draft.adapter } : {}),
     };
     selectedProvider = id;
     discoveredModels = [];
@@ -360,12 +384,12 @@
 
 <div class="provider-settings-surface">
   <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} onselect={setDefaultModel} />
-  <ProviderCreation kinds={PROVIDER_KINDS} onpick={pickProviderKind} oncompatible={commitCompatibleProvider} onclearerror={() => error = null} />
+  <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
 
 {#each providerIds as id, ix (id)}
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
-    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
+    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
     defaultModel={settings.default_model} saved={savedProviderIds.has(id)} signInState={signInByProvider[id]}
     {deviceCode} selected={selectedProvider === id} query={modelQuery} {discoveredModels} {addedModelIds} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
