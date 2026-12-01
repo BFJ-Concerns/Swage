@@ -508,6 +508,44 @@ pub(crate) fn load_session_config(
     load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
 }
 
+/// The configuration an agent runs under in a topic: its file layers
+/// ([`load_session_config`]) with its durable agent definition, when one
+/// exists, applied on top — instructions appended, its model preference
+/// filling an unselected default, its permission overlay narrowing grants.
+/// Every entry point that runs an agent by id reads it here, so a session, a
+/// delegation from a conversation and one sent through the messages API
+/// select the same model and provider for the same agent.
+///
+/// A definition that fails to resolve falls open to the file configuration:
+/// a broken definition must not brick the agent. A present but invalid scope
+/// file still fails.
+pub(crate) async fn load_agent_config(
+    state: &AppState,
+    scope: &ScopeLocation,
+    agent_id: &str,
+    topic_id: Uuid,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    let config = load_session_config(state, scope, agent_id)?;
+    match crate::service::resolve_effective_agent_definition(
+        state.storage.as_ref(),
+        agent_id,
+        topic_id,
+    )
+    .await
+    {
+        Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
+        Ok(None) => Ok(config),
+        Err(error) => {
+            tracing::warn!(
+                agent_id,
+                %error,
+                "failed to resolve the agent definition; using file config alone"
+            );
+            Ok(config)
+        }
+    }
+}
+
 /// Resolve the configuration a turn runs under: the running configuration —
 /// the global layer as loaded at startup and replaced by settings saves —
 /// with the session's topic and agent layers read now and overlaid on it.

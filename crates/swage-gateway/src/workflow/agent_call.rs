@@ -1031,27 +1031,9 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
+    let mut config = crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id)
+        .await
         .map_err(|error| error.to_string())?;
-    match crate::service::resolve_effective_agent_definition(
-        state.storage.as_ref(),
-        &agent_id,
-        topic_id,
-    )
-    .await
-    {
-        Ok(Some(definition)) => {
-            config = crate::turn::apply_agent_definition(config, &definition.definition);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(
-                %agent_id,
-                %error,
-                "failed to resolve the workflow agent definition for budget admission; using file config alone"
-            );
-        }
-    }
     if let Some(task_id) = task_id {
         let definition = crate::service::resolve_task_definition(state.storage.as_ref(), &task_id)
             .await

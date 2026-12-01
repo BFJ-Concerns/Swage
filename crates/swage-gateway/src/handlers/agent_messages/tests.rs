@@ -722,11 +722,21 @@ async fn spawn_counting_chat_endpoint() -> (String, Arc<std::sync::atomic::Atomi
     (format!("http://{addr}/v1"), served)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names() {
+/// How the delegated agent `routed` selects `second-entry`, the second of two
+/// catalogue entries that share an upstream model id on two providers.
+enum SecondEntrySelection {
+    AgentConfigFile,
+    DurableDefinition,
+}
+
+/// Send an external Delegate to `routed` on a gateway whose default entry is
+/// served by the first of two loopback endpoints, with `routed` selecting the
+/// second, and return how many calls each endpoint served.
+async fn external_delegate_served_by(selection: SecondEntrySelection) -> (usize, usize) {
     use swage_agent::MessageRouter;
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentDefinitionStore;
 
     let (first_url, first_served) = spawn_counting_chat_endpoint().await;
     let (second_url, second_served) = spawn_counting_chat_endpoint().await;
@@ -762,13 +772,34 @@ async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("get default topic");
     let swage_home = SwageHomeGuard::new();
-    let agent_dir = swage_home.path().join("general/agents/routed");
-    std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
-    std::fs::write(
-        agent_dir.join("config.toml"),
-        "[models]\ndefault = \"second-entry\"\n",
-    )
-    .expect("write the agent's model");
+    match selection {
+        SecondEntrySelection::AgentConfigFile => {
+            let agent_dir = swage_home.path().join("general/agents/routed");
+            std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
+            std::fs::write(
+                agent_dir.join("config.toml"),
+                "[models]\ndefault = \"second-entry\"\n",
+            )
+            .expect("write the agent's model");
+        }
+        SecondEntrySelection::DurableDefinition => {
+            storage
+                .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    id: "routed".into(),
+                    topic_id: None,
+                    display_name: "Routed".into(),
+                    description: "Answers on the second entry.".into(),
+                    instructions: String::new(),
+                    model_id: Some("second-entry".into()),
+                    tool_permissions: None,
+                    skills: Vec::new(),
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .expect("store the agent's definition");
+        }
+    }
     let secret_manager =
         crate::secret::SecretManager::new(Arc::clone(&storage) as Arc<dyn Storage>);
     let runtime_provider = crate::startup::create_provider(
@@ -806,10 +837,26 @@ async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names
     .await
     .expect("external delegation should complete");
 
-    assert_eq!(
+    (
+        first_served.load(std::sync::atomic::Ordering::SeqCst),
         second_served.load(std::sync::atomic::Ordering::SeqCst),
-        1,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names() {
+    assert_eq!(
+        external_delegate_served_by(SecondEntrySelection::AgentConfigFile).await,
+        (0, 1),
         "the agent's entry's provider serves the delegated turn"
     );
-    assert_eq!(first_served.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_runs_on_the_entry_its_durable_definition_selects() {
+    assert_eq!(
+        external_delegate_served_by(SecondEntrySelection::DurableDefinition).await,
+        (0, 1),
+        "the provider of the entry the agent's definition selects serves the delegated turn"
+    );
 }

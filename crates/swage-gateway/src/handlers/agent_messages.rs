@@ -109,11 +109,13 @@ async fn execute_external_delegate_message(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
 
-    let target_resolved = crate::turn::load_session_config(
+    let target_resolved = crate::turn::load_agent_config(
         &state,
         &topic.location(),
         &delegate_msg.recipient_agent_id,
+        topic_id,
     )
+    .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
     let mut bound_agent_ids = match sender_turn_id {
         Some(turn_id) => crate::turn::dispatch_bound_agent_ids_for_turn(&state, turn_id)

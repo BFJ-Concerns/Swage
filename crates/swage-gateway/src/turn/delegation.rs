@@ -4,13 +4,13 @@ use super::{
     NewAgentMessage, ResolvedToolRoot, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
     WORKER_PLACEMENT_CWD_METADATA_KEY, WORKFLOW_CALL_TOOLS_METADATA_KEY,
-    add_dispatch_bound_task_definition_ids, apply_agent_definition, apply_dispatch_bounds,
-    apply_dispatch_task_bounds, apply_workflow_call_tools, available_skills_for_agent,
-    build_agent_config_for_topic_workspace, build_approval_registrar, build_assembly_elements,
+    add_dispatch_bound_task_definition_ids, apply_dispatch_bounds, apply_dispatch_task_bounds,
+    apply_workflow_call_tools, available_skills_for_agent, build_agent_config_for_topic_workspace,
+    build_approval_registrar, build_assembly_elements,
     build_gateway_dispatcher_for_unattended_execution, build_session_environment,
     configuration_hierarchy, dispatch_bound_agent_ids_for_turn, dispatch_bound_metadata,
     dispatch_bound_task_definition_ids_for_turn, effective_tool_permissions_record,
-    execute_context_assembly, load_active_skills_for_agent, load_session_config,
+    execute_context_assembly, load_active_skills_for_agent, load_agent_config, load_session_config,
     load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
     select_context_assembly, shutdown_sandbox_guard, worker_placement_path,
@@ -1006,30 +1006,14 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
 
         let target_resolved =
-            load_session_config(&self.state, &topic.location(), target_agent_id).map_err(|error| {
-                AgentError::InvalidConfig(format!(
-                    "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
-                    topic.slug
-                ))
-            })?;
-        let target_resolved = match crate::service::resolve_effective_agent_definition(
-            self.state.storage.as_ref(),
-            target_agent_id,
-            topic_id,
-        )
-        .await
-        {
-            Ok(Some(definition)) => apply_agent_definition(target_resolved, &definition.definition),
-            Ok(None) => target_resolved,
-            Err(error) => {
-                tracing::warn!(
-                    agent_id = target_agent_id,
-                    %error,
-                    "failed to resolve delegated agent definition; using file config alone"
-                );
-                target_resolved
-            }
-        };
+            load_agent_config(&self.state, &topic.location(), target_agent_id, topic_id)
+                .await
+                .map_err(|error| {
+                    AgentError::InvalidConfig(format!(
+                        "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
+                        topic.slug
+                    ))
+                })?;
         let mut prompt_decision = None;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
