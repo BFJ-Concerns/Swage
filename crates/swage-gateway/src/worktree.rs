@@ -224,7 +224,7 @@ impl WorktreeHost {
             .await
             .map_err(|error| format!("cannot create worktree root: {error}"))?;
         let target = restored_base_commit.as_deref().unwrap_or("HEAD");
-        let output = Command::new("git")
+        let output = host_git("git")
             .args(["-C", &repo.to_string_lossy(), "worktree", "add", "--detach"])
             .arg(&path)
             .arg(target)
@@ -394,7 +394,7 @@ impl WorktreeHost {
                 if retained_paths.contains(&path) || retained_paths.contains(&canonical_path) {
                     continue;
                 }
-                let listed = match Command::new(git)
+                let listed = match host_git(git)
                     .args([
                         "-C",
                         &path.to_string_lossy(),
@@ -513,8 +513,20 @@ async fn write_retained_placements<'a>(marker: &Path, paths: impl Iterator<Item 
     }
 }
 
+/// The operator's git, run on the host on a session's worktrees, in the
+/// constructed environment with the operator's session: the repository's
+/// hooks it may run see none of the gateway's own variables.
+fn host_git(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    swage_sandbox::construct_environment(
+        &mut command,
+        swage_sandbox::CommandPlacement::OperatorProgram,
+    );
+    command
+}
+
 async fn git_stdout<const N: usize>(repo: &Path, args: [&str; N]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = host_git("git")
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -533,7 +545,7 @@ async fn git_stdout<const N: usize>(repo: &Path, args: [&str; N]) -> Result<Stri
 }
 
 async fn remove_worktree(repo: &Path, path: &Path) -> Result<(), String> {
-    let removed = Command::new("git")
+    let removed = host_git("git")
         .args([
             "-C",
             &repo.to_string_lossy(),
@@ -588,7 +600,7 @@ mod tests {
     }
 
     async fn git(repo: &Path, args: &[&str]) -> bool {
-        Command::new("git")
+        host_git("git")
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -625,7 +637,7 @@ mod tests {
         let resumed_host = WorktreeHost::new(config);
         let resumed = resumed_host.provision(owner_id, 0, &repo).await.unwrap();
         assert_eq!(resumed.path, first.path, "resume must reuse the owned path");
-        let listed = Command::new("git")
+        let listed = host_git("git")
             .arg("-C")
             .arg(&repo)
             .args(["worktree", "list", "--porcelain"])
@@ -709,7 +721,7 @@ mod tests {
             uninspectable.exists(),
             "an uninspectable candidate must not block recovery or be removed"
         );
-        let listed = Command::new("git")
+        let listed = host_git("git")
             .arg("-C")
             .arg(&repo)
             .args(["worktree", "list", "--porcelain"])
@@ -886,7 +898,7 @@ mod tests {
             &["config", "user.name", "Test"][..],
         ] {
             assert!(
-                Command::new("git")
+                host_git("git")
                     .arg("-C")
                     .arg(&repo)
                     .args(args)
@@ -898,7 +910,7 @@ mod tests {
         }
         tokio::fs::write(repo.join("seed"), "seed").await.unwrap();
         assert!(
-            Command::new("git")
+            host_git("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(["add", "seed"])
@@ -908,7 +920,7 @@ mod tests {
                 .success()
         );
         assert!(
-            Command::new("git")
+            host_git("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(["commit", "-m", "seed"])
@@ -927,7 +939,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            Command::new("git")
+            host_git("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(["worktree", "remove", "--force"])
@@ -939,7 +951,7 @@ mod tests {
         );
         tokio::fs::write(repo.join("later"), "later").await.unwrap();
         assert!(
-            Command::new("git")
+            host_git("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(["add", "later"])
@@ -949,7 +961,7 @@ mod tests {
                 .success()
         );
         assert!(
-            Command::new("git")
+            host_git("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(["commit", "-m", "later"])

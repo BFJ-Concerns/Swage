@@ -235,11 +235,10 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     );
 }
 
-/// A succession call's request, reply and the provider's stated stop reason
-/// are masked of registered secret values, and left out when the secrets
-/// cannot be read.
+/// Provider stop reasons and succession call texts are masked of registered
+/// secret values, and left out when the secrets cannot be read.
 #[tokio::test]
-async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
+async fn provider_reply_texts_are_masked_or_left_out() {
     use swage_protocol::client::context::{
         AssemblyReport, CompactionRecord, SuccessionCall, SuccessionStage,
     };
@@ -262,6 +261,15 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
         })
         .await
         .unwrap();
+    let witness_event = || AgentEvent::ProviderResponseCaptured {
+        turn_id: Uuid::new_v4(),
+        round: 1,
+        witness: swage_core::ProviderResponseWitness {
+            http_status: 200,
+            stop_reason: Some(format!("blocked because of {secret}")),
+            ..Default::default()
+        },
+    };
     let report = || {
         let mut report = AssemblyReport::default();
         report.compaction_applied.push(CompactionRecord {
@@ -301,7 +309,34 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
     );
     assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
 
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
+        "blocked because of [REDACTED_SECRET]"
+    );
+
     storage.fail_secret_reads();
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
+    assert_eq!(
+        visible["provider_visible"]["capture_errors"][0]["kind"],
+        "secret_redaction_unavailable"
+    );
+
     let mut omitted = report();
     redact_report_texts(&state, &mut omitted).await;
     let call = &omitted.compaction_applied[0].calls[0];
@@ -315,10 +350,28 @@ async fn a_succession_calls_provider_texts_are_masked_or_left_out() {
 /// and the redacted request already held is not replaced with nothing.
 #[tokio::test]
 async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it_left() {
-    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+    use swage_protocol::client::context::{
+        ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+    };
 
     let storage = Arc::new(MockStorage::new());
     let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "registered-destination-token";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Destination token".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("destination-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
     let turn_id = Uuid::new_v4();
     let mut report = serde_json::json!({});
     let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
@@ -329,6 +382,9 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider: "anthropic".into(),
         model_id: "m".into(),
         route_id: "direct".into(),
+        destination: Some(ProviderAttemptDestination {
+            url: format!("https://proxy.example/v1/messages?key={secret}"),
+        }),
         request: Some(request.clone()),
         started_at_ms: 1,
         ended_at_ms: None,
@@ -346,6 +402,12 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     )
     .await;
 
+    assert_eq!(
+        report["provider_attempts"][0]["destination"]["url"],
+        "https://proxy.example/v1/messages?key=[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
+
     storage.fail_secret_reads();
     record.ended_at_ms = Some(2);
     record.outcome = ProviderAttemptOutcome::Succeeded;
@@ -362,6 +424,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         request
     );
     assert_eq!(report["provider_attempts"][0]["request"], request);
+    assert!(report["provider_attempts"][0]["destination"].is_null());
     assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
     assert_eq!(
         report["provider_visible"]["capture_errors"],
@@ -8577,7 +8640,7 @@ async fn read_failed_reply(
             _ => {}
         }
     }
-    let crate::error::Json(conversation) = crate::handlers::get_conversation(
+    let crate::error::Json(conversation) = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
         crate::error::Path(session_id),
     )
@@ -12689,6 +12752,10 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         }),
         "the upstream bound must keep shell out even though both immediate sender and child grant it"
     );
+    assert!(
+        child_snapshot["tool_scope"]["effective_root"].is_string(),
+        "a delegated turn's diagnostics must record the root passed to its tools"
+    );
     assert_eq!(
         child_snapshot["provider_visible"]["requests"][0]["request"]["provider"],
         serde_json::json!("capturing-multi-round"),
@@ -16289,6 +16356,54 @@ async fn unknown_forced_context_assembly_rejects_call_scoped_override() {
     assert!(
         !state.active_turns.lock().await.contains_key(&session_id),
         "context-assembly selection failure must release the turn guard"
+    );
+}
+
+#[tokio::test]
+async fn the_delivered_material_frame_draw_follows_the_turns_own_configuration() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(7);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.experimentation.enabled = false;
+
+    crate::experimentation::select_delivered_material_frame(
+        &state,
+        &config.experimentation,
+        session_id,
+        None,
+    )
+    .await
+    .expect("the authored frame serves");
+
+    let audit = state
+        .storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    assert!(audit.iter().any(|event| {
+        event.entity_id == crate::experimentation::LOCATION_DELIVERED_MATERIAL_FRAME
+            && event.metadata["reason"] == serde_json::json!("disabled")
+    }));
+}
+
+#[tokio::test]
+async fn a_session_that_drew_no_frame_reads_back_under_the_authored_frame_and_draws_none() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let session_id = Uuid::from_u128(8);
+
+    let frame = crate::experimentation::served_delivered_material_frame(&state, session_id).await;
+
+    assert_eq!(frame, swage_core::DeliveredMaterialFrame::authored());
+    assert!(
+        state
+            .storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "reading the served frame must not draw one"
     );
 }
 
@@ -20327,6 +20442,11 @@ async fn assembly_report_persisted_as_context_snapshot() {
         serde_json::json!(expected),
         "turn diagnostics must record the root passed to tools"
     );
+    assert_eq!(
+        parsed["effective_tool_permissions"],
+        crate::turn::effective_tool_permissions_record(&state.active_config()),
+        "an ordinary turn's diagnostics must record what its tools may do"
+    );
     let provider_request = &parsed["provider_visible"]["requests"][0];
     assert_eq!(provider_request["round"], serde_json::json!(1));
     assert_eq!(
@@ -20337,6 +20457,85 @@ async fn assembly_report_persisted_as_context_snapshot() {
         provider_request["request"]["body"]["messages"].is_array(),
         "provider-visible snapshot should include converted request messages"
     );
+}
+
+#[tokio::test]
+async fn provider_reply_usage_reaches_the_turn_record() {
+    use axum::{Router, http::header::CONTENT_TYPE, routing::post};
+    use swage_provider::{ProviderConfig, anthropic::AnthropicProvider, openai::OpenAiProvider};
+
+    let anthropic_sse = concat!(
+        "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":19,\"output_tokens\":1}}}\n\n",
+        "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {}\n\n",
+    );
+    let openai_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for (is_anthropic, path, sse) in [
+        (true, "/v1/messages", anthropic_sse),
+        (false, "/chat/completions", openai_sse),
+    ] {
+        let router = Router::new()
+            .route(
+                path,
+                post(move || async move { ([(CONTENT_TYPE, "text/event-stream")], sse) }),
+            )
+            .route(
+                "/v1/messages/count_tokens",
+                post(|| async { axum::Json(serde_json::json!({"input_tokens": 19})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ProviderConfig::new(
+            "test-key",
+            "test-model",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider: Arc<dyn LlmProvider> = if is_anthropic {
+            Arc::new(AnthropicProvider::from_config(config))
+        } else {
+            Arc::new(OpenAiProvider::from_config(config))
+        };
+        let storage = Arc::new(MockStorage::new());
+        let (state, session_id) = make_state_with_provider_and_root(provider, storage, None).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("Hi"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+        let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+        assert_eq!(turn.assistant_response.as_deref(), Some("Hello"), "{path}");
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens),
+            (Some(19), Some(3)),
+            "{path}"
+        );
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event,
+                ServerEvent::TurnComplete {
+                    input_tokens: Some(19),
+                    output_tokens: Some(3),
+                    ..
+                }
+            )),
+            "{path} must publish the stored counts on turn completion"
+        );
+    }
 }
 
 #[tokio::test]
@@ -22730,6 +22929,7 @@ async fn operation_outcome_turn_with_config(
             Arc::new(crate::tool::shell::ShellTool {
                 timeout: Duration::from_secs(5),
                 max_output_bytes: 4096,
+                environment: crate::tool::shell::ShellEnvironment::Inherited,
             }) as Arc<dyn crate::tool::Tool>,
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
             Arc::new(crate::tool::file_read::FileReadTool {
@@ -23462,10 +23662,10 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     other => panic!("unexpected decision response: {other:?}"),
                 }
             } else {
-                match crate::handlers::decide_approval(
+                match crate::handlers::approvals::decide_approval(
                     State(state),
                     Path(approval_id),
-                    Json(crate::handlers::ApprovalDecisionRequest {
+                    Json(crate::handlers::approvals::ApprovalDecisionRequest {
                         decision: ApprovalDecisionValue::Approved,
                         scope: ApprovalDecisionScope::Once,
                         reason: None,
@@ -23628,10 +23828,10 @@ async fn approval_scope_deadline_race(
                 other => panic!("unexpected response: {other:?}"),
             }
         } else {
-            match crate::handlers::decide_approval(
+            match crate::handlers::approvals::decide_approval(
                 State(decision_state),
                 Path(approval.id),
-                Json(crate::handlers::ApprovalDecisionRequest {
+                Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
                     scope,
                     reason: None,
@@ -23720,10 +23920,10 @@ async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pend
         .unwrap()
         .insert(approval.id, sender.into());
 
-    let Err(refused) = crate::handlers::decide_approval(
+    let Err(refused) = crate::handlers::approvals::decide_approval(
         State(state.clone()),
         Path(approval.id),
-        Json(crate::handlers::ApprovalDecisionRequest {
+        Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
             reason: None,
@@ -23868,10 +24068,10 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
             Some(ServerEvent::ApprovalDecisionError { .. })
         )
     } else {
-        crate::handlers::decide_approval(
+        crate::handlers::approvals::decide_approval(
             State(state),
             Path(approval_id),
-            Json(crate::handlers::ApprovalDecisionRequest {
+            Json(crate::handlers::approvals::ApprovalDecisionRequest {
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
                 scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
                 reason: None,
@@ -23961,7 +24161,7 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         reason,
         "Structured output validation failed after 4 attempts: no JSON found in response"
     );
-    let poll = crate::handlers::get_turn(
+    let poll = crate::handlers::turns::get_turn(
         axum::extract::State(state.clone()),
         crate::error::Path(reply.turn_id.unwrap()),
     )
@@ -24166,10 +24366,10 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 ServerEvent::ApprovalConfirmed { .. }
             )
         } else {
-            crate::handlers::decide_approval(
+            crate::handlers::approvals::decide_approval(
                 State(state),
                 Path(approval_id),
-                Json(crate::handlers::ApprovalDecisionRequest {
+                Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
                     scope: ApprovalDecisionScope::Once,
                     reason: None,
@@ -24332,7 +24532,7 @@ async fn settlement_integrity_failure_keeps_the_live_cause_on_readback() {
         Some(reason),
         "record-integrity failure must keep its live explanation"
     );
-    let poll = crate::handlers::get_turn(
+    let poll = crate::handlers::turns::get_turn(
         axum::extract::State(state.clone()),
         crate::error::Path(turn.id),
     )
@@ -25845,6 +26045,13 @@ impl LlmProvider for InspectorProtocolProvider {
     ) -> serde_json::Value {
         self.adapter.provider_request_snapshot(request, stream)
     }
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<swage_core::ProviderAttemptDestination> {
+        self.adapter.provider_request_destination(request, stream)
+    }
     async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         unreachable!()
     }
@@ -25932,6 +26139,14 @@ async fn inspector_cross_protocol_failover_identifies_each_attempt() {
     assert_eq!(attempts[1]["provider"], "anthropic");
     assert_eq!(attempts[0]["model_id"], "primary-model");
     assert_eq!(attempts[1]["model_id"], "secondary-model");
+    assert_eq!(
+        attempts[0]["destination"]["url"],
+        "http://unused.invalid/v1/chat/completions"
+    );
+    assert_eq!(
+        attempts[1]["destination"]["url"],
+        "https://api.anthropic.com/v1/messages?beta=true"
+    );
     assert_ne!(attempts[0]["route_id"], attempts[1]["route_id"]);
     assert!(attempts[0]["route_id"].is_string());
     assert!(attempts[1]["route_id"].is_string());

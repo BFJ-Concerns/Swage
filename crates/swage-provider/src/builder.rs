@@ -239,8 +239,8 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use futures::Stream;
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
+    ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
 };
 
 struct ArcProvider(Arc<dyn LlmProvider>);
@@ -257,6 +257,18 @@ impl LlmProvider for ArcProvider {
         stream: bool,
     ) -> serde_json::Value {
         self.0.provider_request_snapshot(request, stream)
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        self.0.provider_request_destination(request, stream)
+    }
+
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        self.0.sends_requests(request)
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {

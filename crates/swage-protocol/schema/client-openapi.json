@@ -3361,6 +3361,30 @@
         ],
         "type": "object"
       },
+      "PageTokenQuery": {
+        "description": "The query a WebSocket URL carries to present the page token:\n`…/ws?page_token=<token>`.",
+        "properties": {
+          "page_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page_token"
+        ],
+        "type": "object"
+      },
+      "PageTokenResponse": {
+        "description": "The gateway's page token for this run, as `GET /api/page-token` answers.",
+        "properties": {
+          "page_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page_token"
+        ],
+        "type": "object"
+      },
       "PairClientRequest": {
         "additionalProperties": false,
         "description": "Redeem a pairing code for the gateway's token. A few wrong codes in a row\nspend every outstanding code, and the person pairing issues a new one.",
@@ -3829,14 +3853,36 @@
         },
         "type": "object"
       },
-      "ProviderAttemptOutcome": {
-        "enum": [
-          "outstanding",
-          "succeeded",
-          "failed",
-          "interrupted"
+      "ProviderAttemptDestination": {
+        "description": "Where a provider attempt was sent.",
+        "properties": {
+          "url": {
+            "description": "The URL the attempt requested, without any credentials it carried or\nits fragment, which is never sent. A query is part of the destination\nand stays. Registered secret values in it are masked before the\nrecord is kept, as they are in the attempt's request.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
         ],
-        "type": "string"
+        "type": "object"
+      },
+      "ProviderAttemptOutcome": {
+        "oneOf": [
+          {
+            "enum": [
+              "outstanding",
+              "succeeded",
+              "failed",
+              "interrupted"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "not_sent",
+            "description": "Nothing left the gateway: the provider answers every request with\nthe reason it cannot send, recorded as the attempt's error.",
+            "type": "string"
+          }
+        ]
       },
       "ProviderAttemptRecord": {
         "description": "One actual stream attempt, including the initial request and any retries.",
@@ -3845,6 +3891,17 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderAttemptDestination"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where this attempt was sent, absent when the adapter that opened it\ncannot say. The destination is stated here and never inside\n`request`, whose shape is the provider's own."
           },
           "ended_at_ms": {
             "format": "uint64",
@@ -4545,6 +4602,13 @@
           "enabled": {
             "type": "boolean"
           },
+          "environment_passthrough": {
+            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "network": {
             "$ref": "#/components/schemas/SandboxNetwork",
             "description": "What a sandboxed command can reach on the network."
@@ -4554,7 +4618,8 @@
           "enabled",
           "allow_degraded_execution",
           "network",
-          "egress_hosts"
+          "egress_hosts",
+          "environment_passthrough"
         ],
         "type": "object"
       },
@@ -12017,6 +12082,28 @@
           }
         },
         "summary": "Issue a single-use channel link code."
+      }
+    },
+    "/api/page-token": {
+      "get": {
+        "operationId": "get_page_token",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageTokenResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The page token the gateway's own page presents on each WebSocket it opens; made anew each time the gateway starts."
       }
     },
     "/api/pair": {

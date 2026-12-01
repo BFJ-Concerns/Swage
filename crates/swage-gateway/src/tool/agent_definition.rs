@@ -36,11 +36,13 @@ fn state(ctx: &dyn ToolContext) -> Result<&AppState, ToolError> {
     )
 }
 
+/// A call this tool refuses before it writes anything.
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidParameters {
         name: NAME.into(),
         message: message.into(),
     }
+    .before_execution()
 }
 
 fn failed(error: impl ToString) -> ToolError {
@@ -517,6 +519,15 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    /// The refusal inside an error the tool declares it made before
+    /// writing anything.
+    fn refused(error: &ToolError) -> &ToolError {
+        match error {
+            ToolError::BeforeExecution { source } => source,
+            other => panic!("expected a refusal before execution, got {other:?}"),
+        }
+    }
     use crate::tool_executor::GatewayToolContext;
     use crate::turn::tests::MockProvider;
 
@@ -660,7 +671,7 @@ mod tests {
             .await
             .expect_err("the instructions are never cleared by null");
         assert!(
-            matches!(&kept_text, ToolError::InvalidParameters { message, .. } if message.contains("instructions")),
+            matches!(refused(&kept_text), ToolError::InvalidParameters { message, .. } if message.contains("instructions")),
             "{kept_text}"
         );
 
@@ -731,7 +742,7 @@ mod tests {
             .await
             .expect_err("nothing to update yet");
         assert!(
-            matches!(&missing, ToolError::InvalidParameters { message, .. } if message.contains("'create'")),
+            matches!(refused(&missing), ToolError::InvalidParameters { message, .. } if message.contains("'create'")),
             "{missing}"
         );
 
@@ -743,7 +754,7 @@ mod tests {
             .await
             .expect_err("a second create must not overwrite");
         assert!(
-            matches!(&duplicate, ToolError::InvalidParameters { message, .. } if message.contains("'update'")),
+            matches!(refused(&duplicate), ToolError::InvalidParameters { message, .. } if message.contains("'update'")),
             "{duplicate}"
         );
 
@@ -832,7 +843,10 @@ mod tests {
             )
             .await
             .expect_err("a scope outside the two is refused");
-        assert!(matches!(unknown, ToolError::InvalidParameters { .. }));
+        assert!(matches!(
+            refused(&unknown),
+            ToolError::InvalidParameters { .. }
+        ));
     }
 
     /// The service's refusals reach the agent as parameter errors it can act
@@ -849,7 +863,7 @@ mod tests {
             .await
             .expect_err("a model outside the catalogue is refused");
         assert!(
-            matches!(&error, ToolError::InvalidParameters { message, .. } if message.contains(CONFIGURED_MODEL)),
+            matches!(refused(&error), ToolError::InvalidParameters { message, .. } if message.contains(CONFIGURED_MODEL)),
             "{error}"
         );
 
@@ -859,7 +873,10 @@ mod tests {
             .execute(reserved, &ctx)
             .await
             .expect_err("the shipped default cannot be redefined");
-        assert!(matches!(error, ToolError::InvalidParameters { .. }));
+        assert!(matches!(
+            refused(&error),
+            ToolError::InvalidParameters { .. }
+        ));
 
         let mut approvals = heron(None);
         approvals["tool_permissions"] =
@@ -869,7 +886,7 @@ mod tests {
             .await
             .expect_err("approval requirements are configuration's");
         assert!(
-            matches!(&error, ToolError::InvalidParameters { message, .. } if message.contains("require_approval")),
+            matches!(refused(&error), ToolError::InvalidParameters { message, .. } if message.contains("require_approval")),
             "{error}"
         );
 

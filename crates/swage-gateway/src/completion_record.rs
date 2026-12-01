@@ -29,8 +29,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, FinishReason, ProviderError,
-    StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, FinishReason,
+    ProviderAttemptDestination, ProviderError, StreamChunk, ToolCompletionRequest,
+    ToolCompletionResponse,
 };
 use swage_provider::LlmProvider;
 use swage_provider::attribution::{CompletionAttribution, current_attribution};
@@ -169,15 +170,6 @@ impl CompletionAccount {
                 "arguments": arguments,
             })),
             StreamChunk::ProviderResponseWitness(witness) => {
-                // The witness carries the provider's own totals, where a
-                // stream's usage chunks may report only part (Anthropic's
-                // carry no input count): take the larger of each, never both.
-                if let Some(usage) = &witness.usage {
-                    let input = self.input_tokens.get_or_insert(0);
-                    *input = (*input).max(usage.input_tokens);
-                    let output = self.output_tokens.get_or_insert(0);
-                    *output = (*output).max(usage.output_tokens);
-                }
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderAttempt(_)
@@ -217,8 +209,20 @@ impl CompletionAccount {
     fn event(self, secret_values: Option<&[String]>, duration_ms: u64) -> NewAuditEvent {
         let outcome = self.outcome();
         let id = Uuid::new_v4();
+        let (mut input_tokens, mut output_tokens) = (self.input_tokens, self.output_tokens);
+        // Provider totals can supplement partial usage chunks. Reconcile them
+        // after streaming so the result is independent of chunk order.
+        if let Some(usage) = self
+            .provider_witness
+            .as_ref()
+            .and_then(|w| w.usage.as_ref())
+        {
+            input_tokens = input_tokens.max(Some(usage.input_tokens));
+            output_tokens = output_tokens.max(Some(usage.output_tokens));
+        }
         let mut returned = json!({
             "provider_stop_reason": self.provider_stop_reason,
+            "provider_witness": self.provider_witness,
             "content": self.content,
             "reasoning": self.reasoning,
             "tool_calls": self.tool_calls,
@@ -236,18 +240,17 @@ impl CompletionAccount {
         };
         let mut metadata = json!({
             "model": self.model,
-            "provider_witness": self.provider_witness,
             "turn_id": self.attribution.and_then(|attribution| attribution.turn_id),
             "streamed": self.streamed,
             "max_tokens": self.max_tokens,
             "finish_reason": self.finish_reason,
             "outcome": outcome,
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
             "cost_usd": self.cost,
             "duration_ms": duration_ms,
         });
-        if self.input_tokens.is_none() && self.output_tokens.is_none() {
+        if input_tokens.is_none() && output_tokens.is_none() {
             metadata["usage_unavailable_reason"] =
                 json!("The provider did not report token usage.");
         }
@@ -379,6 +382,18 @@ impl LlmProvider for RecordingProvider {
 
     fn provider_request_snapshot(&self, request: &CompletionRequest, stream: bool) -> Value {
         self.inner.provider_request_snapshot(request, stream)
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        self.inner.provider_request_destination(request, stream)
+    }
+
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        self.inner.sends_requests(request)
     }
 
     async fn count_tokens(
@@ -834,6 +849,54 @@ mod tests {
     }
 
     #[test]
+    fn completion_audit_reconciles_usage_in_either_chunk_order() {
+        let usage = StreamChunk::Usage(swage_core::TokenUsage {
+            input_tokens: 12,
+            output_tokens: 4,
+        });
+        let witness = StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
+            usage: Some(swage_core::TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+            }),
+            ..Default::default()
+        });
+        for chunks in [[&witness, &usage], [&usage, &witness]] {
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+            for chunk in chunks {
+                account.take_chunk(chunk);
+            }
+            let event = account.event(Some(&[]), 0);
+            assert_eq!(event.metadata["input_tokens"], 12);
+            assert_eq!(event.metadata["output_tokens"], 4);
+        }
+    }
+
+    #[test]
+    fn completion_audit_masks_or_omits_the_provider_witness() {
+        let secret = "registered-witness-token".to_owned();
+        for secrets in [Some(std::slice::from_ref(&secret)), None] {
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+            account.take_chunk(&StreamChunk::ProviderResponseWitness(
+                swage_core::ProviderResponseWitness {
+                    stop_reason: Some(format!("Blocked because of {secret}")),
+                    ..Default::default()
+                },
+            ));
+            let event = account.event(secrets, 0);
+            assert!(!event.metadata.to_string().contains(&secret));
+            if secrets.is_some() {
+                assert_eq!(
+                    event.metadata["provider_witness"]["stop_reason"],
+                    "Blocked because of [REDACTED_SECRET]"
+                );
+            } else {
+                assert!(event.metadata["provider_witness"].is_null());
+            }
+        }
+    }
+
+    #[test]
     fn a_streams_token_counts_take_the_witness_where_its_usage_chunks_fall_short() {
         let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
         account.take_chunk(&StreamChunk::Usage(swage_core::TokenUsage {
@@ -849,7 +912,8 @@ mod tests {
                 ..Default::default()
             },
         ));
-        assert_eq!(account.input_tokens, Some(40));
-        assert_eq!(account.output_tokens, Some(5), "not counted twice");
+        let event = account.event(Some(&[]), 0);
+        assert_eq!(event.metadata["input_tokens"], 40);
+        assert_eq!(event.metadata["output_tokens"], 5);
     }
 }

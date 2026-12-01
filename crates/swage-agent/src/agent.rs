@@ -95,6 +95,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_before_execution_reaches_the_model_and_the_record_as_not_run() {
+        let source = ToolError::InvalidParameters {
+            name: "tool_result_read".to_string(),
+            message: "reference must be a compact tool-result reference".to_string(),
+        };
+        let detail = format_tool_error_for_model(&source);
+        // The executor's own wrapping keeps the tool's declaration.
+        let refused = source.before_execution().execution_uncertain();
+        assert_eq!(format_tool_error_for_model(&refused), detail);
+        assert_eq!(
+            refused.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
+    }
+
+    #[test]
     fn model_error_rendering_preserves_uncertain_execution() {
         let _root = tempfile::tempdir().unwrap();
         let source = ToolError::Timeout {
@@ -2645,6 +2661,9 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
             "The operation may have run; completion is unconfirmed. {}",
             format_tool_error_for_model(source)
         ),
+        // A refusal before any work reads as the refusal itself, as one the
+        // dispatcher makes before calling the tool does.
+        ToolError::BeforeExecution { source } => format_tool_error_for_model(source),
         ToolError::NotFound { name } => format!(
             "Tool error: `{name}` is not available. Use one of the advertised tools or continue without it."
         ),
@@ -3422,6 +3441,7 @@ impl Agent {
                     &target_agent_id,
                     current_context,
                     Some(self.provider.as_ref()),
+                    self.config.model_id.as_deref(),
                 )
                 .await;
                 let transferred_context = if transferred.messages.is_empty() {

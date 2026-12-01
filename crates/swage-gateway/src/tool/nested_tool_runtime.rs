@@ -344,7 +344,10 @@ mod tests {
                 .await
                 .unwrap();
             let dispatcher = Arc::new(crate::tool::ToolDispatcher::allow_all(
-                crate::startup::workspace_tools(&swage_config::ResolvedConfig::default()),
+                crate::startup::workspace_tools(
+                    &swage_config::ResolvedConfig::default(),
+                    crate::tool::shell::ShellEnvironment::Constructed,
+                ),
             ));
             let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut context = parent_context(turn_id);
@@ -462,7 +465,10 @@ mod tests {
         context.working_directory = root.path().to_path_buf();
         context.allowed_paths = vec![root.path().to_path_buf()];
         let dispatcher = Arc::new(crate::tool::ToolDispatcher::allow_all(
-            crate::startup::workspace_tools(&swage_config::ResolvedConfig::default()),
+            crate::startup::workspace_tools(
+                &swage_config::ResolvedConfig::default(),
+                crate::tool::shell::ShellEnvironment::Constructed,
+            ),
         ));
         let (ws_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let runtime = NestedToolRuntime::new(
@@ -587,7 +593,10 @@ mod tests {
         };
         context.allowed_paths = vec![root.path().to_path_buf(), other.path().to_path_buf()];
         let dispatcher = Arc::new(crate::tool::ToolDispatcher::allow_all(
-            crate::startup::workspace_tools(&swage_config::ResolvedConfig::default()),
+            crate::startup::workspace_tools(
+                &swage_config::ResolvedConfig::default(),
+                crate::tool::shell::ShellEnvironment::Constructed,
+            ),
         ));
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = NestedToolRuntime::new(

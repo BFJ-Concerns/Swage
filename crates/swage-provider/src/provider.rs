@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use swage_config::MaskedString;
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
+    ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
 };
 
 /// Whether a stream chunk commits the current provider attempt because response
@@ -309,6 +309,37 @@ pub trait LlmProvider: Send + Sync {
         })
     }
 
+    /// Where a completion request would be sent, as an attempt's record
+    /// states it: the address the adapter's own transport requests for
+    /// `request`, which may turn on the request's model and on whether it
+    /// streams.
+    ///
+    /// This is the one place an adapter states a destination. It is not also
+    /// a key of `provider_request_snapshot`: that document's shape is the
+    /// provider's own, so nothing reading a record can know its keys. `None`
+    /// means the adapter cannot say, which is the default and the answer for
+    /// an address that does not read as a URL. Every decorating or forwarding
+    /// impl delegates explicitly — a default method is invisible to a wrapper.
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        let _ = (request, stream);
+        None
+    }
+
+    /// Whether a request handed to this provider can leave the gateway. A
+    /// stand-in that answers every request with the reason it cannot send —
+    /// a credential it refuses to send in plaintext, a model no adapter
+    /// serves — sends nothing, and its attempts are recorded as not sent.
+    /// Every decorating or forwarding impl delegates explicitly — a default
+    /// method is invisible to a wrapper.
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        let _ = request;
+        true
+    }
+
     /// Count the tokens `request` occupies under this provider's own
     /// tokenizer, generating nothing.
     ///
@@ -391,6 +422,10 @@ impl LlmProvider for UnsupportedLlmProvider {
         self.model_id.as_deref().unwrap_or("unavailable")
     }
 
+    fn sends_requests(&self, _request: &CompletionRequest) -> bool {
+        false
+    }
+
     async fn complete(
         &self,
         _request: CompletionRequest,
@@ -449,6 +484,18 @@ impl LlmProvider for Arc<dyn LlmProvider> {
         stream: bool,
     ) -> serde_json::Value {
         (**self).provider_request_snapshot(request, stream)
+    }
+
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        (**self).provider_request_destination(request, stream)
+    }
+
+    fn sends_requests(&self, request: &CompletionRequest) -> bool {
+        (**self).sends_requests(request)
     }
 
     async fn count_tokens(

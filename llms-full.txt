@@ -425,7 +425,7 @@ Topic-targeted creation uses a separate path-based endpoint:
 POST /api/topics/{topic_id}/sessions
 ```
 
-The handler (`create_topic_session` in `handlers.rs`) accepts the same
+`handlers::conversations::create_topic_session` accepts the same
 `CreateConversationRequest` body (or no body) and creates the session
 directly in the named topic, returning 201 on success or 404 if the topic is
 not found.
@@ -516,6 +516,19 @@ once: as the Security save that made it, or, for a `config.toml` edited by
 hand, when the first turn runs under the edit. No turn adds an event of its
 own for it; `Degraded` and `execution_isolation_degraded` are kept for a
 sandbox that was meant to run and could not.
+
+No process the gateway starts for an agent inherits the gateway's
+environment, sandboxed or not — a command, the Python worker, the driven
+browser, or the operator's git credential and signing programs run for a
+sandboxed git. Each gets the variables `constructed_environment`
+(`swage-sandbox/src/environment.rs`) names: path, home, locale, terminal,
+tool caches and git configuration selectors; the operator's SSH agent and
+proxy variables (a sandboxed command is given the agent by its policy, and
+the proxy only on the host's network); for the operator's own programs, also their session bus, runtime
+directory and GnuPG home; and the names in the install's
+`sandbox.environment_passthrough`, read when the gateway starts. A topic's
+or an agent's `config.toml` that sets that list fails to load. The secret
+store's key and provider keys are never among them.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -766,7 +779,14 @@ with four globals:
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
   `elements`) or a raw `[{ role, text }]` array to the output, in call
-  order.
+  order. A message taken from `elements` — in its element or on its own —
+  reaches the context whole, with any tool calls, tool results and images it
+  carries beyond the role and text the script sees. A message the script
+  writes is text in the `system`, `user` or `assistant` role; one in the
+  `tool` role fails the assembly, and the default assembly serves the turn.
+  A composition that holds only part of a tool round — a result without
+  the call it answers, or a call without its result — fails the same way,
+  since providers refuse such a request: pass on a tool round whole.
 - `omit(name, reason)` — declares that the composition deliberately leaves
   the named element out. Any baseline element neither added nor declared
   through `omit` is restored with a warning.
@@ -1033,6 +1053,34 @@ event naming the checks left relaxed. Every writer of a configuration file
 — general settings, security settings, permanent approvals — holds
 `AppState::config_updates` for its read-modify-write.
 
+## Requests from another site's page
+
+`crates/swage-gateway/src/same_origin.rs` refuses, with 403 and whatever the
+binding, a WebSocket upgrade or any request but `GET`, `HEAD` and `OPTIONS`
+that another site's page made. A request with no `Origin` (the CLI, devices,
+channels, scripts) is never refused. The browser's `Sec-Fetch-Site` decides
+where present (`same-origin` and `none` served). Browsers send it only to an
+`https` or loopback address, so a page loaded over plain HTTP by another
+machine's name or address has none, and a WebSocket handshake never has it.
+Without it, `Origin` must match `Host` or `X-Forwarded-Host`, unless the
+gateway's page marks the request as its own:
+
+- A socket presents this run's page token as `page_token` in its query. The
+  token is made at each gateway start, kept in memory (`page_token.rs`), and
+  issued at `GET /api/page-token` with no CORS header, so only the gateway's
+  own page can read it. The web UI's sockets get their address from
+  `frontend/src/lib/api/gateway-socket.ts`, which reads the token afresh for
+  each attempt.
+- Any other changing request carries the `x-swage-page-request` header
+  (`PAGE_REQUEST_HEADER` in `swage-protocol`'s `page_token.rs`). Another
+  site's page cannot send it without a CORS preflight, and the gateway
+  answers none. Every web UI request is built by `gatewayRequestInit` in
+  the generated `frontend/src/lib/protocol/client.ts`, which sets the header
+  on every method but `GET`.
+
+A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
+`page_token` query and the header on unchanged.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and
@@ -1098,7 +1146,7 @@ a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
 Each assistant message with a `turn_id` shows a "context" button
 (`MessageDisplay.svelte:273`). Clicking it sets the reactive `inspectedTurnId`
 and opens `TurnContextInspector.svelte`, which fetches
-`GET /api/turns/{id}/context` (`handlers.rs:1239`, route at `server.rs:246`).
+`GET /api/turns/{id}/context`, served by `handlers::turns::get_turn_context`.
 
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
@@ -2235,7 +2283,7 @@ Primary sources are `crates/swage-isolate/src/lib.rs` (the JS sandbox),
 `crates/swage-workflow/src/engine.rs` (the workflow API shim),
 `crates/swage-workflow/src/host_calls.rs` (host bindings),
 `crates/swage-workflow/src/host.rs` (the `WorkflowHost` trait) and
-`crates/swage-gateway/src/workflow.rs` (journalling, parking, budget,
+`crates/swage-gateway/src/workflow/` (journalling, parking, budget,
 handover, wake loop).
 
 ## Run lifecycle
@@ -2356,9 +2404,9 @@ selected at creation.
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
 accepts being served at, in the `effort` vocabulary. `session()` and `send()`
 do not take it. Before the call's worker exists, `refuse_below_effort_floor`
-(`crates/swage-gateway/src/workflow.rs`) resolves the call's effort against
-the model it would run on and fails the call with `EffortFloorError`, naming
-the shortfall, in three cases: the requested level clamps to one below the
+(`crates/swage-gateway/src/workflow/agent_call.rs`) resolves the call's effort
+against the model it would run on and fails the call with `EffortFloorError`,
+naming the shortfall, in three cases: the requested level clamps to one below the
 floor, the call sets no effort and its model's catalogue entry has no
 `default_effort`, or the model declares no effort control. The refusal is
 journalled with the call and no provider request is made. A call served by
@@ -3002,7 +3050,7 @@ from the moment the run reaches a terminal state.
 
 Primary source: `crates/swage-protocol/src/client/workflow.rs`
 (`WorkflowRunTerminalAccount` and its children);
-`crates/swage-gateway/src/workflow.rs` (`terminal_account_from_journal`,
+`crates/swage-gateway/src/workflow/ending.rs` (`terminal_account_from_journal`,
 `record_terminal_account`, `retained_placements`).
 
 ### Ending

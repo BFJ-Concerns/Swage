@@ -610,6 +610,10 @@ fn names_workspace(gitdir: &Path, workspace: &Path) -> bool {
         return sandbox_path(&gitdir.join(back.trim())) == workspace.join(".git");
     }
     std::process::Command::new("git")
+        .env_clear()
+        .envs(swage_sandbox::constructed_environment(
+            swage_sandbox::CommandPlacement::OperatorProgram,
+        ))
         .arg("config")
         .arg("--file")
         .arg(gitdir.join("config"))
@@ -789,7 +793,7 @@ pub(crate) fn build_sandbox_config(
     // On the host's network a command uses the operator's own proxy, as it
     // would unsandboxed.
     if host_network {
-        for key in PROXY_ENVIRONMENT {
+        for key in swage_sandbox::PROXY_VARIABLES {
             if let Ok(value) = std::env::var(key) {
                 policy.environment.insert((*key).into(), value);
             }
@@ -1005,19 +1009,6 @@ fn write_owned_copy(path: &Path, content: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&staged);
     })
 }
-
-/// The operator's network proxy settings, which a command on the host's
-/// network inherits.
-const PROXY_ENVIRONMENT: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
 
 /// The operator's SSH agent socket, when one is running: a sandboxed ssh
 /// authenticates through it and never reads a key.
@@ -1887,6 +1878,7 @@ mod tests {
             Arc::new(crate::tool::shell::ShellTool {
                 timeout: std::time::Duration::from_secs(5),
                 max_output_bytes: 1024,
+                environment: crate::tool::shell::ShellEnvironment::Inherited,
             })
         };
         *state.runtime_tool_dispatcher.write().unwrap() =
@@ -2012,8 +2004,11 @@ mod tests {
             let agent = root.path().join("agent");
             std::fs::write(
                 &agent,
+                // The fallback child is given the constructed environment, so
+                // the path is written in rather than read from a variable.
                 format!(
-                    "#!/bin/sh\nexec \"$SWAGE_TEST_DISPATCHER_BINARY\" --exact {name} --nocapture\n"
+                    "#!/bin/sh\nexec \"{}\" --exact {name} --nocapture\n",
+                    binary.display()
                 ),
             )
             .unwrap();

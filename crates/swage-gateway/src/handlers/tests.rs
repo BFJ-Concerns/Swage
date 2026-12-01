@@ -1,0 +1,246 @@
+// Test HTTP servers are scoped to individual tests; abort is the cleanup
+// path after assertions have observed the gateway behaviour.
+
+use std::sync::Arc;
+
+use swage_provider::LlmProvider;
+use swage_storage::store::TopicStore;
+
+use super::test_support::{spawn_live_server, wait_for_terminal_message_status};
+use crate::turn::tests::{MockProvider, MockStorage};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
+    use swage_client::http::GatewayClient;
+    use swage_core::{FinishReason, StreamChunk, TokenUsage};
+    use swage_storage::model::{ApprovalKind, NewApprovalRequest, NewTurn, TurnState};
+    use swage_storage::store::{ApprovalStore, SessionStore, ThreadStore, TurnStore};
+
+    let provider = Arc::new(MockProvider::new(vec![
+        StreamChunk::Delta {
+            content: "Hello from the async route".to_string(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 5,
+        }),
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]));
+    let storage = Arc::new(MockStorage::new());
+    let (base_url, server, storage) =
+        spawn_live_server(provider as Arc<dyn LlmProvider>, storage).await;
+
+    let client = GatewayClient::new(&base_url);
+    let http = reqwest::Client::new();
+    let settings = http
+        .get(format!("{base_url}/api/settings"))
+        .send()
+        .await
+        .expect("fetch settings through live gateway")
+        .error_for_status()
+        .expect("settings response succeeds")
+        .json::<swage_protocol::client::settings::SettingsResponse>()
+        .await
+        .expect("settings response matches protocol");
+    assert!(!settings.can_restart);
+
+    let discovery = http
+        .post(format!(
+            "{base_url}/api/settings/providers/anthropic/models"
+        ))
+        .json(&swage_protocol::client::settings::SaveProviderSettings {
+            display_name: None,
+            protocol: swage_protocol::client::settings::ProviderProtocol::Anthropic,
+            worker_staleness_threshold_ms: None,
+            base_url: None,
+            api_key_secret_ref: None,
+            api_key_env: None,
+            api_key: None,
+            command: None,
+            state_dir: None,
+            plaintext_credentials: None,
+        })
+        .send()
+        .await
+        .expect("discover models through live gateway")
+        .error_for_status()
+        .expect("model discovery succeeds")
+        .json::<swage_protocol::client::settings::ModelDiscoveryResponse>()
+        .await
+        .expect("model discovery response matches protocol");
+    assert_eq!(discovery.provider_id, "anthropic");
+    assert!(!discovery.models.is_empty());
+
+    let restart = http
+        .get(format!("{base_url}/api/settings/restart-required"))
+        .send()
+        .await
+        .expect("fetch restart status through live gateway")
+        .error_for_status()
+        .expect("restart status succeeds")
+        .json::<swage_protocol::client::settings::RestartStatusResponse>()
+        .await
+        .expect("restart status response matches protocol");
+    assert!(!restart.restart_required);
+    let conversation = client
+        .create_conversation()
+        .await
+        .expect("create conversation through live gateway");
+
+    let turn_id = client
+        .submit_turn(conversation.id, None, "hello", None)
+        .await
+        .expect("submit async turn")
+        .turn_id
+        .expect("the turn opened");
+
+    let poll = {
+        // Generous deadline: under a full-workspace test run the async
+        // turn competes with every other suite for CPU, and a one-second
+        // budget starves reliably.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut completed = None;
+        while std::time::Instant::now() < deadline {
+            let current = client.poll_turn(turn_id).await.expect("poll turn");
+            let state = current.state.as_str();
+            if matches!(state, "completed" | "failed" | "interrupted") {
+                completed = Some(current);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        completed.expect("turn should reach a terminal state")
+    };
+    assert_eq!(poll.turn_id, turn_id);
+    assert_eq!(poll.state, "completed");
+    assert_eq!(
+        poll.assistant_response.as_deref(),
+        Some("Hello from the async route")
+    );
+
+    let context = http
+        .get(format!("{base_url}/api/turns/{turn_id}/context"))
+        .send()
+        .await
+        .expect("fetch turn context through live gateway")
+        .error_for_status()
+        .expect("turn context succeeds")
+        .json::<swage_protocol::client::context::TurnContextResponse>()
+        .await
+        .expect("turn context response matches protocol");
+    assert_eq!(context.turn_id, turn_id);
+    assert!(!context.report.elements.is_empty());
+
+    let turns = client
+        .list_turns(conversation.id, None, None)
+        .await
+        .expect("list turns through live gateway");
+    let turn_rows = turns["turns"].as_array().expect("turn list array");
+    assert_eq!(
+        turn_rows.len(),
+        1,
+        "async REST path should surface one turn record"
+    );
+    assert_eq!(turn_rows[0]["turn_id"], turn_id.to_string());
+
+    let default_topic = storage.general_scope().await.expect("get default topic");
+    let sent_message = client
+        .send_agent_message_in_topic(
+            default_topic.id,
+            "agent-a",
+            "agent-b",
+            "delegate",
+            None,
+            serde_json::json!({ "task": "summarise" }),
+        )
+        .await
+        .expect("send agent message through live gateway");
+    let message_id = sent_message.id;
+    let message_status = wait_for_terminal_message_status(&client, message_id).await;
+    assert!(
+        matches!(message_status.status.as_str(), "delivered" | "failed"),
+        "delegate execution should transition the message out of pending"
+    );
+
+    let session = storage
+        .get_session(conversation.id)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    let thread = storage
+        .list_by_session(session.id)
+        .await
+        .expect("list session threads")
+        .into_iter()
+        .next()
+        .expect("default thread exists");
+    let approval_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::AwaitingApproval,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create approval turn");
+    let approval = storage
+        .create_approval(NewApprovalRequest {
+            turn_id: approval_turn.id,
+            agent_id: "gateway".to_string(),
+            kind: ApprovalKind::Tool,
+            tool_name: Some("shell".to_string()),
+            tool_arguments: Some(serde_json::json!({ "command": "ls" })),
+            hook_name: None,
+            prompt: "Allow shell?".to_string(),
+            context: None,
+            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+        })
+        .await
+        .expect("create approval");
+
+    let approvals = client
+        .list_approvals(Some("gateway"))
+        .await
+        .expect("list approvals through live gateway");
+    let approval_rows = approvals["approvals"]
+        .as_array()
+        .expect("approval list array");
+    assert!(
+        approval_rows
+            .iter()
+            .any(|row| row["id"] == approval.id.to_string()),
+        "approval list should include the seeded approval"
+    );
+
+    let error = client
+        .decide_approval(
+            approval.id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+            Some("looks safe"),
+        )
+        .await
+        .expect_err("a recovered approval without a waiter cannot release its call");
+    assert!(error.to_string().contains("expired"), "{error}");
+
+    let stored_approval = storage
+        .get_approval(approval.id)
+        .await
+        .expect("get approval")
+        .expect("approval exists");
+    assert_eq!(
+        stored_approval.state,
+        swage_storage::model::ApprovalState::Expired
+    );
+    let recovered_turn = storage
+        .get_turn(approval_turn.id)
+        .await
+        .expect("get approval turn")
+        .expect("approval turn exists");
+    assert_eq!(recovered_turn.state, TurnState::Interrupted);
+
+    server.abort();
+}

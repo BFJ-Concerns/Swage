@@ -11,6 +11,7 @@
 <script lang="ts">
   import type { StepFiller } from "../protocol/StepFiller";
   import type { HookAttachment } from "../protocol/HookAttachment";
+  import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
   // The report's `turn_graph` is the coordinator's account of the revision
   // the turn ran under and what served each slot and point; its shape is
   // the coordinator's JSON (crates/swage-gateway/src/turn.rs), read here
@@ -121,6 +122,17 @@
     }
   }
 
+  // A request with no attempt is the one prepared before the round began;
+  // one whose attempt sent nothing never reached the provider.
+  function requestLabel(attempted: boolean, outcome: ProviderAttemptOutcome | undefined): string {
+    if (!attempted) return "Prepared request, not yet sent";
+    return outcome === "not_sent" ? "Request not sent" : "Sent request";
+  }
+
+  function outcomeLabel(outcome: ProviderAttemptOutcome): string {
+    return outcome === "not_sent" ? "not sent" : outcome;
+  }
+
   // A tool-permission approval entry is a tool name, or the tool with its
   // timeout settings.
   function approvalTool(entry: unknown): string {
@@ -138,11 +150,14 @@
   );
   const toolRoot = $derived(object(report?.tool_scope).effective_root);
   const attempts = $derived(report?.provider_attempts ?? []);
-  // The attempt that answered the turn's latest round: the model that
-  // served it, which after failover is not the model selected.
+  // The turn's latest round, and the attempt that answered it: the model
+  // that served it, which after failover is not the model selected. A
+  // round no attempt answered is served by none, whatever answered before.
+  const lastRound = $derived(attempts.at(-1)?.round ?? null);
   const servingAttempt = $derived(
-    attempts.findLast((attempt) => attempt.outcome === "succeeded") ?? null,
+    attempts.findLast((attempt) => attempt.round === lastRound && attempt.outcome === "succeeded") ?? null,
   );
+  const attemptsById = $derived(new Map(attempts.map(attempt => [attempt.id, attempt])));
   const model = $derived(object(visible.effective_model));
   const effort = $derived(object(visible.effort));
   const requests = $derived(list(visible.requests).map(object));
@@ -198,16 +213,16 @@
       do not sum to the request total.
     </p>
 
-    {#if Object.keys(model).length > 0 || Object.keys(effort).length > 0 || report.budget != null || report.budget_remaining != null}
+    {#if Object.keys(model).length > 0 || Object.keys(effort).length > 0 || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
       <section aria-label="Effective request">
         <h3>Effective request</h3>
         {#if model.model_id}<p>Selected model: {String(model.model_id)}</p>{/if}
         {#if model.provider_id}<p>Selected provider: {String(model.provider_id)}</p>{/if}
         {#if servingAttempt}
           <p>Served by: {servingAttempt.provider} · {servingAttempt.model_id} · route {servingAttempt.route_id}</p>
-          {#if object(servingAttempt.request).endpoint}<p>Endpoint: {String(object(servingAttempt.request).endpoint)}</p>{/if}
+          {#if servingAttempt.destination?.url}<p>Endpoint: {servingAttempt.destination.url}</p>{/if}
         {:else if attempts.length > 0}
-          <p>Served by: {running ? "no attempt has answered yet" : "no attempt succeeded"}</p>
+          <p>Served by: {running ? "no attempt has answered yet" : `no attempt answered round ${lastRound}`}</p>
         {/if}
         {#if effort.requested}<p>Effort: {String(effort.requested)} → {String(effort.clamped_to ?? effort.requested)}{effort.clamped_to ? " (clamped)" : ""}</p>{/if}
         {#if Object.keys(effort).length > 0}<p>Sent effort: {sentEffort(effort.control)}</p>{/if}
@@ -221,17 +236,17 @@
       <section aria-label="Provider requests">
         <h3>Provider requests</h3>
         {#each fullRequests as request}
-          {@const sent = request.attempt_id != null}
-          <!-- A request with no attempt is the one prepared before the round
-               began; the provider has not been sent it. -->
+          {@const attempt = typeof request.attempt_id === "string" ? attemptsById.get(request.attempt_id) : undefined}
+          {@const label = requestLabel(request.attempt_id != null, attempt?.outcome)}
+          {@const destination = attempt?.destination?.url}
           {#if request.request != null}
             <details>
-              <summary>{sent ? "Sent request" : "Prepared request, not yet sent"} · round {String(request.round)}</summary>
-              {#if object(request.request).endpoint}<p>Endpoint: {String(object(request.request).endpoint)}</p>{/if}
+              <summary>{label} · round {String(request.round)}</summary>
+              {#if destination}<p>Endpoint: {destination}</p>{/if}
               <pre>{JSON.stringify(blind(request.request), null, 2)}</pre>
             </details>
           {:else}
-            <p>{sent ? "Sent request" : "Prepared request"} unavailable · round {String(request.round)}</p>
+            <p>{label} unavailable · round {String(request.round)}</p>
           {/if}
           {#if list(object(request.request).divergences).length > 0}
             <section aria-label="Request divergences">
@@ -248,13 +263,13 @@
         <h3>Provider attempts</h3>
         <ol>
           {#each report.provider_attempts as attempt}
-            <li>Round {attempt.round}, attempt {attempt.attempt}: {attempt.outcome}
+            <li>Round {attempt.round}, attempt {attempt.attempt}: {outcomeLabel(attempt.outcome)}
               <div>{attempt.provider} · {attempt.model_id} · route {attempt.route_id}</div>
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
+              {#if attempt.destination?.url}<div>Endpoint: {attempt.destination.url}</div>{/if}
               {#if attempt.request}
-                {#if object(attempt.request).endpoint}<div>Endpoint: {String(object(attempt.request).endpoint)}</div>{/if}
                 <details>
                   <summary>Attempt request</summary>
                   <pre>{JSON.stringify(blind(attempt.request), null, 2)}</pre>
@@ -362,6 +377,10 @@
                 ? ` (requested ${record.requested_strategy})`
                 : ""}: {record.tokens_before} → {record.tokens_after} tokens
               ({record.messages_removed} messages removed)
+              <!-- Why the pass failed, unless a call below already says it. -->
+              {#if record.failure_reason && !record.calls.some((call) => call.failure_reason === record.failure_reason)}
+                <div class="error">{record.failure_reason}</div>
+              {/if}
               {#if record.calls.length > 0}
                 <ol class="calls">
                   {#each record.calls as call}

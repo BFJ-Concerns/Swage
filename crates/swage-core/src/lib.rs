@@ -54,7 +54,9 @@ pub use error::{
     PermissionDeniedReason, ProviderError, RuntimeError, SafetyError, SandboxError, SecretError,
     StorageError, SwageError, ToolError,
 };
-pub use message::{ChatMessage, ContentPart, Role, ToolReplayPart};
+pub use message::{
+    ChatMessage, ContentPart, IncompleteToolRound, Role, ToolReplayPart, incomplete_tool_round,
+};
 pub use message_rendering::{
     render_message_for_model_context, speaker_label_for_model_context, transcript_for_model_context,
 };
@@ -63,7 +65,7 @@ pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_li
 pub use request::{
     CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,
     ProviderContentBlockWitness, ProviderResponseWitness, StreamChunk, TokenUsage,
-    ToolCompletionRequest, ToolCompletionResponse,
+    ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};
@@ -76,4 +78,6 @@ pub use tool::{
     extract_tool_result_metadata, parse_tool_result_reference, tool_result_reference,
 };
 
-pub use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+pub use swage_protocol::client::context::{
+    ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+};

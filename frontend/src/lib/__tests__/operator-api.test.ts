@@ -81,7 +81,7 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
         scope: "once",
@@ -97,7 +97,7 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
         scope: "session",
@@ -113,7 +113,7 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
         scope: "permanent",
@@ -133,7 +133,7 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
         scope: "permanent_global",
@@ -149,7 +149,7 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "rejected",
         reason: "rejected in test",
@@ -167,9 +167,11 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenNthCalledWith(1, "/api/schedules/schedule-1/pause", {
       method: "POST",
+      headers: { "x-swage-page-request": "1" },
     });
     expect(fetch).toHaveBeenNthCalledWith(2, "/api/schedules/schedule-1/resume", {
       method: "POST",
+      headers: { "x-swage-page-request": "1" },
     });
   });
 
@@ -192,7 +194,7 @@ describe("operator actions", () => {
 
     expect(fetch).toHaveBeenCalledWith(
       "http://localhost:4000/api/schedules/schedule-1/pause",
-      { method: "POST" },
+      { method: "POST", headers: { "x-swage-page-request": "1" } },
     );
   });
 });

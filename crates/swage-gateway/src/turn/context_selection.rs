@@ -62,43 +62,39 @@ pub(super) async fn select_context_assembly(
     // The working-norms text is its own experiment location, drawn beside
     // the assembly choice. The exact-model native scaffold is the default;
     // the established family text remains a registered alternative.
-    let norms_variants = [WORKING_NORMS_FAMILY_FALLBACK];
-    let norms_decision = crate::experimentation::select_session_variant(
+    let working_norms_scaffold = crate::experimentation::select_session_value(
         state,
         &config.experimentation,
         crate::experimentation::LOCATION_WORKING_NORMS,
-        &norms_variants,
-        WORKING_NORMS_AUTHORED_V1,
+        &[
+            (
+                WORKING_NORMS_AUTHORED_V1,
+                swage_context::working_norms::WorkingNormsScaffold::Native,
+            ),
+            (
+                WORKING_NORMS_FAMILY_FALLBACK,
+                swage_context::working_norms::WorkingNormsScaffold::FamilyFallback,
+            ),
+        ],
         session_id,
         Some(turn_id),
     )
     .await
     .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
-    let working_norms_scaffold = match norms_decision.variant.as_str() {
-        WORKING_NORMS_FAMILY_FALLBACK => {
-            swage_context::working_norms::WorkingNormsScaffold::FamilyFallback
-        }
-        _ => swage_context::working_norms::WorkingNormsScaffold::Native,
-    };
 
     // How much reference material the turn quotes whole is its own
     // location. The authored limits are the only variant registered.
-    let quoting_variants = [crate::material::MaterialQuoting::AUTHORED];
-    let quoting_decision = crate::experimentation::select_session_variant(
+    let authored_quoting = crate::material::MaterialQuoting::AUTHORED;
+    let material_quoting = crate::experimentation::select_session_value(
         state,
         &config.experimentation,
         crate::experimentation::LOCATION_MATERIAL_QUOTING,
-        &quoting_variants.map(|variant| variant.variant),
-        crate::material::MaterialQuoting::AUTHORED.variant,
+        &[(authored_quoting.variant, authored_quoting)],
         session_id,
         Some(turn_id),
     )
     .await
     .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
-    let material_quoting = quoting_variants
-        .into_iter()
-        .find(|variant| variant.variant == quoting_decision.variant)
-        .unwrap_or(crate::material::MaterialQuoting::AUTHORED);
 
     Ok(ContextChoices {
         assembly_name: decision.variant,

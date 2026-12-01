@@ -1,0 +1,754 @@
+use std::sync::Arc;
+
+use axum::extract::State;
+use serde_json::Value;
+use swage_protocol::client::error::ErrorCode;
+use swage_protocol::client::workflow::{
+    PostWorkflowRunEventRequest, StartInlineWorkflowRunRequest, WorkflowBudget,
+    WorkflowJournalEntryStatus, WorkflowRunEnding, WorkflowRunHoldState, WorkflowRunState,
+};
+use swage_storage::{
+    NewWorkflowRun, SessionStore, SqliteStorage, Storage, TopicStore, WorkflowStore,
+};
+use tokio::sync::Notify;
+
+use super::{cancel_run, recorded_cancellation};
+
+use crate::error::{Json, Path};
+use crate::state::AppState;
+use crate::websocket::ServerEvent;
+use crate::workflow::command_loop::PARK_TIMER_THRESHOLD_MS;
+use crate::workflow::ending::{record_terminal_account, terminal_account_from_journal};
+use crate::workflow::engine_supervision::launch_existing_run;
+use crate::workflow::run_event::post_operator_run_event;
+use crate::workflow::run_projection::get_run;
+use crate::workflow::staged_pauses::{
+    PAUSE_BEFORE_CANCELLATION_CLAIM, workflow_cleanup_test_hook, workflow_pause_test_hook,
+    workflow_test_hook,
+};
+use crate::workflow::start::{source_hash, start_inline_run};
+use crate::workflow::test_support::{
+    GatedRoundProvider, PlacementWriteTool, PlacementWritingProvider, ScriptedRecordingProvider,
+    WorkflowTestApi, active_workflow_run_release, answer_open_hold, grant_workspace,
+    parked_on_a_hold, scripted_state, scripted_text_output_with_usage, seed_git_repo,
+    terminal_account_of, wait_for_active_workflow_run_release, wait_for_run_state,
+    wait_for_terminal, wait_for_workflow_thread_exit, workflow_journey, workflow_thread_exit,
+    workflow_worker_test_config,
+};
+
+struct ReleasableProvider {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl swage_provider::LlmProvider for ReleasableProvider {
+    fn model_id(&self) -> &str {
+        "releasable-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        unimplemented!("workflow calls use streaming")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unimplemented!("workflow calls use streaming")
+    }
+
+    fn stream(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let first = futures::stream::once(async move {
+            started.notify_one();
+            release.notified().await;
+            swage_core::StreamChunk::Delta {
+                content: "finished after wake".into(),
+            }
+        });
+        Box::pin(futures::StreamExt::chain(
+            first,
+            futures::stream::iter([
+                swage_core::StreamChunk::Usage(swage_core::TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                }),
+                swage_core::StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_parked_run_settles_journal_and_records_terminal_budget() {
+    workflow_journey(async {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let source = format!(
+            r#"
+            await agent("working segment", {{agent: "default"}});
+            await budgetSnapshot();
+            await agent("closing segment", {{agent: "default"}});
+            const held = await session({{agent: "default"}});
+            return await wait({{ timerMs: {} }});
+        "#,
+            PARK_TIMER_THRESHOLD_MS + 1
+        );
+        let run = storage
+            .create_workflow_run(NewWorkflowRun {
+                source: Some(source.clone()),
+                source_hash: source_hash(&source),
+                budget: serde_json::to_value(WorkflowBudget {
+                    max_agent_calls: Some(3),
+                    per_route: Default::default(),
+                    max_total_tokens: Some(10),
+                    reserved_closing_tokens: Some(4),
+                    max_concurrent_agent_calls: Some(1),
+                })
+                .expect("budget"),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            })
+            .await
+            .expect("run");
+        let provider = Arc::new(ScriptedRecordingProvider {
+            outputs: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                scripted_text_output_with_usage("working segment", 2, 3),
+                scripted_text_output_with_usage("closing segment", 1, 1),
+            ])),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let root = tempfile::tempdir().expect("isolated workflow root");
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            provider,
+            workflow_worker_test_config(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+        // Views of running work hear the run park and, once cancelled, end.
+        // The broadcast is short, so its signals are gathered as they come.
+        let mut events = state.broadcast.subscribe();
+        let signals = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            loop {
+                match events.recv().await {
+                    Ok(event)
+                        if crate::websocket::work_surface::work_surface_signal(&event)
+                            .is_some() =>
+                    {
+                        let done = matches!(event, ServerEvent::WorkflowRunCompleted { .. });
+                        seen.push(event);
+                        if done {
+                            return seen;
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return seen,
+                }
+            }
+        });
+        launch_existing_run(state.clone(), run.clone(), source, None)
+            .await
+            .expect("launch waiting run");
+        wait_for_run_state(&storage, run.id, "parked").await;
+        workflow_thread_exit(run.id).await;
+        active_workflow_run_release(&state, run.id).await;
+
+        let api = WorkflowTestApi::start(state.clone()).await;
+        let cancel_requested = api.cancel(run.id).await;
+        assert_eq!(cancel_requested.id, run.id);
+        wait_for_run_state(&storage, run.id, "cancelled").await;
+        let signals = tokio::time::timeout(std::time::Duration::from_secs(10), signals)
+            .await
+            .expect("the cancelled run is announced")
+            .expect("signal collector");
+        assert!(
+            signals.iter().any(|event| matches!(
+                event,
+                ServerEvent::WorkflowRunUpdated { run_id } if *run_id == run.id
+            )),
+            "parking is signalled: {signals:?}"
+        );
+        assert!(
+            matches!(
+                signals.last(),
+                Some(ServerEvent::WorkflowRunCompleted { event })
+                    if event.run.id == run.id && event.run.state == WorkflowRunState::Cancelled
+            ),
+            "the parked run's cancellation is announced as its end: {signals:?}"
+        );
+        let journal = storage
+            .list_workflow_journal(run.id)
+            .await
+            .expect("cancelled journal");
+        let timer = journal
+            .iter()
+            .find(|entry| entry.kind == "timer")
+            .expect("timer entry");
+        assert_eq!(timer.status, "failed");
+        assert_eq!(
+            timer.error_message.as_deref(),
+            Some("WorkflowCancelledError: run cancelled")
+        );
+        let terminal = journal
+            .iter()
+            .find(|entry| entry.kind == "terminal_budget")
+            .expect("terminal budget entry");
+        assert_eq!(terminal.status, "completed");
+        assert_eq!(terminal.result.as_ref().unwrap()["spent"], 7);
+        assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 3);
+        assert_eq!(terminal.result.as_ref().unwrap()["closing_remaining"], 2);
+        let held_close = journal
+            .iter()
+            .find(|entry| {
+                entry.kind == "worker"
+                    && entry.request["action"] == "close"
+                    && entry.request["closed_by"] == "run_end"
+            })
+            .expect("cancelling a parked run closes its held worker");
+        assert_eq!(held_close.status, "completed");
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|entry| entry.kind == "terminal_budget")
+                .count(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_cancellation_losing_to_a_wake_keeps_the_resumed_runs_account() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let source = r#"
+        await awaitEvent({ kinds: ["operator.continue"] });
+        return await agent("finish after wake", { agent: "default", maxAttempts: 1 });
+    "#;
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let provider_started = Arc::new(Notify::new());
+    let provider_release = Arc::new(Notify::new());
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(ReleasableProvider {
+            started: Arc::clone(&provider_started),
+            release: Arc::clone(&provider_release),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .expect("launch awaiting run");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    wait_for_workflow_thread_exit(run.id).await;
+    wait_for_active_workflow_run_release(&state, run.id).await;
+
+    let cancellation_pause = workflow_test_hook::install(run.id);
+    let cancellation_state = state.clone();
+    let cancellation =
+        tokio::spawn(async move { cancel_run(State(cancellation_state), Path(run.id)).await });
+    cancellation_pause
+        .entered
+        .acquire()
+        .await
+        .expect("cancellation pause remains open")
+        .forget();
+
+    let Json(posted) = Box::pin(post_operator_run_event(
+        State(state.clone()),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.continue".into(),
+            payload: serde_json::json!({"approved": true}),
+        }),
+    ))
+    .await
+    .expect("wake the parked run");
+    assert!(posted.wake_provisioned);
+    provider_started.notified().await;
+
+    cancellation_pause.release.add_permits(1);
+    let cancellation = cancellation.await.expect("cancellation task");
+    provider_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let resumed = storage
+                .get_workflow_run(run.id)
+                .await
+                .expect("resumed run")
+                .expect("resumed run remains present");
+            if resumed.state == "completed" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("resumed run completes");
+
+    let account = terminal_account_of(&storage, run.id).await;
+    assert_eq!(account.ending, WorkflowRunEnding::Returned);
+    assert!(
+        cancellation.is_err_and(|error| error.code() == ErrorCode::Conflict),
+        "the stale parked cancellation must lose to the resumed generation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_cancellation_losing_after_return_withdraws_its_retention_claim() {
+    let fixture = tempfile::tempdir().expect("scratch fixture");
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    grant_workspace(storage.as_ref(), topic.id, &repo).await;
+    let placement_tool = Arc::new(PlacementWriteTool::default());
+    let worktree_root = fixture.path().join("worker-worktrees");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(PlacementWritingProvider::default()),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![placement_tool as Arc<dyn crate::tool::Tool>]),
+        None,
+    )
+    .with_worktree_root(worktree_root.clone());
+    let cwd = serde_json::to_string(&repo.to_string_lossy()).expect("serialise cwd");
+    let source = format!(
+        r#"
+            await agent("write retained marker", {{ cwd: {cwd}, isolation: "worktree", maxAttempts: 1 }});
+            await awaitEvent({{ kinds: ["operator.continue"] }});
+            return {{ done: true }};
+        "#
+    );
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source,
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start placed waiting run");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    wait_for_workflow_thread_exit(run.id).await;
+    wait_for_active_workflow_run_release(&state, run.id).await;
+    let placement = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("parked run journal")
+        .into_iter()
+        .find_map(|entry| {
+            (entry.kind == "worker_placement")
+                .then(|| entry.result?["path"].as_str().map(std::path::PathBuf::from))?
+        })
+        .expect("parked run records its isolated worker placement");
+    let retained_marker = worktree_root
+        .join(run.id.to_string())
+        .join(".retained-placements");
+    assert!(placement.join("retained-marker").exists());
+
+    let cancellation_start = workflow_test_hook::install(run.id);
+    let returned_cleanup = workflow_cleanup_test_hook::install_at(
+        run.id,
+        workflow_cleanup_test_hook::Point::ReturnedCleanup,
+    );
+    let cancellation_retained = workflow_cleanup_test_hook::install_at(
+        run.id,
+        workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
+    );
+    let cancellation_state = state.clone();
+    let cancellation =
+        tokio::spawn(async move { cancel_run(State(cancellation_state), Path(run.id)).await });
+    cancellation_start
+        .entered
+        .acquire()
+        .await
+        .expect("cancellation start pause remains open")
+        .forget();
+
+    let Json(posted) = Box::pin(post_operator_run_event(
+        State(state.clone()),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.continue".into(),
+            payload: serde_json::json!({"approved": true}),
+        }),
+    ))
+    .await
+    .expect("wake the parked run");
+    assert!(posted.wake_provisioned);
+    returned_cleanup
+        .entered
+        .acquire()
+        .await
+        .expect("returned cleanup pause remains open")
+        .forget();
+
+    cancellation_start.release.add_permits(1);
+    cancellation_retained
+        .entered
+        .acquire()
+        .await
+        .expect("retention pause remains open")
+        .forget();
+    assert!(
+        retained_marker.exists(),
+        "the stale cancellation has claimed the placement"
+    );
+
+    returned_cleanup.release.add_permits(1);
+    returned_cleanup
+        .finished
+        .acquire()
+        .await
+        .expect("returned cleanup pause remains open")
+        .forget();
+    assert!(
+        placement.exists(),
+        "the stale claim makes the returned-path cleanup skip the placement"
+    );
+
+    cancellation_retained.release.add_permits(1);
+    let cancellation = cancellation.await.expect("cancellation task");
+    assert!(
+        cancellation.is_err_and(|error| error.code() == ErrorCode::Conflict),
+        "the stale parked cancellation must lose to the returned run"
+    );
+    assert!(
+        !placement.exists(),
+        "a returned run must not retain a worker worktree after a stale cancellation loses"
+    );
+    assert!(
+        !retained_marker.exists(),
+        "a returned run must not retain a durable placement claim"
+    );
+    assert_eq!(
+        terminal_account_of(&storage, run.id).await.ending,
+        WorkflowRunEnding::Returned
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_parked_cancellation_preserves_a_failed_winner_retention_claim() {
+    let fixture = tempfile::tempdir().expect("scratch fixture");
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    grant_workspace(storage.as_ref(), topic.id, &repo).await;
+    let worktree_root = fixture.path().join("worker-worktrees");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(PlacementWritingProvider::default()),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(PlacementWriteTool::default()) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    )
+    .with_worktree_root(worktree_root.clone());
+    let cwd = serde_json::to_string(&repo.to_string_lossy()).expect("serialise cwd");
+    let source = format!(
+        r#"
+            await agent("write retained marker", {{ cwd: {cwd}, isolation: "worktree", maxAttempts: 1 }});
+            await awaitEvent({{ kinds: ["operator.continue"] }});
+            throw new Error("failed after wake");
+        "#
+    );
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source,
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start placed waiting run");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    wait_for_workflow_thread_exit(run.id).await;
+    wait_for_active_workflow_run_release(&state, run.id).await;
+    let placement = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("parked run journal")
+        .into_iter()
+        .find_map(|entry| {
+            (entry.kind == "worker_placement")
+                .then(|| entry.result?["path"].as_str().map(std::path::PathBuf::from))?
+        })
+        .expect("parked run records its isolated worker placement");
+    let retained_marker = worktree_root
+        .join(run.id.to_string())
+        .join(".retained-placements");
+    assert!(placement.join("retained-marker").exists());
+
+    let cancellation_start = workflow_test_hook::install(run.id);
+    let cancellation_retained = workflow_cleanup_test_hook::install_at(
+        run.id,
+        workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
+    );
+    let cancellation_state = state.clone();
+    let cancellation =
+        tokio::spawn(async move { cancel_run(State(cancellation_state), Path(run.id)).await });
+    cancellation_start
+        .entered
+        .acquire()
+        .await
+        .expect("cancellation start pause remains open")
+        .forget();
+
+    let Json(posted) = Box::pin(post_operator_run_event(
+        State(state.clone()),
+        Path(run.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.continue".into(),
+            payload: serde_json::json!({"approved": true}),
+        }),
+    ))
+    .await
+    .expect("wake the parked run");
+    assert!(posted.wake_provisioned);
+    wait_for_run_state(&storage, run.id, "failed").await;
+    assert!(retained_marker.exists());
+
+    cancellation_start.release.add_permits(1);
+    cancellation_retained
+        .entered
+        .acquire()
+        .await
+        .expect("retention pause remains open")
+        .forget();
+    cancellation_retained.release.add_permits(1);
+    let cancellation = cancellation.await.expect("cancellation task");
+    assert!(
+        cancellation.is_err_and(|error| error.code() == ErrorCode::Conflict),
+        "the stale parked cancellation must lose to the failed resumed generation"
+    );
+
+    let account = terminal_account_of(&storage, run.id).await;
+    assert!(matches!(account.ending, WorkflowRunEnding::Threw { .. }));
+    assert_eq!(account.workers.done.len(), 1);
+    assert!(
+        account.workers.done[0]
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| worktree.changed),
+        "the retained worker must carry its changed worktree account"
+    );
+    assert!(
+        placement.exists(),
+        "the winning account's worktree survives"
+    );
+    assert!(
+        retained_marker.exists(),
+        "the winning account's durable retention marker survives"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancellation_that_loses_to_an_answer_leaves_the_resumed_run_alone() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (started, hold_id) = parked_on_a_hold(&state, topic.id, &storage).await;
+
+    // The cancellation reads a parked run and is held there while the
+    // answer settles the hold, relaunches the run, and lets it finish.
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_CANCELLATION_CLAIM, started.id);
+    let cancelling = tokio::spawn({
+        let state = state.clone();
+        async move { cancel_run(State(state), Path(started.id)).await }
+    });
+    pause
+        .entered
+        .acquire()
+        .await
+        .expect("cancellation hook remains open")
+        .forget();
+
+    answer_open_hold(&state, hold_id).await;
+    let completed = wait_for_run_state(&storage, started.id, "completed").await;
+    assert_eq!(
+        completed.final_output,
+        Some(serde_json::json!({"verdict": "ship", "by": null}))
+    );
+
+    pause.release.add_permits(1);
+    let refused = cancelling
+        .await
+        .expect("cancellation task")
+        .expect_err("a cancellation that lost the claim settles nothing");
+    assert!(
+        refused.to_string().contains("no longer parked"),
+        "the loser is told the winner's state: {refused}"
+    );
+
+    let settled = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("read run")
+        .expect("run");
+    assert_eq!(
+        settled.state, "completed",
+        "a losing cancellation never overwrites the winner's outcome"
+    );
+    let Json(detail) = get_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("run detail");
+    assert!(matches!(
+        detail.holds[0].state,
+        WorkflowRunHoldState::Answered
+    ));
+    assert!(
+        detail
+            .journal
+            .iter()
+            .all(|entry| !matches!(entry.status, WorkflowJournalEntryStatus::CutShort)),
+        "a losing cancellation cuts nothing short of the run it did not claim"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_accounts_api_cancellation_retains_source_and_time() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    let opened = Arc::new(Notify::new());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(GatedRoundProvider {
+            round_opened: opened.clone(),
+            release: Arc::new(Notify::new()),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: "return await agent('wait', {maxAttempts: 1});".into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("launch");
+    opened.notified().await;
+    let before = chrono::Utc::now();
+    cancel_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("API cancellation");
+    wait_for_terminal(&state, started.id).await;
+    let result = crate::tool::workflow_run_account::account_for_run(&state, session.id, started.id)
+        .await
+        .expect("read account");
+    assert_eq!(result["account"]["cancellation"]["source"], "API request");
+    let requested = chrono::DateTime::parse_from_rfc3339(
+        result["account"]["cancellation"]["requested_at"]
+            .as_str()
+            .expect("request time"),
+    )
+    .expect("timestamp");
+    assert!(requested >= before && requested <= chrono::Utc::now());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_fix_interrupted_cancellation_is_refused_without_an_audit_claim() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(&storage, vec![]);
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    let result = cancel_run(State(state), Path(run.id)).await;
+    assert!(
+        result.is_err(),
+        "an interrupted run without an engine must refuse cancellation plainly"
+    );
+    assert!(
+        recorded_cancellation(storage.as_ref(), run.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused cancellation must not claim an audit event"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_fix_parent_cancellation_does_not_reuse_an_unclaimed_api_request() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(&storage, vec![]);
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    let _ = cancel_run(State(state.clone()), Path(run.id)).await;
+    storage
+        .update_workflow_run_state(run.id, "running", None, None, None)
+        .await
+        .unwrap();
+    // Parent cancellation signals the engine directly. Exercise its terminal-account writer.
+    let account = terminal_account_from_journal(&[], WorkflowRunEnding::Cancelled, None).unwrap();
+    record_terminal_account(storage.as_ref(), &state.worktree_host, run.id, account)
+        .await
+        .unwrap();
+    let account = terminal_account_of(&storage, run.id).await;
+    assert!(
+        account.cancellation.is_none(),
+        "a later parent cancellation must not inherit the unclaimed API request"
+    );
+}

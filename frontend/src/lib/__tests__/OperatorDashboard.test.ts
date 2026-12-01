@@ -211,7 +211,7 @@ describe("OperatorDashboard", () => {
       const stop = child.querySelector<HTMLButtonElement>("button");
       expect(stop?.textContent).toBe("Stop");
       flushSync(() => stop!.click());
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/conversations/child-1/cancel", { method: "POST" }));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/conversations/child-1/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));
       await vi.advanceTimersByTimeAsync(0);
       expect(child.querySelector('[role="alert"]')).toBeNull();
 
@@ -220,7 +220,7 @@ describe("OperatorDashboard", () => {
         const cancel = fleetRow(name).querySelector<HTMLButtonElement>("button");
         expect(cancel?.textContent).toBe("Cancel");
         flushSync(() => cancel!.click());
-        await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(`/api/workflow-runs/${id}/cancel`, { method: "POST" }));
+        await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(`/api/workflow-runs/${id}/cancel`, { method: "POST", headers: { "x-swage-page-request": "1" } }));
         await vi.advanceTimersByTimeAsync(0);
       }
       vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({ ...overview, sessions: [], workflow_runs: [] });
