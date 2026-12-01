@@ -4,19 +4,12 @@ use super::{
 };
 use crate::turn::managed_scratch_workspace;
 use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkspacePermissionSummary {
     pub(crate) has_read: bool,
     pub(crate) has_write: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrustedWorkspacePath {
-    pub(crate) path: PathBuf,
-    pub(crate) is_trusted: bool,
-    pub(crate) can_read: bool,
-    pub(crate) can_write: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
