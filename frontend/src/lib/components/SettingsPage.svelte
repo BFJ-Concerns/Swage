@@ -127,8 +127,26 @@
     }
   });
 
+  // A preset holds a parameter wherever the gateway finds one set: a token
+  // limit of 0 and metadata of false are values, not absences.
   function presetIsEmpty(preset: GenerationPresetConfig): boolean {
-    return !preset.max_tokens && preset.temperature == null && (preset.stop_sequences ?? []).length === 0 && !preset.metadata;
+    return nullableNumber(preset.max_tokens) == null
+      && nullableNumber(preset.temperature) == null
+      && (preset.stop_sequences ?? []).length === 0
+      && preset.metadata == null;
+  }
+
+  // The gateway takes a token limit as an unsigned 32-bit whole number.
+  const MAX_PRESET_TOKENS = 4_294_967_295;
+  function presetTokensRefused(preset: GenerationPresetConfig): boolean {
+    const tokens = nullableNumber(preset.max_tokens);
+    return tokens != null && !(Number.isInteger(tokens) && tokens >= 0 && tokens <= MAX_PRESET_TOKENS);
+  }
+
+  // A preset the page will not send as it stands: unnamed, holding no
+  // parameter, or with a token limit the gateway refuses.
+  function presetRefused(id: string, preset: GenerationPresetConfig): boolean {
+    return !id.trim() || presetIsEmpty(preset) || presetTokensRefused(preset);
   }
 
   // <input type="number"> coerces to "" when emptied — Svelte's bind:value
@@ -152,7 +170,11 @@
     if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
     if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes, MAX_CURATOR_IDLE_MINUTES)) found.curator_idle_minutes = `Memory curation idle minutes must be a whole number from 1 to ${MAX_CURATOR_IDLE_MINUTES}.`;
     const emptyPresets = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetIsEmpty(preset)).map(([id]) => id);
-    if (emptyPresets.length > 0) found.generation_presets = `${emptyPresets.length === 1 ? "Preset" : "Presets"} ${emptyPresets.join(", ")} ${emptyPresets.length === 1 ? "holds" : "hold"} no parameter, so ${emptyPresets.length === 1 ? "it stays" : "they stay"} as last saved: give ${emptyPresets.length === 1 ? "it" : "each"} one, or delete ${emptyPresets.length === 1 ? "it" : "them"}.`;
+    const presetRefusals: string[] = [];
+    if (emptyPresets.length > 0) presetRefusals.push(`${emptyPresets.length === 1 ? "Preset" : "Presets"} ${emptyPresets.join(", ")} ${emptyPresets.length === 1 ? "holds" : "hold"} no parameter, so ${emptyPresets.length === 1 ? "it stays" : "they stay"} as last saved: give ${emptyPresets.length === 1 ? "it" : "each"} one, or delete ${emptyPresets.length === 1 ? "it" : "them"}.`);
+    const badTokens = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetTokensRefused(preset)).map(([id]) => id);
+    if (badTokens.length > 0) presetRefusals.push(`Max tokens must be a whole number from 0 to ${MAX_PRESET_TOKENS}, so ${badTokens.length === 1 ? "preset" : "presets"} ${badTokens.join(", ")} ${badTokens.length === 1 ? "stays" : "stay"} as last saved.`);
+    if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
     const search = current.tool_runtime.search;
     if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
     return found;
@@ -161,7 +183,7 @@
   function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
     const presets: SettingsPayload["generation_presets"] = {};
     for (const [id, preset] of Object.entries(current.generation_presets)) {
-      if (id.trim() && !presetIsEmpty(preset)) {
+      if (!presetRefused(id, preset)) {
         presets[id] = { ...preset, max_tokens: nullableNumber(preset.max_tokens), temperature: nullableNumber(preset.temperature) };
       } else if (last.generation_presets[id]) {
         presets[id] = last.generation_presets[id];
