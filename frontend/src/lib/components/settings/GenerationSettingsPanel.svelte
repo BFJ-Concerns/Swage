@@ -20,8 +20,9 @@
   }
   function duplicatePreset(): void {
     if (!currentPreset) return;
-    const id = `${selectedPreset}-copy`;
-    settings.generation_presets[id] = structuredClone(currentPreset);
+    let id = `${selectedPreset}-copy`;
+    for (let index = 2; settings.generation_presets[id]; index += 1) id = `${selectedPreset}-copy-${index}`;
+    settings.generation_presets[id] = $state.snapshot(currentPreset);
     selectedPreset = id; changed();
   }
   function deletePreset(): void {
@@ -38,7 +39,7 @@
   {#if refusal}<small class="refusal" role="alert">{refusal}</small>{/if}
 </div></div>
 {#if currentPreset}
-  <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.max_tokens"]}<small>Upper bound on generated output length.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.max_tokens} oninput={changed} min="1" placeholder="—" /></div></div>
+  <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.max_tokens"]}<small>Upper bound on generated output length.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.max_tokens} oninput={changed} min="0" step="1" placeholder="—" /></div></div>
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.temperature"]}<small>0 is deterministic, 2 is most varied. Provider default if blank.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.temperature} oninput={changed} min="0" max="2" step="0.1" placeholder="—" /></div></div>
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.stop_sequences"]}<small>One per line. Generation halts as soon as any sequence is produced.</small></div><div class="val"><textarea class="text" rows="4" value={(currentPreset.stop_sequences ?? []).join("\n")} oninput={(event) => { currentPreset.stop_sequences = event.currentTarget.value.split("\n").filter(Boolean); changed(); }} placeholder="One stop sequence per line"></textarea></div></div>
 {:else}
