@@ -96,6 +96,11 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::PluginListResponse::export_all(&cfg).expect("export plugin list");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
+    client::plugin::PluginSettingsSectionValues::export_all(&cfg)
+        .expect("export plugin section values");
+    client::plugin::InvokeReplyControlRequest::export_all(&cfg)
+        .expect("export reply control invocation");
+    client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");
     client::turn_graph::TurnGraphResponse::export_all(&cfg).expect("export turn graph");
     client::turn_graph::ProposeTurnGraphRequest::export_all(&cfg)
         .expect("export propose turn graph");

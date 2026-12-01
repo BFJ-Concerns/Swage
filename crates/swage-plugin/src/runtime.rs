@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::manifest::{HostGrant, PluginManifest};
 
+pub mod reply_control;
+
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
 /// context, shared with the isolate.
@@ -110,10 +112,10 @@ pub enum PluginRuntimeState {
     Terminated(Termination),
 }
 
-/// What a plugin is asked to run: a tool for the model, a turn slot in the
-/// kernel's place, or a hook over a platform event.
+/// The handler the isolate runs for an invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvocationKind {
+    ReplyControl,
     Tool,
     Slot,
     Hook,
@@ -122,6 +124,7 @@ pub enum InvocationKind {
 impl InvocationKind {
     fn entry(self) -> &'static str {
         match self {
+            InvocationKind::ReplyControl => "invokeReplyControl",
             InvocationKind::Tool => "invokeTool",
             InvocationKind::Slot => "invokeSlot",
             InvocationKind::Hook => "invokeHook",
@@ -336,6 +339,7 @@ struct ProvidedHandlers {
     tools: Vec<String>,
     slots: Vec<String>,
     hooks: Vec<String>,
+    reply_controls: Vec<String>,
 }
 
 fn set_state(state: &Mutex<PluginRuntimeState>, next: PluginRuntimeState) {
@@ -390,6 +394,14 @@ fn load_program(
             )));
         }
     }
+    for control in &manifest.provides.reply_controls {
+        if !provided.reply_controls.contains(&control.name) {
+            return Err(PluginError::Script(format!(
+                "missing swage.provide.replyControl handler for '{}'",
+                control.name
+            )));
+        }
+    }
     Ok(program)
 }
 
@@ -436,6 +448,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
         error.name = parsed.error.name;
         throw error;
     };
+    const replyControls = Object.create(null);
     const handlers = Object.create(null);
     const slots = Object.create(null);
     const hooks = Object.create(null);
@@ -450,6 +463,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
             tool(name, handler) { register(handlers, "tool", name, handler); },
             slot(name, handler) { register(slots, "slot", name, handler); },
             hook(point, handler) { register(hooks, "hook", point, handler); },
+            replyControl(name, handler) { register(replyControls, "replyControl", name, handler); },
         }),
         log(message) {
             unwrap(door.callSync("log", JSON.stringify(String(message))));
@@ -482,6 +496,9 @@ fn host_shim(manifest: &PluginManifest) -> String {
     };
     Object.defineProperty(globalThis, "__swagePlugin", {
         value: Object.freeze({
+            invokeReplyControl(name, inputJson, contextJson) {
+                return run(replyControls, "reply control", name, inputJson, contextJson);
+            },
             async invokeTool(name, paramsJson, contextJson) {
                 return run(handlers, "tool", name, paramsJson, contextJson);
             },
@@ -493,6 +510,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
             },
             provided() {
                 return JSON.stringify({
+                    reply_controls: Object.keys(replyControls),
                     tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
                 });
             },

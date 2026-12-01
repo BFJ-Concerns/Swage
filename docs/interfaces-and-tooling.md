@@ -1259,6 +1259,60 @@ swage.provide.tool("echo", async (params, context) => {
 });
 ```
 
+#### Reply controls and settings sections
+
+A reply control names an isolate handler and gives the button its label.
+Omit `text_label` for a button alone. Settings fields take their type and
+initial value from `default`, which can be text, a boolean or a 32-bit
+signed integer. The read and replacement bodies carry the same complete
+section. On save, validate the keys and values against the displayed
+revision and record the accepted values with the plugin, revision and
+section name.
+
+This package appends the selected reply and an optional note to a file
+chosen in settings.
+
+```toml
+name = "reply-notes"
+version = "1.0.0"
+description = "Collect replies in a notes file."
+script = "plugin.js"
+grants = ["tools"]
+
+[[provides.reply_controls]]
+name = "save_note"
+label = "Save to notes"
+text_label = "Note (optional)"
+
+[[provides.settings_sections]]
+name = "notes"
+label = "Reply notes"
+[provides.settings_sections.fields.destination]
+label = "Notes file"
+default = "reply-notes.md"
+```
+
+```js
+swage.provide.replyControl("save_note", async ({ content, text, settings }) => {
+  const entry = text ? content + "\n" + text : content;
+  const result = await swage.callTool("file_write", {
+    path: settings.notes.destination,
+    content: entry + "\n\n",
+    append: true,
+    justification: "Append the selected reply to the configured notes file.",
+  });
+  return { message: result.output };
+});
+```
+
+The client addresses a control by conversation, message, plugin and control
+name and submits the displayed revision and optional text. The gateway must
+resolve the stored assistant reply in that conversation, check the revision
+and enablement in its topic, and supply the plugin's validated settings and
+the session's governed host to the invocation. Actions run through that host.
+The handler returns plain text for display. Its success or failure belongs in
+the local record with the revision, control and message that produced it.
+
 ### The turn graph
 
 The turn pipeline is a versioned graph the gateway's kernel executes. Its

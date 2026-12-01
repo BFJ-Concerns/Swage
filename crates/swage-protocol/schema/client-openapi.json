@@ -2478,6 +2478,27 @@
         ],
         "type": "object"
       },
+      "InvokeReplyControlRequest": {
+        "additionalProperties": false,
+        "description": "Submit the named control on the addressed conversation message. The\ngateway resolves the assistant reply, effective settings and host context.",
+        "properties": {
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
       "JudgeConfig": {
         "additionalProperties": false,
         "description": "The judging model: who answers for a request a session's grants do\nnot cover — alone in an unattended turn, and first in an attended one,\nwhere the person takes the cases it is not sure of.",
@@ -3556,6 +3577,20 @@
             },
             "type": "array"
           },
+          "reply_controls": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PluginReplyControl"
+            },
+            "type": "array"
+          },
+          "settings_sections": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PluginSettingsSection"
+            },
+            "type": "array"
+          },
           "slots": {
             "default": [],
             "description": "Turn slots the plugin fills, by the slot's name.",
@@ -3573,6 +3608,30 @@
         },
         "required": [
           "tools"
+        ],
+        "type": "object"
+      },
+      "PluginReplyControl": {
+        "additionalProperties": false,
+        "description": "A control the client can draw on an assistant reply. Its name identifies\nthe handler within this plugin revision. Labels are plain text.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "text_label": {
+            "description": "When present, draw a text field with this accessible label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "label"
         ],
         "type": "object"
       },
@@ -3679,6 +3738,83 @@
             "type": "object"
           }
         ]
+      },
+      "PluginSettingField": {
+        "additionalProperties": false,
+        "properties": {
+          "default": {
+            "$ref": "#/components/schemas/PluginSettingValue"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "default"
+        ],
+        "type": "object"
+      },
+      "PluginSettingValue": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "format": "int32",
+            "type": "integer"
+          }
+        ],
+        "description": "The default determines the field's editor and the type accepted on save."
+      },
+      "PluginSettingsSection": {
+        "additionalProperties": false,
+        "description": "A section in this plugin's settings, with fields keyed by stable name.",
+        "properties": {
+          "fields": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PluginSettingField"
+            },
+            "type": "object"
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "PluginSettingsSectionValues": {
+        "additionalProperties": false,
+        "description": "The complete values read or written for a named section. Writes apply to\nthe revision the person edited.",
+        "properties": {
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PluginSettingValue"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "revision",
+          "values"
+        ],
+        "type": "object"
       },
       "PluginSummary": {
         "description": "An installed plugin with everything the settings surface shows.",
@@ -4774,6 +4910,19 @@
         },
         "required": [
           "title"
+        ],
+        "type": "object"
+      },
+      "ReplyControlResult": {
+        "additionalProperties": false,
+        "description": "Plain-text feedback from the control's handler after its action finishes.",
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
         ],
         "type": "object"
       },

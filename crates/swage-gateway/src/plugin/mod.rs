@@ -103,6 +103,8 @@ impl InstalledPlugin {
             version: self.manifest.version.clone(),
             revision: self.active.revision,
             provides: PluginProvides {
+                reply_controls: self.manifest.provides.reply_controls.clone(),
+                settings_sections: self.manifest.provides.settings_sections.clone(),
                 tools: self
                     .manifest
                     .provides
