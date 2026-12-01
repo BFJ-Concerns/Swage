@@ -287,21 +287,32 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
     let Ok(draining) = drain.try_lock() else {
         return Ok(None);
     };
-    let mut claimed = false;
+    let mut claimed = None;
     let result = drain_queue_once(state, session_id, &mut claimed).await;
     drop(draining);
-    if claimed {
-        spawn_drain(state.clone(), session_id);
+    // The turn's release would have drained the queue had the lock been
+    // free: drain it now on the same terms, so a stopped turn leaves the
+    // rest queued.
+    if let Some(turn_id) = claimed {
+        match state.storage.get_turn(turn_id).await {
+            Ok(Some(turn)) if drains_queue_after(turn.state.clone()) => {
+                spawn_drain(state.clone(), session_id)
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%session_id, %turn_id, %error, "the drained turn's ending could not be read; the queue waits")
+            }
+        }
     }
     result
 }
 
-/// One drain, under the session's drain lock. `claimed` says whether it
-/// started a turn, whose release may have found the lock held.
+/// One drain, under the session's drain lock. `claimed` names the turn it
+/// started, whose release may have found the lock held.
 async fn drain_queue_once(
     state: &AppState,
     session_id: Uuid,
-    claimed: &mut bool,
+    claimed: &mut Option<Uuid>,
 ) -> Result<Option<Uuid>, GatewayError> {
     if state.active_turns.lock().await.contains_key(&session_id) {
         return Ok(None);
@@ -318,7 +329,7 @@ async fn drain_queue_once(
     else {
         return Ok(None);
     };
-    *claimed = true;
+    *claimed = Some(drained.turn.id);
     let turn = drained.turn;
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
@@ -1682,5 +1693,80 @@ mod tests {
             }
         }
         assert_eq!(order, ["drained", "first_failed", "drained", "completed"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_a_queued_turn_leaves_the_next_group_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+            Arc::new(crate::turn::tests::PendingProvider),
+            Arc::new(crate::turn::tests::MockStorage::new()),
+            Some(root.path().to_path_buf()),
+        )
+        .await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let sibling = swage_storage::store::ThreadStore::create(
+            state.storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id,
+                agent_id: thread.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(session_id, CancellationToken::new());
+        // Two groups: one per thread.
+        queue_input(&state, session_id, thread.id, TurnInput::text("first"))
+            .await
+            .unwrap();
+        queue_input(&state, session_id, sibling.id, TurnInput::text("second"))
+            .await
+            .unwrap();
+        state.active_turns.lock().await.remove(&session_id);
+
+        let draining = state.clone();
+        let first = tokio::spawn(async move { drain_queue(&draining, session_id).await });
+        let token = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let queued = state
+                    .storage
+                    .list_queued_turn_inputs(session_id)
+                    .await
+                    .unwrap();
+                if queued.len() == 1
+                    && let Some(token) = state.active_turns.lock().await.get(&session_id).cloned()
+                {
+                    break token;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first group runs");
+        token.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("the stopped drain ends");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        assert_eq!(
+            state
+                .storage
+                .list_queued_turn_inputs(session_id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|input| input.content.as_str())
+                .collect::<Vec<_>>(),
+            ["second"],
+            "a stop leaves the rest queued"
+        );
+        assert!(state.active_turns.lock().await.is_empty());
     }
 }
