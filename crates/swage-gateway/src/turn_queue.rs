@@ -425,8 +425,30 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
         .await?
         .ok_or_else(|| GatewayError::ValidationError("drained turn no longer exists".into()))?;
     let mut delivery_error = None;
-    for run_id in drained.schedule_run_ids {
-        if let Err(error) = crate::schedule::settle_queued_run(state, run_id, &settled).await {
+    // Each schedule run settles against the turn its own brief ended on: a
+    // brief refused at admission took a failed turn of its own, while the
+    // rest of the batch ran as this one.
+    let mut refused_turns = refused_turns_split_from(state, &settled).await?;
+    for (message, input) in drained.messages.iter().zip(&drained.inputs) {
+        let Some(run_id) = input.schedule_run_id else {
+            continue;
+        };
+        let ended_on = turn_of_queued_message(state, &settled, message, &mut refused_turns).await?;
+        if ended_on.id != settled.id
+            && let Err(error) = state
+                .storage
+                .update_schedule_run(
+                    run_id,
+                    swage_storage::ScheduleRunUpdate {
+                        turn_id: Some(ended_on.id),
+                        ..Default::default()
+                    },
+                )
+                .await
+        {
+            delivery_error.get_or_insert(error.into());
+        }
+        if let Err(error) = crate::schedule::settle_queued_run(state, run_id, &ended_on).await {
             delivery_error.get_or_insert(error);
         }
     }
@@ -464,6 +486,52 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
         return Err(error);
     }
     Ok(Some(turn.id))
+}
+
+/// The failed turns admission split from `drained` for the queued messages
+/// it refused: on its thread, created just before it
+/// (`MessageStore::refuse_queued_message`).
+async fn refused_turns_split_from(
+    state: &AppState,
+    drained: &swage_storage::Turn,
+) -> Result<Vec<swage_storage::Turn>, GatewayError> {
+    let split_at = drained.created_at - chrono::Duration::nanoseconds(1);
+    Ok(state
+        .storage
+        .list_turns_by_thread(drained.thread_id)
+        .await?
+        .into_iter()
+        .filter(|turn| turn.state == TurnState::Failed && turn.created_at == split_at)
+        .collect())
+}
+
+/// The turn a drained message ended on: the turn its row now names, or for a
+/// vetoed row, which is not kept, the refused turn split for its text. A
+/// message still with the drained turn, or vetoed with it, ended on that.
+async fn turn_of_queued_message(
+    state: &AppState,
+    drained: &swage_storage::Turn,
+    message: &swage_storage::Message,
+    refused_turns: &mut Vec<swage_storage::Turn>,
+) -> Result<swage_storage::Turn, GatewayError> {
+    let moved_to = match state.storage.get_message(message.id).await? {
+        Some(row) => row.turn_id.filter(|turn_id| *turn_id != drained.id),
+        None => refused_turns
+            .iter()
+            .find(|turn| turn.user_input.as_deref() == Some(message.content.as_str()))
+            .map(|turn| turn.id),
+    };
+    let Some(turn_id) = moved_to else {
+        return Ok(drained.clone());
+    };
+    match refused_turns.iter().position(|turn| turn.id == turn_id) {
+        Some(index) => Ok(refused_turns.remove(index)),
+        None => Ok(state
+            .storage
+            .get_turn(turn_id)
+            .await?
+            .unwrap_or_else(|| drained.clone())),
+    }
 }
 
 /// After a restart: every session with a queue and no live turn runs its

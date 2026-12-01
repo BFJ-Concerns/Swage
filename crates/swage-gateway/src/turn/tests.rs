@@ -1132,6 +1132,124 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
     assert!(state.active_turns.lock().await.is_empty());
 }
 
+/// A schedule brief refused in a queued batch ends its run on the refusal,
+/// while a brief admitted beside it settles on the turn the batch ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
+    use swage_storage::{
+        NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunState,
+        ScheduleRunTrigger, ScheduleStatus, ScheduleStore, SessionPolicy,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session.id, None)
+            .await
+            .unwrap();
+    // One schedule per run: a schedule holds one pending run at a time.
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "brief".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Interval,
+                expression: "every 5 minutes".into(),
+                session_policy: SessionPolicy::Continuation {
+                    session_id: session.id,
+                },
+                creator: ScheduleCreator::User,
+                delivery_routing: serde_json::json!({}),
+                gate: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        storage
+            .update_schedule_run(
+                run.id,
+                swage_storage::ScheduleRunUpdate {
+                    session_id: Some(session.id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        runs.push(run);
+    }
+    state
+        .active_turns
+        .lock()
+        .await
+        .insert(session.id, CancellationToken::new());
+    crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text("keep this"))
+        .await
+        .expect("queued");
+    for (text, run) in [("the refused brief", &runs[0]), ("a kept brief", &runs[1])] {
+        crate::turn_queue::queue_input_with_attribution(
+            &state,
+            session.id,
+            thread.id,
+            TurnInput::text(text).with_origin(swage_storage::MessageOrigin::Schedule),
+            None,
+            Some(run.id),
+            Vec::new(),
+            TurnAttendance::Unattended,
+            Vec::new(),
+        )
+        .await
+        .expect("queued");
+    }
+    state.active_turns.lock().await.remove(&session.id);
+    let ran = crate::turn_queue::drain_queue(&state, session.id)
+        .await
+        .expect("the admitted messages run")
+        .expect("a turn ran");
+
+    let refused_run = storage.get_schedule_run(runs[0].id).await.unwrap().unwrap();
+    let kept_run = storage.get_schedule_run(runs[1].id).await.unwrap().unwrap();
+    assert_eq!(
+        refused_run.state,
+        ScheduleRunState::Failed,
+        "{refused_run:?}"
+    );
+    assert!(
+        refused_run
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("refuser: not this one")),
+        "{refused_run:?}"
+    );
+    let refused_turn = refused_run.turn_id.expect("the refused run names its turn");
+    assert_ne!(
+        refused_turn, ran,
+        "the refused brief's run is not the batch's"
+    );
+    assert_eq!(
+        storage.get_turn(refused_turn).await.unwrap().unwrap().state,
+        TurnState::Failed
+    );
+    // The kept brief's run takes the batch's reply as its output; this
+    // schedule has nowhere to deliver it, which is not under test here.
+    assert_eq!(kept_run.turn_id, Some(ran));
+    assert_eq!(
+        kept_run.output_text.as_deref(),
+        Some("answer"),
+        "{kept_run:?}"
+    );
+    assert_eq!(refused_run.output_text, None, "{refused_run:?}");
+}
+
 #[tokio::test]
 async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elements() {
     let storage = Arc::new(MockStorage::new());
