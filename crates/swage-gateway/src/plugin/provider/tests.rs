@@ -520,3 +520,137 @@ async fn a_plugin_enabled_for_the_topic_serves_there_though_the_install_is_off()
     assert_eq!(state, TurnState::Completed, "{errors:?}");
     assert_eq!(requests, 2);
 }
+
+/// The session's audit events of `kind`, once at least one is written:
+/// a completion is recorded off the caller's task.
+async fn recorded(
+    state: &AppState,
+    session_id: Uuid,
+    kind: &str,
+) -> Vec<swage_storage::model::AuditEvent> {
+    for _ in 0..100 {
+        let events: Vec<_> = state
+            .storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == kind)
+            .collect();
+        if !events.is_empty() {
+            return events;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no '{kind}' event was recorded for the session");
+}
+
+/// A plugin's host completion made for the test session, with the plugin
+/// provider answered for as `answers` says; what the call returned, and
+/// how many generation requests the endpoint received.
+async fn host_call_under(
+    answers: Answers,
+    counts: bool,
+) -> (Result<Value, String>, usize, AppState, Uuid) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), counts).await;
+    let (state, storage, session_id) = gateway_with_plugin_provider(&base_url).await;
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    state
+        .plugins
+        .set_enablement("catalogue-provider", None, answers.install, None)
+        .await
+        .unwrap();
+    if let Some(enabled) = answers.topic {
+        state
+            .plugins
+            .set_enablement("catalogue-provider", Some(topic_id), enabled, None)
+            .await
+            .unwrap();
+    }
+
+    let reply = crate::plugin::slot::complete_via_provider(
+        &state,
+        "note-taker",
+        Some(session_id),
+        json!({ "messages": [{ "role": "user", "content": "Summarise the notes." }] }),
+    )
+    .await
+    .map_err(|failure| failure.message);
+    let requests = seen.lock().unwrap().bodies.len();
+    (reply, requests, state, session_id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_completion_for_a_session_is_refused_where_its_topic_disables_the_provider() {
+    let (reply, requests, _, _) = host_call_under(
+        Answers {
+            install: true,
+            topic: Some(false),
+        },
+        true,
+    )
+    .await;
+    let refusal = reply.expect_err("the topic's answer stands over the install's");
+    assert!(
+        refusal.contains("enabled for this session's topic"),
+        "{refusal}"
+    );
+    assert_eq!(requests, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_completion_for_a_session_is_served_where_its_topic_enables_the_provider() {
+    let (reply, requests, state, session_id) = host_call_under(
+        Answers {
+            install: false,
+            topic: Some(true),
+        },
+        true,
+    )
+    .await;
+    let reply = reply.unwrap();
+    assert_eq!(requests, 1);
+    assert_eq!(
+        (
+            reply["input_tokens"].clone(),
+            reply["output_tokens"].clone()
+        ),
+        (json!(30), json!(9))
+    );
+    let completions = recorded(&state, session_id, "completion").await;
+    assert_eq!(
+        completions.len(),
+        1,
+        "the call is recorded as the session's completion"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_completion_the_endpoint_gave_no_counts_for_says_so() {
+    let (reply, requests, state, session_id) = host_call_under(
+        Answers {
+            install: true,
+            topic: None,
+        },
+        false,
+    )
+    .await;
+    let reply = reply.unwrap();
+    assert_eq!(requests, 1);
+    assert_eq!(reply["input_tokens"], Value::Null, "{reply}");
+    assert_eq!(reply["output_tokens"], Value::Null, "{reply}");
+    let plugin = &recorded(&state, session_id, "plugin_completion").await[0];
+    assert_eq!(plugin.metadata["input_tokens"], Value::Null);
+    let completion = &recorded(&state, session_id, "completion").await[0];
+    assert_eq!(completion.metadata["input_tokens"], Value::Null);
+    assert_eq!(
+        completion.metadata["usage_unavailable_reason"],
+        "The provider did not report token usage."
+    );
+}
