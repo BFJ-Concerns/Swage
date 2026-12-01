@@ -35,7 +35,7 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission, build_sandbox_config,
-    build_turn_sandbox, grant_remembered_locations, masked_paths,
+    build_turn_sandbox, grant_remembered_locations, hold_read_only_attachments, masked_paths,
 };
 use super::{
     AgentConfig, AppState, Arc, ExecutionIsolation, PathBuf, Sandbox, TrustedWorkspacePolicy, Uuid,
@@ -126,6 +126,9 @@ impl PolicySource {
             attachments.as_deref(),
             masked_paths,
         );
+        if let Some(attachments) = attachments.as_deref() {
+            hold_read_only_attachments(&mut policy, attachments, masked_paths);
+        }
         policy
     }
 

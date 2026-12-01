@@ -1149,6 +1149,57 @@ pub(super) fn grant_remembered_locations(
         .extend(granted);
 }
 
+/// Every read-only attachment inside a writable mount of the policy is
+/// mounted read-only over it, trusted or not, as the file tools refuse a
+/// write there (`require_attachment_write_access`). An untrusted attachment
+/// grants nothing, so it reaches the sandbox only this way: read-only, and
+/// only where the writable mount already shows it, with no private place
+/// between them whose mask would hide it.
+pub(super) fn hold_read_only_attachments(
+    workspace_policy: &mut Option<TrustedWorkspacePolicy>,
+    attachments: &[TrustedWorkspacePath],
+    masked_paths: &[PathBuf],
+) {
+    let Some(policy) = workspace_policy.as_mut() else {
+        return;
+    };
+    let writable: Vec<PathBuf> = policy
+        .active_workspace
+        .iter()
+        .chain(&policy.attachments)
+        .filter(|grant| grant.is_trusted && grant.can_write)
+        .map(|grant| grant.path.clone())
+        .collect();
+    let shown_through = |root: &Path, path: &Path| {
+        path.starts_with(root)
+            && path != root
+            && !masked_paths
+                .iter()
+                .any(|mask| path.starts_with(mask) && !root.starts_with(mask))
+    };
+    for attachment in attachments
+        .iter()
+        .filter(|attachment| !attachment.can_write)
+    {
+        let held = policy
+            .attachments
+            .iter()
+            .any(|grant| grant.path == attachment.path && !grant.can_write);
+        if !held
+            && writable
+                .iter()
+                .any(|root| shown_through(root, &attachment.path))
+        {
+            policy.attachments.push(TrustedWorkspacePath {
+                path: attachment.path.clone(),
+                is_trusted: true,
+                can_read: true,
+                can_write: false,
+            });
+        }
+    }
+}
+
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
@@ -2993,6 +3044,62 @@ mod tests {
         assert!(granted(&writable.join("notes")).can_write);
         assert!(granted(&home).can_write);
         assert!(!granted(&keys).can_write);
+
+        // An untrusted read-only attachment beneath a writable answer is held
+        // read-only for commands, as the file tools refuse a write there; one
+        // behind a private place stays hidden by its mask.
+        let untrusted = home.join("vendor");
+        let behind_mask = keys.join("vendor");
+        for path in [&untrusted, &behind_mask] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let restricting = |path: &Path| TrustedWorkspacePath {
+            path: path.to_path_buf(),
+            is_trusted: false,
+            can_read: true,
+            can_write: false,
+        };
+        let declared = [
+            attachments[0].clone(),
+            attachments[1].clone(),
+            restricting(&untrusted),
+            restricting(&behind_mask),
+        ];
+        let mut held = Some(TrustedWorkspacePolicy {
+            attachments: attachments.to_vec(),
+            ..TrustedWorkspacePolicy::default()
+        });
+        grant_remembered_locations(&mut held, &answers, None, Some(&declared), &masks);
+        hold_read_only_attachments(&mut held, &declared, &masks);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &writable,
+            vec![writable.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            held.as_ref(),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            sandbox.write_paths.contains(&sandbox_path(&home)),
+            "{:?}",
+            sandbox.write_paths
+        );
+        assert!(
+            sandbox.read_only_paths.contains(&sandbox_path(&untrusted)),
+            "{:?}",
+            sandbox.read_only_paths
+        );
+        assert!(
+            !sandbox
+                .read_only_paths
+                .contains(&sandbox_path(&behind_mask)),
+            "{:?}",
+            sandbox.read_only_paths
+        );
 
         // Where the attachments cannot be read, no answer is written through.
         let mut unread = None;
