@@ -1419,7 +1419,7 @@ async fn coordinate_turn(
         tracing::warn!(error = %error, "failed to shut down turn sandbox");
     }
 
-    release_active_turn(state, session_id, prepared_turn_id).await?;
+    let freed = release_active_turn(state, session_id, prepared_turn_id).await?;
 
     // A turn that ended on its own hands the session to whatever queued
     // behind it; a stopped turn leaves the queue standing. The state is
@@ -1479,7 +1479,7 @@ async fn coordinate_turn(
         }),
     ))
     .await;
-    if crate::turn_queue::drains_queue_after(final_state) {
+    if freed && crate::turn_queue::drains_queue_after(final_state) {
         crate::turn_queue::spawn_drain(state.clone(), session_id);
     }
 

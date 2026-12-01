@@ -30,9 +30,6 @@ use crate::state::AppState;
 use crate::subscription::SubscriptionState;
 use crate::turn::{TurnAttendance, TurnInput, attachment_records, message_attachments};
 
-/// Each session's drain lock, held for the whole of a drain.
-pub(crate) type QueueDrains = std::collections::HashMap<Uuid, Arc<Mutex<()>>>;
-
 pub(crate) type TurnEventDeliveries =
     std::collections::HashMap<Uuid, Arc<Mutex<Option<SessionEventDelivery>>>>;
 
@@ -224,30 +221,73 @@ pub(crate) async fn deliver_turn_to_session(
     events_tx
 }
 
-/// Fail a turn delivered to its session whose coordinator returned before
-/// reaching a terminal path, and release the session. A turn the coordinator
-/// ended has already settled its delivery, so this leaves it alone — the
-/// turn-keyed handle keeps the fallback from releasing a later turn.
-pub(crate) async fn fail_turn_left_undelivered(
+/// Hand the session on from a turn its owner ran with its events delivered
+/// to the session (`deliver_turn_to_session`), once the coordinator has
+/// returned `result`. A turn the coordinator left open — it returned before
+/// reaching a terminal path — is failed first. Then the views on the
+/// session learn how the turn ended, while the session is still the turn's,
+/// so that no turn started after it can be taken for the one that ended; and
+/// only then is the session freed and, unless the turn was stopped, its
+/// queue drained.
+pub(crate) async fn hand_off_session(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-) -> Result<(), GatewayError> {
-    if state
+    result: &Result<(), GatewayError>,
+) {
+    let delivery = state
         .turn_event_deliveries
         .lock()
         .await
-        .contains_key(&turn_id)
-    {
-        crate::turn::turn_release::record_terminal_state_and_release(
+        .get(&turn_id)
+        .cloned();
+    let Some(delivery) = delivery else {
+        return;
+    };
+    let left_open = delivery.lock().await.is_some();
+    if left_open
+        && let Err(error) = crate::turn::turn_release::record_terminal_state_and_release(
             state,
             session_id,
             turn_id,
             TurnState::Failed,
         )
-        .await?;
+        .await
+    {
+        tracing::error!(%session_id, %turn_id, %error, "a turn its coordinator left open could not be failed");
     }
-    Ok(())
+    if let Err(error) = result {
+        announce_turn_error(state, session_id, error).await;
+    }
+    state.turn_event_deliveries.lock().await.remove(&turn_id);
+    state.active_turns.lock().await.remove(&session_id);
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    // A turn whose state cannot be read drains its queue, as the safe
+    // default: a queue held for a stop nobody recorded would wait on a
+    // person who may not be there.
+    let drains = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) => drains_queue_after(turn.state),
+        Ok(None) => true,
+        Err(error) => {
+            tracing::warn!(%session_id, %turn_id, %error, "the ended turn's state could not be read; its queue drains");
+            true
+        }
+    };
+    if drains {
+        spawn_drain(state.clone(), session_id);
+    }
+}
+
+/// Tell the views on the session that its turn ended on `error`. A turn
+/// refused because another holds the session is not that turn's ending.
+pub(crate) async fn announce_turn_error(state: &AppState, session_id: Uuid, error: &GatewayError) {
+    if matches!(error, GatewayError::TurnInProgress { .. }) {
+        return;
+    }
+    let (code, message) = crate::websocket::classify_gateway_error(error);
+    state
+        .send_to_session(session_id, &ServerEvent::Error { code, message })
+        .await;
 }
 
 /// Run the queue's drain on its own task, so the ending turn's own path is
@@ -271,49 +311,8 @@ pub fn spawn_drain(state: AppState, session_id: Uuid) {
 /// The rows stay out of the model's history until the turn admits them: the
 /// same attachment checks and inbound hooks a direct message passes.
 /// `None` when nothing was queued or a turn is already running (the queue
-/// waits for that turn's end).
+/// waits for that turn's end, whose hand-off drains it).
 pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uuid>, GatewayError> {
-    // A turn's release spawns the next drain before this drain has told the
-    // views how its turn ended. That drain steps aside, and this one starts
-    // the next once its turn's ending is out.
-    let drain = Arc::clone(
-        state
-            .queue_drains
-            .lock()
-            .await
-            .entry(session_id)
-            .or_default(),
-    );
-    let Ok(draining) = drain.try_lock() else {
-        return Ok(None);
-    };
-    let mut claimed = None;
-    let result = drain_queue_once(state, session_id, &mut claimed).await;
-    drop(draining);
-    // The turn's release would have drained the queue had the lock been
-    // free: drain it now on the same terms, so a stopped turn leaves the
-    // rest queued.
-    if let Some(turn_id) = claimed {
-        match state.storage.get_turn(turn_id).await {
-            Ok(Some(turn)) if drains_queue_after(turn.state.clone()) => {
-                spawn_drain(state.clone(), session_id)
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%session_id, %turn_id, %error, "the drained turn's ending could not be read; the queue waits")
-            }
-        }
-    }
-    result
-}
-
-/// One drain, under the session's drain lock. `claimed` names the turn it
-/// started, whose release may have found the lock held.
-async fn drain_queue_once(
-    state: &AppState,
-    session_id: Uuid,
-    claimed: &mut Option<Uuid>,
-) -> Result<Option<Uuid>, GatewayError> {
     if state.active_turns.lock().await.contains_key(&session_id) {
         return Ok(None);
     }
@@ -329,7 +328,6 @@ async fn drain_queue_once(
     else {
         return Ok(None);
     };
-    *claimed = Some(drained.turn.id);
     let turn = drained.turn;
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
@@ -417,8 +415,10 @@ async fn drain_queue_once(
         .await
     }
     .await;
-    // Errors before the coordinator's terminal paths still belong to this drain.
-    fail_turn_left_undelivered(state, session_id, turn.id).await?;
+    // How the turn ended reaches the views before the session is handed on.
+    // What remains — its schedule runs and its reply's delivery to the
+    // channels it came from — does not hold the next turn back.
+    hand_off_session(state, session_id, turn.id, &result).await;
     let settled = state
         .storage
         .get_turn(turn.id)
@@ -458,16 +458,6 @@ async fn drain_queue_once(
         {
             delivery_error.get_or_insert(error);
         }
-    }
-    // A queued turn has no sender's connection to answer: how it ended
-    // reaches the views on the session, as a direct turn's ending does.
-    if let Err(error) = &result
-        && !matches!(error, GatewayError::TurnInProgress { .. })
-    {
-        let (code, message) = crate::websocket::classify_gateway_error(error);
-        state
-            .send_to_session(session_id, &ServerEvent::Error { code, message })
-            .await;
     }
     result?;
     if let Some(error) = delivery_error {
@@ -1834,6 +1824,66 @@ mod tests {
             }
         }
         assert_eq!(order, ["drained", "first_failed", "drained", "completed"]);
+    }
+
+    /// A person's turn that fails tells the views so while the session is
+    /// still its own: the queue behind it starts only afterwards, so the
+    /// ending cannot be taken for the queued turn's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_person_turn_ends_before_the_queue_behind_it_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+            reply("queued answered"),
+            Arc::new(crate::turn::tests::MockStorage::new()),
+            Some(root.path().to_path_buf()),
+        )
+        .await;
+        let mut hooks = swage_hook::HookRegistry::new();
+        hooks.register(swage_hook::HookRegistration::new(Arc::new(InboundGuard)));
+        state.hook_registry = Some(Arc::new(hooks));
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(session_id, CancellationToken::new());
+        queue_input(&state, session_id, thread.id, TurnInput::text("queued"))
+            .await
+            .unwrap();
+        state.active_turns.lock().await.remove(&session_id);
+        let (listener, mut events) = mpsc::unbounded_channel::<ServerEvent>();
+        state.listen_to_session(session_id, listener).await;
+
+        let blocked = crate::turn::process_person_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::text("BLOCK this"),
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )
+        .await
+        .expect_err("the hook blocks the person's message");
+        let mut order = Vec::new();
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .expect("the queued message runs without another send")
+                .unwrap();
+            match event {
+                ServerEvent::Error { message, .. } if message == blocked.to_string() => {
+                    order.push("person_failed")
+                }
+                ServerEvent::QueueDrained { .. } => order.push("drained"),
+                ServerEvent::TurnComplete { .. } => {
+                    order.push("completed");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["person_failed", "drained", "completed"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

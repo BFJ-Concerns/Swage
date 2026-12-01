@@ -58,7 +58,8 @@ pub async fn process_turn(
 /// than to the connection that sent it: a view that reconnects while the turn
 /// runs receives its approvals, calls and ending. The turn is recorded before
 /// it runs, as a drained one is, so its delivery can be settled when the
-/// session is released.
+/// session is released. How the turn ended, or why it never started, reaches
+/// the views on the session here, before the session is handed on.
 pub(crate) async fn process_person_turn(
     state: &AppState,
     session_id: Uuid,
@@ -66,6 +67,41 @@ pub(crate) async fn process_person_turn(
     input: TurnInput,
     subscription: Arc<Mutex<SubscriptionState>>,
 ) -> Result<(), GatewayError> {
+    let turn = match create_person_turn(state, session_id, target_thread_id, &input).await {
+        Ok(turn) => turn,
+        Err(error) => {
+            crate::turn_queue::announce_turn_error(state, session_id, &error).await;
+            return Err(error);
+        }
+    };
+    let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
+    let result = Box::pin(process_turn_with_existing_turn(
+        state,
+        session_id,
+        Some(turn.thread_id),
+        input,
+        events,
+        subscription,
+        None,
+        None,
+        None,
+        None,
+        Some(turn.id),
+        TurnAttendance::Attended,
+    ))
+    .await;
+    crate::turn_queue::hand_off_session(state, session_id, turn.id, &result).await;
+    result
+}
+
+/// The pending turn a person's message runs as, on the thread it names or
+/// the session's current one.
+async fn create_person_turn(
+    state: &AppState,
+    session_id: Uuid,
+    target_thread_id: Option<Uuid>,
+    input: &TurnInput,
+) -> Result<swage_storage::Turn, GatewayError> {
     let session = state
         .storage
         .get_session(session_id)
@@ -77,7 +113,7 @@ pub(crate) async fn process_person_turn(
         target_thread_id,
     )
     .await?;
-    let turn = state
+    state
         .storage
         .create_attributed_turn(
             swage_storage::model::NewTurn {
@@ -93,25 +129,7 @@ pub(crate) async fn process_person_turn(
             },
         )
         .await
-        .map_err(|error| super::map_turn_creation_error(error, session_id))?;
-    let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
-    let result = Box::pin(process_turn_with_existing_turn(
-        state,
-        session_id,
-        Some(thread.id),
-        input,
-        events,
-        subscription,
-        None,
-        None,
-        None,
-        None,
-        Some(turn.id),
-        TurnAttendance::Attended,
-    ))
-    .await;
-    crate::turn_queue::fail_turn_left_undelivered(state, session_id, turn.id).await?;
-    result
+        .map_err(|error| super::map_turn_creation_error(error, session_id))
 }
 
 #[allow(clippy::too_many_arguments)]

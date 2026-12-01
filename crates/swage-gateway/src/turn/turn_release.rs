@@ -15,13 +15,18 @@ use super::{
     shutdown_sandbox_guard,
 };
 
-/// Keep the session occupied until the drained turn's buffered events have
-/// entered its listeners, on every terminal path.
+/// Release the session from its finished turn. A turn whose events a
+/// delivery carries to the session — a person's turn, or one a drained queue
+/// started — has an owner waiting on it: its buffered events enter the
+/// session's listeners here, and the session stays occupied until the owner
+/// has told the views how the turn ended and hands it on
+/// (`turn_queue::hand_off_session`). Any other turn's session is freed here.
+/// Returns whether it was.
 pub(super) async fn release_active_turn(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-) -> Result<(), GatewayError> {
+) -> Result<bool, GatewayError> {
     let delivery = state
         .turn_event_deliveries
         .lock()
@@ -30,26 +35,23 @@ pub(super) async fn release_active_turn(
         .cloned();
     if let Some(delivery) = delivery {
         // Settlement serialises releases for this turn without holding the registry.
-        let mut delivery = delivery.lock().await;
-        let Some(relay) = delivery.take() else {
-            return Ok(());
-        };
-        let result = relay.finish().await;
-        state.active_turns.lock().await.remove(&session_id);
-        state.turn_event_deliveries.lock().await.remove(&turn_id);
-        crate::service::announce_session_updated(&state.broadcast, session_id);
-        result
+        let relay = delivery.lock().await.take();
+        if let Some(relay) = relay {
+            relay.finish().await?;
+        }
+        Ok(false)
     } else {
         state.active_turns.lock().await.remove(&session_id);
         crate::service::announce_session_updated(&state.broadcast, session_id);
-        Ok(())
+        Ok(true)
     }
 }
 
 /// Record the turn's terminal state and release the session. Every path a
 /// turn ends on — before or after its agent ran — comes through here, so
-/// this is also where a session is handed to its queue: a turn that fails
-/// at settlement drains what waited behind it as a completed one does.
+/// this is also where a session nobody owns is handed to its queue: a turn
+/// that fails at settlement drains what waited behind it as a completed one
+/// does. An owned turn's session is handed on by its owner.
 pub(crate) async fn record_terminal_state_and_release(
     state: &AppState,
     session_id: Uuid,
@@ -58,9 +60,9 @@ pub(crate) async fn record_terminal_state_and_release(
 ) -> Result<(), GatewayError> {
     let drains_queue = crate::turn_queue::drains_queue_after(turn_state.clone());
     let recorded = state.storage.update_turn_state(turn_id, turn_state).await;
-    release_active_turn(state, session_id, turn_id).await?;
+    let freed = release_active_turn(state, session_id, turn_id).await?;
     recorded?;
-    if drains_queue {
+    if drains_queue && freed {
         crate::turn_queue::spawn_drain(state.clone(), session_id);
     }
     Ok(())

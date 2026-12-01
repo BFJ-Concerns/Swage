@@ -93,7 +93,10 @@ fn spawn_person_turn(
             Ok(false) => {
                 turn::process_person_turn(&state, session_id, thread_id, input, subscription).await
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                crate::turn_queue::announce_turn_error(&state, session_id, &error).await;
+                return;
+            }
         };
         match result {
             Ok(()) => {}
@@ -123,14 +126,9 @@ fn spawn_person_turn(
                     });
                 }
             }
-            // How the turn ended reaches the view open on the session now,
-            // which may not be the connection that sent the message.
-            Err(e) => {
-                let (code, message) = classify_gateway_error(&e);
-                state
-                    .send_to_session(session_id, &ServerEvent::Error { code, message })
-                    .await;
-            }
+            // How the turn ended reached the views open on the session as
+            // the turn handed the session on.
+            Err(_) => {}
         }
     });
 }
