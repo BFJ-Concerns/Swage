@@ -124,7 +124,7 @@ pub async fn invoke_reply_control(
     .map_err(|error| match error {
         ReplyControlError::NotFound(entity, id) => ApiError::not_found_str(entity, &id),
         ReplyControlError::Refused(message) => ApiError::validation(message),
-        ReplyControlError::Stale(message) => ApiError::conflict(message),
+        ReplyControlError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
         ReplyControlError::Failed(message) => ApiError::new(ErrorCode::RuntimeError, message),
         ReplyControlError::Internal(message) => ApiError::internal(message),
     })
@@ -137,6 +137,6 @@ fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
         PluginServiceError::NotFound(name) => ApiError::not_found_str("plugin", &name),
         PluginServiceError::Storage(error) => ApiError::from(GatewayError::Storage(error)),
         PluginServiceError::Unrecorded(message) => ApiError::internal(message),
-        PluginServiceError::Stale(message) => ApiError::conflict(message),
+        PluginServiceError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
     }
 }
