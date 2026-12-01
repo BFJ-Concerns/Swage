@@ -18,7 +18,8 @@ pub use swage_protocol::client::topic::{
 };
 
 pub use swage_protocol::client::access::PairingCodeResponse;
-pub use swage_protocol::client::approval::{ApprovalDecisionScope, ApprovalDecisionValue};
+pub use swage_protocol::client::approval::ApprovalDecisionValue;
+pub use swage_protocol::client::question::AnswerScope;
 pub use swage_protocol::hosting::{
     ApprovalDecisionRequest, ClientPresenceResponse, DevicePresenceResponse,
     PresenceGatewayResponse, PresenceSnapshotResponse,
@@ -952,7 +953,7 @@ impl GatewayClient {
         decision: ApprovalDecisionValue,
         reason: Option<&str>,
     ) -> Result<serde_json::Value, ClientError> {
-        self.decide_approval_with_scope(approval_id, decision, ApprovalDecisionScope::Once, reason)
+        self.decide_approval_with_scope(approval_id, decision, AnswerScope::Once, reason)
             .await
     }
 
@@ -962,7 +963,7 @@ impl GatewayClient {
         &self,
         approval_id: Uuid,
         decision: ApprovalDecisionValue,
-        scope: ApprovalDecisionScope,
+        scope: AnswerScope,
         reason: Option<&str>,
     ) -> Result<serde_json::Value, ClientError> {
         let url = format!("{}/api/approvals/{approval_id}", self.base_url);

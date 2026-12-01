@@ -357,7 +357,7 @@ pub async fn operator_search(
                 approval.state,
                 approval
                     .tool_name
-                    .unwrap_or_else(|| approval.kind.to_string())
+                    .unwrap_or_else(|| approval.subject.kind().to_string())
             ));
             if matches_query(
                 &search_text,

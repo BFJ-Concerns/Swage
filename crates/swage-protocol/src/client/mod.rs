@@ -16,6 +16,7 @@ pub mod openapi;
 pub mod page_token;
 pub mod plugin;
 pub mod provider_signin;
+pub mod question;
 pub mod recovery;
 pub mod routes;
 pub mod schedule;
@@ -113,6 +114,7 @@ pub struct ClientSurface {
     turn_graph_diff: turn_graph::TurnGraphDiff,
     save_settings: settings::SaveSettingsRequest,
     security_settings: security_settings::SecuritySettingsResponse,
+    remembered_answers: question::RememberedAnswerListResponse,
     access_status: access::AccessStatusResponse,
     pairing_code: access::PairingCodeResponse,
     pair_client_request: access::PairClientRequest,

@@ -194,7 +194,7 @@
       generation_presets: presetsForSave(current, last),
       tool_runtime: { ...current.tool_runtime, search: refused.search ? last.tool_runtime.search : current.tool_runtime.search },
       tool_permissions: grants,
-      hitl: { ...current.hitl, timeout: nullableNumber(current.hitl.timeout) ?? 0 },
+      hitl: { ...current.hitl, timeout: nullableNumber(current.hitl.timeout) },
       context: { ...current.context, timeout: nullableNumber(current.context.timeout) ?? 0, budget: nullableNumber(current.context.budget) },
       pricing: current.pricing,
       observability: current.observability,

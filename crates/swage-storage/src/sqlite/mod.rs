@@ -407,13 +407,16 @@ mod tests {
             .create_approval(NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: crate::fixtures::FIXTURE_AGENT_ID.into(),
-                kind: ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "shell".into(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("shell".into()),
                 tool_arguments: Some(json.clone()),
                 hook_name: None,
                 prompt: text.clone(),
                 context: Some(json.clone()),
-                timeout_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
             })
             .await

@@ -3,19 +3,13 @@ use super::{
     ToolRequireApprovalEntry, Uuid,
 };
 use crate::turn::managed_scratch_workspace;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkspacePermissionSummary {
     pub(crate) has_read: bool,
     pub(crate) has_write: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrustedWorkspacePath {
-    pub(crate) path: PathBuf,
-    pub(crate) is_trusted: bool,
-    pub(crate) can_read: bool,
-    pub(crate) can_write: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -178,11 +172,14 @@ pub(crate) async fn resolve_authorised_worker_directory(
         .as_ref()
         .map(|grant| grant.path.clone())
         .unwrap_or_else(|| managed_scratch_workspace(&state.config_root, &scope, context_id));
-    let approval_grants = state
-        .session_approval_grants
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
+    // A placement is answered for only through the dispatching session's
+    // own answers; one dispatched with no session takes none.
+    let remembered_locations = match session_id {
+        Some(session_id) => crate::question::SessionAnswers::load(state, Some(session_id), None)
+            .await
+            .locations(),
+        None => Vec::new(),
+    };
     let within = |root: &Path| {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         path_within_device_workspace(&candidate, &[canonical_root])
@@ -227,20 +224,17 @@ pub(crate) async fn resolve_authorised_worker_directory(
         });
     }
 
-    let matching_approval_grants = approval_grants
+    let covering_locations = remembered_locations
         .iter()
-        .filter(|grant| grant.kind == swage_storage::model::ApprovalKind::Location)
-        .filter(|grant| grant.session_id.is_none() || grant.session_id == session_id)
-        .filter(|grant| grant.topic_id.is_none() || grant.topic_id == Some(topic_id))
-        .filter(|grant| within(Path::new(&grant.name)))
+        .filter(|(path, _)| within(path))
         .collect::<Vec<_>>();
-    if !matching_approval_grants.is_empty() {
+    if !covering_locations.is_empty() {
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: matching_approval_grants
+            can_write: covering_locations
                 .iter()
-                .any(|grant| grant.access.as_deref() == Some("write")),
+                .any(|(_, access)| *access == LocationAccess::Write),
             authority_context_id: context_id,
         });
     }
@@ -348,12 +342,13 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
     Ok(())
 }
 
+/// The permission configuration a turn's dispatcher runs under. A tool the
+/// person has already allowed for this session leaves the approval list, so
+/// its calls run without a question.
 pub(super) fn build_permission_config(
     config: &swage_config::ResolvedConfig,
     startup_config: &swage_config::ResolvedConfig,
-    topic_id: Option<Uuid>,
-    session_id: Option<Uuid>,
-    session_approval_grants: &std::collections::HashSet<crate::state::ApprovalGrantKey>,
+    answers: &crate::question::SessionAnswers,
 ) -> PermissionConfig {
     // Top-level escape hatch: when permissions are disabled at the gateway,
     // hand the dispatcher a fully open config. The framework remains intact
@@ -381,26 +376,8 @@ pub(super) fn build_permission_config(
         require_approval: expand_require_approval_entries(config)
             .into_iter()
             .filter(|entry| {
-                !session_approval_grants.contains(&crate::state::ApprovalGrantKey {
-                    session_id,
-                    topic_id: None,
-                    kind: swage_storage::model::ApprovalKind::Tool,
-                    name: entry.tool_name.clone(),
-                    access: None,
-                }) && !session_approval_grants.contains(&crate::state::ApprovalGrantKey {
-                    session_id: None,
-                    topic_id: None,
-                    kind: swage_storage::model::ApprovalKind::Tool,
-                    name: entry.tool_name.clone(),
-                    access: None,
-                }) && !topic_id.is_some_and(|topic_id| {
-                    session_approval_grants.contains(&crate::state::ApprovalGrantKey {
-                        session_id: None,
-                        topic_id: Some(topic_id),
-                        kind: swage_storage::model::ApprovalKind::Tool,
-                        name: entry.tool_name.clone(),
-                        access: None,
-                    })
+                !answers.cover(&QuestionSubject::ToolCall {
+                    tool: entry.tool_name.clone(),
                 })
             })
             .collect(),
@@ -463,11 +440,14 @@ pub(crate) fn expand_require_approval_entries(
         .iter()
         .flat_map(|entry| {
             let approval_entry = match entry {
+                // A tool's entry sets a timer for its calls only where it
+                // names one; otherwise its calls run under the timer for a
+                // tool's call (`hitl`), which the turn's gates apply.
                 swage_config::model::RequireApprovalEntry::Simple(tool_name) => {
                     ToolRequireApprovalEntry {
                         tool_name: tool_name.clone(),
-                        timeout_secs: Some(config.hitl.timeout),
-                        timeout_policy: Some(config.hitl.timeout_policy.clone()),
+                        timeout_secs: None,
+                        timeout_policy: None,
                     }
                 }
                 swage_config::model::RequireApprovalEntry::WithOptions {
@@ -476,12 +456,8 @@ pub(crate) fn expand_require_approval_entries(
                     timeout_policy,
                 } => ToolRequireApprovalEntry {
                     tool_name: tool.clone(),
-                    timeout_secs: Some(timeout.unwrap_or(config.hitl.timeout)),
-                    timeout_policy: Some(
-                        timeout_policy
-                            .clone()
-                            .unwrap_or_else(|| config.hitl.timeout_policy.clone()),
-                    ),
+                    timeout_secs: *timeout,
+                    timeout_policy: timeout_policy.clone(),
                 },
             };
 

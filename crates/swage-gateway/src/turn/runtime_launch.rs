@@ -193,18 +193,9 @@ pub(super) async fn launch_turn_runtime(
             sandbox_guard,
         )
         .await?;
-        let session_approval_grants = state
-            .session_approval_grants
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let permissions = build_permission_config(
-            config,
-            &state.config,
-            Some(topic_id),
-            Some(session_id),
-            &session_approval_grants,
-        );
+        let remembered_answers =
+            crate::question::SessionAnswers::load(state, Some(session_id), None).await;
+        let permissions = build_permission_config(config, &state.config, &remembered_answers);
         let codex_request = crate::codex::CodexTurnRequest {
             session_id,
             thread_id,

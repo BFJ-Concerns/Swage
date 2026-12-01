@@ -198,10 +198,16 @@ pub struct PartialOutputConfig {
 /// Partial mirror of `HitlConfig`. Each field is independently overridable.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartialHitlConfig {
-    /// Override for the approval timeout in seconds.
+    /// Override for the timer of every kind of question, in seconds.
     pub timeout: Option<u64>,
-    /// Override for the action taken when an approval request times out.
+    /// Override for the action taken when a question's timer runs out.
     pub timeout_policy: Option<ApprovalTimeoutPolicy>,
+    /// Overrides for one kind of question's timer, each replacing the
+    /// table below it whole.
+    pub tool_call: Option<crate::model::QuestionTimerConfig>,
+    pub location: Option<crate::model::QuestionTimerConfig>,
+    pub site: Option<crate::model::QuestionTimerConfig>,
+    pub unsandboxed: Option<crate::model::QuestionTimerConfig>,
 }
 
 /// Partial mirror of `ContextTransferTargetConfig`.
@@ -429,8 +435,12 @@ impl From<ResolvedConfig> for PartialConfig {
                 max_retries: Some(output.max_retries),
             }),
             hitl: Some(PartialHitlConfig {
-                timeout: Some(hitl.timeout),
+                timeout: hitl.timeout,
                 timeout_policy: Some(hitl.timeout_policy),
+                tool_call: hitl.tool_call,
+                location: hitl.location,
+                site: hitl.site,
+                unsandboxed: hitl.unsandboxed,
             }),
             communication: Some(PartialCommunicationConfig {
                 context_transfer: Some(PartialContextTransferConfig {
@@ -576,6 +586,10 @@ impl_merge_overlay!(PartialOutputConfig {
 impl_merge_overlay!(PartialHitlConfig {
     timeout,
     timeout_policy,
+    tool_call,
+    location,
+    site,
+    unsandboxed,
 });
 impl_merge_overlay!(PartialSchedulingConfig {
     run_history_max_age_days,
@@ -842,8 +856,12 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             let dh = HitlConfig::default();
             let h = partial.hitl.unwrap_or_default();
             HitlConfig {
-                timeout: h.timeout.unwrap_or(dh.timeout),
+                timeout: h.timeout.or(dh.timeout),
                 timeout_policy: h.timeout_policy.unwrap_or(dh.timeout_policy),
+                tool_call: h.tool_call.or(dh.tool_call),
+                location: h.location.or(dh.location),
+                site: h.site.or(dh.site),
+                unsandboxed: h.unsandboxed.or(dh.unsandboxed),
             }
         },
         providers: provider_catalog,
@@ -1824,13 +1842,14 @@ mod tests {
             hitl: Some(PartialHitlConfig {
                 timeout: Some(60),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
+                ..Default::default()
             }),
             ..Default::default()
         };
         let overlay = PartialConfig {
             hitl: Some(PartialHitlConfig {
                 timeout: Some(120),
-                timeout_policy: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1851,25 +1870,30 @@ mod tests {
             hitl: Some(PartialHitlConfig {
                 timeout: Some(300),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
+                ..Default::default()
             }),
             ..Default::default()
         };
         let topic = PartialConfig {
             hitl: Some(PartialHitlConfig {
                 timeout: Some(600),
-                timeout_policy: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
         let agent = PartialConfig {
             hitl: Some(PartialHitlConfig {
-                timeout: None,
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
+                ..Default::default()
             }),
             ..Default::default()
         };
         let resolved = resolve(merge_chain(vec![global, topic, agent]));
-        assert_eq!(resolved.hitl.timeout, 600, "topic timeout wins over global");
+        assert_eq!(
+            resolved.hitl.timeout,
+            Some(600),
+            "topic timeout wins over global"
+        );
         assert_eq!(
             resolved.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Interrupt,
@@ -1881,7 +1905,10 @@ mod tests {
     fn hitl_resolve_defaults_when_absent() {
         use swage_core::ApprovalTimeoutPolicy;
         let resolved = resolve(PartialConfig::default());
-        assert_eq!(resolved.hitl.timeout, 300, "default HITL timeout is 300");
+        assert_eq!(
+            resolved.hitl.timeout, None,
+            "a question has no timer by default"
+        );
         assert_eq!(
             resolved.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Reject,

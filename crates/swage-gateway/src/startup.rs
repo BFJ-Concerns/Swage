@@ -281,9 +281,8 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     }
 
-    // Step 8c: Apply timeout policy to any approval requests that expired
-    // while the gateway was offline. Approvals still within their window are
-    // left as-is and will be re-emitted to clients on WebSocket connect.
+    // Step 8c: Settle every question left open when the gateway stopped:
+    // no gate that could take its answer survived the restart.
     let message_ttl = std::time::Duration::from_secs(config.communication.message_ttl_secs);
     match crate::shutdown::recover_expired_approvals(&*raw_storage, message_ttl).await {
         Ok(counts) => {
@@ -297,6 +296,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 info!(
                     "Applied interrupt-policy timeout to {} expired approval(s)",
                     counts.interrupted_by_timeout
+                );
+            }
+            if counts.unanswered_at_restart > 0 {
+                info!(
+                    "Settled {} question(s) left unanswered when the gateway stopped",
+                    counts.unanswered_at_restart
                 );
             }
             if counts.orphaned_cleaned > 0 {
