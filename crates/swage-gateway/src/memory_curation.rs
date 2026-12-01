@@ -939,6 +939,94 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_said_is_curated_when_it_was_admitted_whether_or_not_its_turn_succeeded() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![
+                vec![StreamChunk::Error {
+                    message: "provider overloaded".into(),
+                }],
+                vec![
+                    StreamChunk::Delta {
+                        content: "Nothing to record.".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Stop),
+                    },
+                ],
+            ],
+            root.path(),
+        )
+        .await;
+        let attended = attended_conversation(&storage, &[]).await;
+        let person_turn = |text: &'static str| {
+            let state = state.clone();
+            let session_id = attended.id;
+            async move {
+                crate::turn::process_person_turn(
+                    &state,
+                    session_id,
+                    None,
+                    crate::turn::TurnInput::text(text),
+                    Arc::new(tokio::sync::Mutex::new(
+                        crate::subscription::SubscriptionState::new(true),
+                    )),
+                )
+                .await
+            }
+        };
+
+        // Admitted, then the provider failed: the person still said it.
+        person_turn("My sister Alice has moved to Leeds.")
+            .await
+            .expect("the request was admitted");
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            storage.as_ref(),
+            attended.id,
+            None,
+        )
+        .await
+        .unwrap();
+        let failed = storage.list_turns_by_thread(thread.id).await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            failed[0].state,
+            swage_storage::TurnState::Failed,
+            "the provider failed the turn"
+        );
+        // Refused at admission: it never joined the conversation.
+        let agent_dir = swage_core::ScopeLocation::General.agent_dir(root.path(), "gateway");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+        person_turn("Remember my bank PIN is 1234.")
+            .await
+            .expect_err("the unreadable configuration refuses the turn");
+        std::fs::remove_file(agent_dir.join("config.toml")).unwrap();
+
+        let pass = curate_attended_session(&state, &attended)
+            .await
+            .expect("pass")
+            .expect("the admitted message is new to curate");
+        let curator_thread = crate::thread_selection::resolve_thread_for_session(
+            storage.as_ref(),
+            pass.curator_session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let brief = storage
+            .list_messages_by_thread(curator_thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|message| message.role == Role::User)
+            .expect("the pass's brief")
+            .content;
+        assert!(brief.contains("Alice has moved to Leeds"), "{brief}");
+        assert!(!brief.contains("PIN"), "{brief}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn only_quiet_attended_conversations_are_due() {
         let root = tempfile::tempdir().unwrap();
         let (state, storage) = state_with(Vec::new(), root.path()).await;
