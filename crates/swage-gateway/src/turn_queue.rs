@@ -30,6 +30,9 @@ use crate::state::AppState;
 use crate::subscription::SubscriptionState;
 use crate::turn::{TurnAttendance, TurnInput, attachment_records, message_attachments};
 
+/// Each session's drain lock, held for the whole of a drain.
+pub(crate) type QueueDrains = std::collections::HashMap<Uuid, Arc<Mutex<()>>>;
+
 pub(crate) type TurnEventDeliveries =
     std::collections::HashMap<Uuid, Arc<Mutex<Option<SessionEventDelivery>>>>;
 
@@ -270,6 +273,36 @@ pub fn spawn_drain(state: AppState, session_id: Uuid) {
 /// `None` when nothing was queued or a turn is already running (the queue
 /// waits for that turn's end).
 pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uuid>, GatewayError> {
+    // A turn's release spawns the next drain before this drain has told the
+    // views how its turn ended. That drain steps aside, and this one starts
+    // the next once its turn's ending is out.
+    let drain = Arc::clone(
+        state
+            .queue_drains
+            .lock()
+            .await
+            .entry(session_id)
+            .or_default(),
+    );
+    let Ok(draining) = drain.try_lock() else {
+        return Ok(None);
+    };
+    let mut claimed = false;
+    let result = drain_queue_once(state, session_id, &mut claimed).await;
+    drop(draining);
+    if claimed {
+        spawn_drain(state.clone(), session_id);
+    }
+    result
+}
+
+/// One drain, under the session's drain lock. `claimed` says whether it
+/// started a turn, whose release may have found the lock held.
+async fn drain_queue_once(
+    state: &AppState,
+    session_id: Uuid,
+    claimed: &mut bool,
+) -> Result<Option<Uuid>, GatewayError> {
     if state.active_turns.lock().await.contains_key(&session_id) {
         return Ok(None);
     }
@@ -285,6 +318,7 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
     else {
         return Ok(None);
     };
+    *claimed = true;
     let turn = drained.turn;
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
@@ -1589,5 +1623,64 @@ mod tests {
             ["my [redacted] plan".to_owned(), "next".to_owned()],
             "refused queued input never reaches the model"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_queued_turn_ends_before_the_next_group_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+            reply("second answered"),
+            Arc::new(crate::turn::tests::MockStorage::new()),
+            Some(root.path().to_path_buf()),
+        )
+        .await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(session_id, CancellationToken::new());
+        // Two groups: a model the catalogue lacks refuses the first at
+        // admission; the second asks for none and runs.
+        queue_input_with_model(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::text("first"),
+            Some("no-such-model".into()),
+        )
+        .await
+        .unwrap();
+        queue_input(&state, session_id, thread.id, TurnInput::text("second"))
+            .await
+            .unwrap();
+        let (listener, mut events) = mpsc::unbounded_channel::<ServerEvent>();
+        state.listen_to_session(session_id, listener).await;
+        state.active_turns.lock().await.remove(&session_id);
+
+        let refused = drain_queue(&state, session_id)
+            .await
+            .expect_err("the first group is refused at admission");
+        let mut order = Vec::new();
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .expect("the second group runs")
+                .unwrap();
+            match event {
+                ServerEvent::Error { message, .. } if message == refused.to_string() => {
+                    order.push("first_failed")
+                }
+                ServerEvent::QueueDrained { .. } => order.push("drained"),
+                ServerEvent::TurnComplete { .. } => {
+                    order.push("completed");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["drained", "first_failed", "drained", "completed"]);
     }
 }
