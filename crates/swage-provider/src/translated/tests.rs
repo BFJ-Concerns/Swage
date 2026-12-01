@@ -269,7 +269,7 @@ async fn an_adapter_that_is_not_serving_sends_nothing() {
     let chunks: Vec<_> = provider.stream(request()).collect().await;
 
     assert!(
-        matches!(&chunks[..], [StreamChunk::Error { message }] if message.contains("not installed, enabled and serving")),
+        matches!(&chunks[..], [StreamChunk::Error { message }] if message.contains("is not installed")),
         "{chunks:?}"
     );
     assert_eq!(

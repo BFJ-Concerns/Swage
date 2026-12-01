@@ -33,11 +33,13 @@ pub trait EndpointTranslator: Send + Sync {
     fn label(&self) -> &str;
 
     /// The completion route, relative to the configured base URL, while the
-    /// adapter is available to serve; `None` when it is not.
+    /// adapter is installed; `None` when it is not.
     fn completion_path(&self) -> Option<String>;
 
     /// The endpoint's body for `request`. Prepared once per attempt: the
-    /// body this returns is the one sent and the one recorded.
+    /// body this returns is the one sent and the one recorded. An adapter
+    /// that may not serve this request refuses here, before anything is
+    /// sent.
     async fn prepare(
         &self,
         default_model: &str,
@@ -78,10 +80,7 @@ impl TranslatedProvider {
             self.translator
                 .completion_path()
                 .ok_or_else(|| ProviderError::InvalidConfig {
-                    message: format!(
-                        "the adapter '{}' is not installed, enabled and serving",
-                        self.translator.label()
-                    ),
+                    message: format!("the adapter '{}' is not installed", self.translator.label()),
                 })?;
         Ok(join_route(&self.config.base_url, &path))
     }

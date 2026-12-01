@@ -12,8 +12,11 @@
 //!
 //! The adapter is looked up at each call, so an upgrade, a reload after a
 //! termination or a change of enablement takes effect at the next round
-//! without rebuilding the provider. A plugin not installed, not serving or
-//! not enabled for the install serves nothing and sends nothing.
+//! without rebuilding the provider. Enablement is read for the topic of the
+//! session the round serves — its own answer where it gave one, the
+//! install's otherwise — as for the plugin's tools, slots and hooks. A
+//! plugin not installed, not serving or not enabled there serves nothing
+//! and sends nothing.
 
 use std::sync::Arc;
 
@@ -25,6 +28,7 @@ use swage_protocol::client::settings::DiscoveredModel;
 use swage_protocol::plugin::provider::ProviderReply;
 use swage_provider::EndpointTranslator;
 use swage_storage::store::Storage;
+use uuid::Uuid;
 
 use super::{Execution, PluginService};
 
@@ -52,15 +56,15 @@ impl AdapterRef {
 }
 
 impl PluginService {
-    /// The isolate and declaration serving `adapter`, when its plugin is
-    /// installed, serving, enabled for the install, and declares it. A
-    /// provider entry is install-wide, so the install's enablement is the
-    /// one that governs it.
+    /// The isolate and declaration serving `adapter` for a session in
+    /// `topic_id` (none: the install's scope), when its plugin is installed,
+    /// serving, enabled there, and declares it.
     pub fn provider_adapter(
         &self,
         adapter: &AdapterRef,
+        topic_id: Option<Uuid>,
     ) -> Option<(Arc<PluginRuntime>, ProviderDeclaration)> {
-        let Execution::Isolate(runtime) = self.execution_of(&adapter.plugin, None)? else {
+        let Execution::Isolate(runtime) = self.execution_of(&adapter.plugin, topic_id)? else {
             return None;
         };
         let declaration = self
@@ -73,6 +77,19 @@ impl PluginService {
             .find(|declared| declared.name == adapter.provider)?
             .clone();
         Some((runtime, declaration))
+    }
+
+    /// The declaration of `adapter` while its plugin is installed and
+    /// declares it, whatever its enablement: the route a request would take.
+    fn provider_declaration(&self, adapter: &AdapterRef) -> Option<ProviderDeclaration> {
+        self.read()
+            .get(&adapter.plugin)?
+            .manifest
+            .provides
+            .providers
+            .iter()
+            .find(|declared| declared.name == adapter.provider)
+            .cloned()
     }
 }
 
@@ -99,9 +116,27 @@ impl PluginEndpointTranslator {
         }
     }
 
-    fn runtime(&self) -> Result<Arc<PluginRuntime>, ProviderError> {
+    /// The isolate serving this round, enabled for the topic of the session
+    /// the round serves; a call made for no session reads the install's
+    /// answer.
+    async fn runtime(&self) -> Result<Arc<PluginRuntime>, ProviderError> {
+        let topic_id = match swage_provider::attribution::current_attribution() {
+            Some(attribution) => self
+                .storage
+                .get_session(attribution.session_id)
+                .await
+                .map_err(|error| ProviderError::InvalidConfig {
+                    message: format!(
+                        "the topic of the session this round serves could not be read, so \
+                         the plugin '{}' is not used: {error}",
+                        self.adapter.plugin
+                    ),
+                })?
+                .map(|session| session.topic_id),
+            None => None,
+        };
         self.plugins
-            .provider_adapter(&self.adapter)
+            .provider_adapter(&self.adapter, topic_id)
             .map(|(runtime, _)| runtime)
             .ok_or_else(|| unavailable(&self.adapter))
     }
@@ -131,7 +166,8 @@ impl PluginEndpointTranslator {
 fn unavailable(adapter: &AdapterRef) -> ProviderError {
     ProviderError::InvalidConfig {
         message: format!(
-            "the plugin '{}' that serves provider '{}' is not installed, enabled and serving",
+            "the plugin '{}' that serves provider '{}' is not installed, serving and enabled \
+             for this session's topic",
             adapter.plugin, adapter.provider
         ),
     }
@@ -145,8 +181,8 @@ impl EndpointTranslator for PluginEndpointTranslator {
 
     fn completion_path(&self) -> Option<String> {
         self.plugins
-            .provider_adapter(&self.adapter)
-            .map(|(_, declaration)| declaration.completion_path)
+            .provider_declaration(&self.adapter)
+            .map(|declaration| declaration.completion_path)
     }
 
     async fn prepare(
@@ -155,7 +191,8 @@ impl EndpointTranslator for PluginEndpointTranslator {
         request: &CompletionRequest,
     ) -> Result<Value, ProviderError> {
         match self
-            .runtime()?
+            .runtime()
+            .await?
             .provider_request(&self.adapter.provider, default_model, request)
             .await
         {
@@ -166,7 +203,8 @@ impl EndpointTranslator for PluginEndpointTranslator {
 
     async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError> {
         match self
-            .runtime()?
+            .runtime()
+            .await?
             .provider_reply(&self.adapter.provider, answer)
             .await
         {
@@ -186,7 +224,7 @@ pub async fn discover_models(
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>, ProviderError> {
     let (runtime, declaration) = plugins
-        .provider_adapter(adapter)
+        .provider_adapter(adapter, None)
         .ok_or_else(|| unavailable(adapter))?;
     let url = format!(
         "{}/{}",

@@ -355,19 +355,41 @@ async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_disabled_plugin_serves_no_round_and_sends_nothing() {
+/// How the person has answered for the plugin: at the install, and for
+/// the topic the turn's session runs in.
+#[derive(Clone, Copy)]
+struct Answers {
+    install: bool,
+    topic: Option<bool>,
+}
+
+/// Run one turn under `answers`; the turn's state, the errors shown and
+/// how many generation requests the endpoint received.
+async fn turn_under(answers: Answers) -> (TurnState, Vec<String>, usize) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
     let (state, storage, session_id) = gateway_with_plugin_provider(&base_url).await;
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
     state
         .plugins
-        .set_enablement("catalogue-provider", None, false, None)
+        .set_enablement("catalogue-provider", None, answers.install, None)
         .await
         .unwrap();
+    if let Some(enabled) = answers.topic {
+        state
+            .plugins
+            .set_enablement("catalogue-provider", Some(topic_id), enabled, None)
+            .await
+            .unwrap();
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    crate::turn::process_turn(
+    let turn = crate::turn::process_turn(
         &state,
         session_id,
         None,
@@ -375,11 +397,13 @@ async fn a_disabled_plugin_serves_no_round_and_sends_nothing() {
         tx,
         Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
         None,
-    )
-    .await
-    .unwrap();
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(60), turn)
+        .await
+        .expect("the turn settles")
+        .unwrap();
 
-    let errors: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+    let errors = std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|event| match event {
             ServerEvent::Error { message, .. } => Some(message),
             _ => None,
@@ -387,13 +411,47 @@ async fn a_disabled_plugin_serves_no_round_and_sends_nothing() {
         .collect();
     let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
     let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
-    assert_eq!(turn.state, TurnState::Failed);
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("catalogue-provider")
-                && error.contains("not installed, enabled and serving")),
-        "{errors:?}"
-    );
-    assert!(seen.lock().unwrap().bodies.is_empty());
+    let requests = seen.lock().unwrap().bodies.len();
+    (turn.state, errors, requests)
+}
+
+fn refused(errors: &[String]) -> bool {
+    errors.iter().any(|error| {
+        error.contains("catalogue-provider") && error.contains("enabled for this session's topic")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_disabled_for_the_install_serves_no_round_and_sends_nothing() {
+    let (state, errors, requests) = turn_under(Answers {
+        install: false,
+        topic: None,
+    })
+    .await;
+    assert_eq!(state, TurnState::Failed);
+    assert!(refused(&errors), "{errors:?}");
+    assert_eq!(requests, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_disabled_for_the_topic_serves_no_round_there() {
+    let (state, errors, requests) = turn_under(Answers {
+        install: true,
+        topic: Some(false),
+    })
+    .await;
+    assert_eq!(state, TurnState::Failed);
+    assert!(refused(&errors), "{errors:?}");
+    assert_eq!(requests, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_enabled_for_the_topic_serves_there_though_the_install_is_off() {
+    let (state, errors, requests) = turn_under(Answers {
+        install: false,
+        topic: Some(true),
+    })
+    .await;
+    assert_eq!(state, TurnState::Completed, "{errors:?}");
+    assert_eq!(requests, 2);
 }
