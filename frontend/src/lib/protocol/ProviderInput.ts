@@ -9,4 +9,9 @@ export type ProviderInput = {
 /**
  * The selected, provider-local model id.
  */
-model: string, messages: unknown[], tool_definitions: unknown[], max_tokens?: number | null, temperature?: number | null, stop_sequences?: Array<string> | null, effort?: EffortControl | null, };
+model: string, messages: unknown[], tool_definitions: unknown[], max_tokens?: number | null, temperature?: number | null, stop_sequences?: Array<string> | null, effort?: EffortControl | null,
+/**
+ * The generation preset's free-form `metadata`, for the adapter to put
+ * where its endpoint takes it; absent when the preset sets none.
+ */
+metadata: unknown, };

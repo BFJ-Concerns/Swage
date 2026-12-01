@@ -171,6 +171,9 @@
           "items": true,
           "type": "array"
         },
+        "metadata": {
+          "description": "The generation preset's free-form `metadata`, for the adapter to put\nwhere its endpoint takes it; absent when the preset sets none."
+        },
         "model": {
           "description": "The selected, provider-local model id.",
           "type": "string"

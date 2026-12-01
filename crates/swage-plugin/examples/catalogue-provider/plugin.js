@@ -12,18 +12,24 @@ swage.provide.provider("catalogue", {
     request(input) {
         return {
             engine: input.model,
+            // A message from a tool-using round carries `tool_replay`: its
+            // `text`, `reasoning`, `tool_call` ({ call_id, name, arguments })
+            // and `tool_result` ({ call_id, content, is_error }) parts in
+            // order, each tagged by `type`. Any other message carries its
+            // `content` parts: `text` ({ text }) and `image_url` ({ url }).
             transcript: input.messages.map(message => ({
                 speaker: message.role,
                 name: message.name,
                 parts: message.tool_replay ?? message.content,
-                calls: message.tool_calls,
-                answers: message.tool_call_id,
             })),
             actions: input.tool_definitions,
             output_limit: input.max_tokens ?? undefined,
             temperature: input.temperature ?? undefined,
             stop_at: input.stop_sequences ?? undefined,
             thinking: input.effort?.kind === "omitted" ? undefined : input.effort ?? undefined,
+            // The generation preset's metadata, passed through as the
+            // endpoint's own request tags.
+            tags: input.metadata ?? undefined,
         };
     },
 

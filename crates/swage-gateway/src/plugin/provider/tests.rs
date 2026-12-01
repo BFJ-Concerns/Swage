@@ -67,6 +67,12 @@ struct Seen {
 /// An endpoint in the example's shape: an engine catalogue, and a
 /// generation route that asks for `echo` until the transcript answers it.
 async fn spawn_catalogue_endpoint(seen: Arc<Mutex<Seen>>) -> String {
+    spawn_endpoint(seen, true).await
+}
+
+/// As [`spawn_catalogue_endpoint`], its answers carrying token counts only
+/// where `counts` says so.
+async fn spawn_endpoint(seen: Arc<Mutex<Seen>>, counts: bool) -> String {
     let authorization = |headers: &HeaderMap| {
         headers
             .get("authorization")
@@ -96,7 +102,7 @@ async fn spawn_catalogue_endpoint(seen: Arc<Mutex<Seen>>) -> String {
                 seen.authorizations.push(authorization(&headers));
                 seen.bodies.push(body.clone());
                 let answered = tool_result(&body).is_some();
-                Json(if answered {
+                let mut answer = if answered {
                     json!({
                         "pieces": [{ "type": "words", "value": "The echo said hello." }],
                         "ending": "complete",
@@ -111,7 +117,11 @@ async fn spawn_catalogue_endpoint(seen: Arc<Mutex<Seen>>) -> String {
                         "ending": "await_action",
                         "tokens": { "read": 30, "written": 9 },
                     })
-                })
+                };
+                if !counts {
+                    answer.as_object_mut().unwrap().remove("tokens");
+                }
+                Json(answer)
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -149,10 +159,20 @@ fn plugin_config(base_url: &str, key_reference: &str) -> swage_config::ResolvedC
         swage_config::ModelEndpointConfig {
             provider_id: "catalogue-endpoint".into(),
             model_id: "engine-a".into(),
+            generation_preset: Some("tagged".into()),
             ..Default::default()
         },
     );
     config.models.default = "engine-a".into();
+    config.generation.presets.insert(
+        "tagged".into(),
+        swage_protocol::client::settings::GenerationPresetConfig {
+            max_tokens: Some(256),
+            temperature: None,
+            stop_sequences: Vec::new(),
+            metadata: Some(json!({ "route": "batch" })),
+        },
+    );
     config
 }
 
@@ -291,6 +311,12 @@ async fn an_installed_plugin_serves_a_tool_using_turn_through_the_provider_path(
             .any(|tool| tool.to_string().contains("echo"))
     );
     assert_eq!(tool_result(&seen.bodies[0]), None);
+    // The model's generation preset reaches the adapter whole: its output
+    // limit and its free-form metadata, which the example sends as tags.
+    for body in &seen.bodies {
+        assert_eq!(body["output_limit"], 256);
+        assert_eq!(body["tags"], json!({ "route": "batch" }));
+    }
     let answer = tool_result(&seen.bodies[1]).expect("the second round carries the tool's answer");
     assert_eq!(answer["call_id"], "ticket-1");
     assert!(answer["content"].as_str().unwrap().contains("hello"));

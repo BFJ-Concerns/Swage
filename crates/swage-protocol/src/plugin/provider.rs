@@ -29,6 +29,10 @@ pub struct ProviderInput {
     pub temperature: Option<f64>,
     pub stop_sequences: Option<Vec<String>>,
     pub effort: Option<EffortControl>,
+    /// The generation preset's free-form `metadata`, for the adapter to put
+    /// where its endpoint takes it; absent when the preset sets none.
+    #[ts(type = "unknown")]
+    pub metadata: Option<Value>,
 }
 
 /// Ordered model output. Tool calls pass to the turn's normal dispatcher.

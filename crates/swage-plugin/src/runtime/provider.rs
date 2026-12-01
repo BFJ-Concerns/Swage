@@ -42,6 +42,7 @@ impl PluginRuntime {
             temperature: request.temperature,
             stop_sequences: request.stop_sequences.clone(),
             effort: request.effort.as_ref().map(|effort| effort.control),
+            metadata: request.metadata.clone(),
         };
         self.invoke(InvocationKind::ProviderRequest, name, &input, None)
             .await
