@@ -117,6 +117,8 @@
   } from "../display-preferences";
   import type { ToolCallView } from "../types";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
+  import ReplyControls from "./ReplyControls.svelte";
+  import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
   /**
@@ -231,6 +233,33 @@
       else element.scrollTop = element.scrollHeight;
     });
     return () => cancelAnimationFrame(frame);
+  });
+
+  // ---- Plugin reply controls ------------------------------------------------
+  // The controls plugins enabled in the conversation's topic draw on its
+  // replies. They are an addition to the conversation: when they cannot be
+  // listed the replies show none, and the reason goes to the console.
+  let replyControls = $state<AvailableReplyControl[]>([]);
+  let replyControlsGeneration = 0;
+  const conversationTopic = $derived(store?.activeConversation?.topic_id ?? null);
+  const conversationInView = $derived(store?.activeConversation?.id ?? null);
+
+  $effect(() => {
+    const generation = ++replyControlsGeneration;
+    const topic = conversationTopic;
+    if (conversationInView === null) {
+      replyControls = [];
+      return;
+    }
+    void listReplyControls(topic)
+      .then((controls) => {
+        if (generation === replyControlsGeneration) replyControls = controls;
+      })
+      .catch((err: unknown) => {
+        if (generation !== replyControlsGeneration) return;
+        replyControls = [];
+        console.warn("Plugin reply controls could not be listed", err);
+      });
   });
 
   // ---- Derived display state ------------------------------------------------
@@ -531,6 +560,9 @@
             presentation="message"
             {inspectorTarget}
           />
+        {/if}
+        {#if isReply && message.id !== undefined && conversationInView !== null && replyControls.length > 0}
+          <ReplyControls conversationId={conversationInView} messageId={message.id} controls={replyControls} />
         {/if}
         {#if message.id !== undefined && store?.branchFrom}
           <!-- Any recorded message is a point to branch from: the branch

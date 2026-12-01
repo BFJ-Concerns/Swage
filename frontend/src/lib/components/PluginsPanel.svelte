@@ -1,11 +1,13 @@
 <!--
   Installed plugins: install a package, see what each plugin provides with
-  its grants, secrets, variant and revisions, and enable it for the install
-  or for the topic selected in Settings.
+  its grants, secrets, variant and revisions, enable it for the install or
+  for the topic selected in Settings, and edit the settings sections it
+  declares.
 -->
 <script lang="ts">
   import { installPlugin, listPlugins, setPluginEnablement } from "../api/plugins";
   import type { PluginSummary } from "../protocol/PluginSummary";
+  import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
     topicId: string | null;
@@ -207,6 +209,10 @@
             {/if}
           </div>
 
+          {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
+            <PluginSettingsSectionForm plugin={selected.name} {section} />
+          {/each}
+
           <dl>
             <div><dt>Description</dt><dd>{selected.description || "Not provided"}</dd></div>
             <div><dt>Provenance</dt><dd>{provenanceLabel(selected)}</dd></div>
@@ -249,6 +255,20 @@
                   <ul class="plain">
                     {#each selected.provides.hooks as hook (hook.point)}
                       <li><code>{hook.point}</code> — {hook.mode}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </dd>
+            </div>
+            <div>
+              <dt>Reply controls</dt>
+              <dd>
+                {#if !selected.provides.reply_controls?.length}
+                  None
+                {:else}
+                  <ul class="plain">
+                    {#each selected.provides.reply_controls as control (control.name)}
+                      <li>{control.label}{#if control.text_label} <span class="meta">with {control.text_label}</span>{/if}</li>
                     {/each}
                   </ul>
                 {/if}
