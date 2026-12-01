@@ -253,8 +253,13 @@ impl SessionScope {
             .await
             .map_err(|error| ReplyControlError::Internal(error.to_string()))?
             .ok_or_else(|| ReplyControlError::NotFound("topic", session.topic_id.to_string()))?;
-        let mut config =
-            crate::turn::load_session_config(state, &topic.location(), &session.agent_id)
+        // The configuration a turn of the session runs under: the file
+        // layers, the session agent's stored definition, and every bound a
+        // dispatching context placed on it, so a control's calls are held to
+        // the grants and denials the session's own calls meet.
+        let (mut config, _) =
+            crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
+                .await
                 .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
         // The person pressed this control on the plugin they enabled here,
         // which answers for the calls it makes as an approved
@@ -542,17 +547,28 @@ mod tests {
         swage.provide.replyControl("count", ({ content }) => ({ message: String(content.length) }));
     "#;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         _dir: tempfile::TempDir,
-        state: AppState,
-        storage: Arc<SqliteStorage>,
-        session_id: Uuid,
-        reply_id: Uuid,
-        request_id: Uuid,
-        workspace: std::path::PathBuf,
+        pub(super) state: AppState,
+        pub(super) storage: Arc<SqliteStorage>,
+        pub(super) session_id: Uuid,
+        pub(super) reply_id: Uuid,
+        pub(super) request_id: Uuid,
+        pub(super) workspace: std::path::PathBuf,
     }
 
     async fn fixture() -> Fixture {
+        fixture_for_agent(swage_storage::fixtures::FIXTURE_AGENT_ID, |_| async {}).await
+    }
+
+    /// A conversation whose session runs as `agent_id`, with `prepare` run
+    /// on the store before the session exists, and the notes plugin
+    /// installed and enabled.
+    pub(super) async fn fixture_for_agent<F, Fut>(agent_id: &str, prepare: F) -> Fixture
+    where
+        F: FnOnce(Arc<SqliteStorage>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let mut config = swage_config::ResolvedConfig::default();
@@ -567,9 +583,13 @@ mod tests {
             dir.path().to_path_buf(),
         );
         crate::plugin::refresh_tool_dispatcher(&state);
+        prepare(Arc::clone(&storage)).await;
         let topic = storage.general_scope().await.unwrap();
         let session = storage
-            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .create_session(swage_storage::model::NewSession {
+                agent_id: agent_id.to_owned(),
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
             .await
             .unwrap();
         let thread = ThreadStore::create(
@@ -637,6 +657,16 @@ mod tests {
     }
 
     fn call<'a>(
+        fixture: &Fixture,
+        message_id: Uuid,
+        control: &'a str,
+        revision: u32,
+        text: Option<&str>,
+    ) -> ReplyControlCall<'a> {
+        call_for(fixture, message_id, control, revision, text)
+    }
+
+    pub(super) fn call_for<'a>(
         fixture: &Fixture,
         message_id: Uuid,
         control: &'a str,
@@ -860,5 +890,50 @@ mod tests {
         .await
         .expect("runs");
         assert_eq!(counted.message, "12");
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::tests::{call_for, fixture_for_agent};
+    use super::*;
+    use swage_storage::model::NewAgentDefinition;
+    use swage_storage::store::AgentDefinitionStore;
+
+    /// The session agent's stored definition narrows a control's calls as
+    /// it narrows the session's own: a tool it denies is refused, and
+    /// nothing is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_the_session_agent_denies_is_refused_to_the_control() {
+        let fixture = fixture_for_agent("reader", |storage| async move {
+            storage
+                .upsert_agent_definition(NewAgentDefinition {
+                    id: "reader".into(),
+                    topic_id: None,
+                    display_name: "Reader".into(),
+                    description: "Reads, never writes.".into(),
+                    instructions: String::new(),
+                    model_id: None,
+                    tool_permissions: Some(serde_json::json!({
+                        "allow": ["*"],
+                        "deny": ["file_write"],
+                        "bundles": {},
+                    })),
+                    skills: Vec::new(),
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .unwrap();
+        })
+        .await;
+        let error = invoke(
+            &fixture.state,
+            call_for(&fixture, fixture.reply_id, "save_note", 1, None),
+        )
+        .await
+        .expect_err("the denied write is refused");
+        assert!(matches!(error, ReplyControlError::Failed(_)), "{error}");
+        assert!(!fixture.workspace.join("reply-notes.md").exists());
     }
 }
