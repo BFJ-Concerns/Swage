@@ -25,15 +25,20 @@
   let loadGeneration = 0;
 
   const fields = $derived(Object.entries(section.fields));
+  // The panel hands a fresh summary after any change to the plugin, such as
+  // its enablement; the values are reloaded only when the plugin or section
+  // named changes, so edits in progress survive it.
+  const pluginName = $derived(plugin);
+  const sectionName = $derived(section.name);
 
   $effect(() => {
     const generation = ++loadGeneration;
-    const name = plugin;
-    const sectionName = section.name;
+    const name = pluginName;
+    const requested = sectionName;
     loading = true;
     error = null;
     saved = false;
-    void getPluginSettingsSection(name, sectionName)
+    void getPluginSettingsSection(name, requested)
       .then((loaded) => {
         if (generation !== loadGeneration) return;
         revision = loaded.revision;

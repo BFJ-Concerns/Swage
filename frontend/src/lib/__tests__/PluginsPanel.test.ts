@@ -251,4 +251,44 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(form.querySelector('[role="alert"]')?.textContent).toContain("now at revision 3"));
     expect(destination.value).toBe("journal.md");
   });
+
+  it("keeps settings edits in progress when the plugin's enablement changes", async () => {
+    const notes = plugin("reply-notes", {
+      provides: {
+        tools: [],
+        settings_sections: [{ name: "notes", label: "Reply notes", fields: { destination: { label: "Notes file", default: "reply-notes.md" } } }],
+      },
+    });
+    let settingsReads = 0;
+    let enablementAnswered = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/plugins") return jsonResponse({ plugins: [notes] });
+      if (url === "/api/plugins/reply-notes/settings/notes") {
+        settingsReads += 1;
+        return jsonResponse({ revision: 1, values: { destination: "reply-notes.md" } });
+      }
+      if (url === "/api/plugins/reply-notes/enablement" && init?.method === "PUT") {
+        enablementAnswered = true;
+        return jsonResponse({ ...notes, enabled_for_install: true });
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const input = await vi.waitFor(() => {
+      const found = document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input');
+      expect(found).toBeInstanceOf(HTMLInputElement);
+      return found!;
+    });
+    input.value = "journal.md";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector<HTMLInputElement>('[aria-label="Where the plugin is enabled"] input')!.click();
+    await vi.waitFor(() => expect(enablementAnswered).toBe(true));
+    // Let the answer replace the summary and any effect it wakes run.
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    await tick();
+    expect(settingsReads).toBe(1);
+    expect(document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input')?.value).toBe("journal.md");
+    expect(settingsReads).toBe(1);
+  });
 });

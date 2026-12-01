@@ -268,7 +268,7 @@
                 {:else}
                   <ul class="plain">
                     {#each selected.provides.reply_controls as control (control.name)}
-                      <li>{control.label}{#if control.text_label} <span class="meta">with {control.text_label}</span>{/if}</li>
+                      <li>{control.label}{#if control.text_label}<span class="meta">&nbsp;· text field: {control.text_label}</span>{/if}</li>
                     {/each}
                   </ul>
                 {/if}
