@@ -108,6 +108,37 @@ describe("ReplyControls on a reply that streamed in", () => {
   });
 });
 
+describe("ReplyControls on a new conversation's first reply", () => {
+  afterEach(() => {
+    document.body.replaceChildren();
+    vi.restoreAllMocks();
+  });
+
+  it("reads the conversation's own thread when the view knows no thread", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/conversations/c1") {
+        return jsonResponse({
+          id: "c1", root_thread_id: "th1",
+          messages: [{ id: "m-live", thread_id: "th1", turn_id: "t1", role: "assistant", content: "Paris.", timestamp: "2026-12-01T00:01:00Z" }],
+        });
+      }
+      return jsonResponse({ message: "6" });
+    });
+    const component = mount(ReplyControls, {
+      target: document.body,
+      props: { conversationId: "c1", turnId: "t1", threadId: null, controls: [count] },
+    });
+    Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Count characters")!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toBe("6"));
+    expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual([
+      "/api/conversations/c1",
+      "/api/conversations/c1/messages/m-live/reply-controls/reply-notes/count",
+    ]);
+    unmount(component);
+  });
+});
+
 describe("listReplyControls", () => {
   afterEach(() => vi.restoreAllMocks());
 

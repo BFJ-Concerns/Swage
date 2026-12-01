@@ -8,7 +8,7 @@
 -->
 <script lang="ts">
   import { invokeReplyControl, type AvailableReplyControl } from "../api/plugins";
-  import { getThread } from "../api/conversations";
+  import { getConversation, getThread } from "../api/conversations";
 
   interface Props {
     conversationId: string;
@@ -16,7 +16,8 @@
     messageId?: string;
     /** The turn that produced the reply, to find its recorded id. */
     turnId?: string | null;
-    /** The thread the reply belongs to. */
+    /** The thread the reply belongs to, when the view knows it; otherwise
+     * the conversation's own thread is read. */
     threadId?: string | null;
     controls: AvailableReplyControl[];
   }
@@ -28,9 +29,9 @@
   async function replyId(): Promise<string> {
     const known = messageId ?? recordedId;
     if (known) return known;
-    if (!turnId || !threadId) throw new Error("This reply has not been recorded yet.");
-    const thread = await getThread(threadId);
-    const recorded = thread.messages.findLast((message) => message.role === "assistant" && message.turn_id === turnId);
+    if (!turnId) throw new Error("This reply has not been recorded yet; try again in a moment.");
+    const { messages } = threadId ? await getThread(threadId) : await getConversation(conversationId);
+    const recorded = messages.findLast((message) => message.role === "assistant" && message.turn_id === turnId);
     if (!recorded?.id) throw new Error("This reply has not been recorded yet; try again in a moment.");
     recordedId = recorded.id;
     return recorded.id;
