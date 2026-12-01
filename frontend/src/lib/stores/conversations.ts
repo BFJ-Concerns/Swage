@@ -125,6 +125,9 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
   );
 }
 
+/** The states of a turn that has not yet ended. */
+const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
+
 export function createConversationStore(): ConversationStore {
   const drainedQueueIds = new Map<string, Set<string>>();
 
@@ -449,13 +452,21 @@ export function createConversationStore(): ConversationStore {
     adoptRecordedRequest(message, clientId, conversationId) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || activeConversation.id !== conversationId) return;
-      const index = activeConversation.messages.findLastIndex((shown) =>
-        clientId ? shown.client_id === clientId : shown.id === message.id);
+      // A copy this view sent carries the client id; one it loaded — the
+      // conversation reopened since — carries the recorded id.
+      const byClientId = clientId
+        ? activeConversation.messages.findLastIndex((shown) => shown.client_id === clientId)
+        : -1;
+      const index = byClientId >= 0
+        ? byClientId
+        : activeConversation.messages.findLastIndex((shown) => shown.id === message.id);
       if (index < 0) return;
       const { attachments: _shown, ...pending } = activeConversation.messages[index]!;
+      const ended = message.turn_state != null && !liveTurnStates.has(message.turn_state);
       const messages = [...activeConversation.messages];
-      // The recorded row's identity, text, attachments and cause; the live
-      // turn state stays the view's, settled by the turn's own ending.
+      // The recorded row's identity, text, attachments and cause. A turn
+      // that has ended brings its account too — its state and tool calls;
+      // one still running keeps the view's, settled by the turn's own ending.
       messages[index] = {
         ...pending,
         id: message.id,
@@ -464,6 +475,11 @@ export function createConversationStore(): ConversationStore {
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
         ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
+        // The wire tool-call view narrows to the display view the same way
+        // the conversation API's fetch does.
+        ...(ended
+          ? { turn_state: message.turn_state, tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }
+          : {}),
       };
       activeConversationStore.set({ ...activeConversation, messages });
     },

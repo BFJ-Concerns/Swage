@@ -107,6 +107,44 @@ describe("queued input display", () => {
     expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
   });
 
+  it("reconciles a recorded request with the row a reopened view loaded, and takes its ended turn's account", async () => {
+    const loaded: MessageView = {
+      id: "recorded", thread_id: "root-1", turn_id: "sent-turn", role: "user", origin: "user",
+      content: "check the build", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
+    };
+    vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({ root_thread_id: "root-1", messages: [{ ...loaded, role: "user", tool_calls: [] }] }));
+    vi.mocked(api.listBranches).mockResolvedValue([]);
+    const conversation = createConversationStore();
+    await conversation.selectConversation("conv-1");
+    const streaming = createStreamingStore({ conversationStore: conversation, connectionStore: { sendMessage: vi.fn() } });
+    component = mount(MessageDisplay, { target: document.body, props: { store: conversation, streamingStore: streaming } });
+    flushSync();
+
+    // The client that sent it is another tab; this one only knows the row.
+    const call = { call_id: "call-1", tool: "shell", arguments: {}, result: "exit 1", status: "error", truncated: false } as MessageView["tool_calls"][number];
+    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: "the-sending-tab", message: {
+      ...loaded, turn_state: "failed", tool_calls: [call], failure_message: "provider error: upstream returned 500",
+    } }, "conv-1"));
+    const [row] = conversation.activeConversation!.messages;
+    expect({ id: row!.id, turn_state: row!.turn_state, failure_message: row!.failure_message, calls: row!.tool_calls?.map((c) => c.call_id) })
+      .toEqual({ id: "recorded", turn_state: "failed", failure_message: "provider error: upstream returned 500", calls: ["call-1"] });
+    expect(document.body.textContent).toContain("provider error: upstream returned 500");
+  });
+
+  it("keeps the view's live turn state while the recorded request's turn still runs", async () => {
+    const { conversation, streaming, connection } = await openConversation();
+    streaming.startTurn("my secret plan");
+    const clientId = connection.sendMessage.mock.calls[0][5];
+    const before = conversation.activeConversation!.messages[0]!.turn_state;
+    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: clientId, message: {
+      id: "recorded", thread_id: "root-1", turn_id: "live-turn", role: "user", origin: "user", content: "my [redacted] plan",
+      attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "processing", tool_calls: [],
+    } }, "conv-1"));
+    const [row] = conversation.activeConversation!.messages;
+    expect({ id: row!.id, content: row!.content, turn_state: row!.turn_state })
+      .toEqual({ id: "recorded", content: "my [redacted] plan", turn_state: before });
+  });
+
   it("leaves a pending send alone when another client's request settles", async () => {
     const { conversation, streaming } = await openConversation();
     streaming.startTurn("mine");
