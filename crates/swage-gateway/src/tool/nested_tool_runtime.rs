@@ -508,6 +508,26 @@ mod tests {
             "{}",
             write.message
         );
+
+        // A placed worker's directory is its whole filesystem authority: its
+        // program's calls reach no location the session was allowed.
+        SessionStore::set_session_metadata_key(
+            storage.as_ref(),
+            session_id,
+            crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY,
+            json!(workspace),
+        )
+        .await
+        .unwrap();
+        let placed = runtime()
+            .dispatch_tool("file_read", read(&outside.join("notes.txt")))
+            .await
+            .expect_err("a placed worker takes no remembered location");
+        assert!(
+            placed.message.contains("requires read approval"),
+            "{}",
+            placed.message
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

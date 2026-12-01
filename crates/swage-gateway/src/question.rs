@@ -98,8 +98,9 @@ pub(crate) async fn remember_answer(
 /// for a caller without the turn's own gate, such as a Python program's
 /// nested call. An answer for a place outside `within_private`, the private
 /// place holding the path, does not open it (`FilesystemAuthority`); the
-/// call's tool still checks each attachment's write limit itself. A store
-/// that cannot be read opens nothing.
+/// call's tool still checks each attachment's write limit itself. A placed
+/// worker's directory is its whole filesystem authority, so its session
+/// opens nothing this way. A store that cannot be read opens nothing.
 pub(crate) async fn remembered_location_root(
     state: &AppState,
     session_id: Uuid,
@@ -107,6 +108,15 @@ pub(crate) async fn remembered_location_root(
     access: LocationAccess,
     within_private: Option<&Path>,
 ) -> Option<PathBuf> {
+    match state.storage.get_session(session_id).await {
+        Ok(Some(session))
+            if !crate::turn::worker_placement_metadata_present(session.metadata.as_ref()) => {}
+        Ok(_) => return None,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "cannot read the session to resolve a remembered location");
+            return None;
+        }
+    }
     let remembered = SessionAnswers::load(state, Some(session_id), None)
         .await
         .locations();
