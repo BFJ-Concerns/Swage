@@ -190,8 +190,14 @@ pub(super) async fn process_turn_with_composition_and_focus(
         &mut prepared_turn_id,
     ))
     .await;
-    if let (Err(error), Some(turn_id)) = (&result, prepared_turn_id) {
-        turn_release::settle_failed_turn(state, session_id, turn_id, error, asked.as_ref()).await;
+    if let Some(turn_id) = prepared_turn_id {
+        if let Err(error) = &result {
+            turn_release::settle_failed_turn(state, session_id, turn_id, error, asked.as_ref())
+                .await;
+        }
+        if let Some(client_id) = asked.as_ref().and_then(|input| input.client_id) {
+            turn_release::announce_unanswered_request(state, session_id, turn_id, client_id).await;
+        }
     }
     result
 }

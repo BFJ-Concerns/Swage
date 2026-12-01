@@ -213,38 +213,60 @@ async fn settle_failed_turn_records(
     {
         tracing::error!(%reason, %turn_id, "turn record integrity lost");
     }
-    if let Some(client_id) = input.and_then(|input| input.client_id) {
-        announce_settled_request(state, session_id, &turn, client_id).await?;
-    }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(())
 }
 
-/// Tell the views on the session what the client's request became: the
-/// person's message as recorded for the failed `turn`, with its identity and
-/// cause, which no live event otherwise names for a turn that ended before
-/// any reply. A request refused outright, whose message was not kept, has
-/// none to announce.
-async fn announce_settled_request(
+/// Tell the views on the session what the client's request became, once its
+/// turn has ended without a reply: the person's message as recorded, with
+/// its identity, turn and cause, which no live event otherwise names. A turn
+/// that replied names itself as it completes, and a request refused outright,
+/// whose message was not kept, has none to announce.
+pub(crate) async fn announce_unanswered_request(
     state: &AppState,
     session_id: Uuid,
-    turn: &swage_storage::Turn,
+    turn_id: Uuid,
+    client_id: Uuid,
+) {
+    if let Err(error) =
+        announce_unanswered_request_records(state, session_id, turn_id, client_id).await
+    {
+        tracing::warn!(%error, %turn_id, "an unanswered request's record could not be announced");
+    }
+}
+
+async fn announce_unanswered_request_records(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
     client_id: Uuid,
 ) -> Result<(), GatewayError> {
-    let Some(message) = state
-        .storage
-        .list_messages_by_thread(turn.thread_id)
-        .await?
-        .into_iter()
-        .rfind(|message| {
-            message.turn_id == Some(turn.id)
-                && message.role == swage_core::Role::User
-                && message.origin == swage_storage::MessageOrigin::User
-        })
-    else {
+    let Some(turn) = state.storage.get_turn(turn_id).await? else {
         return Ok(());
     };
-    let message = crate::service::recorded_message_view(state.storage.as_ref(), message).await?;
+    if !turn.state.is_terminal() {
+        return Ok(());
+    }
+    let messages = state
+        .storage
+        .list_messages_by_thread(turn.thread_id)
+        .await?;
+    let of_turn = |message: &&swage_storage::Message| message.turn_id == Some(turn_id);
+    if messages
+        .iter()
+        .filter(of_turn)
+        .any(|message| message.role == swage_core::Role::Assistant)
+    {
+        return Ok(());
+    }
+    let Some(message) = messages.iter().filter(of_turn).rfind(|message| {
+        message.role == swage_core::Role::User
+            && message.origin == swage_storage::MessageOrigin::User
+    }) else {
+        return Ok(());
+    };
+    let message =
+        crate::service::recorded_message_view(state.storage.as_ref(), message.clone()).await?;
     state
         .send_to_session(
             session_id,

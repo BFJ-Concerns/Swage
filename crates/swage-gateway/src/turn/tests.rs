@@ -24308,6 +24308,50 @@ async fn a_refused_request_tells_its_client_what_was_recorded() {
     assert_eq!(settled.2.failure_message, Some(error.to_string()));
 }
 
+/// A request admitted and then failed by its provider ends without a reply
+/// as well: its client learns the recorded message, turn and cause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
+    let (state, session_id) = make_state_with_session(vec![StreamChunk::Error {
+        message: "provider overloaded".to_string(),
+    }])
+    .await;
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello").with_client_id(Some(client_id)),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect("the provider's failure ends the turn, not the request");
+
+    let message = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::RequestSettled {
+                client_id: settled,
+                message,
+                ..
+            } if settled == client_id => Some(message),
+            _ => None,
+        })
+        .expect("the client learns what its request became");
+    assert_eq!(message.content, "Hello");
+    assert!(message.turn_id.is_some());
+    assert!(
+        message
+            .failure_message
+            .as_deref()
+            .is_some_and(|cause| cause.contains("provider overloaded")),
+        "{:?}",
+        message.failure_message
+    );
+}
+
 /// A person's message refused at admission — here by an agent configuration
 /// file that cannot be read — reads after a reload as it did live: the
 /// message stays in the conversation, and its turn carries the cause.
