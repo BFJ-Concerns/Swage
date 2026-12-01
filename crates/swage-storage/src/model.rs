@@ -1558,6 +1558,18 @@ pub enum QueuedInputAdmission {
     Discarded,
 }
 
+/// What becomes of one queued message refused at admission while others
+/// queued beside it go on to their turn (`refuse_queued_message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedMessageRefusal {
+    /// The message stays in the transcript only, without the attachments
+    /// admission may have refused, as a refused direct message is kept.
+    Kept,
+    /// An inbound hook vetoed the message: its row is removed, as a vetoed
+    /// direct message is never recorded.
+    Discarded,
+}
+
 /// A message within a thread.
 ///
 /// Messages are scoped to a thread and may optionally reference the turn that

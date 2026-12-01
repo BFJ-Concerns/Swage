@@ -8,6 +8,7 @@ use swage_core::{Role, StorageError};
 
 use crate::model::{
     AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, QueuedInputAdmission,
+    QueuedMessageRefusal,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
@@ -240,6 +241,83 @@ impl MessageStore for SqliteStorage {
                 }
             }
             tx.commit()
+        })
+        .await
+    }
+
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let awaiting = tx
+                .query_row(
+                    "SELECT m.thread_id, m.turn_id, m.content, t.agent_id, t.attended, t.automation_owned
+                     FROM messages m JOIN turns t ON t.id = m.turn_id
+                     WHERE m.id = ?1 AND m.role = 'user' AND m.transcript_only = 1
+                       AND t.state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
+                    params![message_id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, bool>(4)?,
+                            row.get::<_, bool>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((thread_id, draining_turn_id, content, agent_id, attended, automation_owned)) =
+                awaiting
+            else {
+                return Ok(None);
+            };
+            let refused_turn_id = Uuid::new_v4();
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned)
+                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?5, NULL, ?6, '[]', ?7)",
+                params![
+                    refused_turn_id.to_string(),
+                    thread_id,
+                    agent_id,
+                    content,
+                    now,
+                    attended,
+                    automation_owned,
+                ],
+            )?;
+            match refusal {
+                QueuedMessageRefusal::Kept => tx.execute(
+                    "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
+                    params![message_id.to_string(), refused_turn_id.to_string()],
+                )?,
+                QueuedMessageRefusal::Discarded => tx.execute(
+                    "DELETE FROM messages WHERE id = ?1",
+                    params![message_id.to_string()],
+                )?,
+            };
+            // The draining turn's input is the texts still queued for it,
+            // joined as the drain joined them.
+            let remaining = {
+                let mut stmt = tx.prepare(
+                    "SELECT content FROM messages
+                     WHERE turn_id = ?1 AND role = 'user' AND transcript_only = 1
+                     ORDER BY position ASC",
+                )?;
+                let rows = stmt.query_map(params![draining_turn_id], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE turns SET user_input = ?2 WHERE id = ?1",
+                params![draining_turn_id, remaining.join("\n\n")],
+            )?;
+            tx.commit()?;
+            Ok(Some(refused_turn_id))
         })
         .await
     }

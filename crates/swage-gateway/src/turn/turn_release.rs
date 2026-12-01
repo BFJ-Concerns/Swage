@@ -121,6 +121,76 @@ pub(super) async fn record_inbound_refusal_and_release(
     record_terminal_state_and_release(state, session_id, turn_id, TurnState::Failed).await
 }
 
+/// Settle one queued message refused at admission while the turn that
+/// drained it goes on with the rest. It takes the failed turn of its own a
+/// direct message refused the same way would have had, carrying `refusal` as
+/// its explanation: a refused message stays in the transcript and its view is
+/// told what it became; a vetoed one is removed from the views, with the
+/// account a vetoed direct message leaves in its place.
+pub(super) async fn refuse_queued_message(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Uuid,
+    agent_id: &str,
+    message_id: Uuid,
+    refusal: &super::InboundRefusal,
+) -> Result<(), GatewayError> {
+    let (disposition, explanation) = match refusal {
+        super::InboundRefusal::Refused(error) => (swage_storage::QueuedMessageRefusal::Kept, error),
+        super::InboundRefusal::Vetoed(error) => {
+            (swage_storage::QueuedMessageRefusal::Discarded, error)
+        }
+    };
+    let Some(turn_id) = state
+        .storage
+        .refuse_queued_message(message_id, disposition)
+        .await?
+    else {
+        return Ok(());
+    };
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        &explanation.to_string(),
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    match disposition {
+        swage_storage::QueuedMessageRefusal::Kept => {
+            if let Some(message) = state.storage.get_message(message_id).await? {
+                announce_recorded_message(state, session_id, None, message).await?;
+            }
+        }
+        swage_storage::QueuedMessageRefusal::Discarded => {
+            state
+                .send_to_session(
+                    session_id,
+                    &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
+                        session_id,
+                        message_ids: vec![message_id],
+                    },
+                )
+                .await;
+            crate::service::append_platform_message(
+                state,
+                crate::service::PlatformMessage {
+                    session_id,
+                    thread_id,
+                    turn_id: Some(turn_id),
+                    agent_id: agent_id.to_owned(),
+                    origin: swage_storage::MessageOrigin::Platform,
+                    content: REFUSED_INBOUND_ACCOUNT.to_owned(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Settle a turn whose coordinator returned `error`, so that what the turn
 /// leaves reads after a reload, on a branch and in the API's poll as it did
 /// when it happened. A turn still open is failed and its session released;

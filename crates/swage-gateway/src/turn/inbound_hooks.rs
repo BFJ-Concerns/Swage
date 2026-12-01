@@ -60,12 +60,14 @@ pub(crate) async fn dispatch_before_inbound(
     }
 }
 
-/// Why an inbound message did not pass: a registry hook blocked it, or a
+/// Why an inbound message did not pass: it was refused — a registry hook
+/// blocked it, or the turn's provider does not accept its attachments — or a
 /// plugin hook the turn's revision attaches at `message_inbound` vetoed it.
-/// The coordinator settles the two differently — a veto leaves an account in
-/// place of the message — so they are told apart here.
+/// The coordinator settles the two differently — a refused message stays in
+/// the transcript, a vetoed one leaves an account in its place — so they are
+/// told apart here.
 pub(crate) enum InboundRefusal {
-    Blocked(GatewayError),
+    Refused(GatewayError),
     Vetoed(GatewayError),
 }
 
@@ -82,7 +84,7 @@ pub(crate) async fn pass_inbound_hooks(
 ) -> Result<BeforeInboundDispatchResult, InboundRefusal> {
     let mut result = dispatch_before_inbound(hook_registry, content)
         .await
-        .map_err(InboundRefusal::Blocked)?;
+        .map_err(InboundRefusal::Refused)?;
     if !plugin_hooks.is_empty() {
         let outcome = Box::pin(crate::plugin::slot::inbound_hooks(
             plugin_hooks,
@@ -98,4 +100,25 @@ pub(crate) async fn pass_inbound_hooks(
         result.modified_by_hooks.extend(outcome.rewritten_by);
     }
     Ok(result)
+}
+
+/// Admit one message a drained queue recorded for the turn as it would have
+/// been admitted sent directly: its attachments against the turn's provider,
+/// then the inbound hooks.
+pub(crate) async fn admit_queued_message(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+    session_id: uuid::Uuid,
+    plugin_hooks: &[(
+        swage_protocol::client::turn_graph::HookMode,
+        crate::plugin::slot::PluginSlot,
+    )],
+    message: &swage_storage::Message,
+) -> Result<BeforeInboundDispatchResult, InboundRefusal> {
+    let attachments =
+        super::message_attachments(&message.attachments).map_err(InboundRefusal::Refused)?;
+    super::admit_attachments(state, config, session_id, &attachments)
+        .await
+        .map_err(InboundRefusal::Refused)?;
+    pass_inbound_hooks(state.hook_registry.as_ref(), plugin_hooks, &message.content).await
 }

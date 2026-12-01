@@ -1334,4 +1334,88 @@ mod tests {
             .unwrap();
         assert_eq!(rows_of(admitted.turn.id).await.len(), 2);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_message_leaves_its_neighbours_with_their_turn() {
+        use crate::model::{MessageHistory, QueuedMessageRefusal};
+        use crate::store::{MessageStore, TurnStore};
+
+        let (storage, session, thread) = session_and_thread().await;
+        let image = serde_json::json!({ "kind": "image_url", "url": "ftp://example.test/a.png" });
+        for content in ["one", "two", "three"] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    attachments: vec![image.clone()],
+                    ..queued(session, thread, content)
+                })
+                .await
+                .unwrap();
+        }
+        let drained = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let [one, two, three] = &drained.messages[..] else {
+            panic!("three rows were drained");
+        };
+
+        let kept = storage
+            .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+            .await
+            .unwrap()
+            .expect("a queued row awaiting admission is refused");
+        let vetoed = storage
+            .refuse_queued_message(three.id, QueuedMessageRefusal::Discarded)
+            .await
+            .unwrap()
+            .expect("a queued row awaiting admission is refused");
+
+        let rows = storage.list_messages_by_thread(thread).await.unwrap();
+        let of = |turn_id: Uuid| {
+            rows.iter()
+                .filter(|message| message.turn_id == Some(turn_id))
+                .map(|message| message.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(drained.turn.id),
+            [one.id],
+            "the neighbour keeps its turn"
+        );
+        assert_eq!(of(kept), [two.id]);
+        assert!(of(vetoed).is_empty(), "a vetoed row is not kept");
+        let two_row = rows.iter().find(|message| message.id == two.id).unwrap();
+        assert_eq!(two_row.history, MessageHistory::TranscriptOnly);
+        assert!(
+            two_row.attachments.is_empty(),
+            "a refused row keeps only its text"
+        );
+        let one_row = rows.iter().find(|message| message.id == one.id).unwrap();
+        assert_eq!(
+            one_row.attachments.len(),
+            1,
+            "the neighbour keeps its attachments"
+        );
+
+        let draining = storage.get_turn(drained.turn.id).await.unwrap().unwrap();
+        assert_eq!(draining.state, TurnState::Pending);
+        assert_eq!(draining.user_input.as_deref(), Some("one"));
+        for (turn_id, input) in [(kept, "two"), (vetoed, "three")] {
+            let refused = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(refused.state, TurnState::Failed);
+            assert_eq!(refused.thread_id, thread);
+            assert_eq!(refused.user_input.as_deref(), Some(input));
+            assert!(refused.completed_at.is_some());
+        }
+
+        assert_eq!(
+            storage
+                .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+                .await
+                .unwrap(),
+            None,
+            "a row already refused is not refused again"
+        );
+    }
 }

@@ -524,54 +524,70 @@ async fn coordinate_turn(
     } else {
         Vec::new()
     };
-    let inbound = if awaiting_admission.is_empty() {
-        pass_inbound_hooks(
+    // Each queued message is admitted on its own, as it would have been sent
+    // directly. One refused while others pass takes a failed turn of its own
+    // and the rest go on; when none passes, the turn ends on the last one's
+    // refusal, as a refused direct message's turn does.
+    let mut admitted = Vec::with_capacity(awaiting_admission.len());
+    let mut refused = Vec::new();
+    let mut modified_by_hooks = Vec::new();
+    for message in &awaiting_admission {
+        match admit_queued_message(state, &config, session_id, &inbound_plugin_hooks, message).await
+        {
+            Ok(result) => {
+                modified_by_hooks.extend(result.modified_by_hooks);
+                admitted.push((message.id, result.canonical_content));
+            }
+            Err(refusal) => refused.push((message, refusal)),
+        }
+    }
+    let turn_refusal = if admitted.is_empty() {
+        refused.pop()
+    } else {
+        None
+    };
+    for (message, refusal) in &refused {
+        record_failed_turn_and_release_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            turn_release::refuse_queued_message(
+                state,
+                session_id,
+                thread_id,
+                &session.agent_id,
+                message.id,
+                refusal,
+            )
+            .await,
+        )
+        .await?;
+    }
+    let inbound = match turn_refusal {
+        Some((message, refusal)) => Err((Some(message.id), refusal)),
+        None if awaiting_admission.is_empty() => pass_inbound_hooks(
             state.hook_registry.as_ref(),
             &inbound_plugin_hooks,
             &content,
         )
         .await
         .map(|result| (result, Vec::new()))
-    } else {
-        let mut admitted = Vec::with_capacity(awaiting_admission.len());
-        let mut modified_by_hooks = Vec::new();
-        let mut refusal = None;
-        for message in &awaiting_admission {
-            match pass_inbound_hooks(
-                state.hook_registry.as_ref(),
-                &inbound_plugin_hooks,
-                &message.content,
-            )
-            .await
-            {
-                Ok(result) => {
-                    modified_by_hooks.extend(result.modified_by_hooks);
-                    admitted.push((message.id, result.canonical_content));
-                }
-                Err(error) => {
-                    refusal = Some(error);
-                    break;
-                }
-            }
-        }
-        match refusal {
-            Some(refusal) => Err(refusal),
-            None => Ok((
-                BeforeInboundDispatchResult {
-                    canonical_content: admitted
-                        .iter()
-                        .map(|(_, content)| content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                    modified_by_hooks,
-                },
-                admitted,
-            )),
-        }
+        .map_err(|refusal| (None, refusal)),
+        None => Ok((
+            BeforeInboundDispatchResult {
+                canonical_content: admitted
+                    .iter()
+                    .map(|(_, content)| content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                modified_by_hooks,
+            },
+            admitted,
+        )),
     };
     let (before_inbound, admitted) = match inbound {
         Ok(inbound) => inbound,
-        Err(InboundRefusal::Blocked(error)) => {
+        Err((_, InboundRefusal::Refused(error))) => {
             record_terminal_state_and_release(
                 state,
                 session_id,
@@ -582,10 +598,10 @@ async fn coordinate_turn(
             return Err(error);
         }
         // A veto fails the turn and leaves an account in place of the
-        // message, which is not kept: queued input recorded for the turn is
-        // removed, as a vetoed direct message is never recorded.
-        Err(InboundRefusal::Vetoed(refusal)) => {
-            if !awaiting_admission.is_empty() {
+        // message, which is not kept: a queued message recorded for the turn
+        // is removed, as a vetoed direct message is never recorded.
+        Err((queued, InboundRefusal::Vetoed(refusal))) => {
+            if let Some(message_id) = queued {
                 record_failed_turn_and_release_on_error(
                     state,
                     session_id,
@@ -600,16 +616,13 @@ async fn coordinate_turn(
                         .map_err(GatewayError::from),
                 )
                 .await?;
-                // The views show the queued rows as sent; they are not kept.
+                // The views show the queued row as sent; it is not kept.
                 state
                     .send_to_session(
                         session_id,
                         &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
                             session_id,
-                            message_ids: awaiting_admission
-                                .iter()
-                                .map(|message| message.id)
-                                .collect(),
+                            message_ids: vec![message_id],
                         },
                     )
                     .await;
@@ -654,19 +667,7 @@ async fn coordinate_turn(
     }
 
     if !admitted.is_empty() {
-        // The views show each queued row as it was sent; one the hooks
-        // rewrote is announced as recorded, as a direct message's view
-        // shows the rewrite.
-        let rewritten: Vec<swage_storage::Message> = awaiting_admission
-            .iter()
-            .zip(&admitted)
-            .filter(|(message, (_, canonical))| message.content != *canonical)
-            .map(|(message, (_, canonical))| swage_storage::Message {
-                content: canonical.clone(),
-                history: swage_storage::MessageHistory::Replay,
-                ..message.clone()
-            })
-            .collect();
+        let admitted_ids: Vec<Uuid> = admitted.iter().map(|(id, _)| *id).collect();
         record_failed_turn_and_release_on_error(
             state,
             session_id,
@@ -681,9 +682,24 @@ async fn coordinate_turn(
                 .map_err(GatewayError::from),
         )
         .await?;
-        for message in rewritten {
-            if let Err(error) =
-                turn_release::announce_recorded_message(state, session_id, None, message).await
+        // The views show each queued row as it was sent; one the conversation
+        // now records differently — the hooks rewrote it, or storage masked
+        // it — is announced as stored, as a direct message's view shows it.
+        for message_id in admitted_ids {
+            let sent = awaiting_admission
+                .iter()
+                .find(|message| message.id == message_id);
+            let stored = match state.storage.get_message(message_id).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    tracing::warn!(%error, %message_id, "an admitted queued message could not be read back");
+                    continue;
+                }
+            };
+            if let (Some(sent), Some(stored)) = (sent, stored)
+                && stored.content != sent.content
+                && let Err(error) =
+                    turn_release::announce_recorded_message(state, session_id, None, stored).await
             {
                 tracing::warn!(%error, %prepared_turn_id, "a rewritten queued message could not be announced");
             }

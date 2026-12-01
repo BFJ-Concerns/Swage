@@ -321,6 +321,23 @@ pub(crate) async fn resolve_turn_model_and_attachments(
         None => "configured_default",
     };
     let config = effective_session_config(config, selected_model_id);
+    admit_attachments(state, &config, session_id, attachments).await?;
+
+    Ok((
+        config,
+        effective_model_source,
+        selected_model_id.map(str::to_owned),
+    ))
+}
+
+/// Refuse `attachments` the turn's provider or the attachment policy does
+/// not accept, recording a refused image reference in the audit trail.
+pub(crate) async fn admit_attachments(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    session_id: Uuid,
+    attachments: &[MessageAttachment],
+) -> Result<(), GatewayError> {
     let workflow_capabilities =
         crate::capabilities::WorkflowCapabilities::for_protocol(config.default_provider_protocol());
     if let Err(refusal) =
@@ -344,12 +361,7 @@ pub(crate) async fn resolve_turn_model_and_attachments(
         }
         return Err(refusal.into());
     }
-
-    Ok((
-        config,
-        effective_model_source,
-        selected_model_id.map(str::to_owned),
-    ))
+    Ok(())
 }
 
 #[cfg(test)]

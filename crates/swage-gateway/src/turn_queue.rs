@@ -375,16 +375,11 @@ async fn drain_queue_once(
             .await;
 
         // The recorded rows hold the attachments the turn's history is
-        // rebuilt from; they ride the input too so that the turn admits them
-        // against its provider, as it admits a direct message's.
-        let mut attachments = Vec::new();
-        for message in &drained.messages {
-            attachments.extend(message_attachments(&message.attachments)?);
-        }
+        // rebuilt from, and the turn admits each row's against its provider.
         let input = TurnInput {
             client_id: None,
             text: turn.user_input.clone().unwrap_or_default(),
-            attachments,
+            attachments: Vec::new(),
             origin: drained
                 .messages
                 .first()
@@ -501,6 +496,7 @@ mod tests {
     use super::*;
     use crate::thread_selection::resolve_thread_for_session;
     use crate::turn::tests::make_state_with_session;
+    use swage_protocol::client::conversation::TurnState as TurnStateView;
 
     fn reply(text: &str) -> Vec<StreamChunk> {
         vec![
@@ -1480,6 +1476,151 @@ mod tests {
             .expect("queued");
         state.active_turns.lock().await.remove(&session_id);
         drain_queue(state, session_id).await
+    }
+
+    /// One queued message refused at admission takes a failed turn of its
+    /// own with its cause; the messages queued beside it run as their turn,
+    /// and each view learns what every row became.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_message_does_not_take_its_neighbours_with_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (provider, captured) =
+            crate::turn::tests::CapturingMultiRoundProvider::new(vec![reply("answered")]);
+        let (mut state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+            Arc::new(provider),
+            Arc::new(crate::turn::tests::MockStorage::new()),
+            Some(root.path().to_path_buf()),
+        )
+        .await;
+        let mut hooks = swage_hook::HookRegistry::new();
+        hooks.register(swage_hook::HookRegistration::new(Arc::new(InboundGuard)));
+        state.hook_registry = Some(Arc::new(hooks));
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let (listener, mut session_events) = mpsc::unbounded_channel::<ServerEvent>();
+        state.listen_to_session(session_id, listener).await;
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(session_id, CancellationToken::new());
+        for input in [
+            TurnInput::text("first"),
+            TurnInput::text("BLOCK this"),
+            TurnInput::with_attachments(
+                "look at this",
+                vec![swage_protocol::client::turn::MessageAttachment::ImageUrl {
+                    url: "ftp://example.test/cat.png".into(),
+                }],
+            ),
+            TurnInput::text("my secret plan"),
+        ] {
+            queue_input(&state, session_id, thread.id, input)
+                .await
+                .expect("queued");
+        }
+        state.active_turns.lock().await.remove(&session_id);
+        let ran = drain_queue(&state, session_id)
+            .await
+            .expect("the admitted messages run")
+            .expect("a turn ran");
+
+        assert_eq!(
+            user_texts(&captured),
+            [vec!["first".to_owned(), "my [redacted] plan".to_owned()]],
+            "only the admitted messages reach the model"
+        );
+        let users: Vec<swage_storage::Message> = state
+            .storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.role == Role::User)
+            .collect();
+        assert_eq!(
+            users
+                .iter()
+                .map(|message| (message.content.as_str(), message.history))
+                .collect::<Vec<_>>(),
+            [
+                ("first", swage_storage::MessageHistory::Replay),
+                ("BLOCK this", swage_storage::MessageHistory::TranscriptOnly),
+                (
+                    "look at this",
+                    swage_storage::MessageHistory::TranscriptOnly
+                ),
+                ("my [redacted] plan", swage_storage::MessageHistory::Replay),
+            ]
+        );
+        assert_eq!(users[0].turn_id, Some(ran));
+        assert_eq!(users[3].turn_id, Some(ran));
+        assert!(
+            users[2].attachments.is_empty(),
+            "a refused row keeps only its text"
+        );
+        let mut causes = Vec::new();
+        for refused in [&users[1], &users[2]] {
+            let turn_id = refused.turn_id.expect("a refused row names its turn");
+            assert_ne!(turn_id, ran, "a refused row takes a turn of its own");
+            let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.state, TurnState::Failed);
+            causes.push(turn.failure_message.expect("a refused row's turn says why"));
+        }
+        assert!(causes[0].contains("blocked"), "{causes:?}");
+        assert!(causes[1].contains("ftp"), "{causes:?}");
+        let ran_turn = state.storage.get_turn(ran).await.unwrap().unwrap();
+        assert_eq!(ran_turn.state, TurnState::Completed);
+
+        let events: Vec<ServerEvent> =
+            std::iter::from_fn(|| session_events.try_recv().ok()).collect();
+        let recorded: Vec<(Uuid, String, Option<String>, Option<TurnStateView>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::RequestRecorded {
+                    client_id: None,
+                    message,
+                    ..
+                } => Some((
+                    message.id,
+                    message.content.clone(),
+                    message.failure_message.clone(),
+                    message.turn_state,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                (
+                    users[1].id,
+                    "BLOCK this".to_owned(),
+                    Some(causes[0].clone()),
+                    Some(TurnStateView::Failed)
+                ),
+                (
+                    users[2].id,
+                    "look at this".to_owned(),
+                    Some(causes[1].clone()),
+                    Some(TurnStateView::Failed)
+                ),
+                (
+                    users[3].id,
+                    "my [redacted] plan".to_owned(),
+                    None,
+                    Some(TurnStateView::Pending)
+                ),
+            ],
+            "each view learns what every row became, as stored"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ServerEvent::Error { .. })),
+            "the turn the admitted messages ran did not fail"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

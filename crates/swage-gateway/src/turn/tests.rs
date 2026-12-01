@@ -898,7 +898,7 @@ async fn state_with_refusing_plugin(
     .unwrap();
     std::fs::write(
         package.join("plugin.js"),
-        r#"swage.provide.hook("message_inbound", () => ({ action: "veto", reason: "not this one" }));"#,
+        r#"swage.provide.hook("message_inbound", (event) => event.content.includes("refused") ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
     )
     .unwrap();
     state.plugins.install(&package, &[], None).await.unwrap();
@@ -1026,6 +1026,110 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
         panic!("one account and no refused text: {messages:?}");
     };
     assert_eq!(account.origin, swage_storage::MessageOrigin::Platform);
+}
+
+/// A queued message a plugin refuses goes alone: the messages queued
+/// beside it run as their turn, and the refused one leaves the account a
+/// refused direct message leaves, on a failed turn of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session.id, None)
+            .await
+            .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session.id, listener).await;
+    state
+        .active_turns
+        .lock()
+        .await
+        .insert(session.id, CancellationToken::new());
+    for text in ["keep this", "the refused text", "and this"] {
+        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text))
+            .await
+            .expect("queued");
+    }
+    state.active_turns.lock().await.remove(&session.id);
+    let ran = crate::turn_queue::drain_queue(&state, session.id)
+        .await
+        .expect("the neighbours run")
+        .expect("a turn ran");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let shown: Vec<(Uuid, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::QueuedMessageSent { message, .. } => {
+                Some((message.id, message.content.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let refused_id = shown
+        .iter()
+        .find(|(_, content)| content == "the refused text")
+        .map(|(id, _)| *id)
+        .expect("the refused row was shown as sent");
+    let removed: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessagesRemoved { message_ids, .. } => Some(message_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(removed, [refused_id], "only the refused row is dropped");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::Error { .. })),
+        "the turn the neighbours ran did not fail"
+    );
+
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    let users: Vec<(&str, Option<Uuid>, swage_storage::MessageHistory)> = messages
+        .iter()
+        .filter(|message| message.origin == swage_storage::MessageOrigin::User)
+        .map(|message| (message.content.as_str(), message.turn_id, message.history))
+        .collect();
+    assert_eq!(
+        users,
+        [
+            (
+                "keep this",
+                Some(ran),
+                swage_storage::MessageHistory::Replay
+            ),
+            ("and this", Some(ran), swage_storage::MessageHistory::Replay),
+        ]
+    );
+    let ran_turn = storage.get_turn(ran).await.unwrap().unwrap();
+    assert_eq!(ran_turn.state, TurnState::Completed);
+    assert_eq!(
+        ran_turn.user_input.as_deref(),
+        Some("keep this\n\nand this")
+    );
+    let account = messages
+        .iter()
+        .find(|message| message.origin == swage_storage::MessageOrigin::Platform)
+        .expect("the refusal's account");
+    let refused_turn = storage
+        .get_turn(account.turn_id.expect("the account names its turn"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(refused_turn.id, ran);
+    assert_eq!(refused_turn.state, TurnState::Failed);
+    assert!(
+        refused_turn
+            .failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("refuser: not this one")),
+        "{refused_turn:?}"
+    );
+    assert!(state.active_turns.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -5797,6 +5901,78 @@ impl MessageStore for MockStorage {
             }
         }
         Ok(())
+    }
+
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: swage_storage::QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let awaiting = {
+            let db = self.db.lock().await;
+            db.messages
+                .iter()
+                .find(|message| {
+                    message.id == message_id
+                        && message.role == Role::User
+                        && message.history == swage_storage::MessageHistory::TranscriptOnly
+                })
+                .cloned()
+        };
+        let Some(message) = awaiting else {
+            return Ok(None);
+        };
+        let Some(draining) = self.get_turn(message.turn_id.unwrap_or_default()).await? else {
+            return Ok(None);
+        };
+        if draining.state.is_terminal() {
+            return Ok(None);
+        }
+        let refused = self
+            .create_attributed_turn(
+                swage_storage::NewTurn {
+                    thread_id: message.thread_id,
+                    agent_id: draining.agent_id.clone(),
+                    state: swage_storage::TurnState::Failed,
+                    user_input: Some(message.content.clone()),
+                    parent_turn_id: None,
+                },
+                swage_storage::model::TurnAttribution {
+                    attended: draining.attribution.attended,
+                    automation_owned: draining.attribution.automation_owned,
+                    delivery_targets: Vec::new(),
+                },
+            )
+            .await?;
+        {
+            let mut db = self.db.lock().await;
+            match refusal {
+                swage_storage::QueuedMessageRefusal::Kept => {
+                    if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
+                        row.turn_id = Some(refused.id);
+                        row.attachments.clear();
+                    }
+                }
+                swage_storage::QueuedMessageRefusal::Discarded => {
+                    db.messages.retain(|row| row.id != message_id);
+                }
+            }
+            let remaining = db
+                .messages
+                .iter()
+                .filter(|row| {
+                    row.turn_id == Some(draining.id)
+                        && row.role == Role::User
+                        && row.history == swage_storage::MessageHistory::TranscriptOnly
+                })
+                .map(|row| row.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if let Some(turn) = db.turns.get_mut(&draining.id) {
+                turn.user_input = Some(remaining);
+            }
+        }
+        Ok(Some(refused.id))
     }
 
     async fn append_message_with_history(

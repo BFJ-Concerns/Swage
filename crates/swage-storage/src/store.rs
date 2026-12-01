@@ -20,13 +20,13 @@ use crate::model::{
     NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, ProviderRoundRecord, QueuedInputAdmission, RemovedSurfaceModule,
-    Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
-    SessionListing, SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer,
-    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    PluginRevisionRecord, ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session,
+    SessionActivity, SessionListing, SessionVariable, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
 };
@@ -722,6 +722,19 @@ pub trait MessageStore: Send + Sync {
         turn_id: Uuid,
         admission: QueuedInputAdmission,
     ) -> Result<(), StorageError>;
+
+    /// Give one queued message that admission refused the failed turn of its
+    /// own a refused direct message has, so the turn that drained it goes on
+    /// with the rest: a failed turn on the same thread, attended as the
+    /// draining turn was, which the row moves to (`Kept`) or which keeps no
+    /// row (`Discarded`). The draining turn's recorded input drops the
+    /// message's text. `None` when `message_id` is not a queued row still
+    /// awaiting its live turn's admission, and nothing changes.
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -2951,6 +2964,13 @@ mod tests {
             _: Uuid,
             _: QueuedInputAdmission,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn refuse_queued_message(
+            &self,
+            _: Uuid,
+            _: QueuedMessageRefusal,
+        ) -> Result<Option<Uuid>, StorageError> {
             unimplemented!()
         }
         async fn append_message_with_history(
