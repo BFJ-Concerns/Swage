@@ -1325,10 +1325,12 @@ the handler with the reply's `content`, the `text` and every section's
 
 A `swage.callTool` from the handler runs on the reply's session with the
 session's registry, grants, deny list, sandbox and file-location checks,
-the same gates a turn's calls meet. Pressing the control counts as the
-approval for the calls it makes, so a tool such as `file_write` that asks
-for approval in a turn does not ask again. A path outside what the session
-may reach is still refused. The handler's returned `message` is shown
+the same gates a turn's calls meet, the session agent's stored
+definition included. No turn is running, so a control cannot put a
+question to the person. A call to a tool that asks for approval, such as
+`file_write` under the default settings, is refused unless the person has
+already allowed that tool for the conversation or its topic. A path outside
+what the session may reach is refused the same way. The handler's returned `message` is shown
 beside the reply; a failure is shown there instead. Each invocation is
 recorded in the session's audit trail before anything can take effect: a
 `plugin_reply_control_started` event, then a `plugin_reply_control_call`

@@ -7,9 +7,10 @@
 //! handler calls runs on the reply's session through a dispatcher built for
 //! that session as a turn's is — the same registry, permissions, sandbox and
 //! file-write checks the model's calls meet — so the action is governed as
-//! the plugin's tool calls are. The person's press of the control is the
-//! approval for the calls it makes, so none asks again; a location outside
-//! what the session may reach is refused, since no turn is running to ask.
+//! the plugin's tool calls are. No turn is running, so nothing can be put to
+//! the person: a call that needs an approval the person has not already
+//! given for the session or its topic is refused, as is a location outside
+//! what the session may reach.
 //!
 //! Each invocation leaves one audit event of the session — the plugin,
 //! revision, control and reply, the text, every tool call the handler made
@@ -289,16 +290,10 @@ impl SessionScope {
         // layers, the session agent's stored definition, and every bound a
         // dispatching context placed on it, so a control's calls are held to
         // the grants and denials the session's own calls meet.
-        let (mut config, _) =
+        let (config, _) =
             crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
                 .await
                 .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
-        // The person pressed this control on the plugin they enabled here,
-        // which answers for the calls it makes as an approved
-        // `python_execute` answers for its program's: no call asks again.
-        // The grants, the deny list, the withheld plugin tools and the
-        // location checks still apply to each call.
-        config.tools.permissions.require_approval.clear();
         let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
@@ -544,6 +539,20 @@ impl PluginHost for ReplyControlHost {
                 });
                 Err(refuse("ToolError", output.result.to_string()))
             }
+            Err(swage_core::ToolError::RequiresApproval { .. }) => {
+                let message = format!(
+                    "'{name}' needs the person's approval, which a reply control cannot ask for; \
+                     it runs from a control once the person allows it for this conversation or its topic"
+                );
+                self.record(RecordedCall {
+                    call_id: call_id.clone(),
+                    tool: name.to_owned(),
+                    arguments,
+                    status: "error",
+                    result: Value::String(message.clone()),
+                });
+                Err(refuse("ToolError", message))
+            }
             Err(error) => {
                 let message = error.to_string();
                 self.record(RecordedCall {
@@ -634,6 +643,7 @@ mod tests {
         pub(super) workspace: std::path::PathBuf,
     }
 
+    /// A conversation whose person runs `file_write` without approvals.
     async fn fixture() -> Fixture {
         fixture_for_agent(swage_storage::fixtures::FIXTURE_AGENT_ID, |_| async {}).await
     }
@@ -646,9 +656,23 @@ mod tests {
         F: FnOnce(Arc<SqliteStorage>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        let mut config = swage_config::ResolvedConfig::default();
+        config.tools.permissions.require_approval.clear();
+        fixture_with(agent_id, config, prepare).await
+    }
+
+    /// As [`fixture_for_agent`], under `config` with its sandbox off.
+    pub(super) async fn fixture_with<F, Fut>(
+        agent_id: &str,
+        mut config: swage_config::ResolvedConfig,
+        prepare: F,
+    ) -> Fixture
+    where
+        F: FnOnce(Arc<SqliteStorage>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-        let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
@@ -995,7 +1019,7 @@ mod tests {
 
 #[cfg(test)]
 mod permission_tests {
-    use super::tests::{call_for, fixture_for_agent};
+    use super::tests::{call_for, fixture_for_agent, fixture_with};
     use super::*;
     use swage_storage::model::NewAgentDefinition;
     use swage_storage::store::AgentDefinitionStore;
@@ -1035,5 +1059,55 @@ mod permission_tests {
         .expect_err("the denied write is refused");
         assert!(matches!(error, ReplyControlError::Failed(_)), "{error}");
         assert!(!fixture.workspace.join("reply-notes.md").exists());
+    }
+
+    /// A call the configuration puts to the person for approval is refused:
+    /// pressing the control answers for no tool, and nothing is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_needs_approval_is_refused_and_nothing_is_written() {
+        let fixture = fixture_with(
+            swage_storage::fixtures::FIXTURE_AGENT_ID,
+            swage_config::ResolvedConfig::default(),
+            |_| async {},
+        )
+        .await;
+        let error = invoke(
+            &fixture.state,
+            call_for(&fixture, fixture.reply_id, "save_note", 1, None),
+        )
+        .await
+        .expect_err("the gated write is refused");
+        assert!(
+            matches!(&error, ReplyControlError::Failed(message) if message.contains("needs the person's approval")),
+            "{error}"
+        );
+        assert!(!fixture.workspace.join("reply-notes.md").exists());
+
+        // Once the person allows the tool for this conversation, the control
+        // uses that answer as the session's own calls do.
+        use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+        use swage_storage::ApprovalStore;
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: "file_write".to_owned(),
+                    },
+                    remembered_for: RememberedFor::Session {
+                        session_id: fixture.session_id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        invoke(
+            &fixture.state,
+            call_for(&fixture, fixture.reply_id, "save_note", 1, None),
+        )
+        .await
+        .expect("the allowed write runs");
+        assert!(fixture.workspace.join("reply-notes.md").exists());
     }
 }
