@@ -306,15 +306,12 @@ changes apply to new turns.
 
 ## Tool permission model
 
-### Permission bypass
+### Skipping approval prompts
 
-`dangerously_skip_permissions = true` is a top-level escape hatch from this
-permission model, not another layer within it. If either the session-resolved
-configuration or the gateway's startup configuration enables it,
-`build_permission_config` returns wildcard allow with no denies or approval
-requirements. The turn also pre-approves all remaining tool, location, and
-hook gates, including out-of-workspace location prompts. The resolution rules
-below apply only while this setting is false in both configurations.
+Setting `dangerously_skip_permissions = true` in the session or gateway
+startup configuration removes per-tool approval requirements. The dispatcher
+still applies the agent's allow list, bundles and explicit denies. A session
+with the setting enabled also pre-approves location and hook questions.
 
 ### Resolution order
 

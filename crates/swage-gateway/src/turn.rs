@@ -126,11 +126,7 @@ fn map_turn_creation_error(error: swage_core::StorageError, session_id: Uuid) ->
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TurnAttendance {
-    Attended,
-    Unattended,
-}
+pub(crate) use swage_tool::session_policy::TurnAttendance;
 
 // Because process_turn is spawned as a tokio task, it won't inherit the
 // HTTP request span. The instrument macro creates a self-contained "turn"

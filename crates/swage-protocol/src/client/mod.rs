@@ -14,6 +14,7 @@ pub mod material;
 pub mod memory;
 pub mod openapi;
 pub mod page_token;
+pub mod permission;
 pub mod plugin;
 pub mod provider_signin;
 pub mod question;

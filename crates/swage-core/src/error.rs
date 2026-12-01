@@ -275,11 +275,10 @@ impl std::str::FromStr for ApprovalTimeoutPolicy {
 }
 
 /// The reason a tool was denied by the permission resolver.
-///
-/// Distinguishes between two denial modes so callers can construct
-/// useful error messages and audit logs without parsing display strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionDeniedReason {
+    /// The granted call can change state outside a read-only conversation.
+    ReadOnlySession,
     /// The tool was not found in any allow entry — default-deny applies.
     NotAllowed,
     /// The tool was found in the explicit deny list.
@@ -418,6 +417,9 @@ pub struct DelegationRequest {
 impl std::fmt::Display for PermissionDeniedReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            PermissionDeniedReason::ReadOnlySession => {
+                write!(f, "this action is unavailable in a read-only session")
+            }
             PermissionDeniedReason::NotAllowed => {
                 write!(f, "not in any allow entry")
             }

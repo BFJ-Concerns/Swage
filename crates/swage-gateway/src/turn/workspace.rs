@@ -350,17 +350,14 @@ pub(super) fn build_permission_config(
     startup_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
 ) -> PermissionConfig {
-    // Top-level escape hatch: when permissions are disabled at the gateway,
-    // hand the dispatcher a fully open config. The framework remains intact
-    // so flipping the flag back restores normal enforcement.
-    if config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions {
-        return PermissionConfig {
-            allow: vec!["*".into()],
-            deny: Vec::new(),
-            bundles: std::collections::HashMap::new(),
-            require_approval: Vec::new(),
-        };
-    }
+    let skip_questions =
+        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    let policy = swage_tool::session_policy::SessionPolicy {
+        preset: Default::default(),
+        sandbox_enabled: config.sandbox.enabled,
+        skip_questions,
+        allow_unanswered_unattended: skip_questions,
+    };
 
     let mut deny = config.tools.permissions.deny.clone();
     for entry in &startup_config.tools.permissions.deny {
@@ -369,19 +366,24 @@ pub(super) fn build_permission_config(
         }
     }
 
-    PermissionConfig {
+    let mut permissions = PermissionConfig {
         allow: config.tools.permissions.allow.clone(),
         deny,
         bundles: config.tools.permissions.bundles.clone(),
-        require_approval: expand_require_approval_entries(config)
+        require_approval: Vec::new(),
+    };
+    if policy.reviews_calls() {
+        permissions.require_approval = expand_require_approval_entries(config)
             .into_iter()
             .filter(|entry| {
-                !answers.cover(&QuestionSubject::ToolCall {
-                    tool: entry.tool_name.clone(),
-                })
+                swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
+                    && !answers.cover(&QuestionSubject::ToolCall {
+                        tool: entry.tool_name.clone(),
+                    })
             })
-            .collect(),
+            .collect();
     }
+    permissions
 }
 
 pub(super) fn build_gateway_advertisement_filter(

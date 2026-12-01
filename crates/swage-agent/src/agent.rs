@@ -1599,6 +1599,7 @@ impl TurnApprovalScope {
             .into_iter()
             .collect();
         let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+            writable_roots: &[],
             attachments: &[],
             remembered: &remembered,
             masked_paths: &masked_paths,

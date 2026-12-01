@@ -28,6 +28,10 @@ impl Tool for FileReadTool {
         "file_read"
     }
 
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn display_hints(&self) -> swage_tool::tool::ToolDisplayHints {
         swage_tool::tool::ToolDisplayHints {
             summary_param: Some("path"),

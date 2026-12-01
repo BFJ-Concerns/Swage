@@ -1121,6 +1121,7 @@ pub(super) fn grant_remembered_locations(
     use swage_protocol::client::question::LocationAccess;
     use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
     let authority = FilesystemAuthority {
+        writable_roots: &[],
         attachments: attachments.unwrap_or_default(),
         remembered: &locations,
         masked_paths,

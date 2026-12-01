@@ -122,6 +122,7 @@ pub(crate) async fn remembered_location_root(
         .locations();
     let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
     let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+        writable_roots: &[],
         attachments: &[],
         remembered: &remembered,
         masked_paths: &masked_paths,

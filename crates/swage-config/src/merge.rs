@@ -278,7 +278,7 @@ pub struct PartialConfig {
     pub voice: Option<PartialVoiceConfig>,
     pub generation: Option<PartialGenerationConfig>,
     pub channels: Option<PartialChannelsConfig>,
-    /// Top-level bypass for the permission and approval system.
+    /// Top-level bypass for approval prompts.
     /// Mirrors `ResolvedConfig::dangerously_skip_permissions`.
     #[serde(default)]
     pub dangerously_skip_permissions: Option<bool>,
