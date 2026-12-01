@@ -636,15 +636,32 @@ A remembered answer covers a later question only by the subject's own rule
 A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they
 cover leaves `require_approval`, and a location allowed for writing joins
-the allowed paths. When its sandbox is built, every remembered location
-joins the policy with the access it was allowed for
-(`grant_remembered_locations`): read-only for reading, writable for
-writing, reopening a masked place it names; a placed worker takes none.
-While it runs, `TurnApprovalScope` holds the same
-subjects plus any answer given with a remembered scope during the turn, and
-each gate asks it whether its own subject is covered. A location allowed
-for reading is therefore passed at the gate for a read and asked about again
-for a write.
+the allowed paths. A delegated turn, which has no session of its own when it
+is built, reads those given for its topic and for every session, never one
+given for a single session. When its sandbox is built, every remembered
+location is resolved as the file tools resolve it
+(`grant_remembered_locations`, through
+`swage_tool::filesystem_authority::FilesystemAuthority`): mounted for
+reading, and writable only where a write answer or writable attachment
+reaches it and no read-only attachment at least as specific holds it; an
+answer for a parent never reopens a masked place inside it, while one naming
+the masked place does; a placed worker takes none. While it runs,
+`TurnApprovalScope` holds the same subjects plus any answer given with a
+remembered scope during the turn. A location gate resolves its subject
+through `FilesystemAuthority` too: the tool's `RequiresLocationApproval`
+carries `within_private`, the deepest private place holding the path, and
+an answer outside it does not pass the gate. A Python program's nested call
+resolves the same way (`question::remembered_location_root`). A location
+allowed for reading is therefore passed at the gate for a read and asked
+about again for a write.
+
+Every question is in the audit trail from the moment it is asked: inserting
+its `approval_requests` row writes a `question_asked` event carrying the
+subject, the offered scopes, the call's tool and arguments, the prompt and
+any timer; its settlement follows as a `state_transition`. The conversation
+card and the Operator view's pending decisions both show the call's
+arguments and offer exactly the question's scopes, and the conversation's
+composer and Stop stay usable while a question waits.
 
 Adding a kind of question is one `QuestionSubject` variant with its arm in
 `kind`, `offered_scopes` and `covers`.

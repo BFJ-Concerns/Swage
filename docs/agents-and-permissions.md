@@ -634,10 +634,20 @@ one tool says nothing about another tool, or about a location. Allowing a
 location for reading does not allow writing to it: the first write there
 asks again. Allowing it for writing allows reading as well. A location
 answer covers the directory you were asked about and everything inside it,
-for commands the agent runs in the sandbox as well as for its file tools.
+for commands the agent runs in the sandbox as well as for its file tools,
+with two limits. A private place inside it (Swage's own data root, or a
+store of keys and credentials) is asked about on its own; allowing that
+place itself opens it. And it never writes through a folder attached
+read-only: commands and file tools alike can only read there. An agent you
+delegate to in a topic uses the answers given for that topic or everywhere.
 
-A denial is never remembered. Every question, every answer, and every
-remembered answer is in the audit trail.
+The question shows the arguments of the call you are deciding about. The
+Operator view's **Pending decisions** offers the same answers as the
+conversation. While a question waits you can still send messages, which
+queue for the next turn, and **Stop** the turn.
+
+A denial is never remembered. Every question, from the moment it is asked,
+every answer, and every remembered answer is in the audit trail.
 
 **Settings → Security** lists every answer the install remembers under
 **Allowed without asking**, with where each applies; a topic's own Security
