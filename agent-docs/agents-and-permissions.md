@@ -454,6 +454,11 @@ sandbox (`swage-sandbox`):
    granted write. Of `~/.ssh`, `config`, `known_hosts` and the `.pub`
    files reopen read-only; the shipped skills' directory under the data
    root reopens read-only. A grant naming the data root reopens it.
+   The gateway's file tools hold the same line (`PrivatePlace`,
+   `tool/workspace.rs`, from `masked_paths`): a path in a masked place
+   resolves only through a granted root at or beneath that place, so an
+   attached workspace that contains one raises a location question, whose
+   prompt names what the place holds, and `file_search` walks past it.
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
@@ -464,6 +469,17 @@ sandbox (`swage-sandbox`):
 The policy is built per turn in `build_sandbox_config`
 (`crates/swage-gateway/src/turn/dispatcher.rs`) and carried to the child as
 `SandboxPolicy` (`swage-protocol/src/hosting/sandbox.rs`).
+
+A running turn's policy follows the record
+(`crates/swage-gateway/src/turn/sandbox_policy.rs`). The turn derives it
+again at its first tool call after a change to the grants it is derived
+from; where it comes out different, the turn's next call runs in a sandbox
+started under the new policy, a Python worker takes the new policy at its
+next start, and a `sandbox_policy_changed` audit event on the turn carries
+the policy. Attaching or detaching a topic's folder, relinking it and
+changing its trust are such changes. A turn keeps the isolation it started
+at: a policy the sandbox cannot be started under again, or that cannot be
+recorded, fails the call.
 
 Git in the sandbox runs on the operator's own system and global
 configuration; command-scope configuration and repository selectors in
@@ -516,10 +532,12 @@ on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
 topic inherits sandbox settings from the global configuration; an agent can
 override them. When `sandbox.enabled` resolves to `false`, local gateway turns
 run unsandboxed without requiring `allow_degraded_execution`. The persisted
-turn boundary is `SandboxDisabled`, and the audit trail carries an
-`execution_sandbox_disabled` event; `Degraded` and
-`execution_isolation_degraded` are kept for a sandbox that was meant to run
-and could not.
+turn boundary is `SandboxDisabled`. The audit trail records the relaxation
+once: as the Security save that made it, or, for a `config.toml` edited by
+hand — the install's, a topic's or the turn's agent's — when the first turn
+runs under the edit, with the reading before and after it. No turn adds an
+event of its own for it; `Degraded` and `execution_isolation_degraded` are
+kept for a sandbox that was meant to run and could not.
 
 No process the gateway starts for an agent inherits the gateway's
 environment, sandboxed or not — a command, the Python worker, the driven
@@ -572,51 +590,106 @@ verdict, confidence, reason). The judge's instruction is the
 `reach-tiers`; its completion is capped at 4096 tokens so a judge that
 reasons first still answers.
 
-### Approval channel
+### Questions and remembered answers
 
-When `check_permission` returns `RequiresApproval`, the turn pauses and
-sends an `ApprovalRequest` to the connected client. The client responds with
-a decision (`Approved` or `Rejected`) and a scope.
+A gate that needs the person raises a question: the turn pauses and an
+`ApprovalRequest` row and an `approval_required` event carry it to the
+connected client. `swage-protocol/src/client/question.rs` is the one
+definition of what a question is and what an answer to it is remembered as;
+the gates, the decision routes, turn configuration, the wire events and the
+approval card all read it and none keeps a table of its own.
 
-**Scopes** (`ApprovalDecisionScope`):
+A question has a **subject** (`QuestionSubject`), the one thing asked about:
 
-| Scope | Persistence | Reach |
+| Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
-| `Once` | None — applies to the single pending call | This call only |
-| `Session` | In-memory `session_approval_grants`, until the gateway exits | Any session in this gateway process |
-| `Permanent` | In-memory + persisted to disk | This topic while the gateway runs; after restart, subject to agent-level `require_approval` configuration |
-| `PermanentGlobal` | In-memory + persisted to disk across all topics | All topics while the gateway runs; after restart, subject to topic- and agent-level `require_approval` configuration |
+| `tool_call { tool }` | A call of a granted tool that needs review (`require_approval`, or a hook's request) | `once`, `session`, `topic`, `everywhere` |
+| `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
+| `site { host }` | Driving the browser on a site | `session`, `everywhere` |
+| `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 
-`Session` is process-scoped, not session-scoped, despite the name.
-`ApprovalGrantKey` carries no session identifier, and `from_approval` sets
-`topic_id: None` for tool and hook approvals, so the grant is stored under a
-global key. `build_permission_config` drops the matching `require_approval`
-entry whenever that key is present, for every dispatcher built afterwards —
-in any session, any topic, until the gateway process exits. Existing
-dispatchers keep their original config; the grant takes effect on the next
-one built.
+`tool_call` and `location` are raised by the agent's gates
+(`handle_approval_gate`), and `unsandboxed` by `turn/sandbox_approval.rs`,
+which reads its remembered answer before it asks. Nothing raises `site`.
 
-For tool approvals, the persisted reach in the table is conditional after a
-restart. Persistence removes the tool from `require_approval` in the topic or
-global TOML file. That field uses replacement semantics in the Global → Topic
-→ Agent cascade, so an agent file can replace a persisted topic list, and a
-topic or agent file can replace a persisted global list. The process-local
-grant masks such a narrower approval requirement until the gateway exits;
-after restart, the narrower configuration takes effect again.
+`topic` is offered only in a session that runs under a topic. The question
+is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
+card shows exactly those, and a decision with any other scope is refused
+before it settles, leaving the question open.
 
-`Permanent` and `PermanentGlobal` also handle location-scoped approvals
-(workspace attachment trust). For tool and location approvals alike,
-`Permanent` grants carry the approving topic's `topic_id`, while
-`PermanentGlobal` grants use `topic_id: None`. `Session` grants are also
-global: tool and hook approvals get `topic_id: None` from `from_approval`,
-and location approvals explicitly use a global location key.
+An allowing answer with a scope other than `once` is remembered
+(`RememberedAnswer`): the subject as asked, and the sessions it applies to
+(`RememberedFor`: one session, one topic, or everywhere). A refusal is
+never remembered. Remembered answers of every kind are rows of the
+`remembered_answers` table, written by `question::remember_answer` in the
+gateway and audited as `answer_remembered`; `forget_answer` removes one and
+audits `answer_forgotten`. `GET /api/remembered-answers` lists every one,
+`GET /api/topics/{id}/remembered-answers` those given for a topic, and
+`DELETE /api/remembered-answers/{id}` forgets one; the Security panel shows
+the list (`RememberedAnswers.svelte`), in the words `question-words.ts`
+gives a subject and its reach, which the approval card's buttons share. A session answer goes with its session and
+survives a gateway restart.
+
+A remembered answer covers a later question only by the subject's own rule
+(`QuestionSubject::covers`), and never a question of another kind:
+
+- a tool answer covers calls of that tool;
+- a location answer covers the directory and what lies inside it, for the
+  access it was given: `write` includes `read`, `read` never includes
+  `write`;
+- a site answer covers that host;
+- the sandbox answer covers the sandbox question.
+
+A turn applies remembered answers in three places. When it is configured,
+`SessionAnswers::load` reads those that apply to the session: a tool they
+cover leaves `require_approval`, and a location allowed for writing joins
+the allowed paths. A delegated turn, which has no session of its own when it
+is built, reads those given for its topic and for every session, never one
+given for a single session. When its sandbox is built, every remembered
+location is resolved as the file tools resolve it
+(`grant_remembered_locations`, through
+`swage_tool::filesystem_authority::FilesystemAuthority`): mounted for
+reading, and writable only where a write answer or writable attachment
+reaches it and no read-only attachment at least as specific holds it; an
+answer for a parent never reopens a masked place inside it, while one naming
+the masked place does; a placed worker takes none. Every read-only
+attachment, trusted or not, inside a writable mount is then mounted
+read-only over it (`hold_read_only_attachments`), as the file tools refuse
+a write there. While it runs,
+`TurnApprovalScope` holds the same subjects plus any answer given with a
+remembered scope during the turn. A location gate resolves its subject
+through `FilesystemAuthority` too: the tool's `RequiresLocationApproval`
+carries `within_private`, the deepest private place holding the path, and
+an answer outside it does not pass the gate. A Python program's nested call
+resolves the same way (`question::remembered_location_root`). A location
+allowed for reading is therefore passed at the gate for a read and asked
+about again for a write.
+
+Every question is in the audit trail from the moment it is asked: inserting
+its `approval_requests` row writes a `question_asked` event carrying the
+subject, the offered scopes, the call's tool and arguments, the prompt and
+any timer; its settlement follows as a `state_transition`. The conversation
+card and the Operator view's pending decisions both show the call's
+arguments and offer exactly the question's scopes, and the conversation's
+composer and Stop stay usable while a question waits.
+
+Adding a kind of question is one `QuestionSubject` variant with its arm in
+`kind`, `offered_scopes` and `covers`.
 
 ### Timeout and rejection
 
 | Setting | Default |
 |---|---|
-| `hitl.timeout` | `300` seconds (5 minutes) |
+| `hitl.timeout` | absent: no timer, a question waits until answered |
 | `hitl.timeout_policy` | `Reject` |
+| `hitl.<kind>.timeout`, `hitl.<kind>.timeout_policy` | taken from `hitl` |
+
+`<kind>` is a `QuestionKind`: `tool_call`, `location`, `site` or
+`unsandboxed`. `HitlConfig::timer_for` resolves a kind's timer; a gate
+with a timer of its asker's (a tool's `require_approval` entry, a hook's
+request) uses that one (`Agent::question_timer`). A question with no timer
+is stored and sent with no `timeout_at`, and its gate waits until it is
+answered or the turn is cancelled.
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:

@@ -106,37 +106,33 @@ describe("operator actions", () => {
     });
   });
 
-  it("approves a pending action permanently", async () => {
+  it("approves a pending action for the topic", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
 
-    await approvePendingAction("approval-1", "approved in test", "permanent");
+    await approvePendingAction("approval-1", "approved in test", "topic");
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
       headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
-        scope: "permanent",
+        scope: "topic",
         reason: "approved in test",
       }),
     });
   });
 
-  it("approves a pending action permanently and globally", async () => {
+  it("approves a pending action everywhere", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
 
-    await approvePendingAction(
-      "approval-1",
-      "approved in test",
-      "permanent_global",
-    );
+    await approvePendingAction("approval-1", "approved in test", "everywhere");
 
     expect(fetch).toHaveBeenCalledWith("/api/approvals/approval-1", {
       method: "POST",
       headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
-        scope: "permanent_global",
+        scope: "everywhere",
         reason: "approved in test",
       }),
     });

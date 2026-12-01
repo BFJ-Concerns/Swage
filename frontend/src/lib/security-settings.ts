@@ -7,5 +7,12 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
   access_gate: "Access gate",
 };
 export function relaxedBy(entry: Pick<RelaxedCheck, "relaxed_by">): string {
-  return entry.relaxed_by.kind === "topic" ? "relaxed by this topic" : "relaxed by the install";
+  switch (entry.relaxed_by.kind) {
+    case "install":
+      return "relaxed by the install";
+    case "topic":
+      return "relaxed by this topic";
+    case "agent":
+      return `relaxed by agent ${entry.relaxed_by.agent_id}`;
+  }
 }

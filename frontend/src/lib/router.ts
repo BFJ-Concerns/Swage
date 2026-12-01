@@ -5,9 +5,9 @@
 
 import { ApiError } from "./api/error";
 
-// Settings sub-surfaces reachable from the overlay nav. Providers, agents,
-// generation presets, automation, recovery, and display are wired; the
-// remainder are rendered as non-functional shells until backends exist.
+// Settings sub-surfaces reachable from the overlay nav. Each opens a working
+// page except devices, which says where devices are paired, and account,
+// which says Swage has none to manage.
 export type SettingsTab =
   | "providers"
   | "agents"

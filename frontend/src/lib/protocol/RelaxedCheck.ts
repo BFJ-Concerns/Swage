@@ -7,8 +7,9 @@ import type { SettingsScope } from "./SettingsScope";
  */
 export type RelaxedCheck = { check: SecurityCheck,
 /**
- * The scope whose settings relaxed it: a topic's own override, or the
- * install's configuration the topic inherits.
+ * The scope whose settings relaxed it: the innermost scope whose own
+ * configuration sets the check — an agent's, a topic's, or the
+ * install's that the others inherit.
  */
 relaxed_by: SettingsScope,
 /**

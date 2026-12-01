@@ -45,6 +45,7 @@ import type { ProposeTurnGraphRequest } from "./ProposeTurnGraphRequest";
 import type { ProviderSignInState } from "./ProviderSignInState";
 import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
+import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
@@ -469,6 +470,21 @@ export async function getTopicSecuritySettings(id: string): Promise<SecuritySett
 /** Replace a topic's security overrides. */
 export async function saveTopicSecuritySettings(id: string, body: SaveSecuritySettingsRequest): Promise<SecuritySettingsResponse> {
   return request<SecuritySettingsResponse>("PUT", `/api/topics/${encodeURIComponent(id)}/settings/security`, body);
+}
+
+/** List every answer the install remembers, wherever it applies. */
+export async function listRememberedAnswers(): Promise<RememberedAnswerListResponse> {
+  return request<RememberedAnswerListResponse>("GET", `/api/remembered-answers`);
+}
+
+/** List the answers remembered for a topic. */
+export async function listTopicRememberedAnswers(id: string): Promise<RememberedAnswerListResponse> {
+  return request<RememberedAnswerListResponse>("GET", `/api/topics/${encodeURIComponent(id)}/remembered-answers`);
+}
+
+/** Forget a remembered answer, so that what it allowed is asked about again. */
+export async function forgetRememberedAnswer(id: string): Promise<void> {
+  return request<void>("DELETE", `/api/remembered-answers/${encodeURIComponent(id)}`);
 }
 
 /** List the platform's own documentation, hosted by the gateway. */

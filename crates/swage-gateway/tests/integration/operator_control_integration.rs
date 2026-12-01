@@ -30,7 +30,7 @@ use swage_protocol::client::schedule::{
 };
 use swage_provider::LlmProvider;
 use swage_storage::{
-    ApprovalKind, NewApprovalRequest, NewDeliveryRecord, NewTurn, SqliteStorage, TurnState,
+    NewApprovalRequest, NewDeliveryRecord, NewTurn, SqliteStorage, TurnState,
     store::{Storage, TopicStore},
 };
 
@@ -551,13 +551,16 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
         .create_approval(NewApprovalRequest {
             turn_id: turn.id,
             agent_id: "gateway".into(),
-            kind: ApprovalKind::Tool,
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "shell".into(),
+            },
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"cmd": "deploy"})),
             hook_name: None,
             prompt: "Allow deploy".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -687,13 +690,16 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
         .create_approval(NewApprovalRequest {
             turn_id: turn.id,
             agent_id: "gateway".into(),
-            kind: ApprovalKind::Tool,
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "shell".into(),
+            },
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".into()),
             tool_arguments: Some(json!({"cmd": "danger"})),
             hook_name: None,
             prompt: "Allow danger".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .await

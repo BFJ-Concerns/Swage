@@ -9,7 +9,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub use swage_protocol::client::approval::{
-    ApprovalDecision, ApprovalDecisionParseError, ApprovalDecisionScope, ApprovalDecisionValue,
+    ApprovalDecision, ApprovalDecisionParseError, ApprovalDecisionValue,
+};
+pub use swage_protocol::client::question::{
+    AnswerScope, LocationAccess, QuestionPlace, QuestionSubject,
 };
 
 /// Callback type for registering a oneshot channel with the gateway.
@@ -66,7 +69,7 @@ pub(crate) enum PreToolUseOutcome {
 pub(crate) enum ApprovalGateOutcome {
     /// Human approved — proceed with tool execution. The scope is carried
     /// so the tool result can tell the model how the call was approved.
-    Approved { scope: ApprovalDecisionScope },
+    Approved { scope: AnswerScope },
     /// Approval timed out — deliver the existing timeout feedback with an expired status.
     Expired { feedback: String },
     /// Human rejected — deliver this
@@ -140,12 +143,12 @@ impl ToolDispatchResult {
 /// after execution; the payload alone cannot establish that distinction.
 pub(crate) fn with_user_approval_note(
     mut result: ToolDispatchResult,
-    scope: ApprovalDecisionScope,
+    scope: AnswerScope,
 ) -> ToolDispatchResult {
     let how = match scope {
-        ApprovalDecisionScope::Once => "once",
-        ApprovalDecisionScope::Session => "for this session",
-        ApprovalDecisionScope::Permanent | ApprovalDecisionScope::PermanentGlobal => "permanently",
+        AnswerScope::Once => "once",
+        AnswerScope::Session => "for this session",
+        AnswerScope::Topic | AnswerScope::Everywhere => "permanently",
     };
     if result.status == "rejected" {
         // A later gate on the same call denied it; that denial is the outcome.
@@ -167,9 +170,6 @@ pub(crate) fn with_user_approval_note(
     result
 }
 
-/// Default approval timeout when neither config nor hook specifies one.
-pub(crate) const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,7 +178,7 @@ mod tests {
     fn approval_decision_approved() {
         let d = ApprovalDecision {
             decision: ApprovalDecisionValue::Approved,
-            scope: ApprovalDecisionScope::Once,
+            scope: AnswerScope::Once,
             reason: None,
         };
         assert!(d.is_approved());
@@ -188,7 +188,7 @@ mod tests {
     fn approval_decision_rejected() {
         let d = ApprovalDecision {
             decision: ApprovalDecisionValue::Rejected,
-            scope: ApprovalDecisionScope::Once,
+            scope: AnswerScope::Once,
             reason: Some("too dangerous".to_string()),
         };
         assert!(!d.is_approved());
@@ -198,7 +198,7 @@ mod tests {
     fn approval_decision_debug_and_clone() {
         let d = ApprovalDecision {
             decision: ApprovalDecisionValue::Approved,
-            scope: ApprovalDecisionScope::Once,
+            scope: AnswerScope::Once,
             reason: Some("looks good".to_string()),
         };
         let cloned = d.clone();
@@ -212,7 +212,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
         tx.send(ApprovalDecision {
             decision: ApprovalDecisionValue::Approved,
-            scope: ApprovalDecisionScope::Once,
+            scope: AnswerScope::Once,
             reason: None,
         })
         .unwrap();

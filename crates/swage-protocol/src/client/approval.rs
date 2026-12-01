@@ -6,12 +6,15 @@ use std::str::FromStr;
 use thiserror::Error;
 use ts_rs::TS;
 
-/// The outcome and scope of a human approval decision.
+use super::question::AnswerScope;
+
+/// The person's answer to a question: the verdict, and how far an allowing
+/// answer reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ApprovalDecision {
     pub decision: ApprovalDecisionValue,
-    pub scope: ApprovalDecisionScope,
+    pub scope: AnswerScope,
     /// Optional human-readable rationale from the reviewer.
     pub reason: Option<String>,
 }
@@ -19,23 +22,6 @@ pub struct ApprovalDecision {
 impl ApprovalDecision {
     pub fn is_approved(&self) -> bool {
         self.decision == ApprovalDecisionValue::Approved
-    }
-}
-
-/// How widely an approved decision should apply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecisionScope {
-    #[default]
-    Once,
-    Session,
-    Permanent,
-    PermanentGlobal,
-}
-
-impl ApprovalDecisionScope {
-    pub fn is_once(&self) -> bool {
-        *self == Self::Once
     }
 }
 
