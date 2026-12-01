@@ -1,5 +1,6 @@
 //! Security settings as they apply in one scope — the whole install, or one
-//! topic — read and written through the settings surface (C69).
+//! topic — read and written through the settings surface (C69); and, in the
+//! audit trail, as an authored agent's own configuration sets them.
 //!
 //! Every shipped security check is on by default. A scope may relax a check
 //! by setting it in its own configuration; what a session in that scope
@@ -23,6 +24,16 @@ pub enum SettingsScope {
     Install,
     /// One topic: its configuration overlays the install's for its sessions.
     Topic { topic_id: Uuid },
+    /// One authored agent's own configuration, which overlays its topic's
+    /// (or, with no topic, the install's) for the turns it runs. It is read
+    /// from the agent's file and recorded in the audit trail; the settings
+    /// surface neither reads nor writes it.
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        topic_id: Option<Uuid>,
+        agent_id: String,
+    },
 }
 
 /// The shipped security checks a scope can relax.
@@ -43,8 +54,9 @@ pub enum SecurityCheck {
 #[ts(optional_fields = nullable)]
 pub struct RelaxedCheck {
     pub check: SecurityCheck,
-    /// The scope whose settings relaxed it: a topic's own override, or the
-    /// install's configuration the topic inherits.
+    /// The scope whose settings relaxed it: the innermost scope whose own
+    /// configuration sets the check — an agent's, a topic's, or the
+    /// install's that the others inherit.
     pub relaxed_by: SettingsScope,
     /// What the relaxation is, in the settings page's own words.
     pub detail: String,

@@ -1634,19 +1634,31 @@ pub(crate) async fn build_gateway_dispatcher(
     })
 }
 
+/// The scopes a build runs under: its topic and its agent, whose own
+/// configuration files overlay the install's.
+pub(crate) struct BuildScopes<'a> {
+    pub(crate) topic_id: Option<Uuid>,
+    pub(crate) agent_id: &'a str,
+}
+
 /// The audit a build leaves before anything runs in it: a degraded
-/// sandbox's event, and any relaxation the configuration files of the scopes
-/// it runs under hold that the trail does not yet record.
+/// sandbox's event, and any change the configuration files of the scopes it
+/// runs under hold that the trail does not yet record.
 pub(crate) async fn record_build_audit(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
-    topic_id: Option<Uuid>,
+    scopes: BuildScopes<'_>,
 ) -> Result<(), swage_core::GatewayError> {
     record_degraded_execution(state, isolation, execution_context, session_id, turn_id).await?;
-    crate::security_settings::record_relaxations_set_in_files(state, topic_id).await
+    crate::security_settings::record_relaxations_set_in_files(
+        state,
+        scopes.topic_id,
+        scopes.agent_id,
+    )
+    .await
 }
 
 /// Record in the audit trail that a build's tools run without the sandbox
@@ -1779,6 +1791,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     let session_id = request.session_id;
     let turn_id = request.turn_id;
     let topic_id = request.topic_id;
+    let agent_id = request.agent_config.agent_id.clone();
     // A build made on a turn's behalf takes the revision serving now: it
     // has no turn snapshot of its own to read.
     let request = match request.call_hook {
@@ -1814,7 +1827,10 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
         execution_context,
         session_id,
         turn_id,
-        topic_id,
+        BuildScopes {
+            topic_id,
+            agent_id: &agent_id,
+        },
     )
     .await?;
     Ok(build)
