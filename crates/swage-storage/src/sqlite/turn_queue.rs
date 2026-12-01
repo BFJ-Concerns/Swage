@@ -1338,7 +1338,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_queued_message_leaves_its_neighbours_with_their_turn() {
         use crate::model::{MessageHistory, QueuedMessageRefusal};
-        use crate::store::{MessageStore, TurnStore};
+        use crate::store::{MessageStore, SessionStore, TurnStore};
 
         let (storage, session, thread) = session_and_thread().await;
         let image = serde_json::json!({ "kind": "image_url", "url": "ftp://example.test/a.png" });
@@ -1416,6 +1416,23 @@ mod tests {
                 .unwrap(),
             None,
             "a row already refused is not refused again"
+        );
+
+        // The turn the rest runs stays the session's latest; the refusals
+        // do not stand in for how its reply ended.
+        storage
+            .update_turn_state(drained.turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let activity = storage
+            .get_session_activity(session)
+            .await
+            .unwrap()
+            .unwrap();
+        let latest = activity.latest_turn.expect("the session has a latest turn");
+        assert_eq!(
+            (latest.id, latest.state),
+            (drained.turn.id, TurnState::Completed)
         );
     }
 }

@@ -726,7 +726,8 @@ pub trait MessageStore: Send + Sync {
     /// Give one queued message that admission refused the failed turn of its
     /// own a refused direct message has, so the turn that drained it goes on
     /// with the rest: a failed turn on the same thread, attended as the
-    /// draining turn was, which the row moves to (`Kept`) or which keeps no
+    /// draining turn was and created just before it, so that the draining
+    /// turn stays the session's latest, which the row moves to (`Kept`) or which keeps no
     /// row (`Discarded`). The draining turn's recorded input drops the
     /// message's text. `None` when `message_id` is not a queued row still
     /// awaiting its live turn's admission, and nothing changes.

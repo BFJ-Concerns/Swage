@@ -254,7 +254,7 @@ impl MessageStore for SqliteStorage {
             let tx = conn.unchecked_transaction()?;
             let awaiting = tx
                 .query_row(
-                    "SELECT m.thread_id, m.turn_id, m.content, t.agent_id, t.attended, t.automation_owned
+                    "SELECT m.thread_id, m.turn_id, m.content, t.agent_id, t.attended, t.automation_owned, t.created_at
                      FROM messages m JOIN turns t ON t.id = m.turn_id
                      WHERE m.id = ?1 AND m.role = 'user' AND m.transcript_only = 1
                        AND t.state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
@@ -267,25 +267,48 @@ impl MessageStore for SqliteStorage {
                             row.get::<_, String>(3)?,
                             row.get::<_, bool>(4)?,
                             row.get::<_, bool>(5)?,
+                            row.get::<_, String>(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((thread_id, draining_turn_id, content, agent_id, attended, automation_owned)) =
-                awaiting
+            let Some((
+                thread_id,
+                draining_turn_id,
+                content,
+                agent_id,
+                attended,
+                automation_owned,
+                draining_created_at,
+            )) = awaiting
             else {
                 return Ok(None);
             };
             let refused_turn_id = Uuid::new_v4();
+            // The refused message was asked before the turn it was split
+            // from runs, so its turn is created just before that one: the
+            // turn the rest of the batch runs stays the session's latest.
+            let created_at = (DateTime::parse_from_rfc3339(&draining_created_at)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?
+                .with_timezone(&Utc)
+                - chrono::Duration::nanoseconds(1))
+            .to_rfc3339();
             let now = Utc::now().to_rfc3339();
             tx.execute(
                 "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned)
-                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?5, NULL, ?6, '[]', ?7)",
+                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, NULL, ?7, '[]', ?8)",
                 params![
                     refused_turn_id.to_string(),
                     thread_id,
                     agent_id,
                     content,
+                    created_at,
                     now,
                     attended,
                     automation_owned,
