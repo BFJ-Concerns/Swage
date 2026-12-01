@@ -179,7 +179,7 @@ describe("SettingsPage", () => {
           input.value = "added-model";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "automation") {
-          const input = document.querySelector<HTMLInputElement>('input[placeholder="300"]')!;
+          const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
           input.value = "301";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "voice") {
@@ -200,6 +200,23 @@ describe("SettingsPage", () => {
       expect(document.querySelector(".notice")).toBeNull();
     },
   );
+
+  it("saves a cleared approval timeout as no timer", async () => {
+    const settings = configuredProvider();
+    settings.hitl = { timeout: 1, timeout_policy: "reject" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].hitl?.timeout).toBeNull();
+  });
 
   function configuredProvider(source: "environment" | "stored" | "none" = "none"): SettingsResponse {
     const settings = emptySettings();
@@ -906,17 +923,16 @@ describe("SettingsPage", () => {
     const type = document.querySelector<HTMLInputElement>('[aria-label="Search provider type"]')!;
     const url = document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!;
     expect(type.value).toBe("searxng");
-    vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("unsupported search provider 'brave'; expected one of: searxng"));
     type.value = "brave";
     type.dispatchEvent(new Event("input", { bubbles: true }));
     url.value = "http://127.0.0.1:35123";
     url.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
-      provider_type: "brave", base_url: "http://127.0.0.1:35123",
-    });
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("expected one of: searxng");
-    vi.mocked(settingsApi.saveSettings).mockClear();
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings, "a provider the gateway does not implement is not sent").not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Search changes wait for a supported provider: searxng.");
+    expect(type.getAttribute("aria-invalid")).toBe("true");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
     type.value = "searxng";
     type.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
@@ -1276,7 +1292,7 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("Saved automatically");
   });
 
-  it.each(["0", "1.5", ""])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
+  it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
@@ -1285,10 +1301,12 @@ describe("SettingsPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("Memory curation idle minutes must be a whole number of at least 1.");
+    expect(document.body.textContent).toContain("Memory curation idle minutes must be a whole number from 1 to 10080.");
   });
 
-  it("sends values above the field maximums as typed, for the gateway to refuse", async () => {
+  // A value the gateway refuses would fail every save, this tab's and any
+  // other's, so the page keeps it beside its field and sends what was saved.
+  it("keeps values above the field maximums out of a save of another field", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
@@ -1297,10 +1315,223 @@ describe("SettingsPage", () => {
     const delay = document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!;
     delay.value = "5000";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
+    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
+    judge.value = "haiku";
+    judge.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
-    expect(payload.memory?.curator_idle_minutes).toBe(20000);
-    expect(payload.sessions?.archive_after_days).toBe(5000);
+    expect(payload.judge).toEqual({ model: "haiku" });
+    expect(payload.memory?.curator_idle_minutes).toBe(10);
+    expect(payload.sessions?.archive_after_days).toBe(7);
+    expect(delay.closest(".field")?.querySelector('[role="alert"]')?.textContent)
+      .toContain("Archive delay must be a whole number of days from 1 to 3650.");
+  });
+
+  // The gateway counts a preset as holding a parameter wherever one is set,
+  // so a token limit of 0 or metadata of false is a saved preset, not an empty one.
+  it("reads presets holding only a zero token limit or false metadata as saved", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = {
+      counted: { max_tokens: 0, temperature: null, stop_sequences: [], metadata: null },
+      tagged: { max_tokens: null, temperature: null, stop_sequences: [], metadata: false },
+    };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation", topicId: null } });
+    await flushUi();
+    expect(document.body.textContent).not.toContain("holds no parameter");
+    expect(document.body.textContent).not.toContain("hold no parameter");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+  });
+
+  // A token limit the gateway refuses would fail every save, so the preset
+  // stays as last saved and other edits still save.
+  it("keeps a negative or fractional token limit out of every save", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = { warm: { max_tokens: 256, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation", topicId: null } });
+    await flushUi();
+    const [maxTokens, temperature] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'));
+    for (const value of ["-5", "2.5"]) {
+      maxTokens.value = value;
+      maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 850));
+      await flushUi();
+      expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="alert"]')?.textContent)
+        .toContain("Max tokens must be a whole number from 0 to 4294967295, so preset warm stays as last saved.");
+      expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+    }
+
+    temperature.value = "0.7";
+    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+
+    // An edit elsewhere on the page saves, with the preset as last saved.
+    const added = Array.from(document.querySelectorAll<HTMLButtonElement>("button.opt")).find((button) => button.textContent === "+ New")!;
+    added.click();
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm).toEqual({ max_tokens: 256, temperature: 0.5, stop_sequences: [] });
+    expect(payload.generation_presets["preset-2"]).toEqual({ max_tokens: 4096, temperature: null, stop_sequences: [] });
+  });
+
+  it("says a preset cleared of its one parameter is not saved, and saves it once it holds one", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = { warm: { max_tokens: null, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation", topicId: null } });
+    await flushUi();
+    const [maxTokens, temperature] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'));
+    temperature.value = "";
+    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent)
+      .toContain("Preset warm holds no parameter, so it stays as last saved: give it one, or delete it.");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+
+    maxTokens.value = "512";
+    maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm).toEqual({ max_tokens: 512, temperature: null, stop_sequences: [] });
+    expect(document.body.textContent).not.toContain("holds no parameter");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+  });
+
+  it("keeps a model's saved preset while the preset it is bound to is a refused copy", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: null, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const temperature = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'))[1];
+    temperature.value = "";
+    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
+    buttonNamed("Duplicate").click();
+    await flushUi();
+    const row = Array.from(document.querySelectorAll(".model-row")).find((candidate) => candidate.textContent?.includes("proxy:MixedCase-Model"))!;
+    Array.from(row.querySelectorAll("button")).find((button) => button.textContent === "warm-copy")!.click();
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+
+    expect(settingsApi.saveSettings, "the binding is all that changed, and it waits").not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+      "Preset warm holds no parameter, so it stays as last saved: give it one, or delete it. "
+      + "Preset warm-copy holds no parameter, so it is not saved: give it one, or delete it. "
+      + "Model proxy:MixedCase-Model takes preset warm-copy once that preset saves.",
+    );
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+
+    const maxTokens = document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    maxTokens.value = "0";
+    maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets["warm-copy"]).toEqual({ max_tokens: 0, temperature: null, stop_sequences: [] });
+    expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBe("warm-copy");
+  });
+
+  it("names each duplicate of a preset apart", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = { warm: { max_tokens: 64, temperature: null, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    buttonNamed("Duplicate").click();
+    await flushUi();
+    buttonNamed("warm").click();
+    await flushUi();
+    buttonNamed("Duplicate").click();
+    await waitForSaveCall();
+    await flushUi();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)!;
+    expect(Object.keys(payload.generation_presets).sort()).toEqual(["warm", "warm-copy", "warm-copy-2"]);
+  });
+
+  it("sends back a preset the gateway already holds empty, and says Saved", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = { hollow: { max_tokens: null, temperature: null, stop_sequences: [], metadata: null } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
+    judge.value = "haiku";
+    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    await flushUi();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.hollow).toEqual(settings.generation_presets.hollow);
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+  });
+
+  it("says Changes not saved while Tool bundles holds text that does not parse, across pages", async () => {
+    const tab = writable<"automation" | "generation">("automation");
+    const currentTab = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
+    await flushUi();
+    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
+    editor.value = "{";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+
+    tab.set("generation");
+    await flushUi();
+    tab.set("automation");
+    await flushUi();
+    const reopened = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
+    expect(reopened.value).toBe("{");
+    expect(document.querySelector("#tool-bundles-error")?.textContent).toContain("Tool bundles: invalid JSON");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+
+    reopened.value = '{"reading":["file_read"]}';
+    reopened.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    await flushUi();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tool_permissions?.bundles).toEqual({ reading: ["file_read"] });
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+  });
+
+  it.each(["0", "1.5"])("keeps the last saved values for approval timeout %s and invalid context controls", async (approvalTimeout) => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    const field = (label: string) => Array.from(document.querySelectorAll<HTMLInputElement>("label input")).find((input) => input.parentElement?.textContent?.startsWith(label))!;
+    const assembly = field("Context assembly");
+    const timeout = field("Context assembly timeout");
+    const budget = field("Context token budget");
+    const approval = field("Approval timeout");
+    for (const [input, value] of [[approval, approvalTimeout], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    const said = Array.from(document.querySelectorAll('[role="alert"]')).map((alert) => alert.textContent);
+    expect(said).toEqual([
+      "Approval timeout must be a whole number of seconds, at least 1.",
+      "Context assembly needs a name; default is the built-in one.",
+      "Context assembly timeout must be a whole number of seconds, at least 1.",
+      "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.",
+    ]);
+    for (const input of [approval, assembly, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+
+    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
+    judge.value = "haiku";
+    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.judge?.model).toBe("haiku");
+    expect(payload.context).toEqual(emptySettings().context);
+    expect(payload.hitl).toEqual(emptySettings().hitl);
   });
 
   it("saves the delegation depth from the automation control", async () => {
@@ -1358,7 +1589,7 @@ describe("SettingsPage", () => {
     expect(payload.sessions).toEqual({ archive_after_days: 14, max_delegation_depth: 4 });
   });
 
-  it("explains the archive delay minimum before editing", async () => {
+  it("explains the archive delay range before editing", async () => {
     component = mount(SettingsPage, {
       target: document.body,
       props: { tab: "automation", topicId: null },
@@ -1369,10 +1600,10 @@ describe("SettingsPage", () => {
       'input[aria-label="Archive sessions after days"]',
     )!;
     const hint = document.getElementById(delay.getAttribute("aria-describedby") ?? "");
-    expect(hint?.textContent ?? "").toContain("Minimum: 1 day");
+    expect(hint?.textContent ?? "").toContain("From 1 to 3650 days");
   });
 
-  it.each([0, -1])("refuses archive delay %s without changing the saved value", async (days) => {
+  it.each([0, -1, 2.5, 4000])("refuses archive delay %s without changing the saved value", async (days) => {
     // Only the save API can change this persisted snapshot; mounting or
     // reloading reads it without replacing it with the working draft.
     let persisted = structuredClone(emptySettings());
@@ -1401,7 +1632,7 @@ describe("SettingsPage", () => {
     expect(delay.value).toBe(String(days));
     expect(delay.getAttribute("aria-invalid")).toBe("true");
     expect(delay.closest(".field")?.querySelector('[role="alert"]')?.textContent)
-      .toContain("Archive delay must be at least 1 day");
+      .toContain("Archive delay must be a whole number of days from 1 to 3650.");
     expect(document.body.textContent).not.toContain("Saved automatically");
     expect(persisted.sessions.archive_after_days).toBe(7);
 

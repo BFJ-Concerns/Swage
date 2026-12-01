@@ -1033,8 +1033,8 @@ mod tests {
         // Insert a minimal approval request referencing the turn.
         conn.execute(
             "INSERT INTO approval_requests
-             (id, turn_id, agent_id, kind, prompt, state, timeout_at, timeout_policy, created_at)
-             VALUES (?1,?2,'agent-test','tool','Approve shell?','pending',?3,'interrupt',?3)",
+             (id, turn_id, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
+             VALUES (?1,?2,'agent-test','{\"kind\":\"tool_call\",\"tool\":\"shell\"}','[\"once\"]','Approve shell?','pending',?3,'interrupt',?3)",
             rusqlite::params![uuid::Uuid::new_v4().to_string(), turn_id, now],
         )
         .expect("insert approval request");
@@ -1099,14 +1099,5 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
             .expect("count after cascade");
         assert_eq!(remaining, 0, "tool_calls should be deleted via cascade");
-    }
-
-    #[test]
-    fn approval_memory_table_created() {
-        let conn = build_in_memory();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM approval_memory", [], |r| r.get(0))
-            .expect("approval_memory table should exist");
-        assert_eq!(count, 0);
     }
 }

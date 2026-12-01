@@ -142,34 +142,6 @@ async fn chat_completions_delivers_a_tool_call_with_empty_arguments() {
 }
 
 #[tokio::test]
-async fn chat_completions_rejects_truncated_tool_arguments() {
-    let body = events(
-        &[
-            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"search","arguments":"{\"query\":"}}]}}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
-        ],
-        false,
-    ) + "data: [DONE]\n\n";
-    let (config, server) = server("text/event-stream", body);
-    let chunks: Vec<_> = OpenAiProvider::from_config(config)
-        .stream(request())
-        .collect()
-        .await;
-    server.join().unwrap();
-    assert!(
-        chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
-        "{chunks:?}"
-    );
-    assert!(
-        !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. }))
-    );
-}
-
-#[tokio::test]
 async fn anthropic_reports_both_token_counts_once() {
     let body = events(
         &[
@@ -453,4 +425,270 @@ fn responses_recognises_the_deployed_gpt_6_reasoning_model() {
         "http://localhost",
     ));
     assert!(provider.effort_capability("gpt-6.1-sol").is_some());
+}
+
+/// What every adapter reports when the output limit stops the model part-way
+/// through a tool call's arguments: the reply cut short, with no tool call.
+fn assert_cut_short_at_the_output_limit(chunks: &[StreamChunk]) {
+    assert!(
+        !chunks.iter().any(|chunk| matches!(
+            chunk,
+            StreamChunk::ToolUse { .. } | StreamChunk::Error { .. }
+        )),
+        "{chunks:?}"
+    );
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Length)
+        }),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":75,"completion_tokens":300}}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn responses_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let cut_call = json!({"type":"function_call","status":"incomplete","call_id":"call_1","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
+    let body = events(
+        &[
+            json!({"type":"response.output_item.done","item":cut_call}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[cut_call],"usage":{"input_tokens":75,"output_tokens":300}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+/// The tool_use block is left open: no `content_block_stop` arrives for it.
+#[tokio::test]
+async fn anthropic_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":32}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"story.md\",\"content\":\"The lamp"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":4,"output_tokens":300}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn anthropic_counts_the_cached_prompt_among_the_input_tokens() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":27121,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":543,"cache_read_input_tokens":27121,"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        chunks.contains(&StreamChunk::Usage(TokenUsage {
+            input_tokens: 2 + 543 + 27121,
+            output_tokens: 9
+        })),
+        "{chunks:?}"
+    );
+}
+
+/// What every adapter reports when its stream ends after some of the reply
+/// arrived but before the protocol's closing signal: the text it delivered,
+/// then a reply cut off — not an endpoint that sent nothing.
+fn assert_cut_off_after(chunks: &[StreamChunk], text: &str) {
+    assert!(
+        chunks.contains(&StreamChunk::Delta {
+            content: text.into()
+        }),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Done { .. })),
+        "{chunks:?}"
+    );
+    match chunks.last() {
+        Some(StreamChunk::ProviderAnomaly { message }) => {
+            assert!(message.contains("the reply was cut off"), "{message}")
+        }
+        other => panic!("expected a cut-off report, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_completions_reports_a_stream_ending_before_its_finish_as_cut_off() {
+    let body = events(
+        &[json!({"choices":[{"delta":{"content":"Visible text"},"finish_reason":null}]})],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_off_after(&chunks, "Visible text");
+}
+
+#[tokio::test]
+async fn anthropic_reports_a_stream_ending_before_message_stop_as_cut_off() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Visible text"}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_off_after(&chunks, "Visible text");
+}
+
+#[tokio::test]
+async fn gemini_reports_a_stream_ending_without_a_finish_reason_as_cut_off() {
+    let body = events(
+        &[json!({
+            "candidates":[{"content":{"parts":[{"text":"Visible text"}]}}],
+            "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4}
+        })],
+        false,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = GoogleProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_off_after(&chunks, "Visible text");
+    assert!(
+        chunks.contains(&StreamChunk::Usage(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 4
+        })),
+        "{chunks:?}"
+    );
+}
+
+/// The block is closed on arguments that do not parse, before the stop
+/// reason names the output limit.
+#[tokio::test]
+async fn anthropic_reports_a_closed_tool_call_cut_by_the_output_limit_as_cut_short() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":32}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"story.md\",\"content\":\"The lamp"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":300}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_cut_short_at_the_output_limit(&chunks);
+}
+
+#[tokio::test]
+async fn anthropic_reports_unparsable_tool_arguments_without_an_output_limit() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":32}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.starts_with("invalid Anthropic tool arguments")),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn responses_reports_the_output_limit_after_a_finished_tool_call() {
+    let finished = json!({"type":"function_call","status":"completed","call_id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"});
+    let cut = json!({"type":"function_call","status":"incomplete","call_id":"call_2","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
+    let body = events(
+        &[
+            json!({"type":"response.output_item.done","item":finished}),
+            json!({"type":"response.output_item.done","item":cut}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[finished, cut],"usage":{"input_tokens":75,"output_tokens":300}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Length)
+        }),
+        "{chunks:?}"
+    );
 }

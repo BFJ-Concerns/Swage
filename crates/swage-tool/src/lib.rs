@@ -11,6 +11,7 @@
 pub mod context;
 pub mod delegate;
 pub mod dispatch;
+pub mod filesystem_authority;
 pub mod output;
 pub mod params;
 pub mod permission;

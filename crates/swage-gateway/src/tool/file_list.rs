@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
@@ -67,8 +68,9 @@ impl Tool for FileListTool {
             })?
             .to_string();
 
-        let resolved = resolve_context_path(ctx, &path_str)
-            .map_err(|_| location_approval_error(self.name(), ctx, &path_str, "read", true))?;
+        let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
+            location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, true)
+        })?;
 
         // Verify the resolved path is a directory.
         match tokio::fs::metadata(&resolved.path).await {
@@ -232,7 +234,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval { ref access, .. } if access == "read"
+                ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Read,
+                    ..
+                }
             ),
             "got: {err}"
         );

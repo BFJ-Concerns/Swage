@@ -675,7 +675,7 @@ mod tests {
                 .unwrap()
                 .send(swage_agent::approval::ApprovalDecision {
                     decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                    scope: swage_agent::approval::ApprovalDecisionScope::Once,
+                    scope: swage_agent::approval::AnswerScope::Once,
                     reason: None,
                 })
                 .unwrap();

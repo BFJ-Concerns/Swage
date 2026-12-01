@@ -245,6 +245,14 @@ pub enum ApprovalTimeoutPolicy {
     Interrupt,
 }
 
+/// A question's timer: how long it waits for an answer, and what is done
+/// to the turn when it runs out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionTimer {
+    pub after: std::time::Duration,
+    pub policy: ApprovalTimeoutPolicy,
+}
+
 impl std::fmt::Display for ApprovalTimeoutPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -352,7 +360,15 @@ pub enum ToolError {
     RequiresLocationApproval {
         name: String,
         path: String,
-        access: String,
+        access: swage_protocol::client::question::LocationAccess,
+        /// What the location holds that a person should know before they
+        /// allow it, in a sentence shown with the question; `None` where it
+        /// is an ordinary directory.
+        holds: Option<String>,
+        /// The deepest private place holding `path`, which an answer given
+        /// for a location outside it does not open; `None` where the path
+        /// lies in no private place.
+        within_private: Option<String>,
         timeout_secs: Option<u64>,
         timeout_policy: Option<ApprovalTimeoutPolicy>,
     },

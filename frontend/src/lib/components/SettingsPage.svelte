@@ -14,7 +14,7 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -31,8 +31,8 @@
   import VoiceSettingsPanel from "./settings/VoiceSettingsPanel.svelte";
   import type { GenerationPresetConfig, SettingsPayload, SettingsResponse, Topic } from "../types";
 
-  // Agents, providers, generation, automation, and recovery have working
-  // backends. The remaining partial pages are identified below.
+  // Every page works except devices and account, each an informational page
+  // marked where it is rendered below.
   type SettingsTabId =
     | "providers"
     | "agents"
@@ -84,9 +84,15 @@
   let saveFailed = $state(false);
   const savedProviderIds = $derived(new Set(Object.keys(saved?.providers ?? {})));
 
-  const refusals = $derived(settings ? fieldRefusals(settings) : {});
+  const refusals = $derived(settings && saved ? fieldRefusals(settings, saved) : {});
   const pendingRequest = $derived(settings && saved ? JSON.stringify(saveRequest(settings, saved)) : "");
   const editsPending = $derived(pendingRequest !== "" && pendingRequest !== savedRequest);
+  // Tool bundles text that does not parse, held here so it outlives the
+  // Automation page and counts toward what is not saved.
+  let bundlesDraft = $state<string | null>(null);
+  // A refused field is sent as last saved, so the request alone can match
+  // what was saved while the field shows an edit that has not been.
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     if (!editsPending && !isPersisting) return;
@@ -124,8 +130,34 @@
     }
   });
 
+  // A preset holds a parameter wherever the gateway finds one set: a token
+  // limit of 0 and metadata of false are values, not absences.
   function presetIsEmpty(preset: GenerationPresetConfig): boolean {
-    return !preset.max_tokens && preset.temperature == null && (preset.stop_sequences ?? []).length === 0 && !preset.metadata;
+    return nullableNumber(preset.max_tokens) == null
+      && nullableNumber(preset.temperature) == null
+      && (preset.stop_sequences ?? []).length === 0
+      && preset.metadata == null;
+  }
+
+  // The gateway takes a token limit as an unsigned 32-bit whole number.
+  const MAX_PRESET_TOKENS = 4_294_967_295;
+  function presetTokensRefused(preset: GenerationPresetConfig): boolean {
+    const tokens = nullableNumber(preset.max_tokens);
+    return tokens != null && !(Number.isInteger(tokens) && tokens >= 0 && tokens <= MAX_PRESET_TOKENS);
+  }
+
+  // A preset left holding nothing is refused, so clearing one does not save
+  // as an empty preset; one the gateway already holds empty is what it
+  // holds, and is sent back as it is.
+  function presetEmptied(id: string, preset: GenerationPresetConfig, last: SettingsResponse): boolean {
+    const held = last.generation_presets[id];
+    return presetIsEmpty(preset) && !(held && presetIsEmpty(held));
+  }
+
+  // A preset the page will not send as it stands: unnamed, emptied, or with
+  // a token limit the gateway refuses.
+  function presetRefused(id: string, preset: GenerationPresetConfig, last: SettingsResponse): boolean {
+    return !id.trim() || presetEmptied(id, preset, last) || presetTokensRefused(preset);
   }
 
   // <input type="number"> coerces to "" when emptied — Svelte's bind:value
@@ -135,29 +167,56 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  function wholeNumberAtLeastOne(value: number | null | undefined): boolean {
+  function wholeNumberAtLeastOne(value: number | null | undefined, max = Number.MAX_SAFE_INTEGER): boolean {
     const number = nullableNumber(value);
-    return number != null && Number.isInteger(number) && number >= 1;
+    return number != null && Number.isInteger(number) && number >= 1 && number <= max;
   }
 
   // The values the page refuses to send, each with what it says beside its
   // field. A refused field is sent as it was last saved, so it never blocks
   // a save of anything else.
-  function fieldRefusals(current: SettingsResponse): Partial<Record<RefusedField, string>> {
+  function fieldRefusals(current: SettingsResponse, last: SettingsResponse): Partial<Record<RefusedField, string>> {
     const found: Partial<Record<RefusedField, string>> = {};
-    const archive = nullableNumber(current.sessions.archive_after_days);
-    if (archive == null || archive < 1) found.archive_after_days = "Archive delay must be at least 1 day.";
+    if (!wholeNumberAtLeastOne(current.sessions.archive_after_days, MAX_ARCHIVE_AFTER_DAYS)) found.archive_after_days = `Archive delay must be a whole number of days from 1 to ${MAX_ARCHIVE_AFTER_DAYS}.`;
     if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
-    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes)) found.curator_idle_minutes = "Memory curation idle minutes must be a whole number of at least 1.";
+    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes, MAX_CURATOR_IDLE_MINUTES)) found.curator_idle_minutes = `Memory curation idle minutes must be a whole number from 1 to ${MAX_CURATOR_IDLE_MINUTES}.`;
+    // A refused preset the gateway holds is sent as it holds it; one it does
+    // not hold yet is left out of the save altogether.
+    const held = (id: string) => Boolean(last.generation_presets[id]);
+    const fate = (ids: string[], kept: boolean) => kept ? (ids.length === 1 ? "it stays as last saved" : "they stay as last saved") : (ids.length === 1 ? "it is not saved" : "they are not saved");
+    const named = (ids: string[]) => `${ids.length === 1 ? "Preset" : "Presets"} ${ids.join(", ")}`;
+    const presetRefusals: string[] = [];
+    const emptied = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetEmptied(id, preset, last)).map(([id]) => id);
+    for (const kept of [true, false]) {
+      const ids = emptied.filter((id) => held(id) === kept);
+      if (ids.length > 0) presetRefusals.push(`${named(ids)} ${ids.length === 1 ? "holds" : "hold"} no parameter, so ${fate(ids, kept)}: give ${ids.length === 1 ? "it" : "each"} one, or delete ${ids.length === 1 ? "it" : "them"}.`);
+    }
+    const badTokens = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetTokensRefused(preset)).map(([id]) => id);
+    for (const kept of [true, false]) {
+      const ids = badTokens.filter((id) => held(id) === kept);
+      if (ids.length > 0) presetRefusals.push(`Max tokens must be a whole number from 0 to ${MAX_PRESET_TOKENS}, so ${named(ids).toLowerCase()} ${kept ? (ids.length === 1 ? "stays" : "stay") + " as last saved" : (ids.length === 1 ? "is" : "are") + " not saved"}.`);
+    }
+    const waiting = Object.entries(current.models)
+      .map(([id, model]) => [id, model.generation_preset] as const)
+      .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, current.generation_presets[binding], last) && !held(binding));
+    for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
+    if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
+    const approvalTimeout = nullableNumber(current.hitl.timeout);
+    if (approvalTimeout != null && !wholeNumberAtLeastOne(approvalTimeout)) found.hitl_timeout = "Approval timeout must be a whole number of seconds, at least 1.";
+    if (!wholeNumberAtLeastOne(current.context.timeout)) found.context_timeout = "Context assembly timeout must be a whole number of seconds, at least 1.";
+    const budget = nullableNumber(current.context.budget);
+    if (budget != null && !wholeNumberAtLeastOne(budget)) found.context_budget = "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.";
+    if (!current.context.assembly.trim()) found.context_assembly = "Context assembly needs a name; default is the built-in one.";
     const search = current.tool_runtime.search;
     if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
+    else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found.search_provider = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
     return found;
   }
 
   function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
     const presets: SettingsPayload["generation_presets"] = {};
     for (const [id, preset] of Object.entries(current.generation_presets)) {
-      if (id.trim() && !presetIsEmpty(preset)) {
+      if (!presetRefused(id, preset, last)) {
         presets[id] = { ...preset, max_tokens: nullableNumber(preset.max_tokens), temperature: nullableNumber(preset.temperature) };
       } else if (last.generation_presets[id]) {
         presets[id] = last.generation_presets[id];
@@ -166,10 +225,28 @@
     return presets;
   }
 
+  // A model bound to a preset the save withholds keeps the binding it was
+  // last saved with until that preset saves, so a saved model never names a
+  // preset the gateway does not hold.
+  function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
+    const models: SettingsPayload["models"] = {};
+    for (const [id, model] of Object.entries(current.models)) {
+      const binding = model.generation_preset;
+      if (!binding || presets[binding]) {
+        models[id] = model;
+        continue;
+      }
+      const lastBinding = last.models[id]?.generation_preset;
+      models[id] = { ...model, generation_preset: lastBinding && presets[lastBinding] ? lastBinding : null };
+    }
+    return models;
+  }
+
   // The request a save sends: the fields a save takes, read from the working
   // copy, with each refused field as it was last saved.
   function saveRequest(current: SettingsResponse, last: SettingsResponse): SettingsPayload {
-    const refused = fieldRefusals(current);
+    const refused = fieldRefusals(current, last);
+    const presets = presetsForSave(current, last);
     const providers: SettingsPayload["providers"] = {};
     for (const [id, provider] of Object.entries(current.providers)) {
       providers[id] = {
@@ -190,12 +267,17 @@
       default_provider: current.default_provider,
       providers,
       default_model: current.default_model,
-      models: current.models,
-      generation_presets: presetsForSave(current, last),
-      tool_runtime: { ...current.tool_runtime, search: refused.search ? last.tool_runtime.search : current.tool_runtime.search },
+      models: modelsForSave(current, last, presets),
+      generation_presets: presets,
+      tool_runtime: { ...current.tool_runtime, search: refused.search || refused.search_provider ? last.tool_runtime.search : current.tool_runtime.search },
       tool_permissions: grants,
-      hitl: { ...current.hitl, timeout: nullableNumber(current.hitl.timeout) ?? 0 },
-      context: { ...current.context, timeout: nullableNumber(current.context.timeout) ?? 0, budget: nullableNumber(current.context.budget) },
+      hitl: { ...current.hitl, timeout: refused.hitl_timeout ? last.hitl.timeout : nullableNumber(current.hitl.timeout) },
+      context: {
+        ...current.context,
+        assembly: refused.context_assembly ? last.context.assembly : current.context.assembly,
+        timeout: refused.context_timeout ? last.context.timeout : current.context.timeout,
+        budget: refused.context_budget ? last.context.budget : nullableNumber(current.context.budget),
+      },
       pricing: current.pricing,
       observability: current.observability,
       communication: current.communication,
@@ -403,7 +485,7 @@
 
 {#snippet saveStatus()}
 <span class="autosave-state" class:saving={isPersisting}>
-            {isPersisting ? "Saving…" : saveFailed ? "Save failed" : editsPending ? "Changes not saved" : "Saved"}
+            {isPersisting ? "Saving…" : saveFailed ? "Save failed" : editsPending || refusedEditsShown ? "Changes not saved" : "Saved"}
           </span>
 {/snippet}
 
@@ -546,7 +628,7 @@
           bind:error
         />
       {:else if tab === "generation"}
-        <GenerationSettingsPanel bind:settings />
+        <GenerationSettingsPanel bind:settings refusal={refusals.generation_presets} />
       {:else if tab === "automation"}
         <ScheduleAutomationPanel {topicId} {topics} sessionId={null} />
         <section aria-label="Automation settings">
@@ -554,7 +636,7 @@
             <h3>Automation settings</h3>
             {@render saveStatus()}
           </div>
-          <AutomationSettingsPanel bind:settings {onNavigate} {refusals} />
+          <AutomationSettingsPanel bind:settings bind:bundlesDraft {onNavigate} {refusals} />
         </section>
       {/if}
     </div>

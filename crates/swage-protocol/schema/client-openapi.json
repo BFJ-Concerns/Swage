@@ -55,6 +55,31 @@
         ],
         "type": "object"
       },
+      "AnswerScope": {
+        "description": "How far an allowing answer reaches, narrowest first.",
+        "oneOf": [
+          {
+            "const": "once",
+            "description": "The one question it was given to. Nothing is remembered.",
+            "type": "string"
+          },
+          {
+            "const": "session",
+            "description": "Every question it covers in the same session.",
+            "type": "string"
+          },
+          {
+            "const": "topic",
+            "description": "Every question it covers in sessions of the same topic.",
+            "type": "string"
+          },
+          {
+            "const": "everywhere",
+            "description": "Every question it covers in any session of the install.",
+            "type": "string"
+          }
+        ]
+      },
       "AnswerWorkflowRunHoldResponse": {
         "properties": {
           "hold": {
@@ -90,16 +115,6 @@
           "message"
         ],
         "type": "object"
-      },
-      "ApprovalDecisionScope": {
-        "description": "How widely an approved decision should apply.",
-        "enum": [
-          "once",
-          "session",
-          "permanent",
-          "permanent_global"
-        ],
-        "type": "string"
       },
       "ApprovalTimeoutPolicy": {
         "enum": [
@@ -583,7 +598,7 @@
                 ]
               },
               "scope": {
-                "$ref": "#/components/schemas/ApprovalDecisionScope",
+                "$ref": "#/components/schemas/AnswerScope",
                 "description": "How widely an approved decision should apply."
               },
               "type": {
@@ -2329,17 +2344,61 @@
       "HitlConfig": {
         "additionalProperties": false,
         "properties": {
+          "location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "site": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "timeout": {
+            "description": "Seconds a question waits before `timeout_policy` is applied; absent,\nit waits until answered.",
             "format": "uint64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "timeout_policy": {
             "$ref": "#/components/schemas/ApprovalTimeoutPolicy"
+          },
+          "tool_call": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One kind of question's timer, in place of the one above."
+          },
+          "unsandboxed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "timeout",
           "timeout_policy"
         ],
         "type": "object"
@@ -2631,6 +2690,14 @@
           "entries"
         ],
         "type": "object"
+      },
+      "LocationAccess": {
+        "description": "What a location is asked for.",
+        "enum": [
+          "read",
+          "write"
+        ],
+        "type": "string"
       },
       "ManagedSecretEncryptionDiagnostics": {
         "properties": {
@@ -4144,6 +4211,104 @@
         ],
         "type": "string"
       },
+      "QuestionSubject": {
+        "description": "What the person is asked to allow.",
+        "oneOf": [
+          {
+            "description": "A call of a tool the session is granted and is asked about before it\nruns. The call's arguments are shown with the question and are not\npart of its subject: an answer is about the tool.",
+            "properties": {
+              "kind": {
+                "const": "tool_call",
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "tool"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Reaching a directory outside the session's granted locations, for\nreading or for writing. `path` is the directory as the asker resolved\nit, absolute and canonical.",
+            "properties": {
+              "access": {
+                "$ref": "#/components/schemas/LocationAccess"
+              },
+              "kind": {
+                "const": "location",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "access"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Driving the browser on a site. `host` is the site's host name in\nlower case.",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "site",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "host"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Running the turn's commands without the sandbox.",
+            "properties": {
+              "kind": {
+                "const": "unsandboxed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "QuestionTimerConfig": {
+        "additionalProperties": false,
+        "description": "One kind of question's timer. A field left out is taken from the timer\nfor every kind.",
+        "properties": {
+          "timeout": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeout_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalTimeoutPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "QueuedAttachmentResponse": {
         "properties": {
           "attachment": {
@@ -4485,7 +4650,7 @@
           },
           "relaxed_by": {
             "$ref": "#/components/schemas/SettingsScope",
-            "description": "The scope whose settings relaxed it: a topic's own override, or the\ninstall's configuration the topic inherits."
+            "description": "The scope whose settings relaxed it: the innermost scope whose own\nconfiguration sets the check — an agent's, a topic's, or the\ninstall's that the others inherit."
           }
         },
         "required": [
@@ -4505,6 +4670,100 @@
           "path"
         ],
         "type": "object"
+      },
+      "RememberedAnswerEntry": {
+        "description": "A remembered answer as a person reads it in the list they forget one\nfrom.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "remembered_at": {
+            "description": "When it was given, ISO 8601.",
+            "type": "string"
+          },
+          "remembered_for": {
+            "$ref": "#/components/schemas/RememberedFor",
+            "description": "The sessions it allows it in."
+          },
+          "subject": {
+            "$ref": "#/components/schemas/QuestionSubject",
+            "description": "What the answer allows."
+          }
+        },
+        "required": [
+          "id",
+          "subject",
+          "remembered_for",
+          "remembered_at"
+        ],
+        "type": "object"
+      },
+      "RememberedAnswerListResponse": {
+        "description": "The answers remembered where a list was asked for, oldest first.",
+        "properties": {
+          "answers": {
+            "items": {
+              "$ref": "#/components/schemas/RememberedAnswerEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "type": "object"
+      },
+      "RememberedFor": {
+        "description": "The sessions a remembered answer applies to.",
+        "oneOf": [
+          {
+            "properties": {
+              "scope": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "scope": {
+                "const": "topic",
+                "type": "string"
+              },
+              "topic_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "topic_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "scope": {
+                "const": "everywhere",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "RenameSurfaceRequest": {
         "description": "Rename only this session's surface, leaving its saved origin untouched.",
@@ -6492,7 +6751,7 @@
             "type": "object"
           },
           {
-            "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision` before `timeout_at` elapses.",
+            "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision`, before `timeout_at` where the\nquestion has a timer.",
             "properties": {
               "agent_id": {
                 "description": "Agent that raised the gate.",
@@ -6506,27 +6765,37 @@
               "context": {
                 "description": "Additional context the client may render to assist the decision."
               },
-              "kind": {
-                "description": "Category of the action requiring approval (e.g. `\"tool_call\"`).",
-                "type": "string"
+              "offered": {
+                "description": "The scopes an allowing answer may be given, narrowest first. The\nclient offers exactly these; a refusal is always open as well.",
+                "items": {
+                  "$ref": "#/components/schemas/AnswerScope"
+                },
+                "type": "array"
               },
               "prompt": {
                 "description": "Human-readable description of the action to be approved.",
                 "type": "string"
               },
+              "subject": {
+                "$ref": "#/components/schemas/QuestionSubject",
+                "description": "What the person is asked to allow."
+              },
               "timeout_at": {
-                "description": "ISO 8601 timestamp after which the approval is considered expired.",
-                "type": "string"
+                "description": "ISO 8601 timestamp at which the question's timer runs out; absent\nwhere it has none and waits until answered.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "timeout_policy": {
                 "description": "Policy applied on expiry: `\"reject\"` or `\"interrupt\"`.",
                 "type": "string"
               },
               "tool_arguments": {
-                "description": "Parsed arguments of the tool call, for display in the approval UI."
+                "description": "That call's parsed arguments, for display with the question."
               },
               "tool_name": {
-                "description": "Name of the tool involved, if the approval is for a tool call.",
+                "description": "The tool whose call raised the question, where a call did.",
                 "type": [
                   "string",
                   "null"
@@ -6547,9 +6816,9 @@
               "approval_id",
               "turn_id",
               "agent_id",
-              "kind",
+              "subject",
+              "offered",
               "prompt",
-              "timeout_at",
               "timeout_policy"
             ],
             "type": "object"
@@ -6949,6 +7218,30 @@
             "required": [
               "kind",
               "topic_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One authored agent's own configuration, which overlays its topic's\n(or, with no topic, the install's) for the turns it runs. It is read\nfrom the agent's file and recorded in the audit trail; the settings\nsurface neither reads nor writes it.",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              },
+              "topic_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "agent_id"
             ],
             "type": "object"
           }
@@ -12308,6 +12601,53 @@
         "summary": "Enable or disable a plugin for the install, or for one topic."
       }
     },
+    "/api/remembered-answers": {
+      "get": {
+        "operationId": "list_remembered_answers",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RememberedAnswerListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List every answer the install remembers, wherever it applies."
+      }
+    },
+    "/api/remembered-answers/{id}": {
+      "delete": {
+        "operationId": "forget_remembered_answer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget a remembered answer, so that what it allowed is asked about again."
+      }
+    },
     "/api/secrets": {
       "get": {
         "operationId": "list_secrets",
@@ -13473,6 +13813,38 @@
           }
         },
         "summary": "Update a topic's name or description."
+      }
+    },
+    "/api/topics/{id}/remembered-answers": {
+      "get": {
+        "operationId": "list_topic_remembered_answers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RememberedAnswerListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the answers remembered for a topic."
       }
     },
     "/api/topics/{id}/settings/security": {

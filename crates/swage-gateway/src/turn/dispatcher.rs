@@ -1,10 +1,10 @@
+use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, HostLlmHandler, LeakDetector, Mutex,
     Path, PathBuf, RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool,
     ToolDispatcher, TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid,
     WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, build_gateway_advertisement_filter,
-    build_permission_config, load_trusted_workspace_policy, mpsc,
-    worker_placement_metadata_present,
+    build_permission_config, mpsc, worker_placement_metadata_present,
 };
 
 pub(super) type GatewayToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
@@ -125,13 +125,13 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
 }
 
 pub(super) struct TurnSandboxBuild {
-    sandbox: Option<Arc<dyn Sandbox>>,
-    isolation: ExecutionIsolation,
-    backend: SandboxBackend,
+    pub(super) sandbox: Option<Arc<dyn Sandbox>>,
+    pub(super) isolation: ExecutionIsolation,
+    pub(super) backend: SandboxBackend,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SandboxBackend {
+pub(super) enum SandboxBackend {
     None,
     Bubblewrap,
     Fallback,
@@ -674,7 +674,20 @@ pub(crate) fn build_sandbox_config(
     let active_grant = workspace_policy
         .and_then(|policy| policy.active_workspace.as_ref())
         .filter(|grant| sandbox_path(&grant.path) == working_directory);
-    let active_can_write = active_grant.is_none_or(|grant| grant.can_write);
+    let managed_scratch =
+        agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch);
+    let active_can_write = match active_grant {
+        Some(grant) => grant.can_write,
+        None if managed_scratch => true,
+        None => {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: format!(
+                    "no current workspace grant for the turn's working directory {}",
+                    working_directory.display()
+                ),
+            });
+        }
+    };
     granted.push(working_directory.clone());
     if active_can_write {
         builder = builder.write_path(&working_directory);
@@ -1057,7 +1070,7 @@ pub(crate) fn ssh_files_without_keys(home: &Path) -> Vec<PathBuf> {
 /// last, so the grant shows through the mask without the rest; a grant equal
 /// to the root, or to any masked private path, binds after the mask and
 /// reopens what it names.
-fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
+pub(crate) fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
     let mut masked: Vec<PathBuf> = Vec::new();
     for path in MASKED_PLACES
         .iter()
@@ -1081,6 +1094,112 @@ fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
     masked
 }
 
+/// The locations the person has allowed for this session reach the turn's
+/// sandbox as the file tools reach them (`FilesystemAuthority`): each is
+/// mounted for reading where an answer or attachment opens it for reading,
+/// and writable only where one opens it for writing and no read-only
+/// attachment at least as specific holds it. An answer for a parent never
+/// opens a private place inside it, whose mask stays between them; an
+/// answer naming the private place opens it. `attachments` are every current
+/// attachment, trusted or not; where they could not be read, no answer is
+/// mounted writable. A placed worker's directory is its whole filesystem
+/// authority, so it takes none.
+pub(super) fn grant_remembered_locations(
+    workspace_policy: &mut Option<TrustedWorkspacePolicy>,
+    answers: &crate::question::SessionAnswers,
+    session_metadata: Option<&serde_json::Value>,
+    attachments: Option<&[TrustedWorkspacePath]>,
+    masked_paths: &[PathBuf],
+) {
+    if worker_placement_metadata_present(session_metadata) {
+        return;
+    }
+    let locations = answers.locations();
+    if locations.is_empty() {
+        return;
+    }
+    use swage_protocol::client::question::LocationAccess;
+    use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
+    let authority = FilesystemAuthority {
+        attachments: attachments.unwrap_or_default(),
+        remembered: &locations,
+        masked_paths,
+    };
+    let opens = |path: &Path, access| {
+        matches!(
+            authority.resolve(path, access),
+            LocationDecision::Granted(_)
+        )
+    };
+    let mut granted: Vec<TrustedWorkspacePath> = Vec::new();
+    for (path, _) in &locations {
+        if granted.iter().any(|kept| &kept.path == path) || !opens(path, LocationAccess::Read) {
+            continue;
+        }
+        granted.push(TrustedWorkspacePath {
+            path: path.clone(),
+            is_trusted: true,
+            can_read: true,
+            can_write: attachments.is_some() && opens(path, LocationAccess::Write),
+        });
+    }
+    workspace_policy
+        .get_or_insert_with(TrustedWorkspacePolicy::default)
+        .attachments
+        .extend(granted);
+}
+
+/// Every read-only attachment inside a writable mount of the policy is
+/// mounted read-only over it, trusted or not, as the file tools refuse a
+/// write there (`require_attachment_write_access`). An untrusted attachment
+/// grants nothing, so it reaches the sandbox only this way: read-only, and
+/// only where the writable mount already shows it, with no private place
+/// between them whose mask would hide it.
+pub(super) fn hold_read_only_attachments(
+    workspace_policy: &mut Option<TrustedWorkspacePolicy>,
+    attachments: &[TrustedWorkspacePath],
+    masked_paths: &[PathBuf],
+) {
+    let Some(policy) = workspace_policy.as_mut() else {
+        return;
+    };
+    let writable: Vec<PathBuf> = policy
+        .active_workspace
+        .iter()
+        .chain(&policy.attachments)
+        .filter(|grant| grant.is_trusted && grant.can_write)
+        .map(|grant| grant.path.clone())
+        .collect();
+    let shown_through = |root: &Path, path: &Path| {
+        path.starts_with(root)
+            && path != root
+            && !masked_paths
+                .iter()
+                .any(|mask| path.starts_with(mask) && !root.starts_with(mask))
+    };
+    for attachment in attachments
+        .iter()
+        .filter(|attachment| !attachment.can_write)
+    {
+        let held = policy
+            .attachments
+            .iter()
+            .any(|grant| grant.path == attachment.path && !grant.can_write);
+        if !held
+            && writable
+                .iter()
+                .any(|root| shown_through(root, &attachment.path))
+        {
+            policy.attachments.push(TrustedWorkspacePath {
+                path: attachment.path.clone(),
+                is_trusted: true,
+                can_read: true,
+                can_write: false,
+            });
+        }
+    }
+}
+
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
@@ -1102,39 +1221,23 @@ pub(crate) fn apply_worker_placement_permission(
     policy.attachments.clear();
 }
 
+/// Start a sandbox under `policy` for a turn whose configuration has the
+/// sandbox on. The policy is the turn's own derivation
+/// (turn/sandbox_policy.rs), which calls this when the turn starts and
+/// again whenever the derivation changes; a turn whose sandbox is switched
+/// off starts none and never reaches this.
 pub(super) async fn build_turn_sandbox(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
-    agent_config: &AgentConfig,
-    workspace_policy: Option<&TrustedWorkspacePolicy>,
+    policy: &swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
-    credentials: Option<&crate::git_credential::CredentialServer>,
-    signer: Option<&crate::git_signer::SignerServer>,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
-    if let Some(directory) = &agent_config.tool_output_directory {
-        tokio::fs::create_dir_all(directory)
-            .await
-            .map_err(|error| swage_core::SandboxError::SpawnFailed {
-                message: format!(
-                    "failed to create tool output directory {}: {error}",
-                    directory.display()
-                ),
-            })?;
-    }
-
-    if !config.sandbox.enabled {
-        return Ok(TurnSandboxBuild {
-            sandbox: None,
-            isolation: ExecutionIsolation::SandboxDisabled,
-            backend: SandboxBackend::None,
-        });
-    }
     #[cfg(test)]
     if state.test_sandbox_enabled() {
-        let roots = PolicyRoots::from_environment(&state.config_root)?;
-        let config = build_sandbox_config(agent_config, workspace_policy, &roots, config)?;
         return Ok(TurnSandboxBuild {
-            sandbox: Some(Arc::new(PolicyEnforcingTestSandbox { config })),
+            sandbox: Some(Arc::new(PolicyEnforcingTestSandbox {
+                config: policy.clone(),
+            })),
             isolation: ExecutionIsolation::Isolated,
             backend: SandboxBackend::TestHarness,
         });
@@ -1163,11 +1266,8 @@ pub(super) async fn build_turn_sandbox(
     build_turn_sandbox_for_backend_selection(
         state,
         config,
-        agent_config,
-        workspace_policy,
+        policy.clone(),
         egress,
-        credentials,
-        signer,
         swage_sandbox::find_bwrap().is_ok(),
         true,
     )
@@ -1236,24 +1336,11 @@ impl Sandbox for PolicyEnforcingTestSandbox {
 async fn build_turn_sandbox_for_backend_selection(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
-    agent_config: &AgentConfig,
-    workspace_policy: Option<&TrustedWorkspacePolicy>,
+    sandbox_config: swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
-    credentials: Option<&crate::git_credential::CredentialServer>,
-    signer: Option<&crate::git_signer::SignerServer>,
     bubblewrap_available: bool,
     spawn_fallback: bool,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
-    let roots = PolicyRoots::from_environment(&state.config_root)?;
-    let mut sandbox_config = build_sandbox_config(agent_config, workspace_policy, &roots, config)?;
-
-    if let Some(credentials) = credentials {
-        credentials.configure(&mut sandbox_config)?;
-    }
-    if let Some(signer) = signer {
-        signer.configure(&mut sandbox_config)?;
-    }
-
     let provider = state.active_provider();
     let make_llm_handler = || {
         let provider = provider.clone();
@@ -1369,28 +1456,10 @@ pub(crate) async fn build_gateway_dispatcher(
         });
     }
 
-    let mut workspace_policy = match topic_id {
-        Some(id) => Some(
-            load_trusted_workspace_policy(&state.storage, id, active_workspace_attachment_id).await,
-        ),
-        None => None,
-    };
-    if let Some(policy) = workspace_policy.as_mut() {
-        apply_worker_placement_permission(policy, agent_config, session_metadata);
-    }
-    let session_approval_grants = state
-        .session_approval_grants
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let remembered_answers =
+        crate::question::SessionAnswers::load(state, session_id, topic_id).await;
     let startup_config = &state.config;
-    let permissions = build_permission_config(
-        config,
-        startup_config,
-        topic_id,
-        session_id,
-        &session_approval_grants,
-    );
+    let permissions = build_permission_config(config, startup_config, &remembered_answers);
 
     // A tool a platform agent holds is withheld from every other agent here,
     // before permissions are consulted: no grant, not even `*`, offers it.
@@ -1441,86 +1510,61 @@ pub(crate) async fn build_gateway_dispatcher(
         turn_id,
         Some(agent_config.working_directory.clone()),
     )?;
-    // The operator's commit signing, forwarded to the host: present when
-    // the operator signs, as the workspace's git configuration says; a
-    // configuration that signs nothing leaves sandboxed git signing nothing.
-    let signer = match crate::git_signer::SigningConfig::from_host_git(
-        &agent_config.working_directory,
-    )
-    .await
-    {
-        Some(signing) => {
-            // What this turn's sandbox may write, so that the host never
-            // runs a signing program the sandbox could have replaced.
-            let writable = PolicyRoots::from_environment(&state.config_root)
-                .ok()
-                .and_then(|roots| {
-                    build_sandbox_config(agent_config, workspace_policy.as_ref(), &roots, config)
-                        .ok()
-                })
-                .map(|policy| policy.write_paths)
-                .unwrap_or_default();
-            Some(crate::git_signer::SignerServer::start(
-                state.storage.clone(),
+    // The turn's sandbox, and the policy its commands run under: derived
+    // from the record here and again whenever the record's grants change,
+    // so each tool call runs under the policy a turn starting at that call
+    // would be given (turn/sandbox_policy.rs).
+    let turn_sandbox = Arc::new(
+        // Boxed: the source owns the turn's whole configuration, which
+        // would otherwise sit in every future that builds a dispatcher.
+        Box::pin(TurnSandbox::start(
+            PolicySource {
+                state: state.clone(),
+                config: config.clone(),
+                agent_config: agent_config.clone(),
+                session_metadata: session_metadata.cloned(),
+                topic_id,
+                active_workspace_attachment_id,
                 session_id,
                 turn_id,
-                signing.refusing_programs_under(&writable),
-            )?)
-        }
-        None => None,
-    };
-    let sandbox_build = build_turn_sandbox(
-        state,
-        config,
-        agent_config,
-        workspace_policy.as_ref(),
-        egress.clone(),
-        Some(&credentials),
-        signer.as_deref(),
-    )
-    .await?;
-    tracing::debug!(backend = ?sandbox_build.backend, "selected turn sandbox backend");
+                credentials: Arc::clone(&credentials),
+            },
+            egress.clone(),
+        ))
+        .await?,
+    );
+    let isolation = turn_sandbox.isolation().clone();
+    tracing::debug!(backend = ?turn_sandbox.backend(), "selected turn sandbox backend");
     // Python runs under the turn's own policy wherever the turn is
     // sandboxed, and wherever Python must be although the turn's sandbox
     // degraded. A turn whose sandbox the person switched off runs Python on
     // the host as it runs the shell; so does a degraded turn where Python
     // need not be sandboxed.
-    let python_config = if config.tools.python_execute.enabled
-        && sandbox_build.isolation != ExecutionIsolation::SandboxDisabled
+    let python_sandbox = (config.tools.python_execute.enabled
+        && isolation != ExecutionIsolation::SandboxDisabled
         && (config.tools.python_execute.require_sandbox
-            || sandbox_build.backend == SandboxBackend::Bubblewrap)
-    {
-        let roots = PolicyRoots::from_environment(&state.config_root)?;
-        let mut policy =
-            build_sandbox_config(agent_config, workspace_policy.as_ref(), &roots, config)?;
-        credentials.configure(&mut policy)?;
-        if let Some(signer) = &signer {
-            signer.configure(&mut policy)?;
-        }
-        Some(policy)
-    } else {
-        None
-    };
+            || turn_sandbox.backend() == SandboxBackend::Bubblewrap))
+        .then(|| Arc::clone(&turn_sandbox));
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback).
-    let process_placement = Arc::new(match sandbox_build.backend {
-        SandboxBackend::Bubblewrap | SandboxBackend::Fallback => {
-            let roots = PolicyRoots::from_environment(&state.config_root)?;
-            let config =
-                build_sandbox_config(agent_config, workspace_policy.as_ref(), &roots, config)?;
-            if sandbox_build.backend == SandboxBackend::Bubblewrap {
-                crate::plugin::process::ProcessPlacement::sandboxed(config)
-            } else {
-                crate::plugin::process::ProcessPlacement::fallback(config)
+    // boundary (declared, disabled, or the permitted fallback). It is placed
+    // under the policy this build derived, and a later change does not
+    // reach it.
+    let process_placement = Arc::new(
+        match (turn_sandbox.backend(), turn_sandbox.policy().await?) {
+            (SandboxBackend::Bubblewrap, Some(policy)) => {
+                crate::plugin::process::ProcessPlacement::sandboxed(policy.reach().clone())
             }
-        }
-        SandboxBackend::None | SandboxBackend::TestHarness => {
-            crate::plugin::process::ProcessPlacement::plain()
-        }
-    });
-    let sandbox = sandbox_build.sandbox;
+            (SandboxBackend::Fallback, Some(policy)) => {
+                crate::plugin::process::ProcessPlacement::fallback(policy.reach().clone())
+            }
+            _ => crate::plugin::process::ProcessPlacement::plain(),
+        },
+    );
+    let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
+        .runs_tools()
+        .then(|| Arc::clone(&turn_sandbox) as Arc<dyn Sandbox>);
     let sandbox_guard = sandbox
         .as_ref()
         .map(|sandbox| SandboxGuard::new(sandbox.clone()));
@@ -1592,14 +1636,12 @@ pub(crate) async fn build_gateway_dispatcher(
     )));
     // A turn the person runs without the sandbox confines nothing, its
     // Python's network included.
-    let python_egress =
-        egress.filter(|_| sandbox_build.isolation != ExecutionIsolation::SandboxDisabled);
+    let python_egress = egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled);
     let python_execution = crate::tool_executor::PythonExecution {
-        sandbox: python_config,
+        sandbox: python_sandbox,
         egress: python_egress,
         dispatcher: Arc::new(nested_dispatcher),
         credentials,
-        signer,
     };
 
     let session_dispatcher = Arc::new(
@@ -1630,38 +1672,52 @@ pub(crate) async fn build_gateway_dispatcher(
             .with_process_placement(process_placement),
         )),
         sandbox_guard,
-        isolation: sandbox_build.isolation,
+        isolation,
     })
 }
 
-/// Record in the audit trail that a build's tools run without a sandbox:
-/// `execution_sandbox_disabled` where the configuration switched it off,
-/// `execution_isolation_degraded` with its reason where a sandbox meant to
-/// run could not. A sandboxed build records nothing here.
-pub(crate) async fn record_unsandboxed_execution(
+/// The scopes a build runs under: its topic and its agent, whose own
+/// configuration files overlay the install's.
+pub(crate) struct BuildScopes<'a> {
+    pub(crate) topic_id: Option<Uuid>,
+    pub(crate) agent_id: &'a str,
+}
+
+/// The audit a build leaves before anything runs in it: a degraded
+/// sandbox's event, and any change the configuration files of the scopes it
+/// runs under hold that the trail does not yet record.
+pub(crate) async fn record_build_audit(
+    state: &AppState,
+    isolation: &ExecutionIsolation,
+    execution_context: &'static str,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+    scopes: BuildScopes<'_>,
+) -> Result<(), swage_core::GatewayError> {
+    record_degraded_execution(state, isolation, execution_context, session_id, turn_id).await?;
+    crate::security_settings::record_relaxations_set_in_files(
+        state,
+        scopes.topic_id,
+        scopes.agent_id,
+    )
+    .await
+}
+
+/// Record in the audit trail that a build's tools run without the sandbox
+/// they were meant to have: `execution_isolation_degraded` with its reason.
+/// A sandboxed build records nothing here, and neither does one whose
+/// sandbox the configuration switched off: that relaxation is recorded once,
+/// where the person made it, and each turn's own boundary reads
+/// `sandbox_disabled`.
+pub(crate) async fn record_degraded_execution(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
 ) -> Result<(), swage_core::GatewayError> {
-    let (id_prefix, event_kind, summary, metadata) = match isolation {
-        ExecutionIsolation::Isolated => return Ok(()),
-        ExecutionIsolation::SandboxDisabled => (
-            "sandbox-disabled",
-            "execution_sandbox_disabled",
-            "Execution ran with the sandbox switched off by configuration",
-            serde_json::json!({ "execution_context": execution_context }),
-        ),
-        ExecutionIsolation::Degraded { reason } => (
-            "sandbox-degradation",
-            "execution_isolation_degraded",
-            "Execution isolation was degraded",
-            serde_json::json!({
-                "execution_context": execution_context,
-                "reason": reason,
-            }),
-        ),
+    let ExecutionIsolation::Degraded { reason } = isolation else {
+        return Ok(());
     };
     let (entity_kind, entity_id) = turn_id.map_or_else(
         || {
@@ -1675,13 +1731,16 @@ pub(crate) async fn record_unsandboxed_execution(
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
-            id: format!("{id_prefix}-{}", Uuid::new_v4()),
+            id: format!("sandbox-degradation-{}", Uuid::new_v4()),
             session_id,
             entity_kind: entity_kind.into(),
             entity_id,
-            event_kind: event_kind.into(),
-            summary: summary.into(),
-            metadata,
+            event_kind: "execution_isolation_degraded".into(),
+            summary: "Execution isolation was degraded".into(),
+            metadata: serde_json::json!({
+                "execution_context": execution_context,
+                "reason": reason,
+            }),
         })
         .await?;
     Ok(())
@@ -1714,7 +1773,7 @@ pub(crate) fn call_hook_for(
 /// that names a tool must not name one the model cannot call. The gates are
 /// the ones the turn applies: the tool registered for the agent
 /// (`ToolRegistry::for_agent`), permitted by the resolved config with this
-/// session's approval grants (`build_permission_config`, as the dispatcher
+/// session's remembered answers (`build_permission_config`, as the dispatcher
 /// build and the Codex launch build it), and admitted by the device
 /// advertisement filter for the session's host
 /// (`build_gateway_advertisement_filter`). A granted tool that still needs
@@ -1728,9 +1787,7 @@ pub(crate) async fn turn_offered_tools(
     config: &swage_config::ResolvedConfig,
     agent_config: &AgentConfig,
     session_metadata: Option<&serde_json::Value>,
-    topic_id: Option<Uuid>,
-    session_id: Option<Uuid>,
-    session_approval_grants: &std::collections::HashSet<crate::state::ApprovalGrantKey>,
+    remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
 
@@ -1738,13 +1795,7 @@ pub(crate) async fn turn_offered_tools(
         .active_tool_dispatcher()
         .registry()
         .for_agent(&agent_config.agent_id);
-    let permissions = build_permission_config(
-        config,
-        &state.config,
-        topic_id,
-        session_id,
-        session_approval_grants,
-    );
+    let permissions = build_permission_config(config, &state.config, remembered_answers);
     let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
     let device = crate::device::resolve_device(state, session_metadata).await;
     let filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);
@@ -1773,6 +1824,8 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
 ) -> Result<GatewayDispatcherBuild, swage_core::GatewayError> {
     let session_id = request.session_id;
     let turn_id = request.turn_id;
+    let topic_id = request.topic_id;
+    let agent_id = request.agent_config.agent_id.clone();
     // A build made on a turn's behalf takes the revision serving now: it
     // has no turn snapshot of its own to read.
     let request = match request.call_hook {
@@ -1802,12 +1855,16 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     // delegated child, the sender's — so no turn row is stamped here: a turn's
     // own boundary is written where its dispatcher settles for it
     // (dispatcher_settlement.rs), never from a build made on its behalf.
-    record_unsandboxed_execution(
+    record_build_audit(
         state,
         &build.isolation,
         execution_context,
         session_id,
         turn_id,
+        BuildScopes {
+            topic_id,
+            agent_id: &agent_id,
+        },
     )
     .await?;
     Ok(build)
@@ -1816,7 +1873,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::tests::{MockStorage, make_state_with_session, make_state_with_storage};
+    use crate::turn::tests::{MockStorage, make_state_with_session};
 
     // Environment changes are confined to a subprocess, away from other tests.
     fn run_dispatcher_environment_case(name: &str, no_home: bool) -> bool {
@@ -2062,8 +2119,11 @@ mod tests {
             ));
             *state.runtime_tool_dispatcher.write().unwrap() =
                 Arc::new(ToolDispatcher::allow_all(vec![tool]));
-            let agent_config = AgentConfig::new("gateway")
-                .with_workspace(&workspace, vec![workspace.clone()]);
+            let agent_config = AgentConfig::new("gateway").with_tool_root(
+                &workspace,
+                vec![workspace.clone()],
+                crate::turn::ToolRootSource::ManagedScratch,
+            );
             let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
             let turn_id = Uuid::new_v4();
             let build = build_gateway_dispatcher(
@@ -2173,6 +2233,32 @@ mod tests {
         })
     }
 
+    /// What a turn with no topic and no session derives its policy from.
+    fn policy_source(
+        state: &AppState,
+        config: swage_config::ResolvedConfig,
+        agent_config: AgentConfig,
+    ) -> PolicySource {
+        let credentials = crate::git_credential::CredentialServer::start(
+            state.storage.clone(),
+            None,
+            None,
+            Some(agent_config.working_directory.clone()),
+        )
+        .unwrap();
+        PolicySource {
+            state: state.clone(),
+            config,
+            agent_config,
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+            credentials,
+        }
+    }
+
     fn codex_config() -> swage_config::ResolvedConfig {
         let mut config = swage_config::ResolvedConfig::default();
         config.providers.entries.insert(
@@ -2218,7 +2304,7 @@ mod tests {
     async fn degraded_execution_is_recorded_in_the_unified_audit_trail() {
         let (state, session_id) = make_state_with_session(Vec::new()).await;
         let turn_id = Uuid::new_v4();
-        record_unsandboxed_execution(
+        record_degraded_execution(
             &state,
             &ExecutionIsolation::Degraded {
                 reason: "fallback_sandbox_without_namespace_isolation".into(),
@@ -2251,18 +2337,10 @@ mod tests {
                 .await
                 .unwrap();
 
-        let build = build_turn_sandbox(
-            &state,
-            &config,
-            &agent_config,
-            None,
-            test_egress(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        record_turn_isolation(&state, &build.isolation, turn_id)
+        let build = TurnSandbox::start(policy_source(&state, config, agent_config), test_egress())
+            .await
+            .unwrap();
+        record_turn_isolation(&state, build.isolation(), turn_id)
             .await
             .unwrap();
 
@@ -2272,7 +2350,7 @@ mod tests {
             Some(swage_storage::TurnIsolation::SandboxDisabled),
             "a sandbox switched off by configuration is recorded as that, not as degraded"
         );
-        assert_eq!(build.backend, SandboxBackend::None);
+        assert_eq!(build.backend(), SandboxBackend::None);
     }
 
     #[tokio::test]
@@ -2285,27 +2363,22 @@ mod tests {
         config.sandbox.enabled = false;
         assert!(!config.sandbox.allow_degraded_execution);
 
-        let build = build_turn_sandbox(
-            &state,
-            &config,
-            &agent_config,
-            None,
-            test_egress(),
-            None,
-            None,
-        )
-        .await
-        .expect("switching the sandbox off is the choice itself; no opt-in is needed");
+        let build = TurnSandbox::start(policy_source(&state, config, agent_config), test_egress())
+            .await
+            .expect("switching the sandbox off is the choice itself; no opt-in is needed");
 
-        assert_eq!(build.isolation, ExecutionIsolation::SandboxDisabled);
+        assert_eq!(build.isolation(), &ExecutionIsolation::SandboxDisabled);
     }
 
     #[tokio::test]
     async fn unavailable_bubblewrap_selects_and_records_opted_in_fallback_sandbox() {
         let (state, session_id) = make_state_with_session(Vec::new()).await;
         let workspace = tempfile::tempdir().unwrap();
-        let agent_config = AgentConfig::new("gateway")
-            .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            workspace.path(),
+            vec![workspace.path().to_path_buf()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.allow_degraded_execution = true;
 
@@ -2313,14 +2386,18 @@ mod tests {
         // sandbox agent entrypoint. Backend construction and selection are the
         // behaviour under test; FallbackSandbox's real child process has its
         // own integration coverage in sandbox_entrypoint_integration.rs.
+        let policy = build_sandbox_config(
+            &agent_config,
+            None,
+            &PolicyRoots::from_environment(&state.config_root).unwrap(),
+            &config,
+        )
+        .unwrap();
         let build = build_turn_sandbox_for_backend_selection(
             &state,
             &config,
-            &agent_config,
-            None,
+            policy,
             test_egress(),
-            None,
-            None,
             false,
             false,
         )
@@ -2337,7 +2414,7 @@ mod tests {
         assert!(reason.contains("; unmasked: "), "{reason}");
 
         let turn_id = Uuid::new_v4();
-        record_unsandboxed_execution(
+        record_degraded_execution(
             &state,
             &build.isolation,
             "scheduled turn",
@@ -2353,43 +2430,6 @@ mod tests {
                     .as_str()
                     .is_some_and(|reason| reason.starts_with("bubblewrap_unavailable"))
         }));
-    }
-
-    #[tokio::test]
-    async fn unattended_degraded_dispatcher_fails_closed_when_audit_write_fails() {
-        let storage = Arc::new(MockStorage::new());
-        let (state, session_id) = make_state_with_storage(Vec::new(), storage.clone()).await;
-        storage.fail_audit_writes();
-
-        let mut config = swage_config::ResolvedConfig::default();
-        config.sandbox.enabled = false;
-        config.sandbox.allow_degraded_execution = true;
-        let workspace = tempfile::tempdir().unwrap();
-        let agent_config = AgentConfig::new("gateway")
-            .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
-        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
-
-        let result = build_gateway_dispatcher_for_unattended_execution(
-            &state,
-            GatewayDispatcherRequest {
-                config: &config,
-                agent_config: &agent_config,
-                session_metadata: None,
-                topic_id: None,
-                active_workspace_attachment_id: None,
-                ws_tx,
-                session_id: Some(session_id),
-                turn_id: Some(Uuid::new_v4()),
-                call_hook: None,
-            },
-            "scheduled turn",
-        )
-        .await;
-        let Err(error) = result else {
-            panic!("degraded execution must not receive a dispatcher without its audit record");
-        };
-
-        assert!(error.to_string().contains("injected audit write failure"));
     }
 
     #[tokio::test]
@@ -2428,8 +2468,8 @@ mod tests {
                 .iter()
                 .map(|event| event.event_kind.as_str())
                 .collect::<Vec<_>>(),
-            ["execution_sandbox_disabled"],
-            "a sandbox switched off on purpose is recorded as that and never as degraded"
+            Vec::<&str>::new(),
+            "a sandbox switched off on purpose is recorded where it was switched off, never per build and never as degraded"
         );
     }
 
@@ -2494,8 +2534,11 @@ mod tests {
             data_root: home.join(".swage"),
             environment,
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -2562,8 +2605,11 @@ mod tests {
             data_root: home.join(".swage"),
             environment: [("TMPDIR", workspace.join("tmp"))].into(),
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -2689,8 +2735,11 @@ mod tests {
             ]
             .into(),
         };
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -2798,6 +2847,255 @@ mod tests {
         assert_eq!(
             ssh_includes("Include \"/opt/my configs/a.conf\" 'b c' d\\ e ${HOME}/f # g\n"),
             vec!["/opt/my configs/a.conf", "b c", "d e", "${HOME}/f"]
+        );
+    }
+
+    #[test]
+    fn a_command_reaches_the_locations_the_person_allowed_with_their_access() {
+        use swage_protocol::client::question::{
+            LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        let data_root = home.join(".swage");
+        let reference = dir.path().join("reference");
+        let output = dir.path().join("output");
+        for path in [&workspace, &data_root, &reference, &output.join("drafts")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let place = QuestionPlace {
+            session_id: Uuid::from_u128(1),
+            topic_id: None,
+        };
+        let allowed = |path: &Path, access| RememberedAnswer {
+            subject: QuestionSubject::Location {
+                path: path.to_string_lossy().into_owned(),
+                access,
+            },
+            remembered_for: RememberedFor::Session {
+                session_id: place.session_id,
+            },
+        };
+        let answers = crate::question::SessionAnswers::applying(
+            [
+                allowed(&reference, LocationAccess::Read),
+                allowed(&data_root, LocationAccess::Read),
+                allowed(&output, LocationAccess::Read),
+                allowed(&output, LocationAccess::Write),
+                allowed(&output.join("drafts"), LocationAccess::Read),
+            ],
+            &place,
+        );
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: sandbox_path(&data_root),
+            environment: LocationEnvironment::default(),
+        };
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let mut workspace_policy = None;
+        grant_remembered_locations(
+            &mut workspace_policy,
+            &answers,
+            None,
+            Some(&[]),
+            &masked_paths(&roots),
+        );
+        let policy = build_sandbox_config(
+            &agent_config,
+            workspace_policy.as_ref(),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+
+        for read in [&reference, &data_root] {
+            let read = sandbox_path(read);
+            assert!(
+                policy.read_only_paths.contains(&read),
+                "{read:?}: {policy:?}"
+            );
+            assert!(!policy.write_paths.contains(&read), "{read:?}: {policy:?}");
+        }
+        // Answered for reading and for writing, it is writable, and no
+        // read-only mount of it or inside it covers that.
+        assert!(
+            policy.write_paths.contains(&sandbox_path(&output)),
+            "{:?}",
+            policy.write_paths
+        );
+        assert!(
+            !policy
+                .read_only_paths
+                .iter()
+                .any(|path| path.starts_with(sandbox_path(&output))),
+            "{:?}",
+            policy.read_only_paths
+        );
+
+        // A placed worker takes none of them.
+        let mut placed = None;
+        grant_remembered_locations(
+            &mut placed,
+            &answers,
+            Some(
+                &serde_json::json!({ (crate::turn::configuration::WORKER_PLACEMENT_CWD_METADATA_KEY): workspace }),
+            ),
+            Some(&[]),
+            &[],
+        );
+        assert!(placed.is_none());
+    }
+
+    /// A remembered answer reaches a command as it reaches the file tools:
+    /// a write answered beneath a read-only attachment stays read-only, a
+    /// read answered inside a writable attachment leaves it writable, and a
+    /// write answered for a parent leaves a private place inside it masked
+    /// while a read answered for that place opens it.
+    #[test]
+    fn remembered_locations_are_mounted_as_the_file_tools_reach_them() {
+        use swage_protocol::client::question::{
+            LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let home = dir.join("home");
+        let keys = home.join(".ssh");
+        let (read_only, writable) = (dir.join("project"), dir.join("drafts"));
+        for path in [&keys, &read_only.join("private"), &writable.join("notes")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let place = QuestionPlace {
+            session_id: Uuid::from_u128(1),
+            topic_id: None,
+        };
+        let allowed = |path: &Path, access| RememberedAnswer {
+            subject: QuestionSubject::Location {
+                path: path.to_string_lossy().into_owned(),
+                access,
+            },
+            remembered_for: RememberedFor::Session {
+                session_id: place.session_id,
+            },
+        };
+        let answers = crate::question::SessionAnswers::applying(
+            [
+                allowed(&read_only.join("private"), LocationAccess::Write),
+                allowed(&writable.join("notes"), LocationAccess::Read),
+                allowed(&home, LocationAccess::Write),
+                allowed(&keys, LocationAccess::Read),
+            ],
+            &place,
+        );
+        let attachment = |path: &Path, can_write| TrustedWorkspacePath {
+            path: path.to_path_buf(),
+            is_trusted: true,
+            can_read: true,
+            can_write,
+        };
+        let attachments = [attachment(&read_only, false), attachment(&writable, true)];
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: dir.join("data"),
+            environment: LocationEnvironment::default(),
+        };
+        let masks = masked_paths(&roots);
+        assert!(masks.contains(&sandbox_path(&keys)), "{masks:?}");
+        let mut workspace_policy = Some(TrustedWorkspacePolicy {
+            attachments: attachments.to_vec(),
+            ..TrustedWorkspacePolicy::default()
+        });
+        grant_remembered_locations(
+            &mut workspace_policy,
+            &answers,
+            None,
+            Some(&attachments),
+            &masks,
+        );
+        let granted = |path: &Path| {
+            workspace_policy
+                .as_ref()
+                .unwrap()
+                .attachments
+                .iter()
+                .find(|grant| grant.path == path)
+                .cloned()
+                .unwrap_or_else(|| panic!("{path:?} is granted"))
+        };
+        assert!(!granted(&read_only.join("private")).can_write);
+        assert!(granted(&writable.join("notes")).can_write);
+        assert!(granted(&home).can_write);
+        assert!(!granted(&keys).can_write);
+
+        // An untrusted read-only attachment beneath a writable answer is held
+        // read-only for commands, as the file tools refuse a write there; one
+        // behind a private place stays hidden by its mask.
+        let untrusted = home.join("vendor");
+        let behind_mask = keys.join("vendor");
+        for path in [&untrusted, &behind_mask] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let restricting = |path: &Path| TrustedWorkspacePath {
+            path: path.to_path_buf(),
+            is_trusted: false,
+            can_read: true,
+            can_write: false,
+        };
+        let declared = [
+            attachments[0].clone(),
+            attachments[1].clone(),
+            restricting(&untrusted),
+            restricting(&behind_mask),
+        ];
+        let mut held = Some(TrustedWorkspacePolicy {
+            attachments: attachments.to_vec(),
+            ..TrustedWorkspacePolicy::default()
+        });
+        grant_remembered_locations(&mut held, &answers, None, Some(&declared), &masks);
+        hold_read_only_attachments(&mut held, &declared, &masks);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &writable,
+            vec![writable.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            held.as_ref(),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            sandbox.write_paths.contains(&sandbox_path(&home)),
+            "{:?}",
+            sandbox.write_paths
+        );
+        assert!(
+            sandbox.read_only_paths.contains(&sandbox_path(&untrusted)),
+            "{:?}",
+            sandbox.read_only_paths
+        );
+        assert!(
+            !sandbox
+                .read_only_paths
+                .contains(&sandbox_path(&behind_mask)),
+            "{:?}",
+            sandbox.read_only_paths
+        );
+
+        // Where the attachments cannot be read, no answer is written through.
+        let mut unread = None;
+        grant_remembered_locations(&mut unread, &answers, None, None, &masks);
+        assert!(
+            unread
+                .unwrap()
+                .attachments
+                .iter()
+                .all(|grant| !grant.can_write)
         );
     }
 

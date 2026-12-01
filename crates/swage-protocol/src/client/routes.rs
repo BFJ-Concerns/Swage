@@ -35,6 +35,7 @@ use super::{
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
     },
+    question::RememberedAnswerListResponse,
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
         ModelDiscoveryResponse, RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
@@ -1368,6 +1369,57 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SecuritySettingsResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_remembered_answers",
+            method: Method::Get,
+            path: "/api/remembered-answers",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List every answer the install remembers, wherever it applies.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<RememberedAnswerListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_topic_remembered_answers",
+            method: Method::Get,
+            path: "/api/topics/{id}/remembered-answers",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the answers remembered for a topic.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<RememberedAnswerListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "forget_remembered_answer",
+            method: Method::Delete,
+            path: "/api/remembered-answers/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Forget a remembered answer, so that what it allowed is asked about again.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 204,
+                body: None,
             },
         },
         Route {

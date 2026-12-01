@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
+use swage_protocol::client::question::{AnswerScope, QuestionSubject, RememberedAnswer};
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
 
@@ -2001,50 +2002,12 @@ impl FromStr for ApprovalState {
     }
 }
 
-/// The category of gate that triggered the approval request.
+/// A persisted question to the person — one row in the `approval_requests`
+/// table.
 ///
-/// Determines which of the optional `tool_*` / `hook_name` fields on
-/// `ApprovalRequest` are populated.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalKind {
-    /// Approval was triggered by a tool dispatch gate.
-    Tool,
-    /// Approval was triggered by a filesystem location gate.
-    Location,
-    /// Approval was triggered by a hook outcome.
-    Hook,
-}
-
-impl std::fmt::Display for ApprovalKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            ApprovalKind::Tool => "tool",
-            ApprovalKind::Location => "location",
-            ApprovalKind::Hook => "hook",
-        };
-        write!(f, "{s}")
-    }
-}
-
-impl FromStr for ApprovalKind {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "tool" => Ok(ApprovalKind::Tool),
-            "location" => Ok(ApprovalKind::Location),
-            "hook" => Ok(ApprovalKind::Hook),
-            other => Err(format!("unknown approval kind: {other}")),
-        }
-    }
-}
-
-/// A persisted approval request — one row in the `approval_requests` table.
-///
-/// Created when an agent turn hits an approval gate (tool dispatch or hook).
-/// The turn is suspended in `TurnState::AwaitingApproval` until this record
-/// reaches a terminal state (Approved / Rejected / Expired).
+/// Created when an agent turn reaches a gate. The turn is suspended in
+/// `TurnState::AwaitingApproval` until this record reaches a terminal state
+/// (Approved / Rejected / Expired).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: Uuid,
@@ -2052,21 +2015,27 @@ pub struct ApprovalRequest {
     pub turn_id: Uuid,
     /// Agent that triggered the gate.
     pub agent_id: String,
-    /// Whether this is a tool-dispatch gate or a hook gate.
-    pub kind: ApprovalKind,
-    /// Populated when `kind == Tool`.
+    /// What the person is asked to allow. Its kind, the answers it offers
+    /// and what a remembered answer to it covers all follow from this
+    /// (`swage_protocol::client::question`).
+    pub subject: QuestionSubject,
+    /// The scopes an allowing answer may be given, as the question was
+    /// raised with them. A decision with any other scope is refused.
+    pub offered: Vec<AnswerScope>,
+    /// The tool whose call raised the question, where a call did.
     pub tool_name: Option<String>,
-    /// Tool call arguments, if available, for display in the approval UI.
+    /// That call's arguments, for display with the question.
     pub tool_arguments: Option<serde_json::Value>,
-    /// Populated when `kind == Hook`.
+    /// The hook that asked for the review, where one did.
     pub hook_name: Option<String>,
     /// Human-readable description of what is being approved.
     pub prompt: String,
-    /// Additional structured context for the approval UI (e.g. environment).
+    /// Further detail the asker supplies for display with the question.
     pub context: Option<serde_json::Value>,
     pub state: ApprovalState,
-    /// Wall-clock time at which this request expires.
-    pub timeout_at: DateTime<Utc>,
+    /// When the question's timer runs out, or `None` where it has none and
+    /// waits until answered.
+    pub timeout_at: Option<DateTime<Utc>>,
     /// What happens when the timeout fires without a decision.
     pub timeout_policy: swage_core::ApprovalTimeoutPolicy,
     /// Free-text reason provided by the approver (or by the timeout handler).
@@ -2084,54 +2053,27 @@ pub struct ApprovalRequest {
 pub struct NewApprovalRequest {
     pub turn_id: Uuid,
     pub agent_id: String,
-    pub kind: ApprovalKind,
+    pub subject: QuestionSubject,
+    pub offered: Vec<AnswerScope>,
     pub tool_name: Option<String>,
     pub tool_arguments: Option<serde_json::Value>,
     pub hook_name: Option<String>,
     pub prompt: String,
     pub context: Option<serde_json::Value>,
-    pub timeout_at: DateTime<Utc>,
+    pub timeout_at: Option<DateTime<Utc>>,
     pub timeout_policy: swage_core::ApprovalTimeoutPolicy,
 }
 
-impl NewApprovalRequest {
-    pub fn validate(&self) -> Result<(), StorageError> {
-        match self.kind {
-            ApprovalKind::Tool => {
-                if self.tool_name.is_none() {
-                    return Err(StorageError::ConstraintViolation(
-                        "tool approvals require tool_name".into(),
-                    ));
-                }
-                if self.hook_name.is_some() {
-                    return Err(StorageError::ConstraintViolation(
-                        "tool approvals must not set hook_name".into(),
-                    ));
-                }
-            }
-            ApprovalKind::Location => {
-                if self.context.is_none() {
-                    return Err(StorageError::ConstraintViolation(
-                        "location approvals require context".into(),
-                    ));
-                }
-            }
-            ApprovalKind::Hook => {
-                if self.hook_name.is_none() && self.tool_name.is_none() {
-                    return Err(StorageError::ConstraintViolation(
-                        "hook approvals require hook_name or tool_name".into(),
-                    ));
-                }
-                if self.tool_arguments.is_some() && self.tool_name.is_none() {
-                    return Err(StorageError::ConstraintViolation(
-                        "hook approvals must not set tool_arguments without tool_name".into(),
-                    ));
-                }
-            }
-        }
-
-        Ok(())
-    }
+/// An allowing answer as the store keeps it: what it allows, the sessions
+/// it allows it in, and the question it was given to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRememberedAnswer {
+    pub id: Uuid,
+    pub answer: RememberedAnswer,
+    /// The question the answer was given to. Absent once that question's
+    /// record has gone with its session.
+    pub approval_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3128,76 +3070,6 @@ mod tests {
     #[test]
     fn approval_state_from_str_unknown_errors() {
         assert!("bogus".parse::<ApprovalState>().is_err());
-    }
-
-    // --- ApprovalKind round-trips ---
-
-    #[test]
-    fn approval_kind_display_from_str_round_trip() {
-        let kinds = [ApprovalKind::Tool, ApprovalKind::Hook];
-        for kind in &kinds {
-            let s = kind.to_string();
-            let parsed: ApprovalKind = s.parse().expect("round-trip should succeed");
-            assert_eq!(kind, &parsed, "round-trip failed for {s}");
-        }
-    }
-
-    #[test]
-    fn approval_kind_from_str_unknown_errors() {
-        assert!("bogus".parse::<ApprovalKind>().is_err());
-    }
-
-    // --- ApprovalRequest struct constructibility ---
-
-    #[test]
-    fn approval_request_is_constructible() {
-        use swage_core::ApprovalTimeoutPolicy;
-
-        let id = Uuid::new_v4();
-        let turn_id = Uuid::new_v4();
-        let now = Utc::now();
-        let req = ApprovalRequest {
-            id,
-            turn_id,
-            agent_id: "agent-1".to_string(),
-            kind: ApprovalKind::Tool,
-            tool_name: Some("shell".to_string()),
-            tool_arguments: Some(serde_json::json!({"cmd": "ls"})),
-            hook_name: None,
-            prompt: "Approve shell?".to_string(),
-            context: None,
-            state: ApprovalState::Pending,
-            timeout_at: now,
-            timeout_policy: ApprovalTimeoutPolicy::Reject,
-            decision_reason: None,
-            created_at: now,
-            decided_at: None,
-        };
-        assert_eq!(req.id, id);
-        assert_eq!(req.kind, ApprovalKind::Tool);
-        assert_eq!(req.state, ApprovalState::Pending);
-    }
-
-    #[test]
-    fn new_approval_request_is_constructible() {
-        use swage_core::ApprovalTimeoutPolicy;
-
-        let turn_id = Uuid::new_v4();
-        let now = Utc::now();
-        let req = NewApprovalRequest {
-            turn_id,
-            agent_id: "agent-2".to_string(),
-            kind: ApprovalKind::Hook,
-            tool_name: None,
-            tool_arguments: None,
-            hook_name: Some("pre_exec".to_string()),
-            prompt: "Approve hook?".to_string(),
-            context: Some(serde_json::json!({"step": "init"})),
-            timeout_at: now,
-            timeout_policy: ApprovalTimeoutPolicy::Interrupt,
-        };
-        assert_eq!(req.turn_id, turn_id);
-        assert_eq!(req.kind, ApprovalKind::Hook);
     }
 
     #[test]

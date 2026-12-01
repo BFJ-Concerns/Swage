@@ -101,14 +101,17 @@ impl Tool for PluginTool {
                         .to_owned(),
                 )
             })?;
-            Some(NestedToolRuntime::new(
-                Arc::clone(dispatcher),
-                gateway_ctx.ws_tx().clone(),
-                Arc::clone(gateway_ctx.storage()),
-                turn_id,
-                call_id.clone(),
-                serialise_tool_context(ctx),
-            ))
+            Some(
+                NestedToolRuntime::new(
+                    Arc::clone(dispatcher),
+                    gateway_ctx.ws_tx().clone(),
+                    Arc::clone(gateway_ctx.storage()),
+                    turn_id,
+                    call_id.clone(),
+                    serialise_tool_context(ctx),
+                )
+                .with_app_state(gateway_ctx.app_state().cloned()),
+            )
         } else {
             None
         };

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
@@ -264,7 +265,13 @@ fn parse_changes(
         validate_object_keys(change, &["path", "edits"], tool_name)?;
         let requested_path = parse_change_path(change, tool_name)?.to_owned();
         let resolved = resolve_context_path(ctx, &requested_path).map_err(|_| {
-            location_approval_error(tool_name, ctx, &requested_path, "write", false)
+            location_approval_error(
+                tool_name,
+                ctx,
+                &requested_path,
+                LocationAccess::Write,
+                false,
+            )
         })?;
         if !seen_paths.insert(resolved.path.clone()) {
             return Err(invalid(
@@ -329,7 +336,12 @@ fn parse_edit_operation(edit: &Value, tool_name: &str) -> Result<FileEditOperati
                 })
                 .transpose()?
                 .unwrap_or(false);
-            if edit.get("heading").is_some() {
+            // A model filling in every field of the shape sends `heading: ""` here; that names no
+            // section, so it reads as the field left out.
+            if edit
+                .get("heading")
+                .is_some_and(|heading| heading.as_str().is_none_or(|text| !text.trim().is_empty()))
+            {
                 return Err(invalid(
                     tool_name,
                     "edit.heading is only valid for section edits",
@@ -375,8 +387,13 @@ fn parse_required_heading(edit: &Value, tool_name: &str) -> Result<String, ToolE
         .ok_or_else(|| invalid(tool_name, "edit.heading must be a non-empty heading"))
 }
 
+/// A model that fills in every field of an edit's shape sends `replace_all: false` on a section
+/// edit; that asks for nothing, so only a value that would change the edit is refused.
 fn reject_replace_all_for_section(edit: &Value, tool_name: &str) -> Result<(), ToolError> {
-    if edit.get("replace_all").is_some() {
+    if edit
+        .get("replace_all")
+        .is_some_and(|value| value != &Value::Bool(false))
+    {
         return Err(invalid(
             tool_name,
             "edit.replace_all is only valid for type=replace",
@@ -839,6 +856,75 @@ mod tests {
         );
     }
 
+    /// The edits `gpt-6.2-sol` sends on the Responses API, which fill in every field of the shape.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn edits_with_every_field_filled_in_apply() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("note.md"),
+            "colour: red\n\n## Plan\n\nOld plan.",
+        )
+        .unwrap();
+
+        tool()
+            .execute(
+                edit(
+                    "note.md",
+                    vec![
+                        json!({
+                            "type": "replace",
+                            "old_text": "red",
+                            "new_text": "blue",
+                            "heading": "",
+                            "replace_all": false
+                        }),
+                        json!({
+                            "type": "replace_section",
+                            "old_text": "Old plan.",
+                            "new_text": "New plan.",
+                            "heading": "Plan",
+                            "replace_all": false
+                        }),
+                    ],
+                ),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "colour: blue\n\n## Plan\n\nNew plan."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replace_refuses_a_heading_that_names_a_section() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("note.md"), "## Plan\n\nOld plan.").unwrap();
+
+        let err = tool()
+            .execute(
+                edit(
+                    "note.md",
+                    vec![json!({
+                        "type": "replace",
+                        "old_text": "Old plan.",
+                        "new_text": "New plan.",
+                        "heading": "Plan"
+                    })],
+                ),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("only valid for section edits"),
+            "got: {err}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn replace_section_preserves_heading_for_body_only_replacement() {
         let dir = TempDir::new().unwrap();
@@ -996,7 +1082,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval { ref access, .. } if access == "write"
+                ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Write,
+                    ..
+                }
             ),
             "got: {err}"
         );

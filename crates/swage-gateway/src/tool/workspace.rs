@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use swage_core::ToolError;
+use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
@@ -196,15 +197,153 @@ fn create_output_file(_base: &Path, _relative: &Path) -> io::Result<std::fs::Fil
     ))
 }
 
+/// A place the file tools open only through a grant at or beneath it,
+/// never through a broader one that contains it — as the sandbox masks it
+/// from a command (`turn::masked_paths`): the gateway's own data root, and
+/// the stores of keys, credentials and session sockets in the operator's
+/// home.
+pub(crate) struct PrivatePlace {
+    path: PathBuf,
+    is_data_root: bool,
+}
+
+/// The private places of the gateway a tool runs in. A context with no
+/// gateway behind it — a device's receiver, a nested tool's — has none:
+/// its own host enforces its roots.
+pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
+    let Some(state) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|gateway| gateway.app_state())
+    else {
+        return Vec::new();
+    };
+    // As the sandbox places it (`PolicyRoots::from_environment`).
+    let data_root = state
+        .config_root
+        .canonicalize()
+        .unwrap_or_else(|_| state.config_root.clone());
+    // Without a home the operator's stores cannot be placed; the data root
+    // still can.
+    let masked = crate::turn::PolicyRoots::from_environment(&state.config_root)
+        .map(|roots| crate::turn::masked_paths(&roots))
+        .unwrap_or_else(|_| vec![data_root.clone()]);
+    masked
+        .into_iter()
+        .map(|path| PrivatePlace {
+            is_data_root: path == data_root,
+            path,
+        })
+        .collect()
+}
+
+/// Whether `path`, reached through `root`, is in a private place that root
+/// does not open.
+pub(crate) fn hidden_from(root: &Path, path: &Path, private: &[PrivatePlace]) -> bool {
+    private
+        .iter()
+        .any(|place| path.starts_with(&place.path) && !root.starts_with(&place.path))
+}
+
+/// The private places `root` does not open, which a walk of the tree under
+/// it passes by.
+pub(crate) fn closed_places(ctx: &dyn ToolContext, root: &Path) -> Vec<PathBuf> {
+    private_places(ctx)
+        .into_iter()
+        .filter(|place| !root.starts_with(&place.path))
+        .map(|place| place.path)
+        .collect()
+}
+
+/// What a person is told a location holds before they allow it, where it
+/// is, holds or lies in private places: the data root, then every other
+/// private place it reaches, each named once by its outermost path.
+fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
+    let reached: Vec<&PrivatePlace> = private
+        .iter()
+        .filter(|place| path.starts_with(&place.path) || place.path.starts_with(path))
+        .collect();
+    let relation = |place: &Path| {
+        if path == place {
+            "This is"
+        } else if path.starts_with(place) {
+            "This is inside"
+        } else {
+            "This contains"
+        }
+    };
+    let mut sentences = Vec::new();
+    if let Some(data_root) = reached.iter().find(|place| place.is_data_root) {
+        let relation = relation(&data_root.path);
+        sentences.push(if relation == "This is" {
+            "This is Swage's own data root, which holds its database, its memory pages and its secret store.".to_owned()
+        } else {
+            format!(
+                "{relation} Swage's own data root ({}), which holds its database, its memory pages and its secret store.",
+                data_root.path.display()
+            )
+        });
+    }
+    let others: Vec<&Path> = reached
+        .iter()
+        .filter(|place| !place.is_data_root)
+        .map(|place| place.path.as_path())
+        .collect();
+    let outermost: Vec<&Path> = others
+        .iter()
+        .copied()
+        .filter(|place| {
+            !others
+                .iter()
+                .any(|other| other != place && place.starts_with(other))
+        })
+        .collect();
+    const KEPT: &str =
+        "keys, credentials or session sockets that commands in the sandbox are never shown";
+    match outermost.as_slice() {
+        [] => {}
+        [place] if path == *place => {
+            sentences.push(format!("This is a private place, which holds {KEPT}."))
+        }
+        [place] => sentences.push(format!(
+            "{} a private place ({}), which holds {KEPT}.",
+            relation(place),
+            place.display()
+        )),
+        places => sentences.push(format!(
+            "This contains private places ({}), which hold {KEPT}.",
+            places
+                .iter()
+                .map(|place| place.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
 pub fn location_approval_error(
     tool_name: &str,
     ctx: &dyn ToolContext,
     requested: &str,
-    access: &str,
+    access: LocationAccess,
     directory_target: bool,
 ) -> ToolError {
+    let private = private_places(ctx);
     let path = approval_root_for_request(ctx, requested, directory_target)
         .unwrap_or_else(|| PathBuf::from(requested));
+    // A private place the directory asked about would not open — a masked
+    // file such as `~/.netrc` beside it — is asked about itself, so that
+    // allowing the question opens what was asked for.
+    let path = resolve_request(ctx, requested)
+        .and_then(|target| closed_place_holding(&target, &path, &private))
+        .unwrap_or(path);
+    let holds = private_place_note(&path, &private);
+    let within_private = private
+        .iter()
+        .filter(|place| path.starts_with(&place.path))
+        .max_by_key(|place| place.path.components().count())
+        .map(|place| place.path.to_string_lossy().into_owned());
     let Some(path) = path.to_str() else {
         return ToolError::ExecutionFailed {
             name: tool_name.to_string(),
@@ -217,7 +356,9 @@ pub fn location_approval_error(
     ToolError::RequiresLocationApproval {
         name: tool_name.to_string(),
         path: path.to_owned(),
-        access: access.to_string(),
+        access,
+        holds,
+        within_private,
         timeout_secs: None,
         timeout_policy: None,
     }
@@ -244,10 +385,16 @@ pub fn resolve_context_path(
     } else {
         working_directory.join(requested)
     };
+    let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
         match validate_path(&root, &candidate) {
-            Ok(path) => return Ok(ResolvedToolPath { root, path }),
+            Ok(path) if !hidden_from(&root, &path, &private) => {
+                return Ok(ResolvedToolPath { root, path });
+            }
+            Ok(path) => {
+                last_error = Some(format!("Path is in a private place: {}", path.display()));
+            }
             Err(error) => last_error = Some(error),
         }
     }
@@ -268,10 +415,16 @@ pub fn resolve_new_context_path(
     } else {
         working_directory.join(requested)
     };
+    let private = private_places(ctx);
     let mut last_error = None;
     for root in allowed_roots {
         match validate_new_path(&root, &candidate) {
-            Ok(path) => return Ok(ResolvedToolPath { root, path }),
+            Ok(path) if !hidden_from(&root, &path, &private) => {
+                return Ok(ResolvedToolPath { root, path });
+            }
+            Ok(path) => {
+                last_error = Some(format!("Path is in a private place: {}", path.display()));
+            }
             Err(error) => last_error = Some(error),
         }
     }
@@ -719,6 +872,12 @@ fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
     for path in ctx.allowed_paths() {
         let root = if !path.exists() {
             resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy())?
+        } else if path.is_file() {
+            // A single file allowed on its own, such as a masked one the
+            // person was asked about.
+            path.canonicalize().map_err(|error| {
+                format!("Granted file is unavailable: {}: {error}", path.display())
+            })?
         } else {
             canonical_existing_root(path)?
         };
@@ -819,11 +978,8 @@ fn sanitise_path_segment(value: &str) -> String {
     }
 }
 
-fn approval_root_for_request(
-    ctx: &dyn ToolContext,
-    requested: &str,
-    directory_target: bool,
-) -> Option<PathBuf> {
+/// The path a tool asked for, absolute and with every link followed.
+fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
     let raw = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
     } else {
@@ -831,7 +987,24 @@ fn approval_root_for_request(
             .ok()?
             .join(requested)
     };
-    let resolved = resolve_existing_prefix(&normalise_path(&raw), requested).ok()?;
+    resolve_existing_prefix(&normalise_path(&raw), requested).ok()
+}
+
+/// The private place holding `target` that a grant of `root` would not
+/// open, if there is one.
+fn closed_place_holding(target: &Path, root: &Path, private: &[PrivatePlace]) -> Option<PathBuf> {
+    private
+        .iter()
+        .find(|place| target.starts_with(&place.path) && !root.starts_with(&place.path))
+        .map(|place| place.path.clone())
+}
+
+fn approval_root_for_request(
+    ctx: &dyn ToolContext,
+    requested: &str,
+    directory_target: bool,
+) -> Option<PathBuf> {
+    let resolved = resolve_request(ctx, requested)?;
     // Missing parents are part of the requested location, not a reason to
     // grant access to a broader existing ancestor.
     if resolved.is_dir() || (directory_target && !resolved.exists()) {
@@ -1042,7 +1215,11 @@ mod tests {
             if write { "file_write" } else { "file_read" },
             &ctx,
             request,
-            if write { "write" } else { "read" },
+            if write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            },
             false,
         );
         let ToolError::RequiresLocationApproval { path, .. } = error else {
@@ -1090,7 +1267,7 @@ mod tests {
         assert!(resolve_context_path(&ctx, "plan").is_err());
 
         let ToolError::RequiresLocationApproval { path, .. } =
-            location_approval_error("file_read", &ctx, "plan", "read", false)
+            location_approval_error("file_read", &ctx, "plan", LocationAccess::Read, false)
         else {
             panic!("location approval expected");
         };
@@ -1318,7 +1495,13 @@ mod tests {
             turn_id: None,
         };
         let requested = "../missing/deep/report.md";
-        let root = match location_approval_error("file_write", &ctx, requested, "write", false) {
+        let root = match location_approval_error(
+            "file_write",
+            &ctx,
+            requested,
+            LocationAccess::Write,
+            false,
+        ) {
             ToolError::RequiresLocationApproval { path, .. } => path,
             other => panic!("expected location approval, got {other:?}"),
         };
@@ -1354,7 +1537,7 @@ mod tests {
                     name,
                     &ctx,
                     "../missing-Annexe",
-                    "read",
+                    LocationAccess::Read,
                     directory_target,
                 );
                 let ToolError::RequiresLocationApproval { path, .. } = error else {
@@ -1414,6 +1597,160 @@ mod tests {
     }
 }
 
+/// A workspace that holds the gateway's data root opens it to the file tools
+/// no more than it opens it to a sandboxed command.
+#[cfg(test)]
+mod private_place_tests {
+    use super::*;
+    use crate::tool::Tool;
+    use std::sync::Arc;
+    use swage_storage::{SessionStore, SqliteStorage, TopicStore};
+
+    fn workspace_holding_the_data_root(
+        dir: &Path,
+        allowed_paths: Vec<PathBuf>,
+    ) -> crate::tool_executor::GatewayToolContext {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let session = futures::executor::block_on(async {
+            let topic = storage.general_scope().await.unwrap();
+            storage
+                .create_session(swage_storage::fixtures::new_session(topic.id))
+                .await
+                .unwrap()
+        });
+        let state = crate::state::AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            dir.join("data"),
+        );
+        let mut base = swage_tool::context::MockToolContext::new("agent", session.id.to_string());
+        base.working_directory = dir.to_path_buf();
+        base.allowed_paths = allowed_paths;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tx,
+            storage as Arc<dyn swage_storage::Storage>,
+        )
+        .with_app_state(Some(state))
+    }
+
+    /// A masked file is asked about itself, and allowing it opens it,
+    /// where allowing the directory beside it would not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_masked_file_is_asked_about_and_opened_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        std::fs::write(dir.join(".netrc"), "machine example").unwrap();
+        let netrc = dir.join(".netrc");
+        let private = [PrivatePlace {
+            path: netrc.clone(),
+            is_data_root: false,
+        }];
+        assert_eq!(
+            closed_place_holding(&netrc, &dir, &private),
+            Some(netrc.clone())
+        );
+        assert_eq!(closed_place_holding(&netrc, &netrc, &private), None);
+        assert!(hidden_from(&dir, &netrc, &private));
+        assert!(!hidden_from(&netrc, &netrc, &private));
+
+        // A file granted on its own is a root the file tools read through.
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.join("ws");
+        std::fs::create_dir(&ctx.working_directory).unwrap();
+        ctx.allowed_paths = vec![netrc.clone()];
+        let resolved = resolve_context_path(&ctx, netrc.to_str().unwrap()).unwrap();
+        assert_eq!(resolved.path, netrc);
+        assert!(resolve_context_path(&ctx, dir.join("other").to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_location_that_contains_several_private_places_names_each() {
+        let place = |path: &str, is_data_root| PrivatePlace {
+            path: PathBuf::from(path),
+            is_data_root,
+        };
+        let private = [
+            place("/home/u/.ssh", false),
+            place("/home/u/.aws", false),
+            place("/home/u/.aws/credentials", false),
+            place("/home/u/.swage", true),
+        ];
+        let note = private_place_note(Path::new("/"), &private).unwrap();
+        assert_eq!(
+            note,
+            "This contains Swage's own data root (/home/u/.swage), which holds its database, \
+             its memory pages and its secret store. This contains private places \
+             (/home/u/.ssh, /home/u/.aws), which hold keys, credentials or session sockets \
+             that commands in the sandbox are never shown."
+        );
+        let inside = private_place_note(Path::new("/home/u/.ssh/config.d"), &private).unwrap();
+        assert!(
+            inside.starts_with("This is inside a private place (/home/u/.ssh)"),
+            "{inside}"
+        );
+        assert_eq!(private_place_note(Path::new("/srv"), &private), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_data_root_is_asked_about_and_says_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/config.toml"), "needle = 1").unwrap();
+        std::fs::write(dir.join("notes.txt"), "needle here").unwrap();
+        let ctx = workspace_holding_the_data_root(&dir, vec![dir.clone()]);
+
+        let read = crate::tool::file_read::FileReadTool {
+            max_output_bytes: 1 << 20,
+        }
+        .execute(json!({"path": "data/config.toml"}), &ctx)
+        .await;
+        let Err(ToolError::RequiresLocationApproval {
+            path,
+            access,
+            holds,
+            ..
+        }) = read
+        else {
+            panic!("a read of the data root must be asked about: {read:?}");
+        };
+        assert_eq!(PathBuf::from(&path), dir.join("data"));
+        assert_eq!(access, LocationAccess::Read);
+        let holds = holds.expect("the question says what the location holds");
+        assert!(
+            holds.contains("database") && holds.contains("secret store"),
+            "{holds}"
+        );
+
+        let found = crate::tool::file_search::FileSearchTool {
+            max_output_bytes: 1 << 20,
+        }
+        .execute(json!({"pattern": "needle"}), &ctx)
+        .await
+        .unwrap();
+        let output = found["output"].as_str().unwrap();
+        assert!(output.contains("notes.txt"), "{output}");
+        assert!(!output.contains("config.toml"), "{output}");
+
+        // Allowed, the data root is reached through its own grant.
+        let allowed = workspace_holding_the_data_root(&dir, vec![dir.clone(), dir.join("data")]);
+        let read = crate::tool::file_read::FileReadTool {
+            max_output_bytes: 1 << 20,
+        }
+        .execute(json!({"path": "data/config.toml"}), &allowed)
+        .await
+        .unwrap();
+        assert!(read["output"].as_str().unwrap().contains("needle = 1"));
+    }
+}
+
 #[cfg(test)]
 mod regression_tests {
     use super::*;
@@ -1440,7 +1777,13 @@ mod regression_tests {
             approval_root_for_request(&ctx, "new/notes", false).unwrap(),
             root.join("new")
         );
-        let error = location_approval_error("file_write", &ctx, "unapproved/notes", "write", false);
+        let error = location_approval_error(
+            "file_write",
+            &ctx,
+            "unapproved/notes",
+            LocationAccess::Write,
+            false,
+        );
         assert!(
             matches!(error, ToolError::ExecutionFailed { ref message, .. } if message.contains("non-UTF-8")),
             "a display path became approval authority: {error:?}"
@@ -1602,7 +1945,13 @@ mod regression_tests {
             );
         } else {
             assert!(
-                matches!(result, Err(ToolError::RequiresLocationApproval { ref access, .. }) if access == "write"),
+                matches!(
+                    result,
+                    Err(ToolError::RequiresLocationApproval {
+                        access: LocationAccess::Write,
+                        ..
+                    })
+                ),
                 "former scratch requires a separate write grant: {result:?}"
             );
         }
@@ -1645,7 +1994,13 @@ mod regression_tests {
         .execute(json!({"path": scratch.path().join("notes.txt")}), &ctx)
         .await;
         assert!(
-            matches!(outside, Err(ToolError::RequiresLocationApproval { ref access, .. }) if access == "read"),
+            matches!(
+                outside,
+                Err(ToolError::RequiresLocationApproval {
+                    access: LocationAccess::Read,
+                    ..
+                })
+            ),
             "output grant exposed earlier scratch content: {outside:?}"
         );
     }

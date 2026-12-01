@@ -23,7 +23,7 @@ use swage_config::{CommunicationConfig, ResolvedConfig};
 use swage_hook::HookRegistry;
 use swage_provider::{LlmProvider, UnsupportedVoiceProvider, VoiceProvider};
 use swage_storage::{
-    model::{ApprovalKind, ApprovalRequest, NewAuditEvent},
+    model::NewAuditEvent,
     store::{Storage, TopicStore},
 };
 
@@ -141,17 +141,16 @@ pub struct AppState {
     /// The sender is claimed under the map lock; an empty slot means another
     /// request owns the decision, rather than that the gate was abandoned.
     pub approval_channels: Arc<Mutex<HashMap<Uuid, ApprovalWaiter>>>,
-    /// Runtime-only approval grants created by "allow for this session".
-    ///
-    /// These are intentionally process-local: they affect newly built turn
-    /// dispatchers until the gateway exits, without rewriting user config.
-    pub session_approval_grants: Arc<Mutex<HashSet<ApprovalGrantKey>>>,
     /// Optional lifecycle hooks honoured by gateway-owned execution paths.
     pub hook_registry: Option<Arc<HookRegistry>>,
     /// The installed plugins: their isolates, tools and enablement.
     pub plugins: Arc<crate::plugin::PluginService>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
+    /// The count of changes to what sandbox policies are derived from.
+    /// Whatever changes a grant in the record calls `changed()` on it, and
+    /// every running turn's sandbox follows (turn/sandbox_policy.rs).
+    pub(crate) sandbox_grants: crate::turn::SandboxGrants,
     /// Session routing map for external channels.
     pub channel_routes: Arc<AsyncMutex<HashMap<ChannelOrigin, Uuid>>>,
     /// Runtime presence for recent clients and registered devices.
@@ -371,10 +370,10 @@ impl AppState {
             shutdown_signal: CancellationToken::new(),
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
-            session_approval_grants: Arc::new(Mutex::new(HashSet::new())),
             hook_registry,
             plugins,
             turn_graph,
+            sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
             devices: Arc::new(AsyncMutex::new(DeviceRuntime::default())),
@@ -724,50 +723,6 @@ mod codex_runtime_audit_tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ApprovalGrantKey {
-    pub session_id: Option<Uuid>,
-    pub topic_id: Option<Uuid>,
-    pub kind: ApprovalKind,
-    pub name: String,
-    pub access: Option<String>,
-}
-
-impl ApprovalGrantKey {
-    pub fn from_approval(approval: &ApprovalRequest, session_id: Option<Uuid>) -> Option<Self> {
-        let name = match approval.kind {
-            ApprovalKind::Tool => approval.tool_name.clone(),
-            ApprovalKind::Hook => approval.hook_name.clone(),
-            ApprovalKind::Location => None,
-        }?;
-
-        Some(Self {
-            session_id,
-            topic_id: None,
-            kind: approval.kind.clone(),
-            name,
-            access: None,
-        })
-    }
-}
-
-impl ApprovalGrantKey {
-    pub fn location(
-        session_id: Option<Uuid>,
-        topic_id: Option<Uuid>,
-        path: impl Into<String>,
-        access: impl Into<String>,
-    ) -> Self {
-        Self {
-            session_id,
-            topic_id,
-            kind: ApprovalKind::Location,
-            name: path.into(),
-            access: Some(access.into()),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -829,7 +784,7 @@ mod tests {
         sender
             .send(ApprovalDecision {
                 decision: ApprovalDecisionValue::Approved,
-                scope: swage_agent::approval::ApprovalDecisionScope::Once,
+                scope: swage_agent::approval::AnswerScope::Once,
                 reason: None,
             })
             .unwrap();

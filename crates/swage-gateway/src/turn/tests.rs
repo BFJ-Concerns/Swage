@@ -52,6 +52,58 @@ use crate::{
     websocket::ServerEvent,
 };
 use swage_core::ScopeLocation;
+use swage_protocol::client::question::{
+    AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+};
+
+/// Keep an allowing answer in the test store, as the decision route does.
+async fn remember_for_test(
+    state: &AppState,
+    subject: QuestionSubject,
+    remembered_for: RememberedFor,
+) -> Uuid {
+    state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject,
+                remembered_for,
+            },
+            None,
+        )
+        .await
+        .expect("remember the answer")
+        .id
+}
+
+fn location_question(path: &std::path::Path, access: LocationAccess) -> QuestionSubject {
+    QuestionSubject::Location {
+        path: path.to_string_lossy().into_owned(),
+        access,
+    }
+}
+
+fn tool_question(tool: &str) -> QuestionSubject {
+    QuestionSubject::ToolCall {
+        tool: tool.to_string(),
+    }
+}
+
+/// The answers a session at `place` runs under when the person has allowed
+/// `subject` for `remembered_for`.
+fn answers_at(
+    place: &QuestionPlace,
+    subject: QuestionSubject,
+    remembered_for: RememberedFor,
+) -> crate::question::SessionAnswers {
+    crate::question::SessionAnswers::applying(
+        [RememberedAnswer {
+            subject,
+            remembered_for,
+        }],
+        place,
+    )
+}
 
 #[test]
 fn provider_response_witness_is_appended_without_content_fields() {
@@ -2950,7 +3002,6 @@ pub(crate) struct MockStorage {
     pub(crate) db: Mutex<InMemoryDb>,
     remove_completed_turn_on_read: AtomicBool,
     fail_turn_state_writes: AtomicBool,
-    fail_turn_state_write_at: AtomicUsize,
     turn_state_write_calls: AtomicUsize,
     idle_thread_state_write_calls: AtomicUsize,
     fail_inbound_audit_writes: AtomicBool,
@@ -3452,7 +3503,7 @@ impl swage_storage::SessionVariableStore for MockStorage {
 pub(crate) struct InMemoryDb {
     pub(crate) topics: HashMap<Uuid, Topic>,
     pub(crate) thread_branches: Vec<swage_storage::ThreadBranch>,
-    pub(crate) approval_memory: std::collections::HashSet<(Uuid, String, String)>,
+    pub(crate) remembered_answers: Vec<swage_storage::StoredRememberedAnswer>,
     pub(crate) sessions: HashMap<Uuid, Session>,
     pub(crate) devices: HashMap<String, DeviceRegistration>,
     pub(crate) channel_links: HashMap<(String, String, String), ChannelLink>,
@@ -3486,7 +3537,6 @@ impl MockStorage {
             db: Mutex::new(InMemoryDb::default()),
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
-            fail_turn_state_write_at: AtomicUsize::new(0),
             turn_state_write_calls: AtomicUsize::new(0),
             idle_thread_state_write_calls: AtomicUsize::new(0),
             fail_inbound_audit_writes: AtomicBool::new(false),
@@ -3530,10 +3580,6 @@ impl MockStorage {
 
     fn fail_turn_state_writes(&self) {
         self.fail_turn_state_writes.store(true, Ordering::SeqCst);
-    }
-
-    fn fail_turn_state_write_at(&self, call: usize) {
-        self.fail_turn_state_write_at.store(call, Ordering::SeqCst);
     }
 
     pub(crate) fn turn_state_write_calls(&self) -> usize {
@@ -5522,10 +5568,8 @@ impl TurnStore for MockStorage {
         if state == TurnState::Interrupted {
             self.interrupted_turn_writes.fetch_add(1, Ordering::SeqCst);
         }
-        let call = self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.fail_turn_state_writes.load(Ordering::SeqCst)
-            || self.fail_turn_state_write_at.load(Ordering::SeqCst) == call
-        {
+        self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_turn_state_writes.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
                 "injected turn state write failure".into(),
             ));
@@ -6049,7 +6093,8 @@ impl ApprovalStore for MockStorage {
             id: Uuid::new_v4(),
             turn_id: approval.turn_id,
             agent_id: approval.agent_id,
-            kind: approval.kind,
+            subject: approval.subject,
+            offered: approval.offered,
             tool_name: approval.tool_name,
             tool_arguments: approval.tool_arguments,
             hook_name: approval.hook_name,
@@ -6176,31 +6221,55 @@ impl ApprovalStore for MockStorage {
         Ok(count)
     }
 
-    async fn remember_approval(
+    async fn remember_answer(
         &self,
-        session_id: Uuid,
-        tool_name: &str,
-        request_fingerprint: &str,
-    ) -> Result<(), StorageError> {
-        self.db.lock().await.approval_memory.insert((
-            session_id,
-            tool_name.to_string(),
-            request_fingerprint.to_string(),
-        ));
-        Ok(())
+        answer: swage_protocol::client::question::RememberedAnswer,
+        approval_id: Option<Uuid>,
+    ) -> Result<swage_storage::StoredRememberedAnswer, StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(kept) = db
+            .remembered_answers
+            .iter()
+            .find(|kept| kept.answer == answer)
+        {
+            return Ok(kept.clone());
+        }
+        let stored = swage_storage::StoredRememberedAnswer {
+            id: Uuid::new_v4(),
+            answer,
+            approval_id,
+            created_at: chrono::Utc::now(),
+        };
+        db.remembered_answers.push(stored.clone());
+        Ok(stored)
     }
 
-    async fn has_approval_memory(
+    async fn remembered_answers(
         &self,
-        session_id: Uuid,
-        tool_name: &str,
-        request_fingerprint: &str,
-    ) -> Result<bool, StorageError> {
-        Ok(self.db.lock().await.approval_memory.contains(&(
-            session_id,
-            tool_name.to_string(),
-            request_fingerprint.to_string(),
-        )))
+        place: swage_protocol::client::question::QuestionPlace,
+    ) -> Result<Vec<swage_storage::StoredRememberedAnswer>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .remembered_answers
+            .iter()
+            .filter(|kept| kept.answer.remembered_for.includes(&place))
+            .cloned()
+            .collect())
+    }
+
+    async fn every_remembered_answer(
+        &self,
+    ) -> Result<Vec<swage_storage::StoredRememberedAnswer>, StorageError> {
+        Ok(self.db.lock().await.remembered_answers.clone())
+    }
+
+    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
+        let mut db = self.db.lock().await;
+        let kept = db.remembered_answers.len();
+        db.remembered_answers.retain(|answer| answer.id != id);
+        Ok(db.remembered_answers.len() < kept)
     }
 }
 
@@ -9184,7 +9253,7 @@ async fn approved_sandbox_fallback_build_failure_clears_active_turn() {
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: swage_agent::approval::ApprovalDecisionScope::Once,
+            scope: swage_agent::approval::AnswerScope::Once,
             reason: None,
         })
         .expect("approval decision should be delivered");
@@ -9268,10 +9337,16 @@ async fn approved_sandbox_degradation_resumes_to_tool_approval_and_completion() 
         match event {
             ServerEvent::ApprovalRequired {
                 approval_id,
-                kind,
+                subject: QuestionSubject::Unsandboxed,
+                offered,
                 tool_name,
                 ..
-            } if kind == "hook" => {
+            } => {
+                assert_eq!(
+                    offered,
+                    [AnswerScope::Session],
+                    "running without the sandbox is answered for the session"
+                );
                 assert!(
                     !saw_degradation_approval,
                     "the sandbox fallback should require one degradation approval"
@@ -9286,17 +9361,17 @@ async fn approved_sandbox_degradation_resumes_to_tool_approval_and_completion() 
                     .expect("degradation approval channel should be registered")
                     .send(swage_agent::ApprovalDecision {
                         decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                        scope: swage_agent::approval::ApprovalDecisionScope::Once,
+                        scope: swage_agent::approval::AnswerScope::Once,
                         reason: None,
                     })
                     .expect("degradation approval should resume the turn");
             }
             ServerEvent::ApprovalRequired {
                 approval_id,
-                kind,
+                subject: QuestionSubject::ToolCall { .. },
                 tool_name,
                 ..
-            } if kind == "tool" => {
+            } => {
                 assert!(
                     saw_degradation_approval,
                     "ordinary tool approval must follow the accepted degradation approval"
@@ -9311,7 +9386,7 @@ async fn approved_sandbox_degradation_resumes_to_tool_approval_and_completion() 
                     .expect("tool approval channel should be registered")
                     .send(swage_agent::ApprovalDecision {
                         decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                        scope: swage_agent::approval::ApprovalDecisionScope::Once,
+                        scope: swage_agent::approval::AnswerScope::Once,
                         reason: None,
                     })
                     .expect("tool approval should resume execution");
@@ -9552,41 +9627,6 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
     )
     .await
     .expect("an active workspace is a deliberate unattended tool root");
-}
-
-#[tokio::test]
-async fn degradation_audit_and_terminal_state_failure_clears_active_turn() {
-    let storage = Arc::new(MockStorage::new());
-    storage.fail_audit_writes();
-    storage.fail_turn_state_write_at(1);
-    let mut config = swage_config::ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
-    let (state, session_id) =
-        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
-
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let error = process_turn(
-        &state,
-        session_id,
-        None,
-        "message".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect_err("the injected degradation terminal-state write must fail");
-    assert!(
-        error
-            .to_string()
-            .contains("injected turn state write failure"),
-        "unexpected error: {error}"
-    );
-    assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
-        "degradation audit failure must release the turn guard"
-    );
 }
 
 // -----------------------------------------------------------------------
@@ -10152,9 +10192,9 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         vec![swage_config::model::RequireApprovalEntry::Simple(
             MEMORY_READ_TOOL.into(),
         )];
-    let no_grants = std::collections::HashSet::new();
+    let no_answers = crate::question::SessionAnswers::default();
     assert!(
-        turn_offered_tools(&state, &gated, &agent_config, None, None, None, &no_grants,)
+        turn_offered_tools(&state, &gated, &agent_config, None, &no_answers)
             .await
             .is_offered(MEMORY_READ_TOOL),
         "the agent runtime offers a gated tool and pauses for the approval"
@@ -10163,33 +10203,28 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     let mut codex = codex_turn_config();
     codex.tools.permissions = gated.tools.permissions.clone();
     assert!(
-        !turn_offered_tools(&state, &codex, &agent_config, None, None, None, &no_grants,)
+        !turn_offered_tools(&state, &codex, &agent_config, None, &no_answers)
             .await
             .is_offered(MEMORY_READ_TOOL),
         "the Codex runtime withholds a gated tool"
     );
 
-    let session_id = Uuid::new_v4();
-    let granted = std::collections::HashSet::from([crate::state::ApprovalGrantKey {
-        session_id: Some(session_id),
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
         topic_id: None,
-        kind: swage_storage::model::ApprovalKind::Tool,
-        name: MEMORY_READ_TOOL.into(),
-        access: None,
-    }]);
+    };
+    let allowed = answers_at(
+        &place,
+        tool_question(MEMORY_READ_TOOL),
+        RememberedFor::Session {
+            session_id: place.session_id,
+        },
+    );
     assert!(
-        turn_offered_tools(
-            &state,
-            &codex,
-            &agent_config,
-            None,
-            None,
-            Some(session_id),
-            &granted,
-        )
-        .await
-        .is_offered(MEMORY_READ_TOOL),
-        "a session's grant lifts the gate and the Codex runtime offers the tool"
+        turn_offered_tools(&state, &codex, &agent_config, None, &allowed)
+            .await
+            .is_offered(MEMORY_READ_TOOL),
+        "a remembered answer lifts the gate and the Codex runtime offers the tool"
     );
 }
 
@@ -12201,7 +12236,7 @@ async fn attended_turn_prompts_and_records_rejected_granted_tool_call() {
         .expect("approval decision channel should be registered")
         .send(swage_agent::ApprovalDecision {
             decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
-            scope: swage_agent::approval::ApprovalDecisionScope::Once,
+            scope: swage_agent::approval::AnswerScope::Once,
             reason: Some("operator declined".into()),
         })
         .expect("rejection should be delivered");
@@ -12330,7 +12365,7 @@ async fn approval_resumption_keeps_structured_tool_messages() {
     approval_sender
         .send(swage_agent::ApprovalDecision {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: swage_agent::approval::ApprovalDecisionScope::Once,
+            scope: swage_agent::approval::AnswerScope::Once,
             reason: None,
         })
         .expect("approval decision should be delivered");
@@ -13749,16 +13784,13 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
     )
     .with_worktree_root(fixture.path().join("worker-worktrees"))
     .with_test_sandbox();
-    state
-        .session_approval_grants
-        .lock()
-        .expect("location approval grants")
-        .insert(crate::state::ApprovalGrantKey::location(
-            None,
-            Some(topic.id),
-            attachment.to_string_lossy(),
-            "read",
-        ));
+    remember_for_test(
+        &state,
+        location_question(&attachment, LocationAccess::Read),
+        // The fixture's session has no topic, so no answer is kept for one.
+        RememberedFor::Everywhere,
+    )
+    .await;
 
     let outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
@@ -18055,68 +18087,98 @@ fn prompt_rule_from_instructions_string_matches_flat_prepend() {
 /// Convenience for invoking the private build_permission_config from tests
 /// without having to repeat the full ResolvedConfig wiring.
 fn build_permission_config_for_test(config: &swage_config::ResolvedConfig) -> PermissionConfig {
-    super::build_permission_config(
-        config,
-        config,
-        None,
-        None,
-        &std::collections::HashSet::new(),
-    )
+    super::build_permission_config(config, config, &crate::question::SessionAnswers::default())
 }
 
 #[test]
-fn topic_scoped_approval_grant_only_removes_gate_for_matching_topic() {
+fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
     let matching_topic_id = Uuid::new_v4();
-    let other_topic_id = Uuid::new_v4();
     let mut config = swage_config::ResolvedConfig::default();
     config.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "file_write".into(),
         )];
+    let remembered_for = RememberedFor::Topic {
+        topic_id: matching_topic_id,
+    };
+    let permissions_at = |topic_id: Option<Uuid>| {
+        let place = QuestionPlace {
+            session_id: Uuid::new_v4(),
+            topic_id,
+        };
+        super::build_permission_config(
+            &config,
+            &config,
+            &answers_at(&place, tool_question("file_write"), remembered_for),
+        )
+    };
 
-    let grants = std::collections::HashSet::from([crate::state::ApprovalGrantKey {
-        session_id: None,
-        topic_id: Some(matching_topic_id),
-        kind: swage_storage::model::ApprovalKind::Tool,
-        name: "file_write".into(),
-        access: None,
-    }]);
-
-    let matching =
-        super::build_permission_config(&config, &config, Some(matching_topic_id), None, &grants);
-    let other =
-        super::build_permission_config(&config, &config, Some(other_topic_id), None, &grants);
-    let no_topic = super::build_permission_config(&config, &config, None, None, &grants);
-
-    assert!(matching.require_approval.is_empty());
-    assert_eq!(other.require_approval.len(), 1);
-    assert_eq!(no_topic.require_approval.len(), 1);
+    assert!(
+        permissions_at(Some(matching_topic_id))
+            .require_approval
+            .is_empty()
+    );
+    assert_eq!(
+        permissions_at(Some(Uuid::new_v4())).require_approval.len(),
+        1
+    );
+    assert_eq!(permissions_at(None).require_approval.len(), 1);
 }
 
 #[test]
-fn session_scoped_approval_grant_only_removes_gate_for_granting_session() {
+fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
     let granting_session_id = Uuid::new_v4();
-    let other_session_id = Uuid::new_v4();
     let mut config = swage_config::ResolvedConfig::default();
     config.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "file_write".into(),
         )];
-    let grants = std::collections::HashSet::from([crate::state::ApprovalGrantKey {
-        session_id: Some(granting_session_id),
+    let remembered_for = RememberedFor::Session {
+        session_id: granting_session_id,
+    };
+    let permissions_in = |session_id: Uuid| {
+        let place = QuestionPlace {
+            session_id,
+            topic_id: None,
+        };
+        super::build_permission_config(
+            &config,
+            &config,
+            &answers_at(&place, tool_question("file_write"), remembered_for),
+        )
+    };
+
+    assert!(
+        permissions_in(granting_session_id)
+            .require_approval
+            .is_empty()
+    );
+    assert_eq!(permissions_in(Uuid::new_v4()).require_approval.len(), 1);
+}
+
+#[test]
+fn allowing_a_location_leaves_every_tool_gate_in_place() {
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
         topic_id: None,
-        kind: swage_storage::model::ApprovalKind::Tool,
-        name: "file_write".into(),
-        access: None,
-    }]);
+    };
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "shell".into(),
+        )];
 
-    let granting =
-        super::build_permission_config(&config, &config, None, Some(granting_session_id), &grants);
-    let other =
-        super::build_permission_config(&config, &config, None, Some(other_session_id), &grants);
+    let permissions = super::build_permission_config(
+        &config,
+        &config,
+        &answers_at(
+            &place,
+            location_question(std::path::Path::new("/srv/data"), LocationAccess::Read),
+            RememberedFor::Everywhere,
+        ),
+    );
 
-    assert!(granting.require_approval.is_empty());
-    assert_eq!(other.require_approval.len(), 1);
+    assert_eq!(permissions.require_approval.len(), 1);
 }
 
 #[tokio::test]
@@ -18130,16 +18192,14 @@ async fn session_scoped_location_grant_only_authorises_granting_sessions_workers
         .expect("session query")
         .expect("granting session");
     let other_session_id = Uuid::new_v4();
-    state
-        .session_approval_grants
-        .lock()
-        .expect("location grants")
-        .insert(crate::state::ApprovalGrantKey::location(
-            Some(granting_session_id),
-            None,
-            location.path().to_string_lossy(),
-            "write",
-        ));
+    remember_for_test(
+        &state,
+        location_question(location.path(), LocationAccess::Write),
+        RememberedFor::Session {
+            session_id: granting_session_id,
+        },
+    )
+    .await;
 
     let authorised = resolve_authorised_worker_directory(
         &state,
@@ -18254,18 +18314,14 @@ async fn durable_worker_placement_rederives_write_and_fails_closed_after_revocat
         WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: placement.path(),
         WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: authority_context_id,
     }));
-    {
-        let mut grants = state
-            .session_approval_grants
-            .lock()
-            .expect("location grants");
-        grants.insert(crate::state::ApprovalGrantKey::location(
-            None,
-            Some(session.topic_id),
-            placement.path().to_string_lossy(),
-            "write",
-        ));
-    }
+    let write_answer = remember_for_test(
+        &state,
+        location_question(placement.path(), LocationAccess::Write),
+        RememberedFor::Session {
+            session_id: session.id,
+        },
+    )
+    .await;
 
     reauthorise_worker_placement_for_turn(&state, &mut session)
         .await
@@ -18279,19 +18335,19 @@ async fn durable_worker_placement_rederives_write_and_fails_closed_after_revocat
         Some(true)
     );
 
-    {
-        let mut grants = state
-            .session_approval_grants
-            .lock()
-            .expect("location grants");
-        grants.clear();
-        grants.insert(crate::state::ApprovalGrantKey::location(
-            None,
-            Some(session.topic_id),
-            placement.path().to_string_lossy(),
-            "read",
-        ));
-    }
+    state
+        .storage
+        .forget_answer(write_answer)
+        .await
+        .expect("forget the write answer");
+    let read_answer = remember_for_test(
+        &state,
+        location_question(placement.path(), LocationAccess::Read),
+        RememberedFor::Session {
+            session_id: session.id,
+        },
+    )
+    .await;
     reauthorise_worker_placement_for_turn(&state, &mut session)
         .await
         .expect("read-only placement remains authorised");
@@ -18306,10 +18362,10 @@ async fn durable_worker_placement_rederives_write_and_fails_closed_after_revocat
     );
 
     state
-        .session_approval_grants
-        .lock()
-        .expect("location grants")
-        .clear();
+        .storage
+        .forget_answer(read_answer)
+        .await
+        .expect("forget the read answer");
     let error = reauthorise_worker_placement_for_turn(&state, &mut session)
         .await
         .expect_err("revoked placement must fail closed");
@@ -18326,16 +18382,12 @@ async fn named_child_placement_rederives_revoked_write_access() {
         .await
         .expect("session query")
         .expect("session");
-    state
-        .session_approval_grants
-        .lock()
-        .expect("location grants")
-        .insert(crate::state::ApprovalGrantKey::location(
-            Some(session_id),
-            None,
-            placement.path().to_string_lossy(),
-            "read",
-        ));
+    remember_for_test(
+        &state,
+        location_question(placement.path(), LocationAccess::Read),
+        RememberedFor::Session { session_id },
+    )
+    .await;
     let authority_context_id = Uuid::new_v4();
     let metadata = serde_json::json!({
         WORKER_PLACEMENT_CWD_METADATA_KEY: placement.path(),
@@ -18403,7 +18455,11 @@ async fn delegation_rejects_missing_sender_turn_lineage() {
 
 #[test]
 fn sandbox_config_carries_the_session_shell_timeout_and_waits_for_its_reply() {
-    let agent = AgentConfig::new("agent").with_workspace(std::env::current_dir().unwrap(), vec![]);
+    let agent = AgentConfig::new("agent").with_tool_root(
+        std::env::current_dir().unwrap(),
+        vec![],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     for seconds in [1, 75] {
         let mut config = swage_config::ResolvedConfig::default();
         config.tools.shell_timeout_secs = seconds;
@@ -18544,7 +18600,11 @@ fn a_linked_worktree_writes_its_gitdir_and_the_repository_it_belongs_to() {
         "the common dir must be listed: {outside:?}"
     );
 
-    let agent_config = AgentConfig::new("worker").with_workspace(&worktree, vec![worktree.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &worktree,
+        vec![worktree.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let roots = PolicyRoots {
         home: temp_dir.path().join("home"),
         data_root: temp_dir.path().join("data-root"),
@@ -18587,8 +18647,11 @@ fn git_metadata_under_a_masked_path_is_left_masked() {
             format!("gitdir: {}\n", pointed_at.display()),
         )
         .unwrap();
-        let agent_config =
-            AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let policy = build_sandbox_config(
             &agent_config,
             None,
@@ -18634,7 +18697,11 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         environment: Default::default(),
     };
 
-    let at_ssh = AgentConfig::new("worker").with_workspace(&ssh, vec![ssh.clone()]);
+    let at_ssh = AgentConfig::new("worker").with_tool_root(
+        &ssh,
+        vec![ssh.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &at_ssh,
         None,
@@ -18653,7 +18720,11 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         policy.write_paths
     );
 
-    let at_root = AgentConfig::new("worker").with_workspace(&data_root, vec![data_root.clone()]);
+    let at_root = AgentConfig::new("worker").with_tool_root(
+        &data_root,
+        vec![data_root.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &at_root,
         None,
@@ -18664,7 +18735,11 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
     assert!(policy.masked_paths.contains(&sandbox_path(&data_root)));
     assert!(policy.write_paths.contains(&sandbox_path(&data_root)));
 
-    let above = AgentConfig::new("worker").with_workspace(&home, vec![home.clone()]);
+    let above = AgentConfig::new("worker").with_tool_root(
+        &home,
+        vec![home.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &above,
         None,
@@ -18804,8 +18879,11 @@ fn a_git_pointer_at_a_directory_that_is_not_git_metadata_grants_nothing() {
     )
     .unwrap();
     assert!(git_metadata_outside(&sandbox_path(&workspace)).is_empty());
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -18899,8 +18977,11 @@ fn the_policy_masks_private_home_paths_and_the_data_root_and_opens_the_shared_ca
     let workspace = home.join("project");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let roots = PolicyRoots {
         home: home.clone(),
         data_root: data_root.clone(),
@@ -18943,7 +19024,11 @@ fn the_policy_masks_private_home_paths_and_the_data_root_and_opens_the_shared_ca
     // secrets and other sessions beside it stay hidden.
     let inside = data_root.join("scratch").join("session-1");
     std::fs::create_dir_all(&inside).unwrap();
-    let granted = AgentConfig::new("worker").with_workspace(&inside, vec![inside.clone()]);
+    let granted = AgentConfig::new("worker").with_tool_root(
+        &inside,
+        vec![inside.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let sandbox_config = build_sandbox_config(
         &granted,
         None,
@@ -19006,8 +19091,11 @@ fn cargo_home_elsewhere_is_the_cache_granted_and_its_tokens_are_masked() {
         data_root: home.join(".swage"),
         environment: [("CARGO_HOME", cargo_home.clone())].into(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19059,8 +19147,11 @@ fn registry_credentials_are_masked_even_inside_a_writable_cache() {
         data_root: home.join(".swage"),
         environment: Default::default(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19098,8 +19189,11 @@ fn the_ssh_files_that_hold_no_key_reopen_read_only_and_the_keys_stay_masked() {
         data_root: home.join(".swage"),
         environment: Default::default(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19142,8 +19236,11 @@ fn the_shipped_skills_are_readable_beneath_the_masked_data_root() {
         data_root: sandbox_path(&data_root),
         environment: Default::default(),
     };
-    let agent_config =
-        AgentConfig::new("worker").with_workspace(&workspace, vec![workspace.clone()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        &workspace,
+        vec![workspace.clone()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     let policy = build_sandbox_config(
         &agent_config,
         None,
@@ -19174,8 +19271,11 @@ fn the_sandbox_shares_the_host_network_unless_the_setting_confines_it() {
         data_root: workspace.path().join("data-root"),
         environment: Default::default(),
     };
-    let agent_config = AgentConfig::new("worker")
-        .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+    let agent_config = AgentConfig::new("worker").with_tool_root(
+        workspace.path(),
+        vec![workspace.path().to_path_buf()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
     for (network, shared) in [
         (swage_config::SandboxNetwork::Open, true),
         (swage_config::SandboxNetwork::None, false),
@@ -19244,21 +19344,55 @@ fn worker_placement_replaces_other_filesystem_authority() {
     assert!(!sandbox_config.read_only_paths.contains(&sibling_workspace));
     assert!(!sandbox_config.write_paths.contains(&sibling_workspace));
 
-    let grants = std::collections::HashSet::from([crate::state::ApprovalGrantKey::location(
-        None,
-        None,
-        approved_location.to_string_lossy(),
-        "write",
-    )]);
-    let mut allowed_paths = vec![placement.clone()];
-    append_approved_location_paths(
-        &mut allowed_paths,
-        &grants,
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Some(&metadata),
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
+        topic_id: None,
+    };
+    let answers = answers_at(
+        &place,
+        location_question(&approved_location, LocationAccess::Write),
+        RememberedFor::Everywhere,
     );
+    let mut allowed_paths = vec![placement.clone()];
+    append_remembered_write_locations(&mut allowed_paths, &answers, Some(&metadata));
     assert_eq!(allowed_paths, vec![placement]);
+}
+
+#[test]
+fn only_a_location_allowed_for_writing_joins_the_allowed_paths() {
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
+        topic_id: None,
+    };
+    let remembered_for = RememberedFor::Session {
+        session_id: place.session_id,
+    };
+    let readable = std::path::Path::new("/srv/readable");
+    let writable = std::path::Path::new("/srv/writable");
+    let answers = crate::question::SessionAnswers::applying(
+        [
+            RememberedAnswer {
+                subject: location_question(readable, LocationAccess::Read),
+                remembered_for,
+            },
+            RememberedAnswer {
+                subject: location_question(writable, LocationAccess::Write),
+                remembered_for,
+            },
+        ],
+        &place,
+    );
+
+    let mut allowed_paths = Vec::new();
+    append_remembered_write_locations(&mut allowed_paths, &answers, None);
+
+    assert_eq!(
+        allowed_paths,
+        vec![writable.to_path_buf()],
+        "an allowed path grants writing, so a location allowed for reading stays outside"
+    );
+    assert!(answers.cover(&location_question(readable, LocationAccess::Read)));
+    assert!(!answers.cover(&location_question(readable, LocationAccess::Write)));
 }
 
 #[test]
@@ -21512,7 +21646,7 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = 7;
+    turn_config.hitl.timeout = Some(7);
     turn_config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let mut signals = state.broadcast.subscribe();
 
@@ -21567,7 +21701,7 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: swage_agent::approval::ApprovalDecisionScope::Once,
+            scope: swage_agent::approval::AnswerScope::Once,
             reason: None,
         })
         .expect("approval decision should be delivered");
@@ -21585,6 +21719,50 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         session_signals, 2,
         "one signal for the request, one for its answer"
     );
+}
+
+#[tokio::test]
+async fn running_unsandboxed_is_not_asked_again_in_a_session_that_allowed_it() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: threads[0].id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Pending,
+            user_input: Some("hello".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    remember_for_test(
+        &state,
+        QuestionSubject::Unsandboxed,
+        RememberedFor::Session { session_id },
+    )
+    .await;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let outcome = request_sandbox_degradation_approval(
+        &state,
+        SandboxDegradationApprovalRequest {
+            config: &state.config,
+            ws_tx: &tx,
+            session_id,
+            turn_id: turn.id,
+            agent_id: "gateway",
+            prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
+            context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
+            cancel_token: &CancellationToken::new(),
+        },
+    )
+    .await
+    .expect("the remembered answer settles the question");
+
+    assert_eq!(outcome, SandboxDegradationApproval::Approved);
+    assert!(rx.try_recv().is_err(), "no question is put to the person");
+    assert!(state.storage.list_all_pending().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -21636,7 +21814,7 @@ async fn sandbox_degradation_rejection_refuses_the_attended_fallback() {
         .expect("approval channel should be registered")
         .send(swage_agent::ApprovalDecision {
             decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
-            scope: swage_agent::approval::ApprovalDecisionScope::Once,
+            scope: swage_agent::approval::AnswerScope::Once,
             reason: Some("Keep isolation mandatory".into()),
         })
         .expect("rejection should be delivered");
@@ -21725,7 +21903,7 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = 0;
+    turn_config.hitl.timeout = Some(0);
     turn_config.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -21790,13 +21968,14 @@ fn approval_required_routes_to_ws_tx() {
             approval_id,
             turn_id,
             agent_id: "agent-1".to_string(),
-            kind: "tool".to_string(),
+            subject: tool_question("shell"),
+            offered: vec![AnswerScope::Once, AnswerScope::Session],
             tool_name: Some("shell".to_string()),
             tool_arguments: Some(serde_json::json!({"cmd": "ls"})),
             hook_name: None,
             prompt: "Allow shell?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         },
         &tx,
@@ -21807,14 +21986,16 @@ fn approval_required_routes_to_ws_tx() {
             approval_id: aid,
             turn_id: tid,
             agent_id,
-            kind,
+            subject,
+            offered,
             tool_name,
             ..
         } => {
             assert_eq!(aid, approval_id);
             assert_eq!(tid, turn_id);
             assert_eq!(agent_id, "agent-1");
-            assert_eq!(kind, "tool");
+            assert_eq!(subject, tool_question("shell"));
+            assert_eq!(offered, [AnswerScope::Once, AnswerScope::Session]);
             assert_eq!(tool_name, Some("shell".to_string()));
         }
         other => panic!("expected ApprovalRequired, got: {other:?}"),
@@ -21887,13 +22068,14 @@ fn approval_events_routed_to_ws_tx_not_broadcast() {
             approval_id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),
             agent_id: "agent-a".to_string(),
-            kind: "tool".to_string(),
+            subject: tool_question("shell"),
+            offered: vec![AnswerScope::Once],
             tool_name: None,
             tool_arguments: None,
             hook_name: None,
             prompt: "Allow?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         },
         &tx_a, // only agent-a's channel
@@ -23726,7 +23908,7 @@ async fn chat_completions_stream_at_a_responses_endpoint_fails_the_turn_naming_p
 async fn concurrent_approval_decisions(websocket: [bool; 2]) {
     use crate::error::{Json, Path};
     use axum::{extract::State, response::IntoResponse};
-    use swage_agent::approval::{ApprovalDecisionScope, ApprovalDecisionValue};
+    use swage_agent::approval::{AnswerScope, ApprovalDecisionValue};
 
     let storage = Arc::new(MockStorage::new());
     storage.pause_approved_writes.store(true, Ordering::SeqCst);
@@ -23826,7 +24008,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     Path(approval_id),
                     Json(crate::handlers::approvals::ApprovalDecisionRequest {
                         decision: ApprovalDecisionValue::Approved,
-                        scope: ApprovalDecisionScope::Once,
+                        scope: AnswerScope::Once,
                         reason: None,
                     }),
                 )
@@ -23912,10 +24094,7 @@ async fn approval_scope_concurrent_rest_and_websocket_decisions_release_one_oper
 /// The same barrier holds either the gateway's settlement or the agent's
 /// settlement, depending on the delivery ordering. The timeout writer wins
 /// while the receiver is still live; no wall-clock scheduling is involved.
-async fn approval_scope_deadline_race(
-    websocket: bool,
-    scope: swage_agent::approval::ApprovalDecisionScope,
-) {
+async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::approval::AnswerScope) {
     use crate::error::{Json, Path};
     use axum::{extract::State, response::IntoResponse};
     use swage_agent::approval::ApprovalDecisionValue;
@@ -23944,13 +24123,22 @@ async fn approval_scope_deadline_race(
         .create_approval(NewApprovalRequest {
             turn_id: turn.id,
             agent_id: "gateway".into(),
-            kind: swage_storage::ApprovalKind::Location,
+            subject: QuestionSubject::Location {
+                path,
+                access: LocationAccess::Write,
+            },
+            offered: vec![
+                AnswerScope::Once,
+                AnswerScope::Session,
+                AnswerScope::Topic,
+                AnswerScope::Everywhere,
+            ],
             tool_name: Some("file_write".into()),
             tool_arguments: None,
             hook_name: None,
             prompt: "Allow writing?".into(),
-            context: Some(serde_json::json!({"path": path, "access": "write"})),
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            context: None,
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -24019,25 +24207,26 @@ async fn approval_scope_deadline_race(
     let status = decision.await.unwrap();
     agent.await.unwrap();
     let row = storage.get_approval(approval.id).await.unwrap().unwrap();
-    let grants = state.session_approval_grants.lock().unwrap().len();
-    // Check the actual topic's persisted grants as well as the runtime cache.
-    let session = storage.get_session(session_id).await.unwrap().unwrap();
-    let persisted = storage
-        .list_workspace_attachments_by_topic(session.topic_id)
-        .await
-        .unwrap();
+    let remembered = storage.db.lock().await.remembered_answers.len();
     assert_eq!(
-        (row.state, grants, persisted.len(), status),
-        (ApprovalState::Expired, 0, 0, 409),
-        "expiry must win without installing a file grant or confirming the decision"
+        (row.state, remembered, status),
+        (ApprovalState::Expired, 0, 409),
+        "expiry must win without remembering an answer or confirming the decision"
     );
 }
 
-#[tokio::test]
-async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pending() {
-    use crate::error::{Json, Path};
-    use axum::extract::State;
-
+/// A question waiting in a session with no topic, raised as the turn's gate
+/// raises it: with the answers its subject offers there.
+async fn waiting_question(
+    subject: QuestionSubject,
+) -> (
+    AppState,
+    Arc<MockStorage>,
+    Uuid,
+    ApprovalRequest,
+    tokio::sync::oneshot::Receiver<swage_agent::ApprovalDecision>,
+    tempfile::TempDir,
+) {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) = make_state_with_provider_and_root(
@@ -24057,43 +24246,58 @@ async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pend
         })
         .await
         .unwrap();
+    let place = crate::question::question_place(&state, session_id)
+        .await
+        .unwrap();
+    assert_eq!(place.topic_id, None, "the fixture's session has no topic");
     let approval = storage
         .create_approval(NewApprovalRequest {
             turn_id: turn.id,
             agent_id: "gateway".into(),
-            kind: swage_storage::ApprovalKind::Tool,
-            tool_name: Some("shell".into()),
+            offered: subject.offered_scopes(&place),
+            subject,
+            tool_name: Some("file_read".into()),
             tool_arguments: None,
             hook_name: None,
-            prompt: "Allow shell?".into(),
+            prompt: "Allow?".into(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
         .unwrap();
-    let (sender, _receiver) = tokio::sync::oneshot::channel();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
     state
         .approval_channels
         .lock()
         .unwrap()
         .insert(approval.id, sender.into());
+    (state, storage, session_id, approval, receiver, root)
+}
+
+#[tokio::test]
+async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays_open() {
+    use crate::error::{Json, Path};
+    use axum::extract::State;
+
+    let (state, storage, _session_id, approval, _receiver, _root) =
+        waiting_question(tool_question("shell")).await;
 
     let Err(refused) = crate::handlers::approvals::decide_approval(
         State(state.clone()),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-            scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
+            scope: AnswerScope::Topic,
             reason: None,
         }),
     )
     .await
     else {
-        panic!("a topic approval in a general session was accepted");
+        panic!("an answer for a topic was accepted in a session with no topic");
     };
     assert!(
-        refused.message().contains("no topic"),
+        refused.message().contains("does not offer"),
         "{}",
         refused.message()
     );
@@ -24106,15 +24310,79 @@ async fn a_topic_approval_in_a_session_without_a_topic_is_refused_and_stays_pend
             .state,
         ApprovalState::Pending
     );
-    assert!(state.session_approval_grants.lock().unwrap().is_empty());
-    assert!(!root.path().join("general").join("config.toml").exists());
+    assert!(storage.db.lock().await.remembered_answers.is_empty());
+
+    crate::handlers::approvals::decide_approval(
+        State(state),
+        Path(approval.id),
+        Json(crate::handlers::approvals::ApprovalDecisionRequest {
+            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Session,
+            reason: None,
+        }),
+    )
+    .await
+    .expect("the refused answer left the question open for one it offers");
+}
+
+/// The worked kind, from the question to the remembered answer: a location
+/// allowed for reading, for the session, is kept as that and covers nothing
+/// else.
+#[tokio::test]
+async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
+    use crate::error::{Json, Path};
+    use axum::extract::State;
+
+    let location = std::path::Path::new("/srv/outside");
+    let (state, storage, session_id, approval, _receiver, _root) =
+        waiting_question(location_question(location, LocationAccess::Read)).await;
+
+    crate::handlers::approvals::decide_approval(
+        State(state.clone()),
+        Path(approval.id),
+        Json(crate::handlers::approvals::ApprovalDecisionRequest {
+            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Session,
+            reason: None,
+        }),
+    )
+    .await
+    .expect("the answer is taken");
+
+    let kept = storage.db.lock().await.remembered_answers.clone();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].approval_id, Some(approval.id));
+    assert_eq!(
+        kept[0].answer,
+        RememberedAnswer {
+            subject: location_question(location, LocationAccess::Read),
+            remembered_for: RememberedFor::Session { session_id },
+        }
+    );
+
+    let answers = crate::question::SessionAnswers::load(&state, Some(session_id), None).await;
+    assert!(answers.cover(&location_question(
+        &location.join("notes"),
+        LocationAccess::Read
+    )));
+    assert!(
+        !answers.cover(&location_question(location, LocationAccess::Write)),
+        "a later write to the location is asked about"
+    );
+    assert!(
+        !answers.cover(&tool_question("shell")),
+        "allowing a location leaves a tool's question in place"
+    );
+    let mut allowed_paths = Vec::new();
+    append_remembered_write_locations(&mut allowed_paths, &answers, None);
+    assert!(allowed_paths.is_empty());
 }
 
 #[tokio::test]
 async fn approval_scope_deadline_race_refuses_rest_session_grant() {
     tokio::time::timeout(
         Duration::from_secs(20),
-        approval_scope_deadline_race(false, swage_agent::approval::ApprovalDecisionScope::Session),
+        approval_scope_deadline_race(false, swage_agent::approval::AnswerScope::Session),
     )
     .await
     .unwrap();
@@ -24123,31 +24391,25 @@ async fn approval_scope_deadline_race_refuses_rest_session_grant() {
 async fn approval_scope_deadline_race_refuses_websocket_session_grant() {
     tokio::time::timeout(
         Duration::from_secs(20),
-        approval_scope_deadline_race(true, swage_agent::approval::ApprovalDecisionScope::Session),
+        approval_scope_deadline_race(true, swage_agent::approval::AnswerScope::Session),
     )
     .await
     .unwrap();
 }
 #[tokio::test]
-async fn approval_scope_deadline_race_refuses_rest_permanent_file_grant() {
+async fn approval_scope_deadline_race_refuses_rest_topic_file_grant() {
     tokio::time::timeout(
         Duration::from_secs(20),
-        approval_scope_deadline_race(
-            false,
-            swage_agent::approval::ApprovalDecisionScope::Permanent,
-        ),
+        approval_scope_deadline_race(false, swage_agent::approval::AnswerScope::Topic),
     )
     .await
     .unwrap();
 }
 #[tokio::test]
-async fn approval_scope_deadline_race_refuses_websocket_global_file_grant() {
+async fn approval_scope_deadline_race_refuses_websocket_everywhere_file_grant() {
     tokio::time::timeout(
         Duration::from_secs(20),
-        approval_scope_deadline_race(
-            true,
-            swage_agent::approval::ApprovalDecisionScope::PermanentGlobal,
-        ),
+        approval_scope_deadline_race(true, swage_agent::approval::AnswerScope::Everywhere),
     )
     .await
     .unwrap();
@@ -24218,10 +24480,10 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
         .approvals
         .get_mut(&approval_id)
         .unwrap()
-        .timeout_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        .timeout_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
     let response_failed = if websocket {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision", "approval_id":approval_id, "decision":"approved", "scope":"permanent"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true)))).await;
+        crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision", "approval_id":approval_id, "decision":"approved", "scope":"everywhere"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true)))).await;
         matches!(
             rx.recv().await,
             Some(ServerEvent::ApprovalDecisionError { .. })
@@ -24232,7 +24494,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
             Path(approval_id),
             Json(crate::handlers::approvals::ApprovalDecisionRequest {
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
-                scope: swage_agent::approval::ApprovalDecisionScope::Permanent,
+                scope: swage_agent::approval::AnswerScope::Topic,
                 reason: None,
             }),
         )
@@ -24693,7 +24955,7 @@ async fn settlement_empty_optional_targets_are_validation_failures() {
 async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
     use crate::error::{Json, Path};
     use axum::extract::State;
-    use swage_agent::approval::{ApprovalDecisionScope, ApprovalDecisionValue};
+    use swage_agent::approval::{AnswerScope, ApprovalDecisionValue};
     async fn send(state: AppState, session_id: Uuid, approval_id: Uuid, websocket: bool) -> bool {
         if websocket {
             let (tx, mut rx) = mpsc::unbounded_channel();
@@ -24708,7 +24970,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 Path(approval_id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
-                    scope: ApprovalDecisionScope::Once,
+                    scope: AnswerScope::Once,
                     reason: None,
                 }),
             )
@@ -24740,13 +25002,16 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
             .create_approval(NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".into(),
-                kind: swage_storage::ApprovalKind::Tool,
+                subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                    tool: "echo".into(),
+                },
+                offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("echo".into()),
                 tool_arguments: None,
                 hook_name: None,
                 prompt: "Allow echo?".into(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
             })
             .await
@@ -24924,7 +25189,7 @@ async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, U
     )
     .await;
     let mut config = state.active_config();
-    config.hitl.timeout = 1;
+    config.hitl.timeout = Some(1);
     config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     config.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(

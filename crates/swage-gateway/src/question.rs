@@ -1,0 +1,436 @@
+//! The gateway's handling of a question to the person: where one is asked,
+//! which remembered answers apply there, and keeping a new one.
+//!
+//! What a question is about, the answers it offers and what a remembered
+//! answer covers are defined once, in `swage_protocol::client::question`.
+//! Nothing here restates them, and nothing here differs by kind of question:
+//! the route that takes an answer keeps it with [`remember_answer`], and a
+//! turn reads what applies to it with [`SessionAnswers::load`].
+
+use std::path::{Path, PathBuf};
+
+use swage_core::GatewayError;
+use swage_protocol::client::question::{
+    AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
+    RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
+};
+use swage_storage::model::ApprovalRequest;
+use uuid::Uuid;
+
+use crate::{error::ApiError, state::AppState};
+
+/// Where a session's questions are asked: the session, and its topic where
+/// it runs under one. A session started without a topic belongs to the
+/// general scope, which is no topic to remember an answer for.
+pub(crate) async fn question_place(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<QuestionPlace, GatewayError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let topic =
+        state
+            .topic_store
+            .get(session.topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound {
+                id: session.topic_id,
+            })?;
+    Ok(QuestionPlace {
+        session_id,
+        topic_id: (!topic.is_general).then_some(topic.id),
+    })
+}
+
+/// The session a question was raised in.
+pub(crate) async fn question_session_id(
+    state: &AppState,
+    approval: &ApprovalRequest,
+) -> Result<Uuid, ApiError> {
+    let turn = state
+        .storage
+        .get_turn(approval.turn_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("turn", approval.turn_id))?;
+    let thread = state
+        .storage
+        .get(turn.thread_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("thread", turn.thread_id))?;
+    Ok(thread.session_id)
+}
+
+/// Keep the person's allowing answer to `approval` for the scope they
+/// chose. `Once` keeps nothing. The answer is kept as the question's own
+/// subject, so it covers what was asked, with the access that was asked.
+pub(crate) async fn remember_answer(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    scope: AnswerScope,
+) -> Result<(), ApiError> {
+    if scope.is_once() {
+        return Ok(());
+    }
+    let session_id = question_session_id(state, approval).await?;
+    let place = question_place(state, session_id).await?;
+    let Some(answer) = RememberedAnswer::given(approval.subject.clone(), scope, &place) else {
+        return Err(ApiError::validation(
+            "this answer cannot be remembered for that scope here".to_string(),
+        ));
+    };
+    state
+        .storage
+        .remember_answer(answer, Some(approval.id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    // A remembered location is a grant the turn's sandbox is derived from.
+    state.sandbox_grants.changed();
+    Ok(())
+}
+
+/// The root through which a remembered answer opens `path` for `access` in
+/// `session_id`'s session, read from the store at the moment of asking —
+/// for a caller without the turn's own gate, such as a Python program's
+/// nested call. An answer for a place outside `within_private`, the private
+/// place holding the path, does not open it (`FilesystemAuthority`); the
+/// call's tool still checks each attachment's write limit itself. A placed
+/// worker's directory is its whole filesystem authority, so its session
+/// opens nothing this way. A store that cannot be read opens nothing.
+pub(crate) async fn remembered_location_root(
+    state: &AppState,
+    session_id: Uuid,
+    path: &Path,
+    access: LocationAccess,
+    within_private: Option<&Path>,
+) -> Option<PathBuf> {
+    match state.storage.get_session(session_id).await {
+        Ok(Some(session))
+            if !crate::turn::worker_placement_metadata_present(session.metadata.as_ref()) => {}
+        Ok(_) => return None,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "cannot read the session to resolve a remembered location");
+            return None;
+        }
+    }
+    let remembered = SessionAnswers::load(state, Some(session_id), None)
+        .await
+        .locations();
+    let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
+    let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+        attachments: &[],
+        remembered: &remembered,
+        masked_paths: &masked_paths,
+    };
+    match authority.resolve(path, access) {
+        swage_tool::filesystem_authority::LocationDecision::Granted(root) => {
+            Some(root.to_path_buf())
+        }
+        _ => None,
+    }
+}
+
+/// Every answer the install remembers, for the person to read and forget.
+pub(crate) async fn list_remembered_answers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
+    remembered_answer_list(&state, |_| true).await
+}
+
+/// The answers remembered for one topic.
+pub(crate) async fn list_topic_remembered_answers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(topic_id): axum::extract::Path<Uuid>,
+) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
+    remembered_answer_list(&state, |remembered_for| {
+        *remembered_for == RememberedFor::Topic { topic_id }
+    })
+    .await
+}
+
+async fn remembered_answer_list(
+    state: &AppState,
+    listed: impl Fn(&RememberedFor) -> bool,
+) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
+    let answers = state
+        .storage
+        .every_remembered_answer()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .into_iter()
+        .filter(|stored| listed(&stored.answer.remembered_for))
+        .map(|stored| RememberedAnswerEntry {
+            id: stored.id,
+            subject: stored.answer.subject,
+            remembered_for: stored.answer.remembered_for,
+            remembered_at: stored.created_at.to_rfc3339(),
+        })
+        .collect();
+    Ok(axum::Json(RememberedAnswerListResponse { answers }))
+}
+
+/// Forget a remembered answer: what it allowed is asked about again from
+/// the next turn on. The store audits it.
+pub(crate) async fn forget_remembered_answer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    if state
+        .storage
+        .forget_answer(id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    {
+        // A forgotten location leaves the turns' sandboxes from their next
+        // call.
+        state.sandbox_grants.changed();
+        Ok(axum::http::StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("remembered answer", id))
+    }
+}
+
+/// The remembered answers that apply to one session's questions, as read
+/// when a turn is configured.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionAnswers {
+    /// The subjects the person has allowed for this session, each from an
+    /// answer whose scope includes it.
+    allowed: Vec<QuestionSubject>,
+}
+
+impl SessionAnswers {
+    /// Read what the person has allowed for `session_id`. Work with no
+    /// session of its own yet, such as a delegated turn, takes what was
+    /// allowed for every session of `topic_id` and for every session
+    /// everywhere, and nothing allowed for one particular session. A store
+    /// that cannot be read remembers nothing, so the person is asked again.
+    pub(crate) async fn load(
+        state: &AppState,
+        session_id: Option<Uuid>,
+        topic_id: Option<Uuid>,
+    ) -> Self {
+        let place = match session_id {
+            Some(session_id) => match question_place(state, session_id).await {
+                Ok(place) => place,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
+                    return Self::default();
+                }
+            },
+            // No session is the nil id, so no answer remembered for one
+            // session applies.
+            None => QuestionPlace {
+                session_id: Uuid::nil(),
+                topic_id,
+            },
+        };
+        match state.storage.remembered_answers(place).await {
+            Ok(stored) => Self::applying(stored.into_iter().map(|stored| stored.answer), &place),
+            Err(error) => {
+                tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's remembered answers");
+                Self::default()
+            }
+        }
+    }
+
+    /// The answers among `answers` that apply at `place`.
+    pub(crate) fn applying(
+        answers: impl IntoIterator<Item = RememberedAnswer>,
+        place: &QuestionPlace,
+    ) -> Self {
+        Self {
+            allowed: answers
+                .into_iter()
+                .filter(|answer| answer.remembered_for.includes(place))
+                .map(|answer| answer.subject)
+                .collect(),
+        }
+    }
+
+    /// Whether the person has already allowed what `asked` asks about.
+    pub(crate) fn cover(&self, asked: &QuestionSubject) -> bool {
+        self.allowed.iter().any(|allowed| allowed.covers(asked))
+    }
+
+    /// What the person has allowed, for the turn's own gates to consult
+    /// (`AgentConfig::remembered_answers`).
+    pub(crate) fn subjects(&self) -> Vec<QuestionSubject> {
+        self.allowed.clone()
+    }
+
+    /// The locations the person has allowed, each with the access it was
+    /// allowed for.
+    pub(crate) fn locations(&self) -> Vec<(PathBuf, LocationAccess)> {
+        self.allowed
+            .iter()
+            .filter_map(|subject| match subject {
+                QuestionSubject::Location { path, access } => Some((PathBuf::from(path), *access)),
+                QuestionSubject::ToolCall { .. }
+                | QuestionSubject::Site { .. }
+                | QuestionSubject::Unsandboxed => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_of(path: &str) -> QuestionSubject {
+        QuestionSubject::Location {
+            path: path.to_string(),
+            access: LocationAccess::Read,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_lists_what_is_remembered_and_forgets_it() {
+        use std::sync::Arc;
+        use swage_storage::{ApprovalStore, SessionStore, SqliteStorage, TopicStore};
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let general = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(general.id))
+            .await
+            .unwrap();
+        let topic_id = TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "research".into(),
+                slug: "research".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            std::env::temp_dir(),
+        );
+        let shell = storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: "shell".into(),
+                    },
+                    remembered_for: RememberedFor::Everywhere,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: read_of("/srv/notes"),
+                    remembered_for: RememberedFor::Topic { topic_id },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let place = QuestionPlace {
+            session_id: session.id,
+            topic_id: None,
+        };
+        assert!(
+            SessionAnswers::load(&state, Some(session.id), None)
+                .await
+                .cover(&QuestionSubject::ToolCall {
+                    tool: "shell".into()
+                })
+        );
+
+        let every = list_remembered_answers(axum::extract::State(state.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(every.answers.len(), 2);
+        let topic = list_topic_remembered_answers(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(topic_id),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            topic
+                .answers
+                .iter()
+                .map(|entry| entry.subject.clone())
+                .collect::<Vec<_>>(),
+            [read_of("/srv/notes")]
+        );
+
+        forget_remembered_answer(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(shell.id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !SessionAnswers::applying(
+                storage
+                    .remembered_answers(place)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|stored| stored.answer),
+                &place,
+            )
+            .cover(&QuestionSubject::ToolCall {
+                tool: "shell".into()
+            }),
+            "a forgotten answer is asked about again"
+        );
+        assert!(
+            forget_remembered_answer(axum::extract::State(state), axum::extract::Path(shell.id))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_answers_remembered_for_the_place_apply() {
+        let place = QuestionPlace {
+            session_id: Uuid::from_u128(1),
+            topic_id: Some(Uuid::from_u128(2)),
+        };
+        let answers = SessionAnswers::applying(
+            [
+                RememberedAnswer {
+                    subject: read_of("/srv/here"),
+                    remembered_for: RememberedFor::Session {
+                        session_id: place.session_id,
+                    },
+                },
+                RememberedAnswer {
+                    subject: read_of("/srv/elsewhere"),
+                    remembered_for: RememberedFor::Session {
+                        session_id: Uuid::from_u128(9),
+                    },
+                },
+            ],
+            &place,
+        );
+
+        assert!(answers.cover(&read_of("/srv/here/notes")));
+        assert!(!answers.cover(&read_of("/srv/elsewhere")));
+        assert_eq!(
+            answers.locations(),
+            [(PathBuf::from("/srv/here"), LocationAccess::Read)]
+        );
+    }
+}

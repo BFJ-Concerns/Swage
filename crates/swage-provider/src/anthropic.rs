@@ -15,7 +15,7 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
-use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder, stream_ended_early};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -363,6 +363,19 @@ enum ContentBlock {
 struct ApiUsage {
     input_tokens: u32,
     output_tokens: u32,
+    #[serde(default)]
+    cache_creation_input_tokens: u32,
+    #[serde(default)]
+    cache_read_input_tokens: u32,
+}
+
+impl ApiUsage {
+    /// Everything the model read: `input_tokens` counts only what came after
+    /// the last cache breakpoint, beside the prompt written to and read from
+    /// the cache.
+    fn read_tokens(&self) -> u32 {
+        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +442,8 @@ struct MessageStartInfo {
 struct MessageDeltaUsage {
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
 }
 
 /// `error` event payload.
@@ -448,6 +463,9 @@ struct AnthropicStreamWitness {
     visible_text_bytes: u64,
     tool_outputs: u32,
     current_block_type: Option<String>,
+    /// The latest of each input count the stream has reported, summed into
+    /// the witness's `input_tokens`.
+    input_counts: [u32; 3],
 }
 
 impl AnthropicStreamWitness {
@@ -462,6 +480,7 @@ impl AnthropicStreamWitness {
             visible_text_bytes: 0,
             tool_outputs: 0,
             current_block_type: None,
+            input_counts: [0; 3],
         }
     }
 
@@ -472,8 +491,13 @@ impl AnthropicStreamWitness {
                 if let Ok(payload) = serde_json::from_str::<MessageStartPayload>(&event.data)
                     && let Some(usage) = payload.message.usage
                 {
+                    self.input_counts = [
+                        usage.input_tokens,
+                        usage.cache_creation_input_tokens,
+                        usage.cache_read_input_tokens,
+                    ];
                     self.witness.usage = Some(TokenUsage {
-                        input_tokens: usage.input_tokens,
+                        input_tokens: usage.read_tokens(),
                         output_tokens: usage.output_tokens,
                     });
                 }
@@ -510,9 +534,19 @@ impl AnthropicStreamWitness {
             Some("message_delta") => {
                 let payload: MessageDeltaPayload = serde_json::from_str(&event.data)?;
                 if let Some(usage) = payload.usage {
+                    let counts = [
+                        usage.input_tokens,
+                        usage.cache_creation_input_tokens,
+                        usage.cache_read_input_tokens,
+                    ];
+                    for (latest, reported) in self.input_counts.iter_mut().zip(counts) {
+                        if let Some(reported) = reported {
+                            *latest = reported;
+                        }
+                    }
                     let totals = self.witness.usage.get_or_insert_with(TokenUsage::default);
-                    if let Some(input_tokens) = usage.input_tokens {
-                        totals.input_tokens = input_tokens;
+                    if counts.iter().any(Option::is_some) {
+                        totals.input_tokens = self.input_counts.iter().sum();
                     }
                     if let Some(output_tokens) = usage.output_tokens {
                         totals.output_tokens = output_tokens;
@@ -587,6 +621,7 @@ async fn forward_anthropic_stream(
     tokio::pin!(sse_stream);
     let mut tool_acc = ToolUseAccumulator::new();
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
+    let mut stopped = false;
 
     while let Some(result) = sse_stream.next().await {
         let event = match result {
@@ -628,6 +663,7 @@ async fn forward_anthropic_stream(
         }
 
         if event.event_type.as_deref() == Some("message_stop") {
+            stopped = true;
             break;
         }
 
@@ -645,11 +681,27 @@ async fn forward_anthropic_stream(
         }
     }
 
-    if tool_acc.pending.is_some() {
+    // A tool call the output limit cut off ends with its block left open, or
+    // closed on arguments that do not parse; the reply reads as cut short,
+    // not as a broken stream.
+    let unfinished = tool_acc.unparsed.take().or_else(|| {
+        tool_acc
+            .pending
+            .is_some()
+            .then(|| "Anthropic stream ended before its tool call finished".to_owned())
+    });
+    if let Some(message) = unfinished
+        && witness.witness.stop_reason.as_deref() != Some("max_tokens")
+    {
         let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(StreamChunk::Error {
-            message: "Anthropic stream ended before its tool call finished".into(),
-        });
+        let _ = tx.send(StreamChunk::Error { message });
+        return;
+    }
+
+    if !stopped {
+        let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
+        let _ = tx.send(witness.witness_chunk());
+        let _ = tx.send(stream_ended_early("Anthropic", saw_output));
         return;
     }
 
@@ -675,6 +727,10 @@ async fn forward_anthropic_stream(
 /// `StreamChunk::ToolUse` when the block completes.
 struct ToolUseAccumulator {
     pending: Option<PendingToolUse>,
+    /// Why a closed tool_use block's arguments did not parse. It is reported
+    /// once the stream ends, unless the stop reason shows the output limit
+    /// cut the arguments off.
+    unparsed: Option<String>,
 }
 
 struct PendingToolUse {
@@ -686,7 +742,10 @@ struct PendingToolUse {
 
 impl ToolUseAccumulator {
     fn new() -> Self {
-        Self { pending: None }
+        Self {
+            pending: None,
+            unparsed: None,
+        }
     }
 
     /// Process an SSE event. Returns `Some(ToolUse)` when a tool_use block
@@ -751,9 +810,9 @@ impl ToolUseAccumulator {
                     match serde_json::from_str(&pending.json) {
                         Ok(arguments) => arguments,
                         Err(error) => {
-                            return Some(StreamChunk::Error {
-                                message: format!("invalid Anthropic tool arguments: {error}"),
-                            });
+                            self.unparsed =
+                                Some(format!("invalid Anthropic tool arguments: {error}"));
+                            return None;
                         }
                     }
                 };
@@ -1262,12 +1321,32 @@ impl LlmProvider for AnthropicProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> serde_json::Value {
+        let body = self.build_request_for_completion(request, stream);
+        let mut divergences: Vec<(&str, String)> = ANTHROPIC_REQUEST_DIVERGENCES
+            .iter()
+            .map(|&(category, account)| (category, account.to_owned()))
+            .collect();
+        if let (Some(requested), None) = (request.temperature, body.temperature) {
+            let reason = if body
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.kind != "disabled")
+            {
+                "the API refuses a sampling temperature while thinking is on"
+            } else {
+                "the model is not one the API takes a sampling temperature for"
+            };
+            divergences.push((
+                "swage_supplied",
+                format!("temperature {requested} was asked for and is not sent: {reason}"),
+            ));
+        }
         serde_json::json!({
             "provider": "anthropic",
             "protocol": "messages",
-            "divergences": ANTHROPIC_REQUEST_DIVERGENCES,
+            "divergences": divergences,
             "stream": stream,
-            "body": self.build_request_for_completion(request, stream),
+            "body": body,
         })
     }
 
@@ -1313,7 +1392,7 @@ impl LlmProvider for AnthropicProvider {
 
         Ok(CompletionResponse {
             content,
-            input_tokens: response.usage.input_tokens,
+            input_tokens: response.usage.read_tokens(),
             output_tokens: response.usage.output_tokens,
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             provider_stop_reason: None,
@@ -1351,7 +1430,7 @@ impl LlmProvider for AnthropicProvider {
 
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: response.usage.input_tokens,
+            input_tokens: response.usage.read_tokens(),
             output_tokens: response.usage.output_tokens,
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             cost: None,
@@ -3053,6 +3132,35 @@ mod tests {
         let non_streaming = provider.build_request_for_completion(&request, false);
         assert_eq!(streaming.stream, Some(true));
         assert!(non_streaming.stream.is_none());
+    }
+
+    #[test]
+    fn request_record_names_a_temperature_the_model_is_not_sent() {
+        use swage_core::CompletionRequest;
+        let provider = AnthropicProvider::new("key", "claude-haiku-5-5");
+        let request = CompletionRequest {
+            effort: None,
+            messages: vec![],
+            model: None,
+            max_tokens: None,
+            temperature: Some(0.7),
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
+        };
+        let snapshot = provider.provider_request_snapshot(&request, true);
+        assert!(snapshot["body"].get("temperature").is_none());
+        assert!(
+            snapshot["divergences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry[1]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("temperature 0.7 was asked for and is not sent")),
+            "{snapshot}"
+        );
     }
 
     // --- build_request_for_tool_completion ---

@@ -23,6 +23,10 @@ pub struct NestedToolRuntime {
     turn_id: Uuid,
     parent_call_id: String,
     base_context: SerializableToolContext,
+    /// The gateway the nested calls run in, so that the file tools see its
+    /// private places (`tool::workspace::private_places`) as they do for the
+    /// turn's own calls.
+    app_state: Option<crate::state::AppState>,
     position_counter: AtomicI32,
 }
 
@@ -42,8 +46,15 @@ impl NestedToolRuntime {
             turn_id,
             parent_call_id,
             base_context,
+            app_state: None,
             position_counter: AtomicI32::new(0),
         }
+    }
+
+    /// Run the nested calls in this gateway.
+    pub fn with_app_state(mut self, app_state: Option<crate::state::AppState>) -> Self {
+        self.app_state = app_state;
+        self
     }
 }
 
@@ -125,7 +136,8 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             &ctx,
             self.ws_tx.clone(),
             self.storage.clone(),
-        );
+        )
+        .with_app_state(self.app_state.clone());
         let dispatched = match crate::tool::workspace::require_native_file_write_access(
             tool_name,
             &arguments,
@@ -135,9 +147,62 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         .await
         {
             Ok(()) => {
-                self.dispatcher
-                    .dispatch(tool_name, arguments, &ctx, &agent_id)
+                match self
+                    .dispatcher
+                    .dispatch(tool_name, arguments.clone(), &gateway_ctx, &agent_id)
                     .await
+                {
+                    // A location the person has already allowed, with the
+                    // access the call asks for, is reached as the turn's own
+                    // gate reaches it: this call runs with it granted.
+                    Err(swage_core::ToolError::RequiresLocationApproval {
+                        name,
+                        path,
+                        access,
+                        holds,
+                        within_private,
+                        timeout_secs,
+                        timeout_policy,
+                    }) => {
+                        let root = match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
+                            (Some(state), Ok(session_id)) => {
+                                crate::question::remembered_location_root(
+                                    state,
+                                    session_id,
+                                    std::path::Path::new(&path),
+                                    access,
+                                    within_private.as_deref().map(std::path::Path::new),
+                                )
+                                .await
+                            }
+                            _ => None,
+                        };
+                        if let Some(root) = root {
+                            let mut allowed = ctx.clone();
+                            allowed.allowed_paths.push(root);
+                            let allowed = crate::tool_executor::GatewayToolContext::new(
+                                &allowed,
+                                self.ws_tx.clone(),
+                                self.storage.clone(),
+                            )
+                            .with_app_state(self.app_state.clone());
+                            self.dispatcher
+                                .dispatch(tool_name, arguments, &allowed, &agent_id)
+                                .await
+                        } else {
+                            Err(swage_core::ToolError::RequiresLocationApproval {
+                                name,
+                                path,
+                                access,
+                                holds,
+                                within_private,
+                                timeout_secs,
+                                timeout_policy,
+                            })
+                        }
+                    }
+                    other => other,
+                }
             }
             Err(error) => Err(error),
         };
@@ -308,6 +373,161 @@ mod tests {
 
     struct ObservingTool {
         observed: Arc<Mutex<Option<ObservedContext>>>,
+    }
+
+    /// A Python program's file reads are bounded as the turn's own are: the
+    /// data root inside its workspace is not opened through the workspace,
+    /// and a location the person allowed for reading is reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nested_reads_follow_private_places_and_remembered_answers() {
+        use swage_protocol::client::question::{
+            LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+        };
+        use swage_storage::ApprovalStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (workspace, data_root, outside) =
+            (dir.join("ws"), dir.join("ws/data"), dir.join("outside"));
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(data_root.join("config.toml"), "kept").unwrap();
+        std::fs::write(outside.join("notes.txt"), "reference").unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        let session_id = ThreadStore::get(storage.as_ref(), turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id;
+        let state = crate::state::AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            data_root.clone(),
+        );
+        let mut context = parent_context(turn_id);
+        context.session_id = session_id.to_string();
+        context.working_directory = workspace.clone();
+        context.allowed_paths = vec![workspace.clone()];
+        let runtime = || {
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            NestedToolRuntime::new(
+                Arc::new(crate::tool::ToolDispatcher::allow_all(
+                    crate::startup::workspace_tools(
+                        &swage_config::ResolvedConfig::default(),
+                        crate::tool::shell::ShellEnvironment::Constructed,
+                    ),
+                )),
+                ws_tx,
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                turn_id,
+                "python_parent".into(),
+                serialise_tool_context(&context),
+            )
+            .with_app_state(Some(state.clone()))
+        };
+        let read = |path: &std::path::Path| json!({"path": path});
+
+        for path in [data_root.join("config.toml"), outside.join("notes.txt")] {
+            let error = runtime()
+                .dispatch_tool("file_read", read(&path))
+                .await
+                .expect_err("not yet allowed");
+            assert!(
+                error.message.contains("requires read approval"),
+                "{}",
+                error.message
+            );
+        }
+
+        // An answer for the directory holding the data root opens what is
+        // beside it, never the data root itself.
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::Location {
+                        path: dir.to_string_lossy().into_owned(),
+                        access: LocationAccess::Read,
+                    },
+                    remembered_for: RememberedFor::Session { session_id },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let error = runtime()
+            .dispatch_tool("file_read", read(&data_root.join("config.toml")))
+            .await
+            .expect_err("a parent's answer does not open the data root");
+        assert!(
+            error.message.contains("requires read approval"),
+            "{}",
+            error.message
+        );
+
+        for allowed in [&data_root, &outside] {
+            storage
+                .remember_answer(
+                    RememberedAnswer {
+                        subject: QuestionSubject::Location {
+                            path: allowed.to_string_lossy().into_owned(),
+                            access: LocationAccess::Read,
+                        },
+                        remembered_for: RememberedFor::Session { session_id },
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        for (path, content) in [
+            (data_root.join("config.toml"), "kept"),
+            (outside.join("notes.txt"), "reference"),
+        ] {
+            let result = runtime()
+                .dispatch_tool("file_read", read(&path))
+                .await
+                .unwrap();
+            assert_eq!(result["output"], content);
+        }
+        let write = runtime()
+            .dispatch_tool(
+                "file_write",
+                json!({"path": outside.join("new.txt"), "content": "x"}),
+            )
+            .await
+            .expect_err("a read answer allows no write");
+        assert!(
+            write.message.contains("requires write approval"),
+            "{}",
+            write.message
+        );
+
+        // A placed worker's directory is its whole filesystem authority: its
+        // program's calls reach no location the session was allowed.
+        SessionStore::set_session_metadata_key(
+            storage.as_ref(),
+            session_id,
+            crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY,
+            json!(workspace),
+        )
+        .await
+        .unwrap();
+        let placed = runtime()
+            .dispatch_tool("file_read", read(&outside.join("notes.txt")))
+            .await
+            .expect_err("a placed worker takes no remembered location");
+        assert!(
+            placed.message.contains("requires read approval"),
+            "{}",
+            placed.message
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

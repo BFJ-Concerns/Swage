@@ -391,10 +391,12 @@ async fn list_pending_approvals(state: &AppState) -> Result<ApprovalListResponse
             id: approval.id,
             turn_id: approval.turn_id,
             agent_id: approval.agent_id,
-            kind: approval.kind.to_string(),
+            subject: approval.subject,
+            offered: approval.offered,
             tool_name: approval.tool_name,
+            tool_arguments: approval.tool_arguments,
             prompt: approval.prompt,
-            timeout_at: Some(approval.timeout_at.to_rfc3339()),
+            timeout_at: approval.timeout_at.map(|at| at.to_rfc3339()),
         })
         .collect();
     Ok(ApprovalListResponse {
