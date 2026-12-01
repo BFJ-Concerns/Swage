@@ -860,3 +860,78 @@ async fn external_delegate_runs_on_the_entry_its_durable_definition_selects() {
         "the provider of the entry the agent's definition selects serves the delegated turn"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_with_an_unbuildable_child_leaves_why_on_its_turn() {
+    use swage_agent::MessageRouter;
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::{AgentMessageStore, ThreadStore, TurnStore};
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("get default topic");
+    let swage_home = SwageHomeGuard::new();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(Vec::new())) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    let delegate_msg = MessageRouter::new(state.storage.clone(), None)
+        .send_message(NewAgentMessage {
+            sender_agent_id: "external".to_string(),
+            recipient_agent_id: "unbuildable".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({
+                "task": "answer in shape",
+                "output_schema": { "type": 42 },
+            }),
+        })
+        .await
+        .expect("create external delegate message");
+    let delegate_id = delegate_msg.id;
+
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("a child that cannot be built settles as a failed run");
+
+    let delegate = storage
+        .get_agent_message(delegate_id)
+        .await
+        .expect("read delegate")
+        .expect("delegate exists");
+    assert_eq!(delegate.status, MessageStatus::Failed);
+    let session = storage
+        .list_sessions_by_agent_id("unbuildable")
+        .await
+        .expect("child sessions")
+        .into_iter()
+        .next()
+        .expect("child session");
+    let thread = ThreadStore::list_by_session(storage.as_ref(), session.id)
+        .await
+        .expect("child threads")
+        .into_iter()
+        .next()
+        .expect("child thread");
+    let turn = TurnStore::list_turns_by_thread(storage.as_ref(), thread.id)
+        .await
+        .expect("child turns")
+        .into_iter()
+        .next()
+        .expect("child turn");
+    assert_eq!(turn.state, swage_storage::model::TurnState::Failed);
+    let why = turn
+        .failure_message
+        .expect("the child turn says why it failed");
+    assert_eq!(delegate.failure_reason.as_deref(), Some(why.as_str()));
+}
