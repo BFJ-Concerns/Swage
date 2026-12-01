@@ -200,6 +200,7 @@ async fn execute_external_delegate_message(
     // delegation from a conversation is: two entries may share an upstream
     // model id on two providers.
     let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
+    let effort = crate::turn::default_delegated_effort(&target_resolved, provider.as_ref());
 
     let executor = DelegationExecutor {
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
@@ -246,7 +247,7 @@ async fn execute_external_delegate_message(
             None,
             None,
             None,
-            None,
+            effort,
         )
         .await;
 

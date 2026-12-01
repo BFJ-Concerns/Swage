@@ -688,24 +688,27 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
     assert_eq!(result.status, MessageStatus::Failed);
 }
 
-/// Serves one streamed chat completion on a fresh local port and counts the
+/// The requests a loopback chat endpoint answered, as their JSON bodies.
+type ServedRequests = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+/// Serves one streamed chat completion on a fresh local port and keeps the
 /// requests it answers.
-async fn spawn_counting_chat_endpoint() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-    use axum::{Router, http::header, routing::post};
+async fn spawn_counting_chat_endpoint() -> (String, ServedRequests) {
+    use axum::{Json, Router, http::header, routing::post};
 
     const BODY: &str = concat!(
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"served\"},\"finish_reason\":null}]}\n\n",
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = Arc::clone(&served);
+    let served: ServedRequests = Arc::default();
+    let requests = Arc::clone(&served);
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
-            let counter = Arc::clone(&counter);
+        post(move |Json(body): Json<serde_json::Value>| {
+            let requests = Arc::clone(&requests);
             async move {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                requests.lock().expect("served requests").push(body);
                 ([(header::CONTENT_TYPE, "text/event-stream")], BODY)
             }
         }),
@@ -731,8 +734,11 @@ enum SecondEntrySelection {
 
 /// Send an external Delegate to `routed` on a gateway whose default entry is
 /// served by the first of two loopback endpoints, with `routed` selecting the
-/// second, and return how many calls each endpoint served.
-async fn external_delegate_served_by(selection: SecondEntrySelection) -> (usize, usize) {
+/// second, whose catalogue entry defaults to high effort. Returns the
+/// requests each endpoint served.
+async fn external_delegate_served_by(
+    selection: SecondEntrySelection,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     use swage_agent::MessageRouter;
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
@@ -756,12 +762,26 @@ async fn external_delegate_served_by(selection: SecondEntrySelection) -> (usize,
                 plaintext_credentials: Default::default(),
             },
         );
-        // Both entries serve the same upstream model id.
+        // Both entries serve the same upstream model id; only the second
+        // names a default effort.
+        let second = provider_id == "second";
         config.models.entries.insert(
             format!("{provider_id}-entry"),
             swage_config::ModelEndpointConfig {
                 provider_id: provider_id.into(),
                 model_id: "shared-model".into(),
+                default_effort: second.then_some(swage_core::Effort::High),
+                capabilities: swage_config::ModelCapabilitiesConfig {
+                    effort: second.then(|| swage_core::EffortCapability::Levels {
+                        levels: vec![
+                            swage_core::Effort::Low,
+                            swage_core::Effort::Medium,
+                            swage_core::Effort::High,
+                        ],
+                        can_disable: false,
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
@@ -837,16 +857,21 @@ async fn external_delegate_served_by(selection: SecondEntrySelection) -> (usize,
     .await
     .expect("external delegation should complete");
 
-    (
-        first_served.load(std::sync::atomic::Ordering::SeqCst),
-        second_served.load(std::sync::atomic::Ordering::SeqCst),
-    )
+    let served = |requests: ServedRequests| requests.lock().expect("served requests").clone();
+    (served(first_served), served(second_served))
+}
+
+/// How many requests each endpoint served.
+fn served_counts(
+    (first, second): &(Vec<serde_json::Value>, Vec<serde_json::Value>),
+) -> (usize, usize) {
+    (first.len(), second.len())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names() {
     assert_eq!(
-        external_delegate_served_by(SecondEntrySelection::AgentConfigFile).await,
+        served_counts(&external_delegate_served_by(SecondEntrySelection::AgentConfigFile).await),
         (0, 1),
         "the agent's entry's provider serves the delegated turn"
     );
@@ -855,10 +880,28 @@ async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names
 #[tokio::test(flavor = "multi_thread")]
 async fn external_delegate_runs_on_the_entry_its_durable_definition_selects() {
     assert_eq!(
-        external_delegate_served_by(SecondEntrySelection::DurableDefinition).await,
+        served_counts(&external_delegate_served_by(SecondEntrySelection::DurableDefinition).await),
         (0, 1),
         "the provider of the entry the agent's definition selects serves the delegated turn"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_asks_for_its_selected_models_default_effort() {
+    for selection in [
+        SecondEntrySelection::AgentConfigFile,
+        SecondEntrySelection::DurableDefinition,
+    ] {
+        let (_, second) = external_delegate_served_by(selection).await;
+        assert_eq!(
+            second
+                .iter()
+                .map(|request| request["reasoning_effort"].clone())
+                .collect::<Vec<_>>(),
+            vec![serde_json::json!("high")],
+            "the delegated turn asks for the effort its selected entry defaults to"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

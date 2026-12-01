@@ -865,6 +865,24 @@ impl GatewayDelegationHandler {
     }
 }
 
+/// The effort a new delegated child starts at: the default effort of the
+/// model its configuration selects, resolved against what the provider that
+/// serves that model supports. Every entry point that starts a delegated
+/// child reads it here, so a conversation's delegation and one sent through
+/// the messages API run the same model at the same effort.
+pub(crate) fn default_delegated_effort(
+    resolved: &swage_config::ResolvedConfig,
+    provider: &dyn swage_provider::LlmProvider,
+) -> Option<swage_core::ResolvedEffort> {
+    let requested = resolved.models.default_model()?.default_effort?;
+    let capability = super::runtime_launch::effort_capability_for_model(
+        resolved,
+        &resolved.models.default,
+        Some(provider),
+    );
+    Some(swage_core::resolve_effort(requested, &capability))
+}
+
 fn delegate_message_payload(
     composition: DispatchContextComposition,
     task: &str,
@@ -1083,18 +1101,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let child_provider =
             crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
-            selection.effort = selection
-                .model
-                .as_ref()
-                .and_then(|model| model.default_effort)
-                .map(|requested| {
-                    let capability = super::runtime_launch::effort_capability_for_model(
-                        &target_resolved,
-                        &selection.model_key,
-                        Some(child_provider.as_ref()),
-                    );
-                    swage_core::resolve_effort(requested, &capability)
-                });
+            selection.effort = default_delegated_effort(&target_resolved, child_provider.as_ref());
         }
         resolve_requested_skills_for_agent(
             &topic.location(),
