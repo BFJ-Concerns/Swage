@@ -1482,14 +1482,15 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 
-  it("sends cleared context controls as last saved so another edit still saves", async () => {
+  it("sends cleared approval and context controls as last saved so another edit still saves", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
     const field = (label: string) => Array.from(document.querySelectorAll<HTMLInputElement>("label input")).find((input) => input.parentElement?.textContent?.startsWith(label))!;
     const assembly = field("Context assembly");
     const timeout = field("Context assembly timeout");
     const budget = field("Context token budget");
-    for (const [input, value] of [[assembly, " "], [timeout, ""], [budget, "0"]] as const) {
+    const approval = field("Approval timeout");
+    for (const [input, value] of [[approval, ""], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }
@@ -1498,11 +1499,12 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     const said = Array.from(document.querySelectorAll('[role="alert"]')).map((alert) => alert.textContent);
     expect(said).toEqual([
+      "Approval timeout must be a whole number of seconds, at least 1.",
       "Context assembly needs a name; default is the built-in one.",
       "Context assembly timeout must be a whole number of seconds, at least 1.",
       "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.",
     ]);
-    for (const input of [assembly, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
+    for (const input of [approval, assembly, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
 
     const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
@@ -1512,6 +1514,7 @@ describe("SettingsPage", () => {
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.judge?.model).toBe("haiku");
     expect(payload.context).toEqual(emptySettings().context);
+    expect(payload.hitl).toEqual(emptySettings().hitl);
   });
 
   it("saves the delegation depth from the automation control", async () => {
