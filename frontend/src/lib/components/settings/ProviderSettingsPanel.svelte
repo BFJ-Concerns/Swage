@@ -123,6 +123,7 @@
           api_key_secret_ref: provider.api_key_secret_ref,
           api_key_env: provider.api_key_env,
           plaintext_credentials: provider.plaintext_credentials,
+          ...(provider.protocol === "plugin" ? { adapter: provider.adapter } : {}),
           ...(provider.protocol === "codex" ? {
             command: provider.command,
             state_dir: provider.state_dir,

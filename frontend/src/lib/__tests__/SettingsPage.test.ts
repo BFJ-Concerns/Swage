@@ -243,6 +243,27 @@ describe("SettingsPage", () => {
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.disabled).toBe(false);
   });
 
+  it("keeps a plugin provider's adapter through a save and model discovery", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    input.value = "replacement-key"; input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
+    expect(sent.protocol).toBe("plugin");
+    expect(sent.adapter).toBe("catalogue-provider/catalogue");
+    buttonNamed("Refresh").click();
+    await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", "", expect.objectContaining({
+      protocol: "plugin",
+      adapter: "catalogue-provider/catalogue",
+    }));
+  });
+
   it("keeps managed credential labels and pasted rotation", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
