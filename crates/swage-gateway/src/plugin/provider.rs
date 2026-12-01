@@ -32,6 +32,23 @@ use uuid::Uuid;
 
 use super::{Execution, PluginService};
 
+tokio::task_local! {
+    /// The plugin whose invocation is waiting on the completion being
+    /// served on this task: its own `complete` host call.
+    static WAITING_PLUGIN: String;
+}
+
+/// Run `completion` as one `plugin` asked for from inside an invocation.
+/// Its invocations run one at a time, so its own adapter could not serve
+/// the completion until that invocation ended: the adapter refuses it
+/// instead of waiting for ever.
+pub(crate) async fn completion_for_plugin<F: std::future::Future>(
+    plugin: &str,
+    completion: F,
+) -> F::Output {
+    WAITING_PLUGIN.scope(plugin.to_owned(), completion).await
+}
+
 /// The adapter a `plugin` provider entry names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterRef {
@@ -120,6 +137,19 @@ impl PluginEndpointTranslator {
     /// the round serves; a call made for no session reads the install's
     /// answer.
     async fn runtime(&self) -> Result<Arc<PluginRuntime>, ProviderError> {
+        if WAITING_PLUGIN
+            .try_with(|waiting| *waiting == self.adapter.plugin)
+            .unwrap_or(false)
+        {
+            return Err(ProviderError::InvalidConfig {
+                message: format!(
+                    "the plugin '{}' asked for this completion, so its own adapter '{}' cannot \
+                     serve it: the plugin handles one call at a time and is still waiting on \
+                     this one",
+                    self.adapter.plugin, self.label
+                ),
+            });
+        }
         let topic_id = match swage_provider::attribution::current_attribution() {
             Some(attribution) => self
                 .storage

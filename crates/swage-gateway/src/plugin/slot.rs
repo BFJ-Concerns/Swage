@@ -111,7 +111,7 @@ async fn complete_on_provider(
     // plugin was invoked from, so the provider serves it as the session's —
     // a plugin adapter under the topic's enablement — and the completion is
     // recorded against it.
-    let completion = provider.complete(completion);
+    let completion = super::provider::completion_for_plugin(plugin, provider.complete(completion));
     let response = match (current_attribution(), session_id) {
         (None, Some(session_id)) => {
             COMPLETION_ATTRIBUTION

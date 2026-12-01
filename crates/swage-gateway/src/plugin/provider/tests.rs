@@ -67,12 +67,12 @@ struct Seen {
 /// An endpoint in the example's shape: an engine catalogue, and a
 /// generation route that asks for `echo` until the transcript answers it.
 async fn spawn_catalogue_endpoint(seen: Arc<Mutex<Seen>>) -> String {
-    spawn_endpoint(seen, true).await
+    spawn_endpoint(seen, true, "echo").await
 }
 
-/// As [`spawn_catalogue_endpoint`], its answers carrying token counts only
-/// where `counts` says so.
-async fn spawn_endpoint(seen: Arc<Mutex<Seen>>, counts: bool) -> String {
+/// As [`spawn_catalogue_endpoint`], asking for the tool `action`, its
+/// answers carrying token counts only where `counts` says so.
+async fn spawn_endpoint(seen: Arc<Mutex<Seen>>, counts: bool, action: &'static str) -> String {
     let authorization = |headers: &HeaderMap| {
         headers
             .get("authorization")
@@ -112,7 +112,7 @@ async fn spawn_endpoint(seen: Arc<Mutex<Seen>>, counts: bool) -> String {
                     json!({
                         "pieces": [
                             { "type": "thought", "value": "I should echo first." },
-                            { "type": "action", "ticket": "ticket-1", "action": "echo", "args": { "text": "hello" } },
+                            { "type": "action", "ticket": "ticket-1", "action": action, "args": { "text": "hello" } },
                         ],
                         "ending": "await_action",
                         "tokens": { "read": 30, "written": 9 },
@@ -553,7 +553,7 @@ async fn host_call_under(
     counts: bool,
 ) -> (Result<Value, String>, usize, AppState, Uuid) {
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let base_url = spawn_endpoint(Arc::clone(&seen), counts).await;
+    let base_url = spawn_endpoint(Arc::clone(&seen), counts, "echo").await;
     let (state, storage, session_id) = gateway_with_plugin_provider(&base_url).await;
     let topic_id = storage
         .get_session(session_id)
@@ -653,4 +653,62 @@ async fn a_host_completion_the_endpoint_gave_no_counts_for_says_so() {
         completion.metadata["usage_unavailable_reason"],
         "The provider did not report token usage."
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_tool_asking_its_own_adapter_for_a_completion_is_refused_not_left_waiting() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), true, "summarise").await;
+    let manifest = format!(
+        "{}\n[[provides.tools]]\nname = \"summarise\"\ndescription = \"Summarise the text.\"\n\
+         parameters = {{ type = \"object\", properties = {{ text = {{ type = \"string\" }} }} }}\n",
+        MANIFEST.replacen(
+            "script = \"plugin.js\"",
+            "script = \"plugin.js\"\ngrants = [\"model\"]",
+            1
+        )
+    );
+    let script = format!(
+        r#"{SCRIPT}
+swage.provide.tool("summarise", async (input) => {{
+    const reply = await swage.complete({{ messages: [{{ role: "user", content: input.text }}] }});
+    return {{ summary: reply.content }};
+}});"#
+    );
+    let (state, storage, session_id) = gateway_with_package(&base_url, &manifest, &script).await;
+    state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all(
+        state.plugins.tools(),
+    ));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let turn = crate::turn::process_turn(
+        &state,
+        session_id,
+        None,
+        crate::turn::TurnInput::from("Summarise hello."),
+        tx,
+        Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+        None,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(60), turn)
+        .await
+        .expect("the turn settles rather than waiting on the plugin's own queue")
+        .unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    // The tool's completion was refused at once, and the endpoint's second
+    // round carries that refusal as the tool's answer.
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
+    let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
+    assert!(
+        answer["content"]
+            .as_str()
+            .unwrap()
+            .contains("cannot serve it"),
+        "{answer}"
+    );
+    let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    assert_eq!(turn.state, TurnState::Completed, "events: {events:?}");
 }
