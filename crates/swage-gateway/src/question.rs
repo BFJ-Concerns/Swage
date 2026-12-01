@@ -7,7 +7,7 @@
 //! the route that takes an answer keeps it with [`remember_answer`], and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use swage_core::GatewayError;
 use swage_protocol::client::question::{
@@ -93,36 +93,34 @@ pub(crate) async fn remember_answer(
     Ok(())
 }
 
-/// Whether a remembered answer already allows `asked` in `session_id`'s
-/// session, read from the store at the moment of asking — for a caller
-/// without the turn's own gate, such as a Python program's nested call.
-/// The general scope is never answered for, so its id as the topic matches
-/// nothing. A store that cannot be read allows nothing.
-pub(crate) async fn remembered_cover(
-    storage: &dyn swage_storage::Storage,
+/// The root through which a remembered answer opens `path` for `access` in
+/// `session_id`'s session, read from the store at the moment of asking —
+/// for a caller without the turn's own gate, such as a Python program's
+/// nested call. An answer for a place outside `within_private`, the private
+/// place holding the path, does not open it (`FilesystemAuthority`); the
+/// call's tool still checks each attachment's write limit itself. A store
+/// that cannot be read opens nothing.
+pub(crate) async fn remembered_location_root(
+    state: &AppState,
     session_id: Uuid,
-    asked: &QuestionSubject,
-) -> bool {
-    let topic_id = match storage.get_session(session_id).await {
-        Ok(Some(session)) => Some(session.topic_id),
-        Ok(None) => None,
-        Err(error) => {
-            tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
-            return false;
-        }
+    path: &Path,
+    access: LocationAccess,
+    within_private: Option<&Path>,
+) -> Option<PathBuf> {
+    let remembered = SessionAnswers::load(state, Some(session_id), None)
+        .await
+        .locations();
+    let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
+    let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+        attachments: &[],
+        remembered: &remembered,
+        masked_paths: &masked_paths,
     };
-    let place = QuestionPlace {
-        session_id,
-        topic_id,
-    };
-    match storage.remembered_answers(place).await {
-        Ok(stored) => stored
-            .into_iter()
-            .any(|stored| stored.answer.covers(asked, &place)),
-        Err(error) => {
-            tracing::warn!(%session_id, %error, "cannot read the session's remembered answers");
-            false
+    match authority.resolve(path, access) {
+        swage_tool::filesystem_authority::LocationDecision::Granted(root) => {
+            Some(root.to_path_buf())
         }
+        _ => None,
     }
 }
 
@@ -196,24 +194,35 @@ pub(crate) struct SessionAnswers {
 }
 
 impl SessionAnswers {
-    /// Read what the person has allowed for `session_id`. A turn with no
-    /// session has no place to have been answered for. A store that cannot
-    /// be read remembers nothing, so the person is asked again.
-    pub(crate) async fn load(state: &AppState, session_id: Option<Uuid>) -> Self {
-        let Some(session_id) = session_id else {
-            return Self::default();
-        };
-        let place = match question_place(state, session_id).await {
-            Ok(place) => place,
-            Err(error) => {
-                tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
-                return Self::default();
-            }
+    /// Read what the person has allowed for `session_id`. Work with no
+    /// session of its own yet, such as a delegated turn, takes what was
+    /// allowed for every session of `topic_id` and for every session
+    /// everywhere, and nothing allowed for one particular session. A store
+    /// that cannot be read remembers nothing, so the person is asked again.
+    pub(crate) async fn load(
+        state: &AppState,
+        session_id: Option<Uuid>,
+        topic_id: Option<Uuid>,
+    ) -> Self {
+        let place = match session_id {
+            Some(session_id) => match question_place(state, session_id).await {
+                Ok(place) => place,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
+                    return Self::default();
+                }
+            },
+            // No session is the nil id, so no answer remembered for one
+            // session applies.
+            None => QuestionPlace {
+                session_id: Uuid::nil(),
+                topic_id,
+            },
         };
         match state.storage.remembered_answers(place).await {
             Ok(stored) => Self::applying(stored.into_iter().map(|stored| stored.answer), &place),
             Err(error) => {
-                tracing::warn!(%session_id, %error, "cannot read the session's remembered answers");
+                tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's remembered answers");
                 Self::default()
             }
         }
@@ -326,11 +335,13 @@ mod tests {
             session_id: session.id,
             topic_id: None,
         };
-        assert!(SessionAnswers::load(&state, Some(session.id)).await.cover(
-            &QuestionSubject::ToolCall {
-                tool: "shell".into()
-            }
-        ));
+        assert!(
+            SessionAnswers::load(&state, Some(session.id), None)
+                .await
+                .cover(&QuestionSubject::ToolCall {
+                    tool: "shell".into()
+                })
+        );
 
         let every = list_remembered_answers(axum::extract::State(state.clone()))
             .await

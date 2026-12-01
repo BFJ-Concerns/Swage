@@ -339,6 +339,11 @@ pub fn location_approval_error(
         .and_then(|target| closed_place_holding(&target, &path, &private))
         .unwrap_or(path);
     let holds = private_place_note(&path, &private);
+    let within_private = private
+        .iter()
+        .filter(|place| path.starts_with(&place.path))
+        .max_by_key(|place| place.path.components().count())
+        .map(|place| place.path.to_string_lossy().into_owned());
     let Some(path) = path.to_str() else {
         return ToolError::ExecutionFailed {
             name: tool_name.to_string(),
@@ -353,6 +358,7 @@ pub fn location_approval_error(
         path: path.to_owned(),
         access,
         holds,
+        within_private,
         timeout_secs: None,
         timeout_policy: None,
     }

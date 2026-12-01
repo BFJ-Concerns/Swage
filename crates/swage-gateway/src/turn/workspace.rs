@@ -172,9 +172,14 @@ pub(crate) async fn resolve_authorised_worker_directory(
         .as_ref()
         .map(|grant| grant.path.clone())
         .unwrap_or_else(|| managed_scratch_workspace(&state.config_root, &scope, context_id));
-    let remembered_locations = crate::question::SessionAnswers::load(state, session_id)
-        .await
-        .locations();
+    // A placement is answered for only through the dispatching session's
+    // own answers; one dispatched with no session takes none.
+    let remembered_locations = match session_id {
+        Some(session_id) => crate::question::SessionAnswers::load(state, Some(session_id), None)
+            .await
+            .locations(),
+        None => Vec::new(),
+    };
     let within = |root: &Path| {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         path_within_device_workspace(&candidate, &[canonical_root])

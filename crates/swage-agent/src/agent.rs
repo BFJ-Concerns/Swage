@@ -224,6 +224,33 @@ mod approval_tests {
     }
 
     #[test]
+    fn an_answer_for_a_parent_does_not_open_a_private_place_within_it() {
+        let mut scope = TurnApprovalScope::default();
+        scope.remember(location_question("/home/me", LocationAccess::Write));
+        let keys = location_question("/home/me/.ssh", LocationAccess::Read);
+
+        assert_eq!(
+            scope.location_root(&keys, Some("/home/me/.ssh")),
+            None,
+            "the private place is asked about though its parent was allowed"
+        );
+        assert_eq!(
+            scope.location_root(
+                &location_question("/home/me/notes", LocationAccess::Read),
+                None
+            ),
+            Some("/home/me".into())
+        );
+
+        scope.remember(keys.clone());
+        assert_eq!(
+            scope.location_root(&keys, Some("/home/me/.ssh")),
+            Some("/home/me/.ssh".into()),
+            "an answer naming the private place opens it"
+        );
+    }
+
+    #[test]
     fn a_turn_starts_with_what_the_person_already_allowed() {
         let scope = TurnApprovalScope::starting_with(vec![shell_question()]);
 
@@ -1538,6 +1565,50 @@ impl TurnApprovalScope {
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
         self.bypasses_permissions || self.allowed.iter().any(|allowed| allowed.covers(asked))
+    }
+
+    /// The root through which an answer already given opens the location
+    /// `asked` names, with the access it asks for: the location itself
+    /// where the gateway bypasses permissions. An answer for a place outside
+    /// `within_private`, the private place holding the location, does not
+    /// open it (`FilesystemAuthority`). The call's tool still checks each
+    /// attachment's write limit itself, so none is consulted here.
+    fn location_root(
+        &self,
+        asked: &QuestionSubject,
+        within_private: Option<&str>,
+    ) -> Option<std::path::PathBuf> {
+        let QuestionSubject::Location { path, access } = asked else {
+            return None;
+        };
+        if self.bypasses_permissions {
+            return Some(std::path::PathBuf::from(path));
+        }
+        let remembered: Vec<(std::path::PathBuf, LocationAccess)> = self
+            .allowed
+            .iter()
+            .filter_map(|allowed| match allowed {
+                QuestionSubject::Location { path, access } => {
+                    Some((std::path::PathBuf::from(path), *access))
+                }
+                _ => None,
+            })
+            .collect();
+        let masked_paths: Vec<std::path::PathBuf> = within_private
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .collect();
+        let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+            attachments: &[],
+            remembered: &remembered,
+            masked_paths: &masked_paths,
+        };
+        match authority.resolve(std::path::Path::new(path), *access) {
+            swage_tool::filesystem_authority::LocationDecision::Granted(root) => {
+                Some(root.to_path_buf())
+            }
+            _ => None,
+        }
     }
 
     /// A review gate on a call the session is already granted (an approval
@@ -3035,6 +3106,7 @@ impl Agent {
         path: String,
         access: LocationAccess,
         holds: Option<String>,
+        within_private: Option<String>,
         timeout_secs: Option<u64>,
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         skip_tool_permission_gate: bool,
@@ -3062,7 +3134,11 @@ impl Agent {
             .allowed_paths
             .push(std::path::PathBuf::from(&path));
 
-        if approval_scope.allows(&subject) {
+        if let Some(root) = approval_scope.location_root(&subject, within_private.as_deref()) {
+            // The call runs through the root that grants it, which opens no
+            // private place the person has not answered for.
+            let mut granted_ctx = ctx.clone();
+            granted_ctx.allowed_paths.push(root);
             let result = self
                 .dispatch_into_location(
                     dispatcher,
@@ -3071,7 +3147,7 @@ impl Agent {
                     execution,
                     event_tx,
                     cancel_token,
-                    &approved_ctx,
+                    &granted_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
                     ctx,
@@ -3503,6 +3579,7 @@ impl Agent {
                             path,
                             access,
                             holds,
+                            within_private,
                             timeout_secs,
                             timeout_policy,
                             ..
@@ -3520,6 +3597,7 @@ impl Agent {
                                     path,
                                     access,
                                     holds,
+                                    within_private,
                                     timeout_secs,
                                     timeout_policy,
                                     true,
@@ -3573,6 +3651,7 @@ impl Agent {
                                 path,
                                 access,
                                 holds,
+                                within_private,
                                 timeout_secs,
                                 timeout_policy,
                                 ..
@@ -3589,6 +3668,7 @@ impl Agent {
                                     path,
                                     access,
                                     holds,
+                                    within_private,
                                     timeout_secs,
                                     timeout_policy,
                                     true,
@@ -3617,6 +3697,7 @@ impl Agent {
                 path,
                 access,
                 holds,
+                within_private,
                 timeout_secs,
                 timeout_policy,
                 ..
@@ -3633,6 +3714,7 @@ impl Agent {
                     path,
                     access,
                     holds,
+                    within_private,
                     timeout_secs,
                     timeout_policy,
                     false,
@@ -4442,6 +4524,7 @@ mod judge_seam_tests {
                     path,
                     access: LocationAccess::Read,
                     holds: None,
+                    within_private: None,
                     timeout_secs: None,
                     timeout_policy: None,
                 })

@@ -70,7 +70,7 @@ pub(super) async fn request_sandbox_degradation_approval(
 
     // The person has already chosen this for the session: the question is
     // not put again.
-    if crate::question::SessionAnswers::load(state, Some(session_id))
+    if crate::question::SessionAnswers::load(state, Some(session_id), None)
         .await
         .cover(&subject)
     {

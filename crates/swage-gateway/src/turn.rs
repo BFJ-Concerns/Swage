@@ -620,7 +620,8 @@ pub(super) async fn process_turn_with_composition_and_focus(
 
     // The agent's configuration is settled before context is assembled: the
     // standing text (orientation, memory) asks which tools this turn will offer.
-    let remembered_answers = crate::question::SessionAnswers::load(state, Some(session_id)).await;
+    let remembered_answers =
+        crate::question::SessionAnswers::load(state, Some(session_id), None).await;
     append_remembered_write_locations(
         &mut allowed_paths,
         &remembered_answers,

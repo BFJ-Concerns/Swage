@@ -365,6 +365,10 @@ pub enum ToolError {
         /// allow it, in a sentence shown with the question; `None` where it
         /// is an ordinary directory.
         holds: Option<String>,
+        /// The deepest private place holding `path`, which an answer given
+        /// for a location outside it does not open; `None` where the path
+        /// lies in no private place.
+        within_private: Option<String>,
         timeout_secs: Option<u64>,
         timeout_policy: Option<ApprovalTimeoutPolicy>,
     },

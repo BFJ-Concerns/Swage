@@ -1095,14 +1095,21 @@ pub(crate) fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
 }
 
 /// The locations the person has allowed for this session reach the turn's
-/// sandbox with the access they were allowed for, as an attached
-/// workspace's do: a command reads a location allowed for reading — one in
-/// a masked place included — and writes one allowed for writing. A placed
-/// worker's directory is its whole filesystem authority, so it takes none.
+/// sandbox as the file tools reach them (`FilesystemAuthority`): each is
+/// mounted for reading where an answer or attachment opens it for reading,
+/// and writable only where one opens it for writing and no read-only
+/// attachment at least as specific holds it. An answer for a parent never
+/// opens a private place inside it, whose mask stays between them; an
+/// answer naming the private place opens it. `attachments` are every current
+/// attachment, trusted or not; where they could not be read, no answer is
+/// mounted writable. A placed worker's directory is its whole filesystem
+/// authority, so it takes none.
 pub(super) fn grant_remembered_locations(
     workspace_policy: &mut Option<TrustedWorkspacePolicy>,
     answers: &crate::question::SessionAnswers,
     session_metadata: Option<&serde_json::Value>,
+    attachments: Option<&[TrustedWorkspacePath]>,
+    masked_paths: &[PathBuf],
 ) {
     if worker_placement_metadata_present(session_metadata) {
         return;
@@ -1112,31 +1119,34 @@ pub(super) fn grant_remembered_locations(
         return;
     }
     use swage_protocol::client::question::LocationAccess;
-    // A location answered for reading and, then or since, for writing —
-    // itself or a directory holding it — is granted once, writable: a
-    // read-only mount of it would cover the writable one.
-    let written: Vec<&PathBuf> = locations
-        .iter()
-        .filter(|(_, access)| *access == LocationAccess::Write)
-        .map(|(path, _)| path)
-        .collect();
-    let mut granted: Vec<(PathBuf, LocationAccess)> = Vec::new();
-    for (path, access) in &locations {
-        let covered_by_a_write = *access == LocationAccess::Read
-            && written.iter().any(|written| path.starts_with(written));
-        if !covered_by_a_write && !granted.iter().any(|(kept, _)| kept == path) {
-            granted.push((path.clone(), *access));
+    use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
+    let authority = FilesystemAuthority {
+        attachments: attachments.unwrap_or_default(),
+        remembered: &locations,
+        masked_paths,
+    };
+    let opens = |path: &Path, access| {
+        matches!(
+            authority.resolve(path, access),
+            LocationDecision::Granted(_)
+        )
+    };
+    let mut granted: Vec<TrustedWorkspacePath> = Vec::new();
+    for (path, _) in &locations {
+        if granted.iter().any(|kept| &kept.path == path) || !opens(path, LocationAccess::Read) {
+            continue;
         }
-    }
-    let policy = workspace_policy.get_or_insert_with(TrustedWorkspacePolicy::default);
-    for (path, access) in granted {
-        policy.attachments.push(TrustedWorkspacePath {
-            path,
+        granted.push(TrustedWorkspacePath {
+            path: path.clone(),
             is_trusted: true,
             can_read: true,
-            can_write: access == LocationAccess::Write,
+            can_write: attachments.is_some() && opens(path, LocationAccess::Write),
         });
     }
+    workspace_policy
+        .get_or_insert_with(TrustedWorkspacePolicy::default)
+        .attachments
+        .extend(granted);
 }
 
 pub(crate) fn apply_worker_placement_permission(
@@ -1395,7 +1405,8 @@ pub(crate) async fn build_gateway_dispatcher(
         });
     }
 
-    let remembered_answers = crate::question::SessionAnswers::load(state, session_id).await;
+    let remembered_answers =
+        crate::question::SessionAnswers::load(state, session_id, topic_id).await;
     let startup_config = &state.config;
     let permissions = build_permission_config(config, startup_config, &remembered_answers);
 
@@ -2850,7 +2861,13 @@ mod tests {
             crate::turn::ToolRootSource::ManagedScratch,
         );
         let mut workspace_policy = None;
-        grant_remembered_locations(&mut workspace_policy, &answers, None);
+        grant_remembered_locations(
+            &mut workspace_policy,
+            &answers,
+            None,
+            Some(&[]),
+            &masked_paths(&roots),
+        );
         let policy = build_sandbox_config(
             &agent_config,
             workspace_policy.as_ref(),
@@ -2891,8 +2908,102 @@ mod tests {
             Some(
                 &serde_json::json!({ (crate::turn::configuration::WORKER_PLACEMENT_CWD_METADATA_KEY): workspace }),
             ),
+            Some(&[]),
+            &[],
         );
         assert!(placed.is_none());
+    }
+
+    /// A remembered answer reaches a command as it reaches the file tools:
+    /// a write answered beneath a read-only attachment stays read-only, a
+    /// read answered inside a writable attachment leaves it writable, and a
+    /// write answered for a parent leaves a private place inside it masked
+    /// while a read answered for that place opens it.
+    #[test]
+    fn remembered_locations_are_mounted_as_the_file_tools_reach_them() {
+        use swage_protocol::client::question::{
+            LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let home = dir.join("home");
+        let keys = home.join(".ssh");
+        let (read_only, writable) = (dir.join("project"), dir.join("drafts"));
+        for path in [&keys, &read_only.join("private"), &writable.join("notes")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let place = QuestionPlace {
+            session_id: Uuid::from_u128(1),
+            topic_id: None,
+        };
+        let allowed = |path: &Path, access| RememberedAnswer {
+            subject: QuestionSubject::Location {
+                path: path.to_string_lossy().into_owned(),
+                access,
+            },
+            remembered_for: RememberedFor::Session {
+                session_id: place.session_id,
+            },
+        };
+        let answers = crate::question::SessionAnswers::applying(
+            [
+                allowed(&read_only.join("private"), LocationAccess::Write),
+                allowed(&writable.join("notes"), LocationAccess::Read),
+                allowed(&home, LocationAccess::Write),
+                allowed(&keys, LocationAccess::Read),
+            ],
+            &place,
+        );
+        let attachment = |path: &Path, can_write| TrustedWorkspacePath {
+            path: path.to_path_buf(),
+            is_trusted: true,
+            can_read: true,
+            can_write,
+        };
+        let attachments = [attachment(&read_only, false), attachment(&writable, true)];
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: dir.join("data"),
+            environment: LocationEnvironment::default(),
+        };
+        let masks = masked_paths(&roots);
+        assert!(masks.contains(&sandbox_path(&keys)), "{masks:?}");
+        let mut workspace_policy = Some(TrustedWorkspacePolicy {
+            attachments: attachments.to_vec(),
+            ..TrustedWorkspacePolicy::default()
+        });
+        grant_remembered_locations(
+            &mut workspace_policy,
+            &answers,
+            None,
+            Some(&attachments),
+            &masks,
+        );
+        let granted = |path: &Path| {
+            workspace_policy
+                .as_ref()
+                .unwrap()
+                .attachments
+                .iter()
+                .find(|grant| grant.path == path)
+                .cloned()
+                .unwrap_or_else(|| panic!("{path:?} is granted"))
+        };
+        assert!(!granted(&read_only.join("private")).can_write);
+        assert!(granted(&writable.join("notes")).can_write);
+        assert!(granted(&home).can_write);
+        assert!(!granted(&keys).can_write);
+
+        // Where the attachments cannot be read, no answer is written through.
+        let mut unread = None;
+        grant_remembered_locations(&mut unread, &answers, None, None, &masks);
+        assert!(
+            unread
+                .unwrap()
+                .attachments
+                .iter()
+                .all(|grant| !grant.can_write)
+        );
     }
 
     #[test]

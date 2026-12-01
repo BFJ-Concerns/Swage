@@ -35,11 +35,11 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission, build_sandbox_config,
-    build_turn_sandbox, grant_remembered_locations,
+    build_turn_sandbox, grant_remembered_locations, masked_paths,
 };
 use super::{
-    AgentConfig, AppState, Arc, ExecutionIsolation, Sandbox, TrustedWorkspacePolicy, Uuid,
-    load_trusted_workspace_policy,
+    AgentConfig, AppState, Arc, ExecutionIsolation, PathBuf, Sandbox, TrustedWorkspacePolicy, Uuid,
+    load_trusted_workspace_policy, load_workspace_attachment_access,
 };
 
 /// Counts the changes made to what sandbox policies are derived from. One
@@ -83,7 +83,7 @@ impl PolicySource {
     /// The locations the record grants the turn now, with the access each
     /// is granted for. Every grant a sandboxed command is to see joins the
     /// policy here.
-    async fn workspace_policy(&self) -> Option<TrustedWorkspacePolicy> {
+    async fn workspace_policy(&self, masked_paths: &[PathBuf]) -> Option<TrustedWorkspacePolicy> {
         let mut policy = match self.topic_id {
             Some(topic_id) => Some(
                 load_trusted_workspace_policy(
@@ -102,8 +102,30 @@ impl PolicySource {
                 self.session_metadata.as_ref(),
             );
         }
-        let answers = crate::question::SessionAnswers::load(&self.state, self.session_id).await;
-        grant_remembered_locations(&mut policy, &answers, self.session_metadata.as_ref());
+        let answers =
+            crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
+                .await;
+        // The attachments' declared access, trusted or not, bounds what an
+        // answer may write; none could be read, nothing it names is written.
+        let attachments = match self.topic_id {
+            Some(topic_id) => {
+                match load_workspace_attachment_access(&self.state.storage, topic_id).await {
+                    Ok(access) => Some(access.into_iter().map(|access| access.grant).collect()),
+                    Err(error) => {
+                        tracing::warn!(%topic_id, %error, "cannot read the topic's attachments; remembered locations are mounted read-only");
+                        None
+                    }
+                }
+            }
+            None => Some(Vec::new()),
+        };
+        grant_remembered_locations(
+            &mut policy,
+            &answers,
+            self.session_metadata.as_ref(),
+            attachments.as_deref(),
+            masked_paths,
+        );
         policy
     }
 
@@ -111,8 +133,8 @@ impl PolicySource {
     /// derivation, made when the turn's dispatcher is built and again after
     /// every change.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        let workspace_policy = self.workspace_policy().await;
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
+        let workspace_policy = self.workspace_policy(&masked_paths(&roots)).await;
         build_sandbox_config(
             &self.agent_config,
             workspace_policy.as_ref(),

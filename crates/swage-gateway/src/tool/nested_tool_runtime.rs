@@ -160,27 +160,26 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                         path,
                         access,
                         holds,
+                        within_private,
                         timeout_secs,
                         timeout_policy,
                     }) => {
-                        let asked = swage_protocol::client::question::QuestionSubject::Location {
-                            path: path.clone(),
-                            access,
-                        };
-                        let covered = match Uuid::parse_str(ctx.session_id()) {
-                            Ok(session_id) => {
-                                crate::question::remembered_cover(
-                                    self.storage.as_ref(),
+                        let root = match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
+                            (Some(state), Ok(session_id)) => {
+                                crate::question::remembered_location_root(
+                                    state,
                                     session_id,
-                                    &asked,
+                                    std::path::Path::new(&path),
+                                    access,
+                                    within_private.as_deref().map(std::path::Path::new),
                                 )
                                 .await
                             }
-                            Err(_) => false,
+                            _ => None,
                         };
-                        if covered {
+                        if let Some(root) = root {
                             let mut allowed = ctx.clone();
-                            allowed.allowed_paths.push(std::path::PathBuf::from(&path));
+                            allowed.allowed_paths.push(root);
                             let allowed = crate::tool_executor::GatewayToolContext::new(
                                 &allowed,
                                 self.ws_tx.clone(),
@@ -196,6 +195,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                                 path,
                                 access,
                                 holds,
+                                within_private,
                                 timeout_secs,
                                 timeout_policy,
                             })
@@ -445,6 +445,31 @@ mod tests {
                 error.message
             );
         }
+
+        // An answer for the directory holding the data root opens what is
+        // beside it, never the data root itself.
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::Location {
+                        path: dir.to_string_lossy().into_owned(),
+                        access: LocationAccess::Read,
+                    },
+                    remembered_for: RememberedFor::Session { session_id },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let error = runtime()
+            .dispatch_tool("file_read", read(&data_root.join("config.toml")))
+            .await
+            .expect_err("a parent's answer does not open the data root");
+        assert!(
+            error.message.contains("requires read approval"),
+            "{}",
+            error.message
+        );
 
         for allowed in [&data_root, &outside] {
             storage
