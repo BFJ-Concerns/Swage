@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unattended_turn_respects_explicit_sandbox_disablement_and_records_degradation() {
+    async fn unattended_turn_respects_explicit_sandbox_disablement_and_records_it_on_the_turn() {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         let (state, session_id) = make_state_with_config(
@@ -468,10 +468,18 @@ mod tests {
 
         let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(turn.state, swage_storage::TurnState::Completed);
+        assert_eq!(
+            turn.execution_isolation,
+            Some(swage_storage::TurnIsolation::SandboxDisabled)
+        );
+        // The relaxation was recorded where it was made; the turn adds no
+        // audit event of its own for it.
         let events = state.storage.list_audit_events().await.unwrap();
-        assert!(events.iter().any(|event| {
-            event.entity_id == turn_id.to_string()
-                && event.event_kind == "execution_sandbox_disabled"
-        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.event_kind.starts_with("execution_")),
+            "{events:?}"
+        );
     }
 }

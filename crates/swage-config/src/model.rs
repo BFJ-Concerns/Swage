@@ -868,9 +868,9 @@ pub struct VoiceConfig {
 
 /// Named generation parameters that can be applied to provider requests.
 ///
-/// Empty presets are invalid at the settings API boundary. The config type is
-/// permissive so older or hand-written files can still be loaded and repaired
-/// through settings rather than making the whole gateway unusable.
+/// A preset may hold no parameter: a model bound to it uses the provider's
+/// defaults. Settings refuses to empty a preset by editing it, but one the
+/// configuration already holds empty loads and saves back as it is.
 pub use swage_protocol::client::settings::GenerationPresetConfig;
 
 /// Global generation preset catalogue. `None` is intentionally not represented

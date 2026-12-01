@@ -4650,7 +4650,7 @@
           },
           "relaxed_by": {
             "$ref": "#/components/schemas/SettingsScope",
-            "description": "The scope whose settings relaxed it: a topic's own override, or the\ninstall's configuration the topic inherits."
+            "description": "The scope whose settings relaxed it: the innermost scope whose own\nconfiguration sets the check — an agent's, a topic's, or the\ninstall's that the others inherit."
           }
         },
         "required": [
@@ -7163,6 +7163,30 @@
             "required": [
               "kind",
               "topic_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One authored agent's own configuration, which overlays its topic's\n(or, with no topic, the install's) for the turns it runs. It is read\nfrom the agent's file and recorded in the audit trail; the settings\nsurface neither reads nor writes it.",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              },
+              "topic_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "agent_id"
             ],
             "type": "object"
           }

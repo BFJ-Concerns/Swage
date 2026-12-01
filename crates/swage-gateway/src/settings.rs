@@ -752,11 +752,24 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
             "default model does not exist".to_string(),
         ));
     }
-    for (id, preset) in &request.generation_presets {
-        if id.trim().is_empty() || preset.is_empty() {
-            return Err(ApiError::validation(
-                "generation presets must be named and non-empty".to_string(),
-            ));
+    // An empty preset is one the configuration loader takes, so a save may
+    // carry it back; only its name is required.
+    if request
+        .generation_presets
+        .keys()
+        .any(|id| id.trim().is_empty())
+    {
+        return Err(ApiError::validation(
+            "generation presets must be named".to_string(),
+        ));
+    }
+    for (id, model) in &request.models {
+        if let Some(preset) = model.generation_preset.as_deref()
+            && !request.generation_presets.contains_key(preset)
+        {
+            return Err(ApiError::validation(format!(
+                "models.{id}.generation_preset: preset {preset} does not exist"
+            )));
         }
     }
     if let Some(tool_permissions) = &request.tool_permissions {
@@ -3428,6 +3441,69 @@ mod tests {
         let error =
             validate_settings_request(&request).expect_err("missing python runtime is invalid");
         assert!(error.message().contains("runtime path does not exist"));
+    }
+
+    #[test]
+    fn validate_settings_takes_an_empty_preset_and_refuses_a_binding_to_a_missing_one() {
+        let model = |preset: &str| ModelSettings {
+            provider_id: "local".to_string(),
+            model_id: "fast-wire".to_string(),
+            aliases: vec![],
+            context_window: None,
+            generation_preset: Some(preset.to_string()),
+            default_effort: None,
+            capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
+                reasoning_replay: false,
+                effort: None,
+                output_limit: None,
+            },
+        };
+        let empty = swage_protocol::client::settings::GenerationPresetConfig {
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: vec![],
+            metadata: None,
+        };
+        let mut request = SaveSettingsRequest {
+            default_provider: String::new(),
+            providers: HashMap::new(),
+            default_model: "fast".to_string(),
+            models: [("fast".to_string(), model("hollow"))]
+                .into_iter()
+                .collect(),
+            generation_presets: [("hollow".to_string(), empty.clone())]
+                .into_iter()
+                .collect(),
+            tool_runtime: None,
+            tool_permissions: None,
+            hitl: None,
+            context: None,
+            pricing: None,
+            observability: None,
+            communication: None,
+            sessions: None,
+            memory: None,
+            attachments: None,
+            judge: None,
+            voice: None,
+        };
+        validate_settings_request(&request).expect("an empty preset the loader takes saves back");
+
+        request
+            .models
+            .insert("fast".to_string(), model("hollow-copy"));
+        let error = validate_settings_request(&request)
+            .expect_err("a binding to a missing preset is refused");
+        assert!(
+            error
+                .message()
+                .contains("models.fast.generation_preset: preset hollow-copy does not exist")
+        );
+
+        request.models.insert("fast".to_string(), model("hollow"));
+        request.generation_presets.insert(" ".to_string(), empty);
+        let error = validate_settings_request(&request).expect_err("an unnamed preset is refused");
+        assert!(error.message().contains("generation presets must be named"));
     }
 
     #[test]
