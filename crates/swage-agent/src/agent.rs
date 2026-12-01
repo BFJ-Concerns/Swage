@@ -1415,6 +1415,7 @@ mod compaction_caller_tests {
                 content: "brief".into(),
                 input_tokens: 1,
                 output_tokens: 1,
+                usage_reported: true,
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,

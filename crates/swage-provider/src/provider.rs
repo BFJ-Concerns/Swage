@@ -572,6 +572,7 @@ mod tests {
                 content: "mock response".into(),
                 input_tokens: 10,
                 output_tokens: 5,
+                usage_reported: true,
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
@@ -586,6 +587,7 @@ mod tests {
                 content: String::new(),
                 input_tokens: 10,
                 output_tokens: 5,
+                usage_reported: true,
                 finish_reason: FinishReason::ToolUse,
                 cost: None,
                 tool_calls: vec![ToolCall {

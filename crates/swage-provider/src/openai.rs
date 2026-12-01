@@ -910,6 +910,7 @@ impl LlmProvider for OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
+        let usage_reported = response.usage.is_some();
         let usage = response.usage.unwrap_or(Usage {
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -920,6 +921,7 @@ impl LlmProvider for OpenAiProvider {
             content,
             input_tokens: usage.prompt_tokens,
             output_tokens: usage.completion_tokens,
+            usage_reported,
             finish_reason,
             provider_stop_reason: None,
             cost: None,
@@ -941,6 +943,7 @@ impl LlmProvider for OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
+        let usage_reported = response.usage.is_some();
         let usage = response.usage.unwrap_or(Usage {
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -959,6 +962,7 @@ impl LlmProvider for OpenAiProvider {
             content,
             input_tokens: usage.prompt_tokens,
             output_tokens: usage.completion_tokens,
+            usage_reported,
             finish_reason,
             cost: None,
             tool_calls,

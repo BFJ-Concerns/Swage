@@ -248,6 +248,9 @@ pub struct CompletionResponse {
     pub input_tokens: u32,
     /// Number of tokens in the generated output.
     pub output_tokens: u32,
+    /// Whether the provider reported token counts. When it did not, the two
+    /// counts above are zero placeholders, not zero spend.
+    pub usage_reported: bool,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// The provider's own explanation for stopping, including any reported
@@ -292,6 +295,9 @@ pub struct ToolCompletionResponse {
     pub input_tokens: u32,
     /// Number of tokens in the generated output.
     pub output_tokens: u32,
+    /// Whether the provider reported token counts. When it did not, the two
+    /// counts above are zero placeholders, not zero spend.
+    pub usage_reported: bool,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// Estimated cost in USD, if the provider reports it.
@@ -542,6 +548,7 @@ mod tests {
             content: "Hello back!".into(),
             input_tokens: 10,
             output_tokens: 5,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
@@ -563,6 +570,7 @@ mod tests {
             content: "answer".into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
@@ -613,6 +621,7 @@ mod tests {
             content: String::new(),
             input_tokens: 50,
             output_tokens: 20,
+            usage_reported: true,
             finish_reason: FinishReason::ToolUse,
             cost: None,
             tool_calls: vec![ToolCall {

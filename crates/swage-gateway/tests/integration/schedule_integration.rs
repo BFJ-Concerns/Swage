@@ -99,6 +99,7 @@ impl LlmProvider for MockProvider {
             content: reply,
             input_tokens: 10,
             output_tokens: 10,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

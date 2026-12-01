@@ -357,4 +357,25 @@ async fn a_completion_without_streaming_reads_text_tool_calls_and_usage() {
     assert_eq!(response.tool_calls[0].call_id, "t-1");
     assert_eq!(response.finish_reason, FinishReason::ToolUse);
     assert_eq!((response.input_tokens, response.output_tokens), (12, 5));
+    assert!(response.usage_reported);
+}
+
+#[tokio::test]
+async fn a_completion_without_streaming_keeps_absent_usage_absent() {
+    let mut reply = tool_reply();
+    reply["reply"]["usage"] = Value::Null;
+    let (base_url, server) = serve_once("200 OK", reply);
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let response = provider.complete(request()).await.unwrap();
+    server.join().unwrap();
+
+    assert_eq!(response.content, "Checking.");
+    assert!(
+        !response.usage_reported,
+        "an endpoint that gave no counts is not a completion that spent nothing"
+    );
 }

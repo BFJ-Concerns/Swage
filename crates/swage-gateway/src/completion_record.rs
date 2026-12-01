@@ -183,16 +183,16 @@ impl CompletionAccount {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.provider_stop_reason = response.provider_stop_reason.clone();
-        self.input_tokens = Some(response.input_tokens);
-        self.output_tokens = Some(response.output_tokens);
+        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
+        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
-        self.input_tokens = Some(response.input_tokens);
-        self.output_tokens = Some(response.output_tokens);
+        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
+        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
         self.tool_calls = response
             .tool_calls
@@ -503,6 +503,7 @@ mod tests {
                 content: self.content.clone(),
                 input_tokens: 40,
                 output_tokens: 8,
+                usage_reported: true,
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: None,

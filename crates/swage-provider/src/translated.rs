@@ -279,11 +279,13 @@ impl LlmProvider for TranslatedProvider {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         let Exchange { reply, .. } = self.complete_once(request).await?;
+        let usage_reported = reply.usage.is_some();
         let usage = reply.usage.unwrap_or_default();
         Ok(CompletionResponse {
             content: text_of(&reply.output),
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            usage_reported,
             finish_reason: reply.finish_reason,
             provider_stop_reason: reply.provider_stop_reason,
             cost: None,
@@ -306,6 +308,7 @@ impl LlmProvider for TranslatedProvider {
                 tool_definitions: request.tool_definitions,
             })
             .await?;
+        let usage_reported = reply.usage.is_some();
         let usage = reply.usage.clone().unwrap_or_default();
         let content = text_of(&reply.output);
         let tool_calls = reply
@@ -320,6 +323,7 @@ impl LlmProvider for TranslatedProvider {
             content,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            usage_reported,
             finish_reason: reply.finish_reason,
             cost: None,
             tool_calls,

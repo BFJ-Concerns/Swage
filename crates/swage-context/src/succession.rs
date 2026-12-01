@@ -615,6 +615,7 @@ mod tests {
                 content: self.summary.to_string(),
                 input_tokens: 1,
                 output_tokens: 1,
+                usage_reported: true,
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: self.stop_reason.map(str::to_owned),
                 cost: None,
