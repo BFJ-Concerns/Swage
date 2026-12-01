@@ -30,6 +30,7 @@ describe("approval denial", () => {
           subject: { kind: "tool_call", tool: "shell" },
           offered: ["once", "session", "everywhere"],
           tool_name: "shell",
+          tool_arguments: { command: "ls" },
           prompt: "Allow shell?",
           timeout_at: "2099-01-01T00:00:00Z",
           timeout_policy: "reject",
@@ -63,6 +64,7 @@ describe("offered answers", () => {
     subject: { kind: "location", path: "/srv/data", access: "read" },
     offered: ["once", "session", "everywhere"],
     tool_name: "file_read",
+    tool_arguments: { path: "/srv/data/notes.txt" },
     prompt: "Allow reading /srv/data?",
     timeout_at: "2099-01-01T00:00:00Z",
     timeout_policy: "reject",
@@ -84,6 +86,16 @@ describe("offered answers", () => {
       "Allow reading here everywhere",
       "Deny",
     ]);
+  });
+
+  it("shows the arguments of the call the person is deciding about", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval },
+    });
+    flushSync();
+    const shown = document.querySelector('[aria-label="Call arguments"]');
+    expect(shown?.textContent).toContain('"path": "/srv/data/notes.txt"');
   });
 
   it("names the tool an answer to a tool's call would allow", () => {

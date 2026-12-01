@@ -43,6 +43,7 @@ pub async fn list_approvals(
             subject: a.subject,
             offered: a.offered,
             tool_name: a.tool_name,
+            tool_arguments: a.tool_arguments,
             prompt: a.prompt,
             timeout_at: a.timeout_at.map(|at| at.to_rfc3339()),
         })

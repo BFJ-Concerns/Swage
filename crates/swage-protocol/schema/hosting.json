@@ -210,6 +210,9 @@
             "null"
           ]
         },
+        "tool_arguments": {
+          "description": "That call's parsed arguments, shown with the question."
+        },
         "tool_name": {
           "type": [
             "string",

@@ -89,6 +89,7 @@ function makeOverview(overrides: Partial<OperatorOverview> = {}): OperatorOvervi
         subject: { kind: "tool_call", tool: "shell" },
         offered: ["once", "session", "everywhere"],
         tool_name: "shell",
+        tool_arguments: { command: "make test" },
         prompt: "Allow shell command",
         timeout_at: "2026-04-07T12:10:00Z",
       },
@@ -445,7 +446,9 @@ describe("OperatorDashboard", () => {
     await settleUi();
 
     const buttons = Array.from(document.querySelectorAll("button"));
-    const approve = buttons.find((button) => button.textContent?.includes("Approve"));
+    const approve = buttons.find(
+      (button) => button.textContent?.trim() === "Allow shell for this session",
+    );
     const pause = buttons.find((button) => button.textContent?.includes("Pause"));
 
     expect(approve).toBeDefined();
@@ -456,11 +459,60 @@ describe("OperatorDashboard", () => {
     expect(operatorApi.approvePendingAction).toHaveBeenCalledWith(
       "approval-1",
       "operator deck approve",
+      "session",
     );
 
     flushSync(() => pause!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await settleUi();
     expect(operatorApi.pauseSchedule).toHaveBeenCalledWith("schedule-1");
+  });
+
+  it("answers a question with exactly the scopes it offers and shows the call", async () => {
+    const overview = makeOverview();
+    const fallback = {
+      ...overview.approvals[0],
+      id: "approval-2",
+      subject: { kind: "unsandboxed" as const },
+      offered: ["session" as const],
+      tool_name: null,
+      tool_arguments: null,
+      prompt: "Run this turn without the sandbox?",
+    };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+      ...overview,
+      approvals: [overview.approvals[0], fallback],
+    });
+    vi.mocked(operatorApi.approvePendingAction).mockResolvedValueOnce();
+
+    component = mount(OperatorDashboard, { target: document.body });
+    await settleUi();
+
+    const labels = Array.from(document.querySelectorAll(".control-card button")).map(
+      (button) => button.textContent?.trim(),
+    );
+    expect(labels).toEqual(
+      expect.arrayContaining([
+        "Allow once",
+        "Allow shell for this session",
+        "Allow shell everywhere",
+        "Run without the sandbox for this session",
+      ]),
+    );
+    expect(labels.filter((label) => label?.startsWith("Run without"))).toHaveLength(1);
+    expect(document.querySelector('[aria-label="Call arguments"]')?.textContent).toContain(
+      '"command": "make test"',
+    );
+
+    const runUnsandboxed = Array.from(document.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Run without the sandbox for this session",
+    );
+    flushSync(() => runUnsandboxed!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await settleUi();
+    expect(operatorApi.approvePendingAction).toHaveBeenCalledWith(
+      "approval-2",
+      "operator deck approve",
+      "session",
+    );
   });
 
   it("inspects a schedule's recorded runs, gate verdicts included", async () => {

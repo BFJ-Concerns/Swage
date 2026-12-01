@@ -189,13 +189,14 @@
   {/if}
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
   <MessageDisplay store={conversationStore} {streamingStore} {displayPreferences} {onNavigate} />
-  <!-- Keep the composer or approval visible while the transcript scrolls. -->
+  <!-- Keep the composer, and any waiting question above it, visible while the transcript scrolls. -->
   <div class="composer-slot">
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
-    {:else if activeStream?.pendingApproval ?? streamingStore.pendingApproval}
-      <ApprovalCard approval={activeStream?.pendingApproval ?? streamingStore.pendingApproval!} />
     {:else}
+      {#if activeStream?.pendingApproval ?? streamingStore.pendingApproval}
+        <ApprovalCard approval={activeStream?.pendingApproval ?? streamingStore.pendingApproval!} />
+      {/if}
       <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>

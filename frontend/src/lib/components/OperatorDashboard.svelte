@@ -16,6 +16,8 @@
   } from "../api/operator";
   import type { OperatorOverview } from "../types";
   import StatusBadge, { type Register } from "./StatusBadge.svelte";
+  import QuestionArguments from "./QuestionArguments.svelte";
+  import { allowLabel } from "../question-words";
   import OperatorHistoryPane from "./OperatorHistoryPane.svelte";
   import type { Schedule } from "../protocol/Schedule";
   import type { ScheduleRun } from "../protocol/ScheduleRun";
@@ -396,17 +398,22 @@
                   <StatusBadge register="wants-a-human" label={approval.agent_id} />
                 </div>
                 <p class="detail-copy">{approval.prompt}</p>
+                <QuestionArguments args={approval.tool_arguments} />
                 <div class="action-row">
-                  <button
-                    class="action-btn positive"
-                    onclick={() =>
-                      runAction(`approve-${approval.id}`, () =>
-                        approvePendingAction(approval.id, "operator deck approve"),
-                      )}
-                    disabled={actionBusy(`approve-${approval.id}`)}
-                  >
-                    {actionBusy(`approve-${approval.id}`) ? "Approving…" : "Approve"}
-                  </button>
+                  {#each approval.offered as scope (scope)}
+                    <button
+                      class="action-btn positive"
+                      onclick={() =>
+                        runAction(`approve-${approval.id}-${scope}`, () =>
+                          approvePendingAction(approval.id, "operator deck approve", scope),
+                        )}
+                      disabled={actionBusy(`approve-${approval.id}-${scope}`)}
+                    >
+                      {actionBusy(`approve-${approval.id}-${scope}`)
+                        ? "Allowing…"
+                        : allowLabel(approval.subject, scope)}
+                    </button>
+                  {/each}
                   <button
                     class="action-btn negative"
                     onclick={() =>
@@ -415,7 +422,7 @@
                       )}
                     disabled={actionBusy(`reject-${approval.id}`)}
                   >
-                    {actionBusy(`reject-${approval.id}`) ? "Rejecting…" : "Reject"}
+                    {actionBusy(`reject-${approval.id}`) ? "Denying…" : "Deny"}
                   </button>
                 </div>
               </section>

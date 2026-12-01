@@ -27,6 +27,8 @@ export interface PendingApproval {
   /** The scopes an allowing answer may be given; the card offers these. */
   offered: AnswerScope[];
   tool_name: string | null;
+  /** The arguments of the call the question asks about, shown with it. */
+  tool_arguments: Record<string, unknown> | null;
   prompt: string;
   /** When the question's timer runs out; null where it waits until answered. */
   timeout_at: string | null;
@@ -74,8 +76,8 @@ export interface StreamingStore {
   readonly providerRetry: ProviderRetryState | null;
   // The most recently raised approval still awaiting a decision. Cleared
   // when an approval_confirmed/expired/decision_error event arrives.
-  // The ApprovalCard reads this and replaces the input box while it is set,
-  // matching the approval UI.
+  // The ApprovalCard reads this and shows above the input box while it is
+  // set.
   readonly pendingApproval: PendingApproval | null;
   handleServerEvent(event: ServerEvent, conversationId?: string): void;
   /** Clear an ownership refusal once that conversation connects successfully. */
@@ -617,8 +619,8 @@ export function createStreamingStore(
           break;
 
         case "approval_required":
-          // Surface the request so MessageInput can swap itself out for the
-          // ApprovalCard. We retain only the latest active approval;
+          // Surface the request for the ApprovalCard. We retain only the
+          // latest active approval;
           // cross-conversation approval queues are not modelled here.
           stream.pendingApprovalStore.set({
             approval_id: event.approval_id,
@@ -627,6 +629,7 @@ export function createStreamingStore(
             subject: event.subject,
             offered: event.offered,
             tool_name: event.tool_name ?? null,
+            tool_arguments: event.tool_arguments ?? null,
             prompt: event.prompt,
             timeout_at: event.timeout_at ?? null,
             timeout_policy: event.timeout_policy,

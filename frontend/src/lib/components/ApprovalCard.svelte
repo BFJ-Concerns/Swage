@@ -1,6 +1,7 @@
 <!--
-  Approval card — replaces the message input while a turn is gated on a
-  question to the person.
+  Approval card — shown above the message input while a turn is gated on a
+  question to the person, with the arguments of the call it asks about. The
+  input and its Stop stay usable beside it.
 
   The question arrives with the answers it offers (`approval.offered`), and
   the card shows exactly those: one allowing answer per offered scope, and
@@ -12,6 +13,7 @@
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
   import { allowLabel } from "../question-words";
+  import QuestionArguments from "./QuestionArguments.svelte";
 
   interface Props {
     approval: PendingApproval;
@@ -58,6 +60,7 @@
     <span class="head-badge">{subjectLabel}</span>
   </header>
   <p class="body-text">{approval.prompt}</p>
+  <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
 
   {#if error}
     <p class="approval-error" role="alert">{error}</p>
@@ -142,6 +145,14 @@
     font-size: 13px;
     line-height: 1.55;
     color: var(--ink);
+  }
+
+  .arguments {
+    padding: 0 14px;
+  }
+
+  .arguments:empty {
+    display: none;
   }
 
   .approval-error {

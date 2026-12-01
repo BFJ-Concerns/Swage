@@ -68,6 +68,9 @@ pub struct ApprovalSummary {
     /// The scopes an allowing answer may be given.
     pub offered: Vec<question::AnswerScope>,
     pub tool_name: Option<String>,
+    /// That call's parsed arguments, shown with the question.
+    #[ts(type = "Record<string, unknown> | null")]
+    pub tool_arguments: Option<serde_json::Value>,
     pub prompt: String,
     pub timeout_at: Option<String>,
 }

@@ -394,6 +394,7 @@ async fn list_pending_approvals(state: &AppState) -> Result<ApprovalListResponse
             subject: approval.subject,
             offered: approval.offered,
             tool_name: approval.tool_name,
+            tool_arguments: approval.tool_arguments,
             prompt: approval.prompt,
             timeout_at: approval.timeout_at.map(|at| at.to_rfc3339()),
         })

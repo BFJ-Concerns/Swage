@@ -10,4 +10,8 @@ subject: QuestionSubject,
 /**
  * The scopes an allowing answer may be given.
  */
-offered: Array<AnswerScope>, tool_name?: string | null, prompt: string, timeout_at?: string | null, };
+offered: Array<AnswerScope>, tool_name?: string | null,
+/**
+ * That call's parsed arguments, shown with the question.
+ */
+tool_arguments: Record<string, unknown> | null, prompt: string, timeout_at?: string | null, };
