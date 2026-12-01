@@ -713,6 +713,7 @@ pub async fn discover_models(
             .map_err(ApiError::validation)?;
             crate::plugin::provider::discover_models(
                 &state.plugins,
+                state.storage.as_ref(),
                 &adapter,
                 base_url,
                 api_key.as_deref(),

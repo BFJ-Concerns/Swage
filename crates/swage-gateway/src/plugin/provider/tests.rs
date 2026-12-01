@@ -160,6 +160,16 @@ fn plugin_config(base_url: &str, key_reference: &str) -> swage_config::ResolvedC
 /// entry's credential held as a governed secret, and the provider chain
 /// built as a settings save builds it.
 async fn gateway_with_plugin_provider(base_url: &str) -> (AppState, Arc<SqliteStorage>, Uuid) {
+    gateway_with_package(base_url, MANIFEST, SCRIPT).await
+}
+
+/// As [`gateway_with_plugin_provider`], with the package's manifest and
+/// script as given.
+async fn gateway_with_package(
+    base_url: &str,
+    manifest: &str,
+    script: &str,
+) -> (AppState, Arc<SqliteStorage>, Uuid) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = TopicStore::create(
         storage.as_ref(),
@@ -218,8 +228,8 @@ async fn gateway_with_plugin_provider(base_url: &str) -> (AppState, Arc<SqliteSt
     );
 
     let package = tempfile::tempdir().unwrap();
-    std::fs::write(package.path().join("plugin.toml"), MANIFEST).unwrap();
-    std::fs::write(package.path().join("plugin.js"), SCRIPT).unwrap();
+    std::fs::write(package.path().join("plugin.toml"), manifest).unwrap();
+    std::fs::write(package.path().join("plugin.js"), script).unwrap();
     state
         .plugins
         .install(package.path(), &[], None)
@@ -325,6 +335,35 @@ async fn an_installed_plugin_serves_a_tool_using_turn_through_the_provider_path(
         .filter(|event| event.event_kind == "completion")
         .count();
     assert_eq!(completions, 2, "each round is recorded as a completion");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_stopped_at_its_time_limit_while_listing_models_is_recorded() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
+    let manifest = format!("{MANIFEST}\n[limits]\ncontinuous_execution_secs = 1\n");
+    let script = SCRIPT.replacen(
+        "models(catalogue) {",
+        "models(catalogue) { while (true) {}",
+        1,
+    );
+    assert_ne!(script, SCRIPT, "the listing handler loops");
+    let (state, storage, _) = gateway_with_package(&base_url, &manifest, &script).await;
+
+    let refused =
+        crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None).await;
+
+    assert!(refused.is_err(), "a terminated adapter lists nothing");
+    let terminations: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "plugin_terminated")
+        .collect();
+    assert_eq!(terminations.len(), 1, "{terminations:?}");
+    assert_eq!(terminations[0].entity_id, "catalogue-provider");
+    assert_eq!(terminations[0].metadata["step"], "read the model listing");
 }
 
 #[tokio::test(flavor = "multi_thread")]

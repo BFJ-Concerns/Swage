@@ -141,25 +141,37 @@ impl PluginEndpointTranslator {
             .ok_or_else(|| unavailable(&self.adapter))
     }
 
-    /// A failed translation, recorded as a termination where the isolate
-    /// hit a limit, as for any other door into the plugin.
+    /// A failed translation, its termination recorded where the isolate
+    /// hit a limit.
     async fn failed(&self, step: &str, error: PluginError) -> ProviderError {
-        if let PluginError::Terminated(termination) = &error {
-            super::record_termination(
-                self.storage.as_ref(),
-                swage_provider::attribution::current_attribution()
-                    .map(|attribution| attribution.session_id),
-                &self.adapter.plugin,
-                &self.adapter.provider,
-                termination.reason(),
-                serde_json::json!({ "provider": self.adapter.provider, "step": step }),
-            )
-            .await;
-        }
+        record_if_terminated(self.storage.as_ref(), &self.adapter, step, &error).await;
         ProviderError::ProviderAnomaly(format!(
             "the adapter '{}' could not {step}: {error}",
             self.label
         ))
+    }
+}
+
+/// Record a termination at the isolate's heap or time limit while the
+/// adapter was translating `step`, as for any other door into the plugin,
+/// attributed to the session the call serves where there is one.
+async fn record_if_terminated(
+    storage: &dyn Storage,
+    adapter: &AdapterRef,
+    step: &str,
+    error: &PluginError,
+) {
+    if let PluginError::Terminated(termination) = error {
+        super::record_termination(
+            storage,
+            swage_provider::attribution::current_attribution()
+                .map(|attribution| attribution.session_id),
+            &adapter.plugin,
+            &adapter.provider,
+            termination.reason(),
+            serde_json::json!({ "provider": adapter.provider, "step": step }),
+        )
+        .await;
     }
 }
 
@@ -219,6 +231,7 @@ impl EndpointTranslator for PluginEndpointTranslator {
 /// credential where it has one, and hand the document to the isolate.
 pub async fn discover_models(
     plugins: &PluginService,
+    storage: &dyn Storage,
     adapter: &AdapterRef,
     base_url: &str,
     api_key: Option<&str>,
@@ -251,15 +264,16 @@ pub async fn discover_models(
     let listing: Value = response.json().await.map_err(|error| {
         ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
     })?;
-    runtime
-        .provider_models(&adapter.provider, &listing)
-        .await
-        .map_err(|error| {
-            ProviderError::InvalidResponse(format!(
+    match runtime.provider_models(&adapter.provider, &listing).await {
+        Ok(models) => Ok(models),
+        Err(error) => {
+            record_if_terminated(storage, adapter, "read the model listing", &error).await;
+            Err(ProviderError::InvalidResponse(format!(
                 "the adapter '{}' could not read the model listing: {error}",
                 adapter.label()
-            ))
-        })
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
