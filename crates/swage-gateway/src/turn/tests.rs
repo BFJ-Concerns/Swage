@@ -30,9 +30,9 @@ use swage_storage::{
         NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration, NewMaterial,
         NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread,
         NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
-        PluginRevisionRecord, Schedule, ScheduleRun, ScheduleRunState, ScheduleRunUpdate,
-        ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState, ToolCallRecord, Topic,
-        TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+        PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
+        ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
+        ToolCallRecord, Topic, TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
     },
     store::{
         AgentDefinitionStore, AgentMessageStore, ApprovalStore, AttachmentStore, AuditStore,
@@ -5905,6 +5905,20 @@ impl PluginStore for MockStorage {
         Err(StorageError::QueryFailed(
             "plugin enablement is not exercised in turn tests".to_owned(),
         ))
+    }
+    async fn save_plugin_settings(
+        &self,
+        _plugin_name: &str,
+        _section: &str,
+        _revision: u32,
+        _values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin settings are not exercised in turn tests".to_owned(),
+        ))
+    }
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
+        Ok(vec![])
     }
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError> {
         Ok(vec![])

@@ -1836,6 +1836,20 @@ pub struct PluginEnablementRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The values a person saved for one of a plugin's settings sections, and
+/// the plugin revision whose declaration they were checked against. The
+/// values are the section's fields by name, kept as the JSON object the
+/// gateway validated; the gateway reads them back against the revision
+/// serving at the time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSettingsRecord {
+    pub plugin_name: String,
+    pub section: String,
+    pub revision: u32,
+    pub values: serde_json::Value,
+    pub changed_at: DateTime<Utc>,
+}
+
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
 pub use swage_protocol::client::schedule::{

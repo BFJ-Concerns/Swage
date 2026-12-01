@@ -1385,6 +1385,15 @@ CREATE TABLE plugin_enablement (
     PRIMARY KEY (plugin_name, scope)
 );
 
+CREATE TABLE plugin_settings (
+    plugin_name    TEXT    NOT NULL,
+    section        TEXT    NOT NULL,
+    revision       INTEGER NOT NULL,
+    setting_values TEXT    NOT NULL,
+    changed_at     TEXT    NOT NULL,
+    PRIMARY KEY (plugin_name, section)
+);
+
 CREATE TABLE turn_graph_revisions (
     revision   INTEGER NOT NULL PRIMARY KEY,
     graph      TEXT    NOT NULL,

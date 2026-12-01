@@ -127,85 +127,16 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             turn_id: Some(self.turn_id),
             ..self.base_context.clone()
         };
-        let agent_id = ctx.agent_id().to_owned();
-
-        // Nested native file tools run on the gateway through a no-strategy
-        // dispatcher. Their wire context has no attachment authority, so check
-        // the gateway's stored permissions before entering that dispatcher.
-        let gateway_ctx = crate::tool_executor::GatewayToolContext::new(
-            &ctx,
-            self.ws_tx.clone(),
-            self.storage.clone(),
-        )
-        .with_app_state(self.app_state.clone());
-        let dispatched = match crate::tool::workspace::require_native_file_write_access(
+        let dispatched = dispatch_on_behalf(
+            &self.dispatcher,
             tool_name,
-            &arguments,
-            &gateway_ctx,
-            false,
+            arguments,
+            &ctx,
+            &self.ws_tx,
+            &self.storage,
+            self.app_state.as_ref(),
         )
-        .await
-        {
-            Ok(()) => {
-                match self
-                    .dispatcher
-                    .dispatch(tool_name, arguments.clone(), &gateway_ctx, &agent_id)
-                    .await
-                {
-                    // A location the person has already allowed, with the
-                    // access the call asks for, is reached as the turn's own
-                    // gate reaches it: this call runs with it granted.
-                    Err(swage_core::ToolError::RequiresLocationApproval {
-                        name,
-                        path,
-                        access,
-                        holds,
-                        within_private,
-                        timeout_secs,
-                        timeout_policy,
-                    }) => {
-                        let root = match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
-                            (Some(state), Ok(session_id)) => {
-                                crate::question::remembered_location_root(
-                                    state,
-                                    session_id,
-                                    std::path::Path::new(&path),
-                                    access,
-                                    within_private.as_deref().map(std::path::Path::new),
-                                )
-                                .await
-                            }
-                            _ => None,
-                        };
-                        if let Some(root) = root {
-                            let mut allowed = ctx.clone();
-                            allowed.allowed_paths.push(root);
-                            let allowed = crate::tool_executor::GatewayToolContext::new(
-                                &allowed,
-                                self.ws_tx.clone(),
-                                self.storage.clone(),
-                            )
-                            .with_app_state(self.app_state.clone());
-                            self.dispatcher
-                                .dispatch(tool_name, arguments, &allowed, &agent_id)
-                                .await
-                        } else {
-                            Err(swage_core::ToolError::RequiresLocationApproval {
-                                name,
-                                path,
-                                access,
-                                holds,
-                                within_private,
-                                timeout_secs,
-                                timeout_policy,
-                            })
-                        }
-                    }
-                    other => other,
-                }
-            }
-            Err(error) => Err(error),
-        };
+        .await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // The settlement is the second half of a constitutive record
@@ -275,6 +206,98 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                 })
             }
         }
+    }
+}
+
+/// Run one tool call that host-side code — a Python program, a plugin —
+/// makes on the session's behalf, through `dispatcher` under `ctx`: the
+/// native file-write check the turn's own calls meet first, then the
+/// dispatcher's gates, and a location the person has already allowed with
+/// the access asked is reached as the turn's own gate reaches it. Recording
+/// the call is the caller's.
+pub(crate) async fn dispatch_on_behalf(
+    dispatcher: &ToolDispatcher,
+    tool_name: &str,
+    arguments: Value,
+    ctx: &SerializableToolContext,
+    ws_tx: &mpsc::UnboundedSender<ServerEvent>,
+    storage: &Arc<dyn Storage>,
+    app_state: Option<&crate::state::AppState>,
+) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+    let agent_id = ctx.agent_id().to_owned();
+
+    // Nested native file tools run on the gateway through a no-strategy
+    // dispatcher. Their wire context has no attachment authority, so check
+    // the gateway's stored permissions before entering that dispatcher.
+    let gateway_ctx =
+        crate::tool_executor::GatewayToolContext::new(ctx, ws_tx.clone(), Arc::clone(storage))
+            .with_app_state(app_state.cloned());
+    match crate::tool::workspace::require_native_file_write_access(
+        tool_name,
+        &arguments,
+        &gateway_ctx,
+        false,
+    )
+    .await
+    {
+        Ok(()) => {
+            match dispatcher
+                .dispatch(tool_name, arguments.clone(), &gateway_ctx, &agent_id)
+                .await
+            {
+                // A location the person has already allowed, with the
+                // access the call asks for, is reached as the turn's own
+                // gate reaches it: this call runs with it granted.
+                Err(swage_core::ToolError::RequiresLocationApproval {
+                    name,
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                }) => {
+                    let root = match (app_state, Uuid::parse_str(ctx.session_id())) {
+                        (Some(state), Ok(session_id)) => {
+                            crate::question::remembered_location_root(
+                                state,
+                                session_id,
+                                std::path::Path::new(&path),
+                                access,
+                                within_private.as_deref().map(std::path::Path::new),
+                            )
+                            .await
+                        }
+                        _ => None,
+                    };
+                    if let Some(root) = root {
+                        let mut allowed = ctx.clone();
+                        allowed.allowed_paths.push(root);
+                        let allowed = crate::tool_executor::GatewayToolContext::new(
+                            &allowed,
+                            ws_tx.clone(),
+                            Arc::clone(storage),
+                        )
+                        .with_app_state(app_state.cloned());
+                        dispatcher
+                            .dispatch(tool_name, arguments, &allowed, &agent_id)
+                            .await
+                    } else {
+                        Err(swage_core::ToolError::RequiresLocationApproval {
+                            name,
+                            path,
+                            access,
+                            holds,
+                            within_private,
+                            timeout_secs,
+                            timeout_policy,
+                        })
+                    }
+                }
+                other => other,
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 

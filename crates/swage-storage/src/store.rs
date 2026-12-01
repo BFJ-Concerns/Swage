@@ -20,14 +20,15 @@ use crate::model::{
     NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, ProviderRoundRecord, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionListing, SessionVariable,
-    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
-    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
-    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, RemovedSurfaceModule,
+    Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
+    SessionListing, SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer,
+    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
+    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -996,6 +997,19 @@ pub trait PluginStore: Send + Sync {
 
     /// Every enablement row, by plugin name.
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError>;
+
+    /// Replace the saved values of `plugin_name`'s settings section
+    /// `section`, checked against `revision`'s declaration.
+    async fn save_plugin_settings(
+        &self,
+        plugin_name: &str,
+        section: &str,
+        revision: u32,
+        values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError>;
+
+    /// Every saved settings section of every plugin, by plugin then section.
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError>;
 }
 
 /// The turn graph's revisions: recorded in order, one active at a time.
@@ -3053,6 +3067,18 @@ mod tests {
         async fn list_plugin_enablement(
             &self,
         ) -> Result<Vec<PluginEnablementRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn save_plugin_settings(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: serde_json::Value,
+        ) -> Result<PluginSettingsRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
             unimplemented!()
         }
     }
