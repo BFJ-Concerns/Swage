@@ -140,6 +140,7 @@ impl SubscriptionState {
             | ServerEvent::MessageQueued { .. }
             | ServerEvent::QueuedMessageSent { .. }
             | ServerEvent::RequestRecorded { .. }
+            | ServerEvent::MessagesRemoved { .. }
             | ServerEvent::QueueDrained { .. } => true,
 
             // Surface and library updates and the work-surface lag signal are

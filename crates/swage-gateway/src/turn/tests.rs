@@ -801,15 +801,18 @@ async fn a_revision_without_the_succession_step_runs_no_succession() {
     );
 }
 
-/// A message a plugin refuses is never recorded, so the conversation keeps
-/// an account of the refusal in its place, carrying the turn's failure and
-/// why — what a reload shows is what the open view was told.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
+/// A gateway whose turn graph attaches a plugin that vetoes every inbound
+/// message, with one session on its own thread.
+async fn state_with_refusing_plugin(
+    root: &std::path::Path,
+) -> (
+    AppState,
+    Arc<swage_storage::SqliteStorage>,
+    swage_storage::Session,
+) {
     use swage_protocol::client::turn_graph::{
         HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
     };
-    let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
@@ -832,9 +835,9 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
-        root.path().to_owned(),
+        root.to_owned(),
     );
-    let package = root.path().join("refuser");
+    let package = root.join("refuser");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         package.join("plugin.toml"),
@@ -868,6 +871,17 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         RevisionActivation::Active,
         "{revision:?}"
     );
+
+    (state, storage, session)
+}
+
+/// A message a plugin refuses is never recorded, so the conversation keeps
+/// an account of the refusal in its place, carrying the turn's failure and
+/// why — what a reload shows is what the open view was told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
 
     let (tx, _rx) = mpsc::unbounded_channel();
     let refusal = process_turn(
@@ -904,6 +918,62 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     );
     assert!(refusal.to_string().contains("refuser: not this one"));
     assert!(state.active_turns.lock().await.is_empty());
+}
+
+/// A queued message a plugin refuses was already shown to the open views
+/// as sent; it is not kept, so they are told to drop it, and the
+/// conversation reads as a refused direct message's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session.id, None)
+            .await
+            .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session.id, listener).await;
+    state
+        .active_turns
+        .lock()
+        .await
+        .insert(session.id, CancellationToken::new());
+    crate::turn_queue::queue_input(
+        &state,
+        session.id,
+        thread.id,
+        TurnInput::text("the refused text"),
+    )
+    .await
+    .expect("queued");
+    state.active_turns.lock().await.remove(&session.id);
+    crate::turn_queue::drain_queue(&state, session.id)
+        .await
+        .expect_err("the plugin refuses the queued message");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let shown: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::QueuedMessageSent { message, .. } => Some(message.id),
+            _ => None,
+        })
+        .collect();
+    let removed: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessagesRemoved { message_ids, .. } => Some(message_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(removed, shown, "the views drop the row they were shown");
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    let [account] = messages.as_slice() else {
+        panic!("one account and no refused text: {messages:?}");
+    };
+    assert_eq!(account.origin, swage_storage::MessageOrigin::Platform);
 }
 
 #[tokio::test]

@@ -5949,6 +5949,32 @@
             "type": "object"
           },
           {
+            "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+            "properties": {
+              "message_ids": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "messages_removed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "message_ids"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A batch of queued messages became a turn. A view joining while\nthat turn is active receives this event before its live output.",
             "properties": {
               "queued_ids": {

@@ -189,6 +189,12 @@ pub enum ServerEvent {
         client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
+    /// Messages the conversation no longer holds — queued input an inbound
+    /// hook vetoed, which is not kept — so the views showing them drop them.
+    MessagesRemoved {
+        session_id: Uuid,
+        message_ids: Vec<Uuid>,
+    },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.
     QueueDrained {

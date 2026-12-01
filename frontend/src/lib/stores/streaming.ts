@@ -145,6 +145,8 @@ export interface StreamingStoreOptions {
     settleUnansweredRequest?: ConversationStore["settleUnansweredRequest"];
     /** Installs a message the gateway recorded and announced on its conversation. */
     appendRecordedMessage?: ConversationStore["appendRecordedMessage"];
+    /** Drops messages the conversation no longer holds. */
+    removeMessages?: ConversationStore["removeMessages"];
     /** Gives a person's message its recorded identity, text and cause. */
     adoptRecordedRequest?: ConversationStore["adoptRecordedRequest"];
     /** Shows a message the gateway holds for the conversation's next turn. */
@@ -667,6 +669,10 @@ export function createStreamingStore(
             id: event.queued_id,
             clientId: event.client_id,
           });
+          break;
+
+        case "messages_removed":
+          options?.conversationStore?.removeMessages?.(event.message_ids, event.session_id);
           break;
 
         case "request_recorded":

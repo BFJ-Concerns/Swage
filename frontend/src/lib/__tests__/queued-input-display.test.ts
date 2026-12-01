@@ -145,6 +145,28 @@ describe("queued input display", () => {
     expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
   });
 
+  it("drops a queued message an inbound hook vetoed, keeping the refusal notice", async () => {
+    const { streaming } = await openConversation();
+    const row: MessageView = {
+      id: "vetoed", thread_id: "root-1", turn_id: "queued-turn", role: "user", origin: "user",
+      content: "the refused text", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
+    };
+    const notice: MessageView = {
+      ...row, id: "notice", origin: "platform", content: "Your message was refused before it reached the agent.",
+      turn_state: "failed", failure_message: "config error: a plugin hook vetoed the inbound message",
+    };
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "queued_message_sent", session_id: "conv-1", queued_id: "held", message: row }, "conv-1");
+      streaming.handleServerEvent({ type: "queue_drained", session_id: "conv-1", thread_id: "root-1", turn_id: "queued-turn", queued_ids: ["held"] }, "conv-1");
+      streaming.handleServerEvent({ type: "messages_removed", session_id: "conv-1", message_ids: ["vetoed"] }, "conv-1");
+      streaming.handleServerEvent({ type: "message_appended", session_id: "conv-1", message: notice }, "conv-1");
+      streaming.handleServerEvent({ type: "error", code: "invalid_config", message: notice.failure_message! }, "conv-1");
+    });
+    expect(document.body.textContent).not.toContain("the refused text");
+    expect(document.body.textContent).toContain("Your message was refused before it reached the agent.");
+    expect(streaming.isStreaming).toBe(false);
+  });
+
   it("replaces the optimistic send when its queued acknowledgement arrives after drain", async () => {
     const { streaming, connection } = await openConversation();
     streaming.startTurn("a late acknowledgement");

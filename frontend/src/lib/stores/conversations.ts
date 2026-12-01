@@ -93,6 +93,8 @@ export interface ConversationStore {
    * ended without a reply, why.
    */
   adoptRecordedRequest?(message: WireMessageView, clientId: string | null | undefined, conversationId: string): void;
+  /** Drop messages the conversation no longer holds, by id. */
+  removeMessages?(messageIds: string[], conversationId: string): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
   refreshActiveConversation(): Promise<void>;
@@ -432,6 +434,16 @@ export function createConversationStore(): ConversationStore {
       };
       messages[index] = settledMessage;
       activeConversationStore.set({ ...activeConversation, messages });
+    },
+
+    removeMessages(messageIds, conversationId) {
+      const activeConversation = get(activeConversationStore);
+      if (!activeConversation || activeConversation.id !== conversationId) return;
+      const removed = new Set(messageIds);
+      const messages = activeConversation.messages.filter((message) => !message.id || !removed.has(message.id));
+      if (messages.length !== activeConversation.messages.length) {
+        activeConversationStore.set({ ...activeConversation, messages });
+      }
     },
 
     adoptRecordedRequest(message, clientId, conversationId) {

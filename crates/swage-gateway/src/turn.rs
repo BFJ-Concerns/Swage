@@ -598,6 +598,19 @@ async fn coordinate_turn(
                         .map_err(GatewayError::from),
                 )
                 .await?;
+                // The views show the queued rows as sent; they are not kept.
+                state
+                    .send_to_session(
+                        session_id,
+                        &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
+                            session_id,
+                            message_ids: awaiting_admission
+                                .iter()
+                                .map(|message| message.id)
+                                .collect(),
+                        },
+                    )
+                    .await;
             }
             record_inbound_refusal_and_release(
                 state,
