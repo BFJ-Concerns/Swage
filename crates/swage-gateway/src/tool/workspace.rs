@@ -63,6 +63,16 @@ pub async fn create_tool_output_artifact(
     ctx: &dyn ToolContext,
     path: &Path,
 ) -> io::Result<tokio::fs::File> {
+    let (file, pending) = create_pending_tool_output_artifact(ctx, path).await?;
+    pending.commit();
+    Ok(file)
+}
+
+/// Creates an artefact that is removed if its write is abandoned.
+pub(super) async fn create_pending_tool_output_artifact(
+    ctx: &dyn ToolContext,
+    path: &Path,
+) -> io::Result<(tokio::fs::File, PendingToolOutput)> {
     let base = ctx
         .tool_output_directory()
         .unwrap_or_else(|| ctx.working_directory())
@@ -75,7 +85,7 @@ pub async fn create_tool_output_artifact(
     tokio::task::spawn_blocking(move || create_output_file(&base, &relative))
         .await
         .map_err(io::Error::other)?
-        .map(tokio::fs::File::from_std)
+        .map(|(file, pending)| (tokio::fs::File::from_std(file), pending))
 }
 
 fn tool_output_root(ctx: &dyn ToolContext) -> PathBuf {
@@ -84,8 +94,43 @@ fn tool_output_root(ctx: &dyn ToolContext) -> PathBuf {
         .join(TOOL_OUTPUT_ROOT)
 }
 
+pub(super) struct PendingToolOutput {
+    #[cfg(unix)]
+    entry: Option<(std::fs::File, std::ffi::CString)>,
+}
+
+impl PendingToolOutput {
+    #[cfg(unix)]
+    pub(super) fn commit(mut self) {
+        self.entry = None;
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn commit(self) {}
+}
+
 #[cfg(unix)]
-fn create_output_file(base: &Path, relative: &Path) -> io::Result<std::fs::File> {
+impl Drop for PendingToolOutput {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        if let Some((parent, filename)) = &self.entry {
+            // SAFETY: the held parent descriptor and filename remain valid.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), filename.as_ptr(), 0) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "Failed to remove unfinished tool output");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_output_file(
+    base: &Path,
+    relative: &Path,
+) -> io::Result<(std::fs::File, PendingToolOutput)> {
     use std::ffi::CString;
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -181,15 +226,23 @@ fn create_output_file(base: &Path, relative: &Path) -> io::Result<std::fs::File>
         .ok_or_else(|| io::Error::other("Missing tool-output filename"))?;
     // Exclusive creation also refuses hard links, special files and existing
     // artefacts without ever opening their targets for writing.
-    open_at(
+    let filename = name(filename)?;
+    let file = open_at(
         &parent,
-        &name(filename)?,
+        &filename,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-    )
+    )?;
+    let pending = PendingToolOutput {
+        entry: Some((parent, filename)),
+    };
+    Ok((file, pending))
 }
 
 #[cfg(not(unix))]
-fn create_output_file(_base: &Path, _relative: &Path) -> io::Result<std::fs::File> {
+fn create_output_file(
+    _base: &Path,
+    _relative: &Path,
+) -> io::Result<(std::fs::File, PendingToolOutput)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Tool-output storage requires directory-relative file creation",
@@ -941,6 +994,34 @@ mod tests {
                 "{site} created output outside its root"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandoned_tool_output_is_removed_and_can_be_retried() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tmp_workspace();
+        let ctx = swage_tool::context::MockToolContext {
+            working_directory: dir.path().to_path_buf(),
+            ..swage_tool::context::MockToolContext::new("test-agent", "test-session")
+        };
+        let artifact = tool_output_artifact_path(&ctx, "raw-body.txt");
+        let (mut file, pending) = create_pending_tool_output_artifact(&ctx, &artifact.absolute)
+            .await
+            .unwrap();
+        file.write_all(b"partial").await.unwrap();
+        file.flush().await.unwrap();
+        drop(pending);
+        assert!(!artifact.absolute.exists());
+
+        let (mut file, pending) = create_pending_tool_output_artifact(&ctx, &artifact.absolute)
+            .await
+            .unwrap();
+        file.write_all(b"complete").await.unwrap();
+        file.flush().await.unwrap();
+        pending.commit();
+        assert_eq!(std::fs::read(&artifact.absolute).unwrap(), b"complete");
     }
 
     #[tokio::test]
