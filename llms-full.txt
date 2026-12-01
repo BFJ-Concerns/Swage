@@ -645,7 +645,10 @@ location is resolved as the file tools resolve it
 reading, and writable only where a write answer or writable attachment
 reaches it and no read-only attachment at least as specific holds it; an
 answer for a parent never reopens a masked place inside it, while one naming
-the masked place does; a placed worker takes none. While it runs,
+the masked place does; a placed worker takes none. Every read-only
+attachment, trusted or not, inside a writable mount is then mounted
+read-only over it (`hold_read_only_attachments`), as the file tools refuse
+a write there. While it runs,
 `TurnApprovalScope` holds the same subjects plus any answer given with a
 remembered scope during the turn. A location gate resolves its subject
 through `FilesystemAuthority` too: the tool's `RequiresLocationApproval`
