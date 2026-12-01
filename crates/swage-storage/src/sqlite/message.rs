@@ -6,7 +6,9 @@ use uuid::Uuid;
 
 use swage_core::{Role, StorageError};
 
-use crate::model::{AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage};
+use crate::model::{
+    AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, QueuedInputAdmission,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
 
@@ -193,6 +195,51 @@ impl MessageStore for SqliteStorage {
                 tool_name: None,
                 created_at: now,
             })
+        })
+        .await
+    }
+
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: QueuedInputAdmission,
+    ) -> Result<(), StorageError> {
+        const AWAITING: &str = "turn_id = ?1 AND role = 'user' AND transcript_only = 1";
+        let mut admission = admission;
+        if let QueuedInputAdmission::Admitted(rows) = &mut admission {
+            for (_, content) in rows {
+                self.mask(content);
+            }
+        }
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let turn_id = turn_id.to_string();
+            match admission {
+                QueuedInputAdmission::Admitted(rows) => {
+                    for (id, content) in rows {
+                        tx.execute(
+                            &format!(
+                                "UPDATE messages SET content = ?2, transcript_only = 0
+                                 WHERE id = ?3 AND {AWAITING}"
+                            ),
+                            params![turn_id, content, id.to_string()],
+                        )?;
+                    }
+                }
+                QueuedInputAdmission::Refused => {
+                    tx.execute(
+                        &format!("UPDATE messages SET attachments = '[]' WHERE {AWAITING}"),
+                        params![turn_id],
+                    )?;
+                }
+                QueuedInputAdmission::Discarded => {
+                    tx.execute(
+                        &format!("DELETE FROM messages WHERE {AWAITING}"),
+                        params![turn_id],
+                    )?;
+                }
+            }
+            tx.commit()
         })
         .await
     }

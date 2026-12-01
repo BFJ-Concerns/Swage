@@ -182,6 +182,27 @@ pub(crate) fn check_attachment_support(
     Ok(())
 }
 
+/// The user messages a drained queue recorded for `turn_id` that still wait
+/// for the turn to admit them, in the order they were recorded. Empty for a
+/// turn whose input was recorded at admission, as a direct message is.
+pub(crate) async fn input_awaiting_admission(
+    state: &AppState,
+    thread_id: Uuid,
+    turn_id: Uuid,
+) -> Result<Vec<swage_storage::Message>, GatewayError> {
+    Ok(state
+        .storage
+        .list_messages_by_thread(thread_id)
+        .await?
+        .into_iter()
+        .filter(|message| {
+            message.turn_id == Some(turn_id)
+                && message.role == swage_core::Role::User
+                && message.history == swage_storage::MessageHistory::TranscriptOnly
+        })
+        .collect())
+}
+
 /// Resolve the conversation's configuration for admission and execution.
 /// Both callers apply the file hierarchy, agent definition and dispatch bounds
 /// before deciding whether the selected provider can consume the input.

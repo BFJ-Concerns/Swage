@@ -59,3 +59,43 @@ pub(crate) async fn dispatch_before_inbound(
         )),
     }
 }
+
+/// Why an inbound message did not pass: a registry hook blocked it, or a
+/// plugin hook the turn's revision attaches at `message_inbound` vetoed it.
+/// The coordinator settles the two differently — a veto leaves an account in
+/// place of the message — so they are told apart here.
+pub(crate) enum InboundRefusal {
+    Blocked(GatewayError),
+    Vetoed(GatewayError),
+}
+
+/// Pass `content` through every inbound hook the turn runs: the registry's
+/// first, then the plugin hooks in order, each seeing the content the one
+/// before left. Returns the canonical content and the hooks that rewrote it.
+pub(crate) async fn pass_inbound_hooks(
+    hook_registry: Option<&Arc<HookRegistry>>,
+    plugin_hooks: &[(
+        swage_protocol::client::turn_graph::HookMode,
+        crate::plugin::slot::PluginSlot,
+    )],
+    content: &str,
+) -> Result<BeforeInboundDispatchResult, InboundRefusal> {
+    let mut result = dispatch_before_inbound(hook_registry, content)
+        .await
+        .map_err(InboundRefusal::Blocked)?;
+    if !plugin_hooks.is_empty() {
+        let outcome = Box::pin(crate::plugin::slot::inbound_hooks(
+            plugin_hooks,
+            result.canonical_content.clone(),
+        ))
+        .await
+        .map_err(|reason| {
+            InboundRefusal::Vetoed(GatewayError::ConfigError(format!(
+                "a plugin hook vetoed the inbound message: {reason}"
+            )))
+        })?;
+        result.canonical_content = outcome.content;
+        result.modified_by_hooks.extend(outcome.rewritten_by);
+    }
+    Ok(result)
+}

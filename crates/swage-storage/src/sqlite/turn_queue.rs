@@ -314,7 +314,10 @@ impl TurnQueueStore for SqliteStorage {
             }
 
             // One recorded message per queued input, in enqueue order, each
-            // with the origin it arrived with.
+            // with the origin it arrived with. Each is transcript-only until
+            // the turn admits it (`settle_queued_input`): it has not yet
+            // passed the checks a direct message passes before it is
+            // recorded, so nothing replays it to a model before then.
             let mut messages = Vec::with_capacity(queued.len());
             for (index, item) in queued.iter().enumerate() {
                 let recorded_at = now + chrono::Duration::nanoseconds(index as i64);
@@ -326,8 +329,8 @@ impl TurnQueueStore for SqliteStorage {
                 let message_id = Uuid::new_v4();
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -349,7 +352,7 @@ impl TurnQueueStore for SqliteStorage {
                     role: Role::User,
                     origin: item.origin,
                     delivered: false,
-                    history: crate::model::MessageHistory::Replay,
+                    history: crate::model::MessageHistory::TranscriptOnly,
                     content: item.content.clone(),
                     position,
                     agent_id: agent_id.clone(),
@@ -1223,5 +1226,112 @@ mod tests {
             .unwrap();
         let listed = storage.list_queued_turn_inputs(session_id).await.unwrap();
         assert_eq!(listed[0].attachments, vec![image]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drained_input_waits_for_its_turn_to_admit_it() {
+        use crate::model::{MessageHistory, QueuedInputAdmission};
+        use crate::store::{MessageStore, TurnStore};
+
+        let (storage, session, thread) = session_and_thread().await;
+        let image = serde_json::json!({ "kind": "image_url", "url": "https://example.test/a.png" });
+        let drain = |contents: &'static [&'static str]| {
+            let storage = &storage;
+            let image = image.clone();
+            async move {
+                for content in contents {
+                    storage
+                        .enqueue_turn_input(NewQueuedTurnInput {
+                            attachments: vec![image.clone()],
+                            ..queued(session, thread, content)
+                        })
+                        .await
+                        .unwrap();
+                }
+                let drained = storage
+                    .drain_queued_turn_inputs(session, "gateway")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                storage
+                    .update_turn_state(drained.turn.id, TurnState::Completed)
+                    .await
+                    .unwrap();
+                drained
+            }
+        };
+        let rows_of = |turn_id: Uuid| {
+            let storage = &storage;
+            async move {
+                storage
+                    .list_messages_by_thread(thread)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|message| message.turn_id == Some(turn_id))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let admitted = drain(&["one", "two"]).await;
+        assert!(
+            admitted
+                .messages
+                .iter()
+                .all(|message| message.history == MessageHistory::TranscriptOnly)
+        );
+        assert!(
+            rows_of(admitted.turn.id)
+                .await
+                .iter()
+                .all(|message| message.history == MessageHistory::TranscriptOnly),
+            "nothing replays a drained input before its turn admits it"
+        );
+        let admission = QueuedInputAdmission::Admitted(vec![
+            (admitted.messages[0].id, "one".into()),
+            (admitted.messages[1].id, "[two]".into()),
+        ]);
+        storage
+            .settle_queued_input(admitted.turn.id, admission.clone())
+            .await
+            .unwrap();
+        let rows = rows_of(admitted.turn.id).await;
+        assert_eq!(
+            rows.iter()
+                .map(|message| (message.content.as_str(), message.history))
+                .collect::<Vec<_>>(),
+            [
+                ("one", MessageHistory::Replay),
+                ("[two]", MessageHistory::Replay)
+            ]
+        );
+        assert!(rows.iter().all(|message| message.attachments.len() == 1));
+
+        let refused = drain(&["three"]).await;
+        storage
+            .settle_queued_input(refused.turn.id, QueuedInputAdmission::Refused)
+            .await
+            .unwrap();
+        let rows = rows_of(refused.turn.id).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].history, MessageHistory::TranscriptOnly);
+        assert!(
+            rows[0].attachments.is_empty(),
+            "a refused input keeps only its text"
+        );
+
+        let vetoed = drain(&["four"]).await;
+        storage
+            .settle_queued_input(vetoed.turn.id, QueuedInputAdmission::Discarded)
+            .await
+            .unwrap();
+        assert!(rows_of(vetoed.turn.id).await.is_empty());
+
+        // A settled row is not settled again: admitted input stays admitted.
+        storage
+            .settle_queued_input(admitted.turn.id, QueuedInputAdmission::Discarded)
+            .await
+            .unwrap();
+        assert_eq!(rows_of(admitted.turn.id).await.len(), 2);
     }
 }

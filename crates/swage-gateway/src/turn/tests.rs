@@ -5649,6 +5649,42 @@ impl MessageStore for MockStorage {
         Ok(m)
     }
 
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: swage_storage::QueuedInputAdmission,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let awaiting = |message: &Message| {
+            message.turn_id == Some(turn_id)
+                && message.role == Role::User
+                && message.history == swage_storage::MessageHistory::TranscriptOnly
+        };
+        match admission {
+            swage_storage::QueuedInputAdmission::Admitted(rows) => {
+                for (id, content) in rows {
+                    if let Some(message) = db
+                        .messages
+                        .iter_mut()
+                        .find(|message| message.id == id && awaiting(message))
+                    {
+                        message.content = content;
+                        message.history = swage_storage::MessageHistory::Replay;
+                    }
+                }
+            }
+            swage_storage::QueuedInputAdmission::Refused => {
+                for message in db.messages.iter_mut().filter(|message| awaiting(message)) {
+                    message.attachments.clear();
+                }
+            }
+            swage_storage::QueuedInputAdmission::Discarded => {
+                db.messages.retain(|message| !awaiting(message));
+            }
+        }
+        Ok(())
+    }
+
     async fn append_message_with_history(
         &self,
         message: AppendMessage,
@@ -6481,16 +6517,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let mut messages = Vec::new();
         for item in &queued {
             messages.push(
-                self.append_message(swage_storage::model::AppendMessage {
-                    thread_id,
-                    turn_id: Some(turn.id),
-                    role: Role::User,
-                    origin: item.origin,
-                    delivered: false,
-                    content: item.content.clone(),
-                    attachments: item.attachments.clone(),
-                    agent_id: agent_id.to_string(),
-                })
+                self.append_message_with_history(
+                    swage_storage::model::AppendMessage {
+                        thread_id,
+                        turn_id: Some(turn.id),
+                        role: Role::User,
+                        origin: item.origin,
+                        delivered: false,
+                        content: item.content.clone(),
+                        attachments: item.attachments.clone(),
+                        agent_id: agent_id.to_string(),
+                    },
+                    swage_storage::MessageHistory::TranscriptOnly,
+                )
                 .await?,
             );
         }

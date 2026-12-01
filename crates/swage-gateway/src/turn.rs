@@ -497,54 +497,110 @@ async fn coordinate_turn(
     let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
-    let mut before_inbound =
-        match dispatch_before_inbound(state.hook_registry.as_ref(), &content).await {
-            Ok(result) => result,
-            Err(error) => {
-                record_terminal_state_and_release(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    TurnState::Failed,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
-    // The plugin hooks the turn's revision attaches at `message_inbound`
-    // see the content after the registry's hooks; a rewrite is what the
-    // turn records, attributed to the plugin that made it, and a veto
-    // fails the turn as a block does.
-    if !inbound_plugin_hooks.is_empty() {
-        match Box::pin(crate::plugin::slot::inbound_hooks(
+    // Input a drained queue recorded for this turn waits for this admission:
+    // each queued message passes the hooks on its own, as it would have sent
+    // directly, and the turn's input is the canonical messages joined as the
+    // drain joined them.
+    let awaiting_admission = if reuse_persisted_input {
+        record_failed_turn_and_release_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            input_awaiting_admission(state, thread_id, prepared_turn_id).await,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let inbound = if awaiting_admission.is_empty() {
+        pass_inbound_hooks(
+            state.hook_registry.as_ref(),
             &inbound_plugin_hooks,
-            before_inbound.canonical_content.clone(),
-        ))
+            &content,
+        )
         .await
-        {
-            Ok(outcome) => {
-                before_inbound.canonical_content = outcome.content;
-                before_inbound
-                    .modified_by_hooks
-                    .extend(outcome.rewritten_by);
-            }
-            Err(reason) => {
-                let refusal = GatewayError::ConfigError(format!(
-                    "a plugin hook vetoed the inbound message: {reason}"
-                ));
-                record_inbound_refusal_and_release(
-                    state,
-                    session_id,
-                    thread_id,
-                    prepared_turn_id,
-                    &session.agent_id,
-                    &refusal.to_string(),
-                )
-                .await?;
-                return Err(refusal);
+        .map(|result| (result, Vec::new()))
+    } else {
+        let mut admitted = Vec::with_capacity(awaiting_admission.len());
+        let mut modified_by_hooks = Vec::new();
+        let mut refusal = None;
+        for message in &awaiting_admission {
+            match pass_inbound_hooks(
+                state.hook_registry.as_ref(),
+                &inbound_plugin_hooks,
+                &message.content,
+            )
+            .await
+            {
+                Ok(result) => {
+                    modified_by_hooks.extend(result.modified_by_hooks);
+                    admitted.push((message.id, result.canonical_content));
+                }
+                Err(error) => {
+                    refusal = Some(error);
+                    break;
+                }
             }
         }
-    }
+        match refusal {
+            Some(refusal) => Err(refusal),
+            None => Ok((
+                BeforeInboundDispatchResult {
+                    canonical_content: admitted
+                        .iter()
+                        .map(|(_, content)| content.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                    modified_by_hooks,
+                },
+                admitted,
+            )),
+        }
+    };
+    let (before_inbound, admitted) = match inbound {
+        Ok(inbound) => inbound,
+        Err(InboundRefusal::Blocked(error)) => {
+            record_terminal_state_and_release(
+                state,
+                session_id,
+                prepared_turn_id,
+                TurnState::Failed,
+            )
+            .await?;
+            return Err(error);
+        }
+        // A veto fails the turn and leaves an account in place of the
+        // message, which is not kept: queued input recorded for the turn is
+        // removed, as a vetoed direct message is never recorded.
+        Err(InboundRefusal::Vetoed(refusal)) => {
+            if !awaiting_admission.is_empty() {
+                record_failed_turn_and_release_on_error(
+                    state,
+                    session_id,
+                    prepared_turn_id,
+                    state
+                        .storage
+                        .settle_queued_input(
+                            prepared_turn_id,
+                            swage_storage::QueuedInputAdmission::Discarded,
+                        )
+                        .await
+                        .map_err(GatewayError::from),
+                )
+                .await?;
+            }
+            record_inbound_refusal_and_release(
+                state,
+                session_id,
+                thread_id,
+                prepared_turn_id,
+                &session.agent_id,
+                &refusal.to_string(),
+            )
+            .await?;
+            return Err(refusal);
+        }
+    };
     Box::pin(crate::plugin::slot::observe(
         &turn_start_hooks,
         "turn_start",
@@ -572,6 +628,22 @@ async fn coordinate_turn(
         .await?;
     }
 
+    if !admitted.is_empty() {
+        record_failed_turn_and_release_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            state
+                .storage
+                .settle_queued_input(
+                    prepared_turn_id,
+                    swage_storage::QueuedInputAdmission::Admitted(admitted),
+                )
+                .await
+                .map_err(GatewayError::from),
+        )
+        .await?;
+    }
     if !reuse_persisted_input {
         let recorded = record_failed_turn_and_release_on_error(
             state,

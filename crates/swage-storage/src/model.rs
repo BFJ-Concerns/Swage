@@ -1539,6 +1539,24 @@ pub enum MessageHistory {
     TranscriptOnly,
 }
 
+/// What a turn's admission made of the input a drained queue recorded for it.
+/// The drain records each queued input as transcript-only, because it has not
+/// yet passed the checks a direct message passes before it is recorded; the
+/// turn settles those rows once it has decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedInputAdmission {
+    /// Every row passed: each, by id, takes the content the inbound hooks
+    /// left and joins the model's history.
+    Admitted(Vec<(Uuid, String)>),
+    /// The input was refused before it reached the agent: the rows stay in
+    /// the transcript only, and lose the attachments admission may have
+    /// refused.
+    Refused,
+    /// An inbound hook vetoed the input: the rows are removed, as a vetoed
+    /// direct message is never recorded.
+    Discarded,
+}
+
 /// A message within a thread.
 ///
 /// Messages are scoped to a thread and may optionally reference the turn that

@@ -265,6 +265,8 @@ pub fn spawn_drain(state: AppState, session_id: Uuid) {
 /// session with the turn, records each message in the group as its own row with
 /// its origin, and removes that group in one transaction, so a claim that
 /// loses to a live turn changes nothing and a failure leaves no half-state.
+/// The rows stay out of the model's history until the turn admits them: the
+/// same attachment checks and inbound hooks a direct message passes.
 /// `None` when nothing was queued or a turn is already running (the queue
 /// waits for that turn's end).
 pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uuid>, GatewayError> {
@@ -327,12 +329,17 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
             )
             .await;
 
+        // The recorded rows hold the attachments the turn's history is
+        // rebuilt from; they ride the input too so that the turn admits them
+        // against its provider, as it admits a direct message's.
+        let mut attachments = Vec::new();
+        for message in &drained.messages {
+            attachments.extend(message_attachments(&message.attachments)?);
+        }
         let input = TurnInput {
             client_id: None,
             text: turn.user_input.clone().unwrap_or_default(),
-            // Attachments already sit on the recorded rows; the turn rebuilds
-            // its history from them.
-            attachments: Vec::new(),
+            attachments,
             origin: drained
                 .messages
                 .first()
@@ -1355,5 +1362,176 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// Rewrites `secret` and blocks a message that says `BLOCK`.
+    struct InboundGuard;
+
+    #[async_trait::async_trait]
+    impl swage_hook::Hook for InboundGuard {
+        fn name(&self) -> &str {
+            "inbound-guard"
+        }
+        async fn execute(&self, event: &swage_hook::HookEvent) -> swage_hook::HookOutcome {
+            match event {
+                swage_hook::HookEvent::BeforeInbound { content } if content.contains("BLOCK") => {
+                    swage_hook::HookOutcome::Block("blocked".into())
+                }
+                swage_hook::HookEvent::BeforeInbound { content } if content.contains("secret") => {
+                    swage_hook::HookOutcome::ContinueModified(Box::new(
+                        swage_hook::HookEvent::BeforeInbound {
+                            content: content.replace("secret", "[redacted]"),
+                        },
+                    ))
+                }
+                _ => swage_hook::HookOutcome::Continue,
+            }
+        }
+    }
+
+    /// The user text of each request the model was sent.
+    fn user_texts(
+        captured: &std::sync::Mutex<Vec<swage_core::CompletionRequest>>,
+    ) -> Vec<Vec<String>> {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.role() == Role::User)
+                    .map(swage_core::ChatMessage::text_content)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Queue `input` behind a running turn, then let the queue run it.
+    async fn queue_and_drain(
+        state: &AppState,
+        session_id: Uuid,
+        thread_id: Uuid,
+        input: TurnInput,
+    ) -> Result<Option<Uuid>, GatewayError> {
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(session_id, CancellationToken::new());
+        queue_input(state, session_id, thread_id, input)
+            .await
+            .expect("queued");
+        state.active_turns.lock().await.remove(&session_id);
+        drain_queue(state, session_id).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_input_is_admitted_as_a_direct_message_is() {
+        let root = tempfile::tempdir().unwrap();
+        let (provider, captured) = crate::turn::tests::CapturingMultiRoundProvider::new(vec![
+            reply("first answer"),
+            reply("second answer"),
+        ]);
+        let (mut state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+            Arc::new(provider),
+            Arc::new(crate::turn::tests::MockStorage::new()),
+            Some(root.path().to_path_buf()),
+        )
+        .await;
+        let mut hooks = swage_hook::HookRegistry::new();
+        hooks.register(swage_hook::HookRegistration::new(Arc::new(InboundGuard)));
+        state.hook_registry = Some(Arc::new(hooks));
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+
+        // A rewrite is what the model reads and what the conversation keeps.
+        let rewritten = queue_and_drain(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::text("my secret plan"),
+        )
+        .await
+        .expect("the rewritten input runs")
+        .expect("a turn ran");
+        assert_eq!(
+            user_texts(&captured),
+            [vec!["my [redacted] plan".to_owned()]]
+        );
+
+        // A blocked input fails its turn with the cause, stays in the
+        // transcript, and is not replayed.
+        let blocked = queue_and_drain(&state, session_id, thread.id, TurnInput::text("BLOCK this"))
+            .await
+            .expect_err("the hook blocks the queued input");
+        // A refused attachment fails its turn the same way, keeping only
+        // the text.
+        let refused = queue_and_drain(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::with_attachments(
+                "look at this",
+                vec![swage_protocol::client::turn::MessageAttachment::ImageUrl {
+                    url: "ftp://example.test/cat.png".into(),
+                }],
+            ),
+        )
+        .await
+        .expect_err("the attachment's scheme is refused");
+
+        let messages = state
+            .storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap();
+        let users: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .collect();
+        assert_eq!(
+            users
+                .iter()
+                .map(|message| (message.content.as_str(), message.history))
+                .collect::<Vec<_>>(),
+            [
+                ("my [redacted] plan", swage_storage::MessageHistory::Replay),
+                ("BLOCK this", swage_storage::MessageHistory::TranscriptOnly),
+                (
+                    "look at this",
+                    swage_storage::MessageHistory::TranscriptOnly
+                ),
+            ]
+        );
+        assert_eq!(users[0].turn_id, Some(rewritten));
+        assert!(users[2].attachments.is_empty());
+        for (message, error) in [(users[1], &blocked), (users[2], &refused)] {
+            let turn = state
+                .storage
+                .get_turn(message.turn_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.state, TurnState::Failed);
+            assert_eq!(turn.failure_message, Some(error.to_string()));
+        }
+
+        crate::turn::process_person_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::text("next"),
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )
+        .await
+        .expect("the next turn runs");
+        assert_eq!(
+            user_texts(&captured)[1],
+            ["my [redacted] plan".to_owned(), "next".to_owned()],
+            "refused queued input never reaches the model"
+        );
     }
 }

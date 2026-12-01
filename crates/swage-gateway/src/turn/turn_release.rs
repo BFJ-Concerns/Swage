@@ -166,6 +166,13 @@ async fn settle_failed_turn_records(
     if turn.state != TurnState::Failed {
         return Ok(());
     }
+    // Input a drained queue recorded for the turn and the turn never
+    // admitted stays in the transcript only, as a refused direct message is
+    // kept, without the attachments admission may have refused.
+    state
+        .storage
+        .settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Refused)
+        .await?;
     if let Some(input) = input {
         let recorded = state
             .storage

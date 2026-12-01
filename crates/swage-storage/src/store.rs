@@ -19,14 +19,14 @@ use crate::model::{
     NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, ProviderRoundRecord, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionListing, SessionVariable,
-    SourceCapture, SourceObservation, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition,
-    Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    PluginRevisionRecord, ProviderRoundRecord, QueuedInputAdmission, RemovedSurfaceModule,
+    Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
+    SessionListing, SessionVariable, SourceCapture, SourceObservation, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
+    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -332,7 +332,8 @@ pub trait TurnQueueStore: Send + Sync {
     ) -> Result<Vec<QueuedTurnInput>, StorageError>;
     /// Run the first consecutive thread group as one turn, atomically: the turn row created
     /// (its input the queued texts joined by a blank line), one message row per
-    /// input in that group in enqueue order with its origin, and those queue rows
+    /// input in that group in enqueue order with its origin — transcript-only
+    /// until the turn admits it (`settle_queued_input`) — and those queue rows
     /// removed — all or nothing. `None` when nothing was queued, or when the
     /// thread already holds a live turn and the one-live-turn index refused the
     /// claim; the queue is then untouched.
@@ -710,6 +711,15 @@ pub trait MessageStore: Send + Sync {
         message: AppendMessage,
         history: MessageHistory,
     ) -> Result<Message, StorageError>;
+
+    /// Settle the user rows a drained queue recorded for `turn_id` that are
+    /// still transcript-only, as the turn's admission decided. Rows already
+    /// in the model's history are left alone, so settling twice is harmless.
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: QueuedInputAdmission,
+    ) -> Result<(), StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -2925,6 +2935,13 @@ mod tests {
     #[async_trait]
     impl MessageStore for StubStorage {
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
+            unimplemented!()
+        }
+        async fn settle_queued_input(
+            &self,
+            _: Uuid,
+            _: QueuedInputAdmission,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn append_message_with_history(
