@@ -2450,6 +2450,14 @@ impl Agent {
                             active_attempt = record.ended_at_ms.is_none().then(|| record.clone());
                             let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                         }
+                        // A retry layer folds this into its attempt; reached
+                        // here, it belongs to the attempt still open.
+                        Some(StreamChunk::ProviderRequestSent { request }) => {
+                            if let Some(record) = active_attempt.as_mut() {
+                                record.request = Some(request);
+                                let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
+                            }
+                        }
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
                                 turn_id: execution.turn_id,

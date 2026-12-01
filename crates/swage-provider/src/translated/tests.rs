@@ -1,0 +1,360 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures::StreamExt;
+use swage_core::{ChatMessage, FinishReason, ProviderAttemptOutcome, Role, TokenUsage};
+
+use super::*;
+use crate::retry::{RetryConfig, RetryProvider};
+
+/// A translator in the shape of the catalogue example: `engine` and
+/// `transcript` out, `pieces` and `ending` back. It counts how often it
+/// prepares, so a test can tell the recorded body is the one sent.
+struct CatalogueTranslator {
+    prepared: Mutex<u32>,
+    serving: bool,
+}
+
+impl CatalogueTranslator {
+    fn serving() -> Arc<Self> {
+        Arc::new(Self {
+            prepared: Mutex::new(0),
+            serving: true,
+        })
+    }
+}
+
+#[async_trait]
+impl EndpointTranslator for CatalogueTranslator {
+    fn label(&self) -> &str {
+        "catalogue-provider/catalogue"
+    }
+
+    fn completion_path(&self) -> Option<String> {
+        self.serving.then(|| "generate".to_owned())
+    }
+
+    async fn prepare(
+        &self,
+        default_model: &str,
+        request: &CompletionRequest,
+    ) -> Result<Value, ProviderError> {
+        let mut prepared = self.prepared.lock().unwrap();
+        *prepared += 1;
+        Ok(json!({
+            "engine": request.model.as_deref().unwrap_or(default_model),
+            "transcript": request.messages.len(),
+            "preparation": *prepared,
+        }))
+    }
+
+    async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError> {
+        serde_json::from_value(answer["reply"].clone())
+            .map_err(|error| ProviderError::ProviderAnomaly(error.to_string()))
+    }
+}
+
+/// Serve one HTTP exchange with `status` and `body`, returning what the
+/// gateway sent: the request line and headers, and the body.
+fn serve_once(status: &str, body: Value) -> (String, std::thread::JoinHandle<(String, Value)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let status = status.to_owned();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut head = String::new();
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse::<usize>().unwrap();
+            }
+            head.push_str(&line);
+        }
+        let mut sent = vec![0; content_length];
+        reader.read_exact(&mut sent).unwrap();
+        drop(reader);
+        let answer = body.to_string();
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-request-id: req-7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        )
+        .unwrap();
+        (head, serde_json::from_slice(&sent).unwrap())
+    });
+    (format!("http://{address}/v1/"), server)
+}
+
+fn tool_reply() -> Value {
+    json!({ "reply": {
+        "output": [
+            { "kind": "reasoning", "content": "look first" },
+            { "kind": "text", "content": "Checking." },
+            { "kind": "tool_call", "call_id": "t-1", "name": "file_read", "arguments": { "path": "a.txt" } },
+        ],
+        "finish_reason": "tool_use",
+        "provider_stop_reason": "await_action",
+        "usage": { "input_tokens": 12, "output_tokens": 5 },
+    }})
+}
+
+fn request() -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![ChatMessage::new(Role::User, "read a.txt")],
+        ..crate::test_support::empty_completion_request()
+    }
+}
+
+#[tokio::test]
+async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply() {
+    let (base_url, server) = serve_once("200 OK", tool_reply());
+    let provider = TranslatedProvider::new(
+        ProviderConfig::new("held-key", "engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    let (head, sent) = server.join().unwrap();
+
+    assert!(head.starts_with("POST /v1/generate "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("authorization: bearer held-key")
+    );
+    assert_eq!(
+        sent,
+        json!({ "engine": "engine-a", "transcript": 1, "preparation": 1 })
+    );
+    let StreamChunk::ProviderRequestSent { request } = &chunks[0] else {
+        panic!("the sent body comes first: {chunks:?}");
+    };
+    assert_eq!(request["provider"], "catalogue-provider/catalogue");
+    assert_eq!(request["body"], sent);
+    assert!(
+        matches!(&chunks[1], StreamChunk::Reasoning { content, .. } if content == "look first")
+    );
+    assert!(matches!(&chunks[2], StreamChunk::Delta { content } if content == "Checking."));
+    assert!(matches!(
+        &chunks[3],
+        StreamChunk::ToolUse { call_id, name, arguments }
+            if call_id == "t-1" && name == "file_read" && arguments["path"] == "a.txt"
+    ));
+    let StreamChunk::ProviderResponseWitness(witness) = &chunks[4] else {
+        panic!("a witness follows the output: {chunks:?}");
+    };
+    assert_eq!(witness.http_status, 200);
+    assert_eq!(witness.request_id.as_deref(), Some("req-7"));
+    assert_eq!(witness.stop_reason.as_deref(), Some("await_action"));
+    assert!(matches!(
+        &chunks[5],
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 5
+        })
+    ));
+    assert!(matches!(
+        &chunks[6],
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse)
+        }
+    ));
+    assert_eq!(chunks.len(), 7);
+}
+
+#[tokio::test]
+async fn an_attempt_records_the_body_it_sent_under_a_retry_layer() {
+    let (base_url, server) = serve_once("200 OK", tool_reply());
+    let translator = CatalogueTranslator::serving();
+    let provider = RetryProvider::new(
+        TranslatedProvider::new(
+            ProviderConfig::keyless("engine-a", base_url.clone()),
+            Arc::clone(&translator) as Arc<dyn EndpointTranslator>,
+        ),
+        RetryConfig::default(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    let (_, sent) = server.join().unwrap();
+
+    let attempts: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ProviderAttempt(record) => Some(record.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ProviderRequestSent { .. })),
+        "the retry layer folds the sent body into its attempt"
+    );
+    let opened = attempts.first().expect("an attempt opens");
+    assert_eq!(opened.request.as_ref().unwrap()["body"], Value::Null);
+    assert_eq!(
+        opened.destination.as_ref().map(|d| d.url.clone()),
+        Some(format!("{base_url}generate"))
+    );
+    let settled = attempts.last().unwrap();
+    assert_eq!(settled.id, opened.id);
+    assert_eq!(settled.outcome, ProviderAttemptOutcome::Succeeded);
+    assert_eq!(settled.request.as_ref().unwrap()["body"], sent);
+    assert_eq!(*translator.prepared.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_endpoint_refusal_ends_the_stream_with_its_status() {
+    let (base_url, server) = serve_once("400 Bad Request", json!({ "error": "no engine" }));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+
+    assert!(matches!(chunks[0], StreamChunk::ProviderRequestSent { .. }));
+    assert!(
+        matches!(&chunks[1], StreamChunk::Error { message } if message.starts_with("HTTP error 400: ")),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_with_no_output_is_an_anomaly() {
+    let (base_url, server) = serve_once(
+        "200 OK",
+        json!({ "reply": { "output": [], "finish_reason": "stop", "provider_stop_reason": null, "usage": null } }),
+    );
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::ProviderAnomaly { .. })),
+        "{chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Done { .. }))
+    );
+}
+
+#[tokio::test]
+async fn an_adapter_that_is_not_serving_sends_nothing() {
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", "http://127.0.0.1:9/v1"),
+        Arc::new(CatalogueTranslator {
+            prepared: Mutex::new(0),
+            serving: false,
+        }),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+
+    assert!(
+        matches!(&chunks[..], [StreamChunk::Error { message }] if message.contains("not installed, enabled and serving")),
+        "{chunks:?}"
+    );
+    assert_eq!(
+        provider.provider_request_destination(&request(), true),
+        None
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_stream_abandons_the_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (received_tx, received_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // Read the request, never answer, and wait for the client to hang up.
+        let mut buffer = [0u8; 4096];
+        loop {
+            match socket.read(&mut buffer) {
+                Ok(0) => {
+                    let _ = closed_tx.send(());
+                    return;
+                }
+                Ok(_) => {
+                    let _ = received_tx.send(());
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", format!("http://{address}/v1")),
+        CatalogueTranslator::serving(),
+    );
+
+    let mut stream = provider.stream(request());
+    assert!(matches!(
+        stream.next().await,
+        Some(StreamChunk::ProviderRequestSent { .. })
+    ));
+    // Keep the stream polled until the endpoint holds the request.
+    let held =
+        tokio::task::spawn_blocking(move || received_rx.recv_timeout(Duration::from_secs(5)));
+    tokio::select! {
+        chunk = stream.next() => panic!("the endpoint never answers: {chunk:?}"),
+        held = held => held.unwrap().expect("the request reaches the endpoint"),
+    }
+    drop(stream);
+
+    tokio::task::spawn_blocking(move || closed_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the connection closes when the stream is dropped");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_completion_without_streaming_reads_text_tool_calls_and_usage() {
+    let (base_url, server) = serve_once("200 OK", tool_reply());
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let response = provider
+        .complete_with_tools(ToolCompletionRequest {
+            messages: vec![ChatMessage::new(Role::User, "read a.txt")],
+            model: Some("engine-b".into()),
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
+        })
+        .await
+        .unwrap();
+    let (_, sent) = server.join().unwrap();
+
+    assert_eq!(sent["engine"], "engine-b");
+    assert_eq!(response.content, "Checking.");
+    assert_eq!(response.tool_calls[0].call_id, "t-1");
+    assert_eq!(response.finish_reason, FinishReason::ToolUse);
+    assert_eq!((response.input_tokens, response.output_tokens), (12, 5));
+}

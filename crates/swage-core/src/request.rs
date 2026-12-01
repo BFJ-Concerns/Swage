@@ -159,6 +159,11 @@ pub enum StreamChunk {
     },
     /// The durable state of an actual provider stream attempt.
     ProviderAttempt(swage_protocol::client::context::ProviderAttemptRecord),
+    /// The provider-visible request the current attempt sent, from an
+    /// adapter that prepares its body as the attempt starts and so cannot
+    /// state it through `provider_request_snapshot`. The attempt's record
+    /// takes it as its request.
+    ProviderRequestSent { request: serde_json::Value },
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.

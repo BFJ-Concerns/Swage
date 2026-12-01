@@ -173,6 +173,7 @@ impl CompletionAccount {
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderAttempt(_)
+            | StreamChunk::ProviderRequestSent { .. }
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. } => {}
         }

@@ -353,6 +353,19 @@ impl LlmProvider for RetryProvider {
                         _ => {}
                     }
                     match chunk {
+                        // The adapter's account of what this attempt sent
+                        // replaces the snapshot the record opened with.
+                        StreamChunk::ProviderRequestSent { request } => {
+                            if attempt_record.ended_at_ms.is_none() {
+                                attempt_record.request = Some(request);
+                                if tx
+                                    .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
                         StreamChunk::Error { message } if !output_started => {
                             retryable_error = Some((message, false));
                             break;
