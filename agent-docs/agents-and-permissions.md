@@ -526,10 +526,12 @@ on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
 topic inherits sandbox settings from the global configuration; an agent can
 override them. When `sandbox.enabled` resolves to `false`, local gateway turns
 run unsandboxed without requiring `allow_degraded_execution`. The persisted
-turn boundary is `SandboxDisabled`, and the audit trail carries an
-`execution_sandbox_disabled` event; `Degraded` and
-`execution_isolation_degraded` are kept for a sandbox that was meant to run
-and could not.
+turn boundary is `SandboxDisabled`. The audit trail records the relaxation
+once: as the Security save that made it, or, for a `config.toml` edited by
+hand — the install's, a topic's or the turn's agent's — when the first turn
+runs under the edit, with the reading before and after it. No turn adds an
+event of its own for it; `Degraded` and `execution_isolation_degraded` are
+kept for a sandbox that was meant to run and could not.
 
 No process the gateway starts for an agent inherits the gateway's
 environment, sandboxed or not — a command, the Python worker, the driven
