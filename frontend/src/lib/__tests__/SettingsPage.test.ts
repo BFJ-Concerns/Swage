@@ -179,7 +179,7 @@ describe("SettingsPage", () => {
           input.value = "added-model";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "automation") {
-          const input = document.querySelector<HTMLInputElement>('input[placeholder="300"]')!;
+          const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
           input.value = "301";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "voice") {
@@ -200,6 +200,23 @@ describe("SettingsPage", () => {
       expect(document.querySelector(".notice")).toBeNull();
     },
   );
+
+  it("saves a cleared approval timeout as no timer", async () => {
+    const settings = configuredProvider();
+    settings.hitl = { timeout: 1, timeout_policy: "reject" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].hitl?.timeout ?? null).toBeNull();
+  });
 
   function configuredProvider(source: "environment" | "stored" | "none" = "none"): SettingsResponse {
     const settings = emptySettings();

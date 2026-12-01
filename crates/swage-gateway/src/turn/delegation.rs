@@ -1252,9 +1252,16 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         if let Some(placement) = placement.as_ref() {
-            target_agent_config = target_agent_config
-                .with_workspace(placement.path.clone(), vec![placement.path.clone()]);
             tool_root = ResolvedToolRoot::worker_placement(placement.path.clone());
+            target_agent_config = target_agent_config.with_tool_root(
+                &tool_root.path,
+                vec![tool_root.path.clone()],
+                tool_root.source,
+            );
+            // A placed worker's directory is its whole filesystem authority.
+            target_agent_config.remembered_answers.retain(|subject| {
+                subject.kind() != swage_protocol::client::question::QuestionKind::Location
+            });
         }
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
@@ -2046,13 +2053,14 @@ mod settlement_tests {
             .create_approval(swage_storage::NewApprovalRequest {
                 turn_id: turn.id,
                 agent_id: "gateway".into(),
-                kind: swage_storage::ApprovalKind::Hook,
+                subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
+                offered: vec![swage_protocol::client::question::AnswerScope::Session],
                 tool_name: None,
                 tool_arguments: None,
                 hook_name: None,
                 prompt: "Allow?".into(),
                 context: None,
-                timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
             })
             .await

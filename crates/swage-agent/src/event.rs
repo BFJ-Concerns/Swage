@@ -168,20 +168,23 @@ pub enum AgentEvent {
         approval_id: Uuid,
         turn_id: Uuid,
         agent_id: String,
-        /// "tool" or "hook" — what triggered the approval gate.
-        kind: String,
-        /// Present when `kind` is "tool".
+        /// What the person is asked to allow.
+        subject: swage_protocol::client::question::QuestionSubject,
+        /// The scopes an allowing answer may be given.
+        offered: Vec<swage_protocol::client::question::AnswerScope>,
+        /// The tool whose call raised the question, where a call did.
         tool_name: Option<String>,
-        /// Present when `kind` is "tool".
+        /// That call's arguments, for display with the question.
         tool_arguments: Option<serde_json::Value>,
-        /// Present when `kind` is "hook".
+        /// The hook that asked for the review, where one did.
         hook_name: Option<String>,
         /// Human-readable description of what is being requested.
         prompt: String,
         /// Arbitrary metadata for the UI (e.g. environment, risk level).
         context: Option<serde_json::Value>,
-        /// ISO 8601 timestamp after which the request expires.
-        timeout_at: String,
+        /// ISO 8601 timestamp at which the question's timer runs out, or
+        /// `None` where it waits until answered.
+        timeout_at: Option<String>,
         /// What happens on expiry.
         timeout_policy: ApprovalTimeoutPolicy,
     },
@@ -250,6 +253,7 @@ pub enum ProviderRoundOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_protocol::client::question::{AnswerScope, QuestionSubject};
 
     #[test]
     fn test_turn_started_constructible() {
@@ -434,13 +438,16 @@ mod tests {
             approval_id: Uuid::new_v4(),
             turn_id,
             agent_id: "a".to_string(),
-            kind: "tool".to_string(),
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![AnswerScope::Once],
             tool_name: Some("bash".to_string()),
             tool_arguments: None,
             hook_name: None,
             prompt: "ok?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .unwrap();
@@ -659,20 +666,24 @@ mod tests {
             approval_id,
             turn_id,
             agent_id: "agent-1".to_string(),
-            kind: "tool".to_string(),
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![AnswerScope::Once],
             tool_name: Some("bash".to_string()),
             tool_arguments: Some(serde_json::json!({"cmd": "rm -rf /"})),
             hook_name: None,
             prompt: "Allow destructive command?".to_string(),
             context: None,
-            timeout_at: "2026-03-24T12:00:00Z".to_string(),
+            timeout_at: Some("2026-03-24T12:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         };
         if let AgentEvent::ApprovalRequired {
             approval_id: aid,
             turn_id: tid,
             agent_id,
-            kind,
+            subject,
+            offered,
             tool_name,
             tool_arguments,
             hook_name,
@@ -685,13 +696,19 @@ mod tests {
             assert_eq!(aid, approval_id);
             assert_eq!(tid, turn_id);
             assert_eq!(agent_id, "agent-1");
-            assert_eq!(kind, "tool");
+            assert_eq!(
+                subject,
+                QuestionSubject::ToolCall {
+                    tool: "shell".to_string()
+                }
+            );
+            assert_eq!(offered, [AnswerScope::Once]);
             assert_eq!(tool_name.as_deref(), Some("bash"));
             assert!(tool_arguments.is_some());
             assert!(hook_name.is_none());
             assert_eq!(prompt, "Allow destructive command?");
             assert!(context.is_none());
-            assert_eq!(timeout_at, "2026-03-24T12:00:00Z");
+            assert_eq!(timeout_at.as_deref(), Some("2026-03-24T12:00:00Z"));
             assert_eq!(timeout_policy, ApprovalTimeoutPolicy::Reject);
         } else {
             panic!("unexpected variant");
@@ -705,24 +722,25 @@ mod tests {
             approval_id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),
             agent_id: "agent-2".to_string(),
-            kind: "hook".to_string(),
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![AnswerScope::Once],
             tool_name: None,
             tool_arguments: None,
             hook_name: Some("pre_deploy".to_string()),
             prompt: "Deploy to production?".to_string(),
             context: Some(serde_json::json!({"env": "prod"})),
-            timeout_at: "2026-03-24T13:00:00Z".to_string(),
+            timeout_at: Some("2026-03-24T13:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Interrupt,
         };
         if let AgentEvent::ApprovalRequired {
-            kind,
             hook_name,
             context,
             timeout_policy,
             ..
         } = event
         {
-            assert_eq!(kind, "hook");
             assert_eq!(hook_name.as_deref(), Some("pre_deploy"));
             assert!(context.is_some());
             assert_eq!(timeout_policy, ApprovalTimeoutPolicy::Interrupt);
@@ -792,13 +810,16 @@ mod tests {
             approval_id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),
             agent_id: "a".to_string(),
-            kind: "tool".to_string(),
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![AnswerScope::Once],
             tool_name: None,
             tool_arguments: None,
             hook_name: None,
             prompt: "ok?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         };
         let debug_str = format!("{required:?}");
@@ -829,13 +850,16 @@ mod tests {
             approval_id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),
             agent_id: "a".to_string(),
-            kind: "tool".to_string(),
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![AnswerScope::Once],
             tool_name: Some("bash".to_string()),
             tool_arguments: None,
             hook_name: None,
             prompt: "allow?".to_string(),
             context: None,
-            timeout_at: "2026-01-01T00:00:00Z".to_string(),
+            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
         })
         .unwrap();

@@ -1,0 +1,43 @@
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from "vitest";
+import { mount, unmount } from "svelte";
+import RememberedAnswers from "../components/settings/RememberedAnswers.svelte";
+import * as generated from "../protocol/client";
+import * as topics from "../api/topics";
+
+vi.mock("../protocol/client", () => ({
+  listRememberedAnswers: vi.fn(), listTopicRememberedAnswers: vi.fn(), forgetRememberedAnswer: vi.fn(),
+}));
+vi.mock("../api/topics", () => ({ listTopics: vi.fn() }));
+
+let component: ReturnType<typeof mount>;
+afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); });
+async function settle() {
+  for (let i = 0; i < 12; i++) await new Promise(resolve => setTimeout(resolve, 0));
+}
+const lines = () => Array.from(document.querySelectorAll("li span")).map((line) => line.textContent?.replace(/\s+/g, " ").trim());
+
+it("lists what is allowed without asking, where, and forgets one", async () => {
+  vi.mocked(generated.listRememberedAnswers).mockResolvedValue({ answers: [
+    { id: "a", subject: { kind: "tool_call", tool: "shell" }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-11-29T10:00:00Z" },
+    { id: "b", subject: { kind: "location", path: "/srv/notes", access: "read" }, remembered_for: { scope: "topic", topic_id: "t1" }, remembered_at: "2026-11-29T10:01:00Z" },
+  ] });
+  vi.mocked(topics.listTopics).mockResolvedValue([{ id: "t1", name: "Research" } as never]);
+  vi.mocked(generated.forgetRememberedAnswer).mockResolvedValue();
+  component = mount(RememberedAnswers, { target: document.body, props: {} });
+  await settle();
+  expect(lines()).toEqual(["Run shell everywhere", "Read /srv/notes in the topic Research"]);
+
+  (document.querySelector("li button") as HTMLButtonElement).click();
+  await settle();
+  expect(generated.forgetRememberedAnswer).toHaveBeenCalledWith("a");
+  expect(lines()).toEqual(["Read /srv/notes in the topic Research"]);
+});
+
+it("lists a topic's own answers", async () => {
+  vi.mocked(generated.listTopicRememberedAnswers).mockResolvedValue({ answers: [] });
+  component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });
+  await settle();
+  expect(generated.listTopicRememberedAnswers).toHaveBeenCalledWith("t1");
+  expect(document.body.textContent).toContain("Nothing for this topic: every question is asked.");
+});

@@ -7,6 +7,7 @@
   import type { AccessGateMode } from "../../protocol/AccessGateMode";
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
+  import RememberedAnswers from "./RememberedAnswers.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
 
   let { topicId = null, onSaved }: { topicId?: string | null; onSaved?: () => void | Promise<void> } = $props();
@@ -110,6 +111,8 @@
     {#if notice}<p role="status">{notice}</p>{/if}
   {:else if !error}<p>Loading…</p>{/if}
 </section>
+
+<RememberedAnswers {topicId} />
 
 <style>
   section, fieldset { display: grid; gap: 1rem; }

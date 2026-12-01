@@ -604,6 +604,20 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::settings::get_topic_security_settings)
                 .put(handlers::settings::save_topic_security_settings),
         )
+        // What the person has allowed without being asked again, and
+        // forgetting it (crate::question).
+        .route(
+            "/api/remembered-answers",
+            get(crate::question::list_remembered_answers),
+        )
+        .route(
+            "/api/remembered-answers/{id}",
+            delete(crate::question::forget_remembered_answer),
+        )
+        .route(
+            "/api/topics/{id}/remembered-answers",
+            get(crate::question::list_topic_remembered_answers),
+        )
         .route(
             "/api/settings/providers/{id}/models",
             get(handlers::providers::discover_provider_models)

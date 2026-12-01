@@ -452,6 +452,12 @@ granted write. A cache that does not exist yet is created before the turn
 where its tool is installed, so a first fetch can fill it; a token kept
 inside a cache stays masked.
 
+A turn's sandbox follows its grants while the turn runs. A folder attached
+to the topic, detached from it, or whose trust is changed part-way through a
+turn is in place for that turn's next command, as it would be for a turn
+started then; each such change of a running turn's sandbox is in the audit
+trail as a `sandbox_policy_changed` event, with the policy it changed to.
+
 The child receives only named settings from the gateway's environment
 (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings and git's configuration-file selectors) and never a
@@ -596,53 +602,82 @@ it was authorised.
 
 ## Approval flow
 
-When `check_permission` determines a tool call requires approval, the turn
-pauses and sends an approval request to the connected client. The client
-responds with a decision and a scope that governs how far the approval
-reaches.
+When a tool call needs your say-so, the turn pauses and the question
+appears in the conversation. You allow it or deny it. When you allow it,
+you also choose how far your answer reaches.
 
-### Scopes
+### What you can be asked
 
-| Scope | Persistence | Reach |
+| Question | When it is asked |
+|---|---|
+| A tool's call | The tool is on the `require_approval` list, or a hook asked for a review |
+| A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
+| Running without the sandbox | The sandbox could not start (see above) |
+
+### How far an answer reaches
+
+| Scope | What is remembered | Where it applies |
 |---|---|---|
-| `Once` | None | The single pending call only |
-| `Session` | In-memory, until the gateway exits | All matching calls in any session in this gateway process |
-| `Permanent` | In-memory and persisted to disk | All matching calls in this topic while the gateway runs; after restart, subject to agent-level `require_approval` configuration |
-| `PermanentGlobal` | In-memory and persisted to disk across all topics | All matching calls everywhere while the gateway runs; after restart, subject to topic- and agent-level `require_approval` configuration |
+| Once | Nothing | The one question you answered |
+| This session | Your answer, kept with the session | Later questions in the same session, across gateway restarts |
+| This topic | Your answer, kept with the topic | Every session of that topic |
+| Everywhere | Your answer | Every session of the install |
 
-`Session` reaches further than its name suggests. The grant is not recorded
-against the session that approved it, or against a topic: it is held in the
-gateway process and consulted whenever a new turn dispatcher is built. Every
-turn started after the approval — in any conversation, in any topic — will
-run that tool without prompting, until the gateway is restarted. Turns
-already under way keep the permissions they started with. If you want an
-approval confined to the work in front of you, `Once` is the only scope that
-gives it.
+Each question offers only the scopes that make sense for it. A tool's call
+and a location offer all four, except that a session without a topic is
+never offered "this topic". Running without the sandbox is answered for the
+session; running a topic or the whole install without it is a setting under
+Security.
 
-For tool approvals, permanent persistence removes the tool from the
-`require_approval` list in the selected topic or global TOML file. That list
-uses replacement semantics in the Global → Topic → Agent cascade. An agent
-file can therefore restore a gate persisted at topic scope, and a topic or
-agent file can restore one persisted globally. The in-memory grant masks that
-narrower requirement until the gateway exits; after a restart, the narrower
-configuration applies again.
+A remembered answer covers what you were asked and nothing more. Allowing
+one tool says nothing about another tool, or about a location. Allowing a
+location for reading does not allow writing to it: the first write there
+asks again. Allowing it for writing allows reading as well. A location
+answer covers the directory you were asked about and everything inside it,
+for commands the agent runs in the sandbox as well as for its file tools,
+with two limits. A private place inside it (Swage's own data root, or a
+store of keys and credentials) is asked about on its own; allowing that
+place itself opens it. And it never writes through a folder attached
+read-only: commands and file tools alike can only read there. An agent you
+delegate to in a topic uses the answers given for that topic or everywhere.
 
-`Permanent` and `PermanentGlobal` also handle location-scoped approvals —
-trusting a workspace attachment so that file operations within it no longer
-prompt. For tool and location approvals alike, `Permanent` applies only in
-the approving topic, while `PermanentGlobal` applies across all topics.
+The question shows the arguments of the call you are deciding about. The
+Operator view's **Pending decisions** offers the same answers as the
+conversation. While a question waits you can still send messages, which
+queue for the next turn, and **Stop** the turn.
+
+A denial is never remembered. Every question, from the moment it is asked,
+every answer, and every remembered answer is in the audit trail.
+
+**Settings → Security** lists every answer the install remembers under
+**Allowed without asking**, with where each applies; a topic's own Security
+tab lists those given for that topic. **Forget** removes one, and from the
+next turn Swage asks again.
 
 ### Timeout behaviour
 
-Approval requests time out after **300 seconds** (five minutes) by default,
-governed by the `hitl.timeout` setting. The default timeout policy is
-**Reject**: a timed-out request is treated as a rejection, the agent receives
-feedback, and the turn continues. The alternative policy, **Interrupt**, marks
-the entire turn as interrupted — no further tool calls or completions are
-issued.
+A question has no timer by default: it waits until you answer it or stop
+the turn, however long you are away. To give questions a timer, set
+`hitl.timeout` in seconds, or set it under **Settings → Automation**. When a
+timer runs out its policy applies: **Reject**, the default, treats the
+question as refused, tells the agent, and lets the turn go on; **Interrupt**
+ends the turn — no further tool calls or completions are issued.
 
-Per-tool overrides use an object entry in `require_approval` instead of a
-plain string:
+Each kind of question can have a timer of its own, in a table named for the
+kind — `tool_call`, `location`, `site` or `unsandboxed`. A field the table
+leaves out is taken from `[hitl]`:
+
+```toml
+[hitl]
+timeout = 900
+
+[hitl.unsandboxed]
+timeout = 120
+timeout_policy = "interrupt"
+```
+
+A tool's own entry in `require_approval` can set a timer for its calls
+alone, with an object in place of a plain string:
 
 ```toml
 require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]
@@ -659,6 +694,14 @@ started by the API, a schedule, a workflow or a delegation — the request is
 refused unless a judge allows it, and the agent is told why: with no judge
 configured, the refusal says so. An attended session asks the person, as
 above.
+
+Swage's own data root — its database, memory pages and secret store — and
+the places in your home that hold keys and credentials (`~/.ssh`,
+`~/.gnupg`, cloud and cluster credentials, token files) count as outside
+the granted locations even when an attached workspace contains them: the
+file tools ask before reading or writing there, and the question says what
+the place holds, just as a sandboxed command never sees them. Allowing the
+location opens it as any other location answer does.
 
 A judge is a model named in settings, off by default:
 

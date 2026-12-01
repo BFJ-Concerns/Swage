@@ -13,7 +13,7 @@ use crate::turn::tests::{MockProvider, MockStorage};
 async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
     use swage_client::http::GatewayClient;
     use swage_core::{FinishReason, StreamChunk, TokenUsage};
-    use swage_storage::model::{ApprovalKind, NewApprovalRequest, NewTurn, TurnState};
+    use swage_storage::model::{NewApprovalRequest, NewTurn, TurnState};
     use swage_storage::store::{ApprovalStore, SessionStore, ThreadStore, TurnStore};
 
     let provider = Arc::new(MockProvider::new(vec![
@@ -191,13 +191,16 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .create_approval(NewApprovalRequest {
             turn_id: approval_turn.id,
             agent_id: "gateway".to_string(),
-            kind: ApprovalKind::Tool,
+            subject: swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "shell".to_string(),
+            },
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".to_string()),
             tool_arguments: Some(serde_json::json!({ "command": "ls" })),
             hook_name: None,
             prompt: "Allow shell?".to_string(),
             context: None,
-            timeout_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
         .await
@@ -225,7 +228,12 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         )
         .await
         .expect_err("a recovered approval without a waiter cannot release its call");
-    assert!(error.to_string().contains("expired"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("nothing is waiting for an answer"),
+        "{error}"
+    );
 
     let stored_approval = storage
         .get_approval(approval.id)

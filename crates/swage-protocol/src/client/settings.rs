@@ -366,9 +366,39 @@ pub struct ToolPermissionConfig {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct HitlConfig {
-    #[ts(type = "number")]
-    pub timeout: u64,
+    /// Seconds a question waits before `timeout_policy` is applied; absent,
+    /// it waits until answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub timeout: Option<u64>,
     pub timeout_policy: ApprovalTimeoutPolicy,
+    /// One kind of question's timer, in place of the one above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tool_call: Option<QuestionTimerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub location: Option<QuestionTimerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub site: Option<QuestionTimerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unsandboxed: Option<QuestionTimerConfig>,
+}
+
+/// One kind of question's timer. A field left out is taken from the timer
+/// for every kind.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct QuestionTimerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub timeout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]

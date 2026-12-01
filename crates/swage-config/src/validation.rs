@@ -234,7 +234,14 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
         // fields are validated by `validate_experimentation_locations_table`.
         "experimentation" => &["enabled", "locations"],
         "output" => &["schema", "max_retries"],
-        "hitl" => &["timeout", "timeout_policy"],
+        "hitl" => &[
+            "timeout",
+            "timeout_policy",
+            "tool_call",
+            "location",
+            "site",
+            "unsandboxed",
+        ],
         // context_transfer is a dynamic sub-table — field-level validation
         // skipped for its contents, same as pricing.models.
         "communication" => &[
@@ -350,6 +357,9 @@ fn check_field_type(
         // [hitl] — human-in-the-loop settings
         ("hitl", "timeout") => ("integer", matches!(value, Value::Integer(_))),
         ("hitl", "timeout_policy") => ("string", matches!(value, Value::String(_))),
+        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
+            ("table", matches!(value, Value::Table(_)))
+        }
         // [communication] — inter-agent messaging settings
         ("communication", "context_transfer") => ("table", matches!(value, Value::Table(_))),
         ("communication", "message_ttl_secs") => ("integer", matches!(value, Value::Integer(_))),
@@ -673,6 +683,11 @@ fn check_field_semantics(
                 ));
             }
         }
+        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
+            if let Value::Table(table) = value {
+                problems.extend(validate_question_timer_table(table, file_path, field_path));
+            }
+        }
         ("tools", "python_execute") => {
             if let Value::Table(table) = value {
                 problems.extend(validate_python_execute_table(table, file_path, field_path));
@@ -688,6 +703,42 @@ fn check_field_semantics(
         _ => {}
     }
 
+    problems
+}
+
+/// One kind of question's timer (`[hitl.location]`, say): the same two
+/// fields as `[hitl]`, checked the same way.
+fn validate_question_timer_table(
+    table: &toml::map::Map<String, Value>,
+    file_path: &Path,
+    field_path: &str,
+) -> Vec<ConfigProblem> {
+    let mut problems = Vec::new();
+    for (name, value) in table {
+        let nested_path = format!("{field_path}.{name}");
+        if !matches!(name.as_str(), "timeout" | "timeout_policy") {
+            problems.push(make_problem(
+                file_path,
+                Some(nested_path),
+                ConfigProblemKind::UnknownField {
+                    section: field_path.to_string(),
+                    name: name.clone(),
+                },
+            ));
+            continue;
+        }
+        if let Some(problem) = check_field_type("hitl", name, value, file_path, &nested_path) {
+            problems.push(problem);
+            continue;
+        }
+        problems.extend(check_field_semantics(
+            "hitl",
+            name,
+            value,
+            file_path,
+            &nested_path,
+        ));
+    }
     problems
 }
 
@@ -2321,6 +2372,29 @@ allowed_fields = ["user"]
                 .iter()
                 .any(|p| matches!(&p.kind, ConfigProblemKind::TypeError { .. })),
             "integer value for hitl.timeout_policy should produce TypeError"
+        );
+    }
+
+    #[test]
+    fn a_kind_s_question_timer_is_checked_as_every_kind_s_is() {
+        let problems = validate_toml_string(
+            "[hitl.location]\ntimeout = 0\ntimeout_policy = \"explode\"\nwait = 3",
+            &path("config.toml"),
+        );
+        let at = |field: &str| {
+            problems
+                .iter()
+                .any(|p| p.field_path.as_deref() == Some(field))
+        };
+        assert!(at("hitl.location.timeout"), "{problems:?}");
+        assert!(at("hitl.location.timeout_policy"), "{problems:?}");
+        assert!(at("hitl.location.wait"), "{problems:?}");
+        assert!(
+            validate_toml_string(
+                "[hitl.unsandboxed]\ntimeout = 600\ntimeout_policy = \"interrupt\"",
+                &path("config.toml"),
+            )
+            .is_empty()
         );
     }
 

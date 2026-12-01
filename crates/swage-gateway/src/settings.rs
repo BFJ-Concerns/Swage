@@ -479,150 +479,6 @@ pub async fn save_settings(
     Ok(response)
 }
 
-pub(crate) async fn persist_permanent_tool_approval_for_topic(
-    state: &AppState,
-    topic: &swage_storage::model::Topic,
-    agent_id: &str,
-    tool_name: &str,
-) -> Result<(), ApiError> {
-    let path = scope_config_path(&state.config_root, &topic.location());
-    persist_permanent_tool_approval_to_path(state, tool_name, path, || {
-        crate::turn::load_session_config(state, &topic.location(), agent_id).map_err(ApiError::from)
-    })
-    .await
-}
-
-pub(crate) async fn persist_permanent_tool_approval_globally(
-    state: &AppState,
-    tool_name: &str,
-) -> Result<(), ApiError> {
-    let path = global_config_path(&state.config_root);
-    persist_permanent_tool_approval_to_path(state, tool_name, path, || Ok(state.active_config()))
-        .await
-}
-
-async fn persist_permanent_tool_approval_to_path(
-    state: &AppState,
-    tool_name: &str,
-    path: PathBuf,
-    resolve_config: impl FnOnce() -> Result<swage_config::ResolvedConfig, ApiError>,
-) -> Result<(), ApiError> {
-    #[cfg(test)]
-    config_write_pause::wait(&path).await;
-    let _config_update = state.config_updates.lock().await;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            ApiError::validation(format!("failed to create config directory: {error}"))
-        })?;
-    }
-
-    let mut partial = read_partial_config(&path).await?;
-    // Resolve under the update lock and apply the scope's current file so
-    // a completed security save survives even if runtime state lags it.
-    let config = swage_config::apply_overlay(resolve_config()?, partial.clone());
-    let tools = partial.tools.get_or_insert_with(Default::default);
-    let require_approval = require_approval_entries_without_tool(&config, tool_name);
-    tools.require_approval = Some(require_approval.clone());
-
-    let body = toml::to_string_pretty(&partial)
-        .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
-    write_config_atomically(&path, &body).await?;
-
-    if path == global_config_path(&state.config_root) {
-        let mut runtime_config = state.active_config();
-        runtime_config.tools.permissions.require_approval = require_approval;
-        let tool_dispatcher = crate::startup::build_tool_dispatcher(
-            &runtime_config,
-            state.storage.clone(),
-            &state.config_root,
-            &state.browser_host,
-            state.plugins.tools(),
-        );
-        state.replace_runtime(runtime_config, state.active_provider(), tool_dispatcher);
-    }
-
-    Ok(())
-}
-
-fn scope_config_path(config_root: &std::path::Path, scope: &ScopeLocation) -> PathBuf {
-    scope.data_dir(config_root).join("config.toml")
-}
-
-fn require_approval_entries_without_tool(
-    config: &swage_config::ResolvedConfig,
-    tool_name: &str,
-) -> Vec<swage_config::model::RequireApprovalEntry> {
-    config
-        .tools
-        .permissions
-        .require_approval
-        .iter()
-        .flat_map(|entry| match entry {
-            swage_config::model::RequireApprovalEntry::Simple(name)
-                if config
-                    .tools
-                    .permissions
-                    .bundles
-                    .get(name)
-                    .is_some_and(|bundle_tools| {
-                        bundle_tools.iter().any(|tool| tool == tool_name)
-                    }) =>
-            {
-                config.tools.permissions.bundles[name]
-                    .iter()
-                    .filter(|bundle_tool| bundle_tool.as_str() != tool_name)
-                    .map(|bundle_tool| {
-                        swage_config::model::RequireApprovalEntry::Simple(bundle_tool.clone())
-                    })
-                    .collect::<Vec<_>>()
-            }
-            swage_config::model::RequireApprovalEntry::Simple(name) if name == tool_name => vec![],
-            swage_config::model::RequireApprovalEntry::Simple(name) => {
-                vec![swage_config::model::RequireApprovalEntry::Simple(
-                    name.clone(),
-                )]
-            }
-            swage_config::model::RequireApprovalEntry::WithOptions {
-                tool,
-                timeout,
-                timeout_policy,
-            } if config
-                .tools
-                .permissions
-                .bundles
-                .get(tool)
-                .is_some_and(|bundle_tools| bundle_tools.iter().any(|tool| tool == tool_name)) =>
-            {
-                config.tools.permissions.bundles[tool]
-                    .iter()
-                    .filter(|bundle_tool| bundle_tool.as_str() != tool_name)
-                    .map(
-                        |bundle_tool| swage_config::model::RequireApprovalEntry::WithOptions {
-                            tool: bundle_tool.clone(),
-                            timeout: *timeout,
-                            timeout_policy: timeout_policy.clone(),
-                        },
-                    )
-                    .collect::<Vec<_>>()
-            }
-            swage_config::model::RequireApprovalEntry::WithOptions { tool, .. }
-                if tool == tool_name =>
-            {
-                vec![]
-            }
-            swage_config::model::RequireApprovalEntry::WithOptions {
-                tool,
-                timeout,
-                timeout_policy,
-            } => vec![swage_config::model::RequireApprovalEntry::WithOptions {
-                tool: tool.clone(),
-                timeout: *timeout,
-                timeout_policy: timeout_policy.clone(),
-            }],
-        })
-        .collect()
-}
-
 pub async fn discover_models(
     state: &AppState,
     provider_id: String,
@@ -957,10 +813,21 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
         validate_tool_runtime_settings(tool_runtime)?;
     }
     if let Some(hitl) = &request.hitl
-        && hitl.timeout == 0
+        && std::iter::once(hitl.timeout)
+            .chain(
+                [
+                    &hitl.tool_call,
+                    &hitl.location,
+                    &hitl.site,
+                    &hitl.unsandboxed,
+                ]
+                .into_iter()
+                .map(|timer| timer.as_ref().and_then(|timer| timer.timeout)),
+            )
+            .any(|timeout| timeout == Some(0))
     {
         return Err(ApiError::validation(
-            "hitl timeout must be positive".to_string(),
+            "hitl timeout must be positive; leave it out for no timer".to_string(),
         ));
     }
     if let Some(context) = &request.context {
@@ -1157,8 +1024,12 @@ fn apply_runtime_settings_to_partial(
     }
     if let Some(hitl) = hitl {
         partial.hitl = Some(swage_config::merge::PartialHitlConfig {
-            timeout: Some(hitl.timeout),
+            timeout: hitl.timeout,
             timeout_policy: Some(hitl.timeout_policy),
+            tool_call: hitl.tool_call,
+            location: hitl.location,
+            site: hitl.site,
+            unsandboxed: hitl.unsandboxed,
         });
     }
     if let Some(context) = context {
@@ -1779,60 +1650,6 @@ mod tests {
             .await
             .expect_err("removed assembly");
         assert!(error.message().contains("missing-assembly"));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn global_permanent_approval_updates_install_security_reading() {
-        use std::sync::Arc;
-        use swage_storage::SqliteStorage;
-
-        let root = tempfile::tempdir().expect("config root");
-        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
-        let mut config = swage_config::ResolvedConfig::default();
-        config.tools.permissions.require_approval = vec![
-            swage_config::model::RequireApprovalEntry::Simple("shell".into()),
-            swage_config::model::RequireApprovalEntry::Simple("file_write".into()),
-        ];
-        let state = AppState::new_with_config_root(
-            storage.clone(),
-            storage,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
-            config,
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-            root.path().to_path_buf(),
-        );
-        let before = crate::security_settings::read_security_settings(
-            &state,
-            swage_protocol::client::security_settings::SettingsScope::Install,
-        )
-        .await
-        .expect("initial install reading");
-        assert_eq!(before.effective.require_approval.len(), 2);
-
-        persist_permanent_tool_approval_globally(&state, "shell")
-            .await
-            .expect("global permanent approval");
-        let saved = read_partial_config(&global_config_path(root.path()))
-            .await
-            .unwrap();
-        assert_eq!(
-            saved.tools.unwrap().require_approval.unwrap(),
-            vec![swage_config::model::RequireApprovalEntry::Simple(
-                "file_write".into()
-            )]
-        );
-        let after = crate::security_settings::read_security_settings(
-            &state,
-            swage_protocol::client::security_settings::SettingsScope::Install,
-        )
-        .await
-        .expect("install reading after approval");
-        assert_eq!(
-            serde_json::to_value(after.effective.require_approval).unwrap(),
-            serde_json::json!(["file_write"]),
-            "the install must stop requiring approval for the globally approved tool"
-        );
     }
 
     fn succession_settings_request(context: Option<serde_json::Value>) -> SaveSettingsRequest {
@@ -3620,8 +3437,12 @@ mod tests {
             bundles: Default::default(),
         });
         request.hitl = Some(swage_protocol::client::settings::HitlConfig {
-            timeout: 0,
+            timeout: Some(0),
             timeout_policy: swage_protocol::client::settings::ApprovalTimeoutPolicy::Reject,
+            tool_call: None,
+            location: None,
+            site: None,
+            unsandboxed: None,
         });
         let error = validate_settings_request(&request).expect_err("zero HITL timeout is invalid");
         assert!(error.message().contains("hitl timeout"));
@@ -3680,8 +3501,9 @@ mod tests {
             RuntimeSectionUpdates {
                 tool_permissions: Some(permissions),
                 hitl: Some(swage_config::HitlConfig {
-                    timeout: 600,
+                    timeout: Some(600),
                     timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+                    ..Default::default()
                 }),
                 context: Some(swage_config::ContextConfig {
                     assembly: "compact".into(),

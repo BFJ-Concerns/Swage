@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use swage_core::ApprovalTimeoutPolicy;
+use swage_core::{ApprovalTimeoutPolicy, QuestionTimer};
+use swage_protocol::client::question::QuestionKind;
 
 // ---------------------------------------------------------------------------
 // Resolved config model — fully merged output of the hierarchy
@@ -611,24 +612,77 @@ impl Default for OutputConfig {
     }
 }
 
-/// Human-in-the-loop approval settings.
+/// How long a question to the person waits for an answer.
 ///
-/// Controls how long the gateway waits for a human decision on a pending
-/// tool call and what action to take when that window expires.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A question has no timer unless one is set: it waits until the person
+/// answers it or the turn is stopped. `timeout` sets a timer for every kind
+/// of question, and a table named for a kind (`[hitl.location]`, say) sets
+/// one for that kind alone, in place of the one for every kind. A tool's
+/// own entry in `require_approval` may set one for that tool's calls.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct HitlConfig {
-    /// Maximum seconds to wait for a human decision before applying
-    /// `timeout_policy`. Defaults to 300 (five minutes).
-    pub timeout: u64,
-    /// What to do if the timeout elapses without a decision.
+    /// Seconds a question waits before `timeout_policy` is applied. Absent:
+    /// it waits until answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// What a timer that runs out does to the turn.
+    #[serde(default)]
     pub timeout_policy: ApprovalTimeoutPolicy,
+    /// The timer for a question about a tool's call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<QuestionTimerConfig>,
+    /// The timer for a question about a location outside the granted ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<QuestionTimerConfig>,
+    /// The timer for a question about a site the browser has not been
+    /// allowed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<QuestionTimerConfig>,
+    /// The timer for the question whether to run without the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsandboxed: Option<QuestionTimerConfig>,
 }
 
-impl Default for HitlConfig {
-    fn default() -> Self {
-        Self {
-            timeout: 300,
-            timeout_policy: ApprovalTimeoutPolicy::Reject,
+/// The timer for one kind of question. A field left out is taken from the
+/// timer for every kind.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct QuestionTimerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
+}
+
+impl HitlConfig {
+    /// The timer a question of `kind` runs under, or `None` where it waits
+    /// until answered.
+    pub fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer> {
+        let seconds = self
+            .for_kind(kind)
+            .and_then(|timer| timer.timeout)
+            .or(self.timeout)?;
+        Some(QuestionTimer {
+            after: std::time::Duration::from_secs(seconds),
+            policy: self.policy_for(kind),
+        })
+    }
+
+    /// What a timer that runs out does to the turn, for a question of
+    /// `kind`: its kind's policy, or else the one for every kind. A timer
+    /// its asker sets without a policy (a tool's `require_approval` entry,
+    /// a hook's request) takes this one.
+    pub fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy {
+        self.for_kind(kind)
+            .and_then(|timer| timer.timeout_policy.clone())
+            .unwrap_or_else(|| self.timeout_policy.clone())
+    }
+
+    fn for_kind(&self, kind: QuestionKind) -> Option<&QuestionTimerConfig> {
+        match kind {
+            QuestionKind::ToolCall => self.tool_call.as_ref(),
+            QuestionKind::Location => self.location.as_ref(),
+            QuestionKind::Site => self.site.as_ref(),
+            QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
         }
     }
 }
@@ -1771,9 +1825,38 @@ timeout_policy = "reject"
     // --- HitlConfig tests ---
 
     #[test]
-    fn hitl_config_default_timeout_is_300() {
+    fn a_question_has_no_timer_by_default() {
         let cfg = HitlConfig::default();
-        assert_eq!(cfg.timeout, 300);
+        for kind in [
+            QuestionKind::ToolCall,
+            QuestionKind::Location,
+            QuestionKind::Site,
+            QuestionKind::Unsandboxed,
+        ] {
+            assert_eq!(cfg.timer_for(kind), None, "{kind} has a timer");
+        }
+    }
+
+    #[test]
+    fn a_kind_s_timer_takes_what_it_leaves_out_from_every_kind_s() {
+        use swage_core::ApprovalTimeoutPolicy;
+        let cfg: HitlConfig = toml::from_str(
+            "timeout = 60\ntimeout_policy = \"interrupt\"\n[location]\ntimeout = 600\n[unsandboxed]\ntimeout_policy = \"reject\"\n",
+        )
+        .unwrap();
+        let timer = |kind| cfg.timer_for(kind).map(|t| (t.after.as_secs(), t.policy));
+        assert_eq!(
+            timer(QuestionKind::Location),
+            Some((600, ApprovalTimeoutPolicy::Interrupt))
+        );
+        assert_eq!(
+            timer(QuestionKind::Unsandboxed),
+            Some((60, ApprovalTimeoutPolicy::Reject))
+        );
+        assert_eq!(
+            timer(QuestionKind::ToolCall),
+            Some((60, ApprovalTimeoutPolicy::Interrupt))
+        );
     }
 
     #[test]
@@ -1795,8 +1878,13 @@ timeout_policy = "reject"
     fn hitl_config_toml_round_trip_with_interrupt_policy() {
         use swage_core::ApprovalTimeoutPolicy;
         let original = HitlConfig {
-            timeout: 60,
+            timeout: Some(60),
             timeout_policy: ApprovalTimeoutPolicy::Interrupt,
+            location: Some(QuestionTimerConfig {
+                timeout: Some(600),
+                timeout_policy: None,
+            }),
+            ..Default::default()
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
         let restored: HitlConfig = toml::from_str(&serialised).expect("deserialise failed");
@@ -1806,10 +1894,7 @@ timeout_policy = "reject"
     #[test]
     fn resolved_config_default_includes_hitl_defaults() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(
-            cfg.hitl.timeout, 300,
-            "default HITL timeout should be 300 seconds"
-        );
+        assert_eq!(cfg.hitl.timeout, None, "a question has no timer by default");
         assert_eq!(
             cfg.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Reject,

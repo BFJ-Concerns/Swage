@@ -7,8 +7,8 @@ use uuid::Uuid;
 use crate::error::ClientError;
 
 pub use swage_protocol::client::{
-    approval::ApprovalDecisionScope,
     context::{AssemblyReport, ElementReport},
+    question::AnswerScope,
     websocket::{ClientEvent, SchemaValidationError, ServerEvent},
 };
 /// Connected WebSocket session to a Swage gateway conversation endpoint.
@@ -187,7 +187,7 @@ impl GatewayWebSocket {
         self.send(ClientEvent::ApprovalDecision {
             approval_id,
             decision,
-            scope: ApprovalDecisionScope::Once,
+            scope: AnswerScope::Once,
             reason,
         })
         .await
@@ -198,7 +198,7 @@ impl GatewayWebSocket {
         &mut self,
         approval_id: Uuid,
         decision: String,
-        scope: ApprovalDecisionScope,
+        scope: AnswerScope,
         reason: Option<String>,
     ) -> Result<(), ClientError> {
         self.send(ClientEvent::ApprovalDecision {
@@ -520,14 +520,15 @@ mod tests {
         let approval_id = Uuid::new_v4();
         let turn_id = Uuid::new_v4();
         let json = format!(
-            r#"{{"type":"approval_required","approval_id":"{approval_id}","turn_id":"{turn_id}","agent_id":"gateway","kind":"tool","tool_name":"shell","tool_arguments":{{"command":"ls"}},"prompt":"Allow shell?","context":{{"cwd":"/tmp"}},"timeout_at":"2026-01-01T00:00:00Z","timeout_policy":"reject"}}"#
+            r#"{{"type":"approval_required","approval_id":"{approval_id}","turn_id":"{turn_id}","agent_id":"gateway","subject":{{"kind":"tool_call","tool":"shell"}},"offered":["once","session","everywhere"],"tool_name":"shell","tool_arguments":{{"command":"ls"}},"prompt":"Allow shell?","context":{{"cwd":"/tmp"}},"timeout_at":"2026-01-01T00:00:00Z","timeout_policy":"reject"}}"#
         );
         let event: ServerEvent = serde_json::from_str(&json).unwrap();
         let ServerEvent::ApprovalRequired {
             approval_id: parsed_approval_id,
             turn_id: parsed_turn_id,
             agent_id,
-            kind,
+            subject,
+            offered,
             tool_name,
             tool_arguments,
             prompt,
@@ -541,12 +542,25 @@ mod tests {
         assert_eq!(parsed_approval_id, approval_id);
         assert_eq!(parsed_turn_id, turn_id);
         assert_eq!(agent_id, "gateway");
-        assert_eq!(kind, "tool");
+        assert_eq!(
+            subject,
+            swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: "shell".to_string()
+            }
+        );
+        assert_eq!(
+            offered,
+            [
+                AnswerScope::Once,
+                AnswerScope::Session,
+                AnswerScope::Everywhere
+            ]
+        );
         assert_eq!(tool_name.as_deref(), Some("shell"));
         assert_eq!(tool_arguments, Some(serde_json::json!({"command": "ls"})));
         assert_eq!(prompt, "Allow shell?");
         assert_eq!(context, Some(serde_json::json!({"cwd": "/tmp"})));
-        assert_eq!(timeout_at, "2026-01-01T00:00:00Z");
+        assert_eq!(timeout_at.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(timeout_policy, "reject");
     }
 
@@ -666,7 +680,7 @@ mod tests {
         let event = ClientEvent::ApprovalDecision {
             approval_id,
             decision: "approved".to_string(),
-            scope: ApprovalDecisionScope::Session,
+            scope: AnswerScope::Session,
             reason: Some("looks good".to_string()),
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -683,7 +697,7 @@ mod tests {
         let event = ClientEvent::ApprovalDecision {
             approval_id: Uuid::new_v4(),
             decision: "rejected".to_string(),
-            scope: ApprovalDecisionScope::Once,
+            scope: AnswerScope::Once,
             reason: None,
         };
         let json = serde_json::to_string(&event).unwrap();
