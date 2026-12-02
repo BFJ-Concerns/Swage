@@ -110,23 +110,33 @@ pub(crate) async fn decide_approval(
             approval.state
         )));
     }
-    if decision.is_approved() && !approval.offered.contains(&decision.scope) {
-        return Err(ApiError::validation(
-            "this question does not offer an answer with that scope".to_string(),
-        ));
-    }
+    let offers_scope = !decision.is_approved() || approval.offered.contains(&decision.scope);
+    let refused_scope = || {
+        ApiError::validation("this question does not offer an answer with that scope".to_string())
+    };
     let waiting_turn = match approval.owner {
         QuestionOwner::Turn(id) => Some(id),
         QuestionOwner::ReplyAction(_) => None,
-        // The session operation must commit its effect and the decision
-        // together, including a refusal. It has no live waiter to claim.
+        // A session's question has no live waiter: the answer itself makes
+        // the change it asked about, or records its refusal.
         QuestionOwner::Session(_) => {
-            return Err(ApiError::internal(
-                "Durable session answer handling is unavailable".to_owned(),
-            ));
+            if !offers_scope {
+                return Err(refused_scope());
+            }
+            return crate::permission_preset::decide(state, approval, decision).await;
         }
     };
+    // The waiter is claimed first, so that an answer to a question whose
+    // time has run out expires it whatever the answer's scope.
     let sender = claim_approval_waiter(state, approval, waiting_turn).await?;
+    // An allowing answer is given with one of the scopes the question was
+    // raised with. Any other is refused before the decision settles, with
+    // the waiter put back, so the question stays open for an answer it does
+    // offer.
+    if !offers_scope {
+        restore_approval_waiter(state, approval, sender);
+        return Err(refused_scope());
+    }
     let outcome = match decision.decision {
         ApprovalDecisionValue::Approved => ApprovalState::Approved,
         ApprovalDecisionValue::Rejected => ApprovalState::Rejected,

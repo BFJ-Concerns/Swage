@@ -8,20 +8,9 @@
   the refusal. Which scopes a kind of question offers is decided where the
   question is defined (`swage-protocol`, client/question.rs), never here.
 
-  A question asked outside a turn — confirming a switch of the session's
-  preset — is shown by the same card, with `answer` carrying the decision to
-  whoever asked it.
+  A question a session owns rather than a turn — confirming a switch of the
+  session's preset — is shown and answered by the same card.
 -->
-<script module lang="ts">
-  import type { AnswerScope as Scope } from "../protocol/AnswerScope";
-
-  /** Where the card's decision goes. */
-  export interface QuestionAnswer {
-    allow: (scope: Scope) => Promise<void>;
-    deny: () => Promise<void>;
-  }
-</script>
-
 <script lang="ts">
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
   import type { AnswerScope } from "../protocol/AnswerScope";
@@ -32,25 +21,19 @@
   interface Props {
     approval: Pick<PendingApproval, "subject" | "offered" | "prompt" | "tool_name" | "tool_arguments">
       & Partial<PendingApproval>;
-    answer?: QuestionAnswer;
   }
 
-  let { approval, answer }: Props = $props();
-
-  const turnAnswer: QuestionAnswer = {
-    allow: (scope) => approvePendingAction(approval.approval_id!, "approval card", scope),
-    deny: () => rejectPendingAction(approval.approval_id!, "denied by the user"),
-  };
+  let { approval }: Props = $props();
 
   let busy = $state<AnswerScope | "deny" | null>(null);
   let error = $state<string | null>(null);
 
   async function allow(scope: AnswerScope): Promise<void> {
-    await decide(scope, () => (answer ?? turnAnswer).allow(scope));
+    await decide(scope, () => approvePendingAction(approval.approval_id!, "approval card", scope));
   }
 
   async function deny(): Promise<void> {
-    await decide("deny", () => (answer ?? turnAnswer).deny());
+    await decide("deny", () => rejectPendingAction(approval.approval_id!, "denied by the user"));
   }
 
   async function decide(

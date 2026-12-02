@@ -3,10 +3,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { mount, unmount } from "svelte";
 import PermissionPresetControl from "../components/PermissionPresetControl.svelte";
 import * as generated from "../protocol/client";
+import * as operator from "../api/operator";
 import type { WorkSurfaceChannel } from "../api/work-surface";
 import type { ServerEvent } from "../types";
+import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
 
 vi.mock("../protocol/client", () => ({ getPermissionPreset: vi.fn(), switchPermissionPreset: vi.fn() }));
+vi.mock("../api/operator", () => ({ approvePendingAction: vi.fn(), rejectPendingAction: vi.fn() }));
 
 let component: ReturnType<typeof mount>;
 afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); });
@@ -46,4 +49,34 @@ it("shows a switch made from another client when the session signal arrives", as
   await settle();
   expect(shown()).toBe("read_only");
   expect(generated.getPermissionPreset).toHaveBeenLastCalledWith("s1");
+});
+
+it("answers a switch to unrestricted through the session's own question", async () => {
+  const fake = fakeChannel();
+  const waiting: PermissionPresetResponse = {
+    status: "confirmation_required",
+    preset: "unrestricted",
+    approval_id: "q1",
+    subject: { kind: "unrestricted" },
+    offered: ["once", "everywhere"],
+  };
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue(waiting);
+  component = mount(PermissionPresetControl, {
+    target: document.body,
+    props: { sessionId: "s1", initial: "workspace", openChannel: () => fake.channel },
+  });
+  await settle();
+  expect(document.querySelector("[aria-label='Approval required']")).not.toBeNull();
+  expect((document.querySelector("select") as HTMLSelectElement).disabled).toBe(true);
+
+  const allow = [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Switch");
+  allow!.click();
+  await settle();
+  expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once");
+
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "unrestricted" });
+  fake.signal({ type: "session_updated", session_id: "s1" });
+  await settle();
+  expect(document.querySelector("[aria-label='Approval required']")).toBeNull();
+  expect(shown()).toBe("unrestricted");
 });

@@ -4,6 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use uuid::Uuid;
+
 use super::question::{AnswerScope, QuestionSubject};
 
 /// How much a session asks before it acts, and how it is confined.
@@ -48,18 +50,13 @@ impl PermissionPreset {
     }
 }
 
-/// Switch a session's preset. A switch to unrestricted is confirmed first:
-/// without `answer`, or where no remembered answer covers it, the response
-/// asks for the confirmation instead of switching.
+/// Switch a session's preset. A switch to unrestricted that no remembered
+/// answer covers is not made here: the response names the question that
+/// confirms it, answered like any other through `/api/approvals`, and the
+/// switch is made when the person allows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[ts(optional_fields = nullable)]
 pub struct SwitchPermissionPresetRequest {
     pub preset: PermissionPreset,
-    /// The person's confirmation of the switch, with the scope it is
-    /// remembered for: `once`, or `everywhere` not to be asked again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub answer: Option<AnswerScope>,
 }
 
 /// A session's preset, or the confirmation a switch is waiting on.
@@ -68,10 +65,12 @@ pub struct SwitchPermissionPresetRequest {
 pub enum PermissionPresetResponse {
     /// The preset the session now runs under.
     Current { preset: PermissionPreset },
-    /// The switch was not made: the person confirms it first, through the
-    /// question with this subject and these scopes.
+    /// The switch waits on the person's answer to the question `approval_id`,
+    /// with this subject and these scopes. It stays pending, for every
+    /// client, until the question is answered.
     ConfirmationRequired {
         preset: PermissionPreset,
+        approval_id: Uuid,
         subject: QuestionSubject,
         offered: Vec<AnswerScope>,
     },

@@ -3555,8 +3555,12 @@
             "type": "object"
           },
           {
-            "description": "The switch was not made: the person confirms it first, through the\nquestion with this subject and these scopes.",
+            "description": "The switch waits on the person's answer to the question `approval_id`,\nwith this subject and these scopes. It stays pending, for every\nclient, until the question is answered.",
             "properties": {
+              "approval_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "offered": {
                 "items": {
                   "$ref": "#/components/schemas/AnswerScope"
@@ -3577,6 +3581,7 @@
             "required": [
               "status",
               "preset",
+              "approval_id",
               "subject",
               "offered"
             ],
@@ -8031,19 +8036,8 @@
         "type": "object"
       },
       "SwitchPermissionPresetRequest": {
-        "description": "Switch a session's preset. A switch to unrestricted is confirmed first:\nwithout `answer`, or where no remembered answer covers it, the response\nasks for the confirmation instead of switching.",
+        "description": "Switch a session's preset. A switch to unrestricted that no remembered\nanswer covers is not made here: the response names the question that\nconfirms it, answered like any other through `/api/approvals`, and the\nswitch is made when the person allows it.",
         "properties": {
-          "answer": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AnswerScope"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The person's confirmation of the switch, with the scope it is\nremembered for: `once`, or `everywhere` not to be asked again."
-          },
           "preset": {
             "$ref": "#/components/schemas/PermissionPreset"
           }
