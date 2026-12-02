@@ -164,19 +164,21 @@ describe("listReplyControls", () => {
     };
   }
 
-  it("offers the controls of plugins serving and enabled in the conversation's topic", async () => {
+  it("offers the controls of plugins that can serve and are enabled in the conversation's topic", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({
       plugins: [
         summary("everywhere", {}),
         summary("off-here", { disabled_topics: ["t1"] }),
         summary("only-here", { enabled_for_install: false, enabled_topics: ["t1"] }),
         summary("broken", { service: { state: "failed", reason: "bad script" } }),
+        summary("restarts", { service: { state: "terminated", reason: "time_limit" } }),
       ],
     }));
     const controls = await listReplyControls("t1");
     expect(controls.map((available) => [available.plugin, available.revision, available.control.name])).toEqual([
       ["everywhere", 4, "act"],
       ["only-here", 4, "act"],
+      ["restarts", 4, "act"],
     ]);
   });
 });

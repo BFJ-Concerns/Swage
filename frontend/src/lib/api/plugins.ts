@@ -55,13 +55,15 @@ export interface AvailableReplyControl {
 }
 
 /**
- * The reply controls of every plugin serving and enabled for `topicId`
- * (the topic's own answer where it gave one, the install's otherwise).
+ * The reply controls of every plugin that can serve and is enabled for
+ * `topicId` (the topic's own answer where it gave one, the install's
+ * otherwise). A plugin whose isolate was terminated restarts on its next
+ * call, so its controls stay; one that failed to load serves nothing.
  */
 export async function listReplyControls(topicId: string | null): Promise<AvailableReplyControl[]> {
   const plugins = await listPlugins();
   return plugins
-    .filter((plugin) => plugin.service.state === "serving" && enabledFor(plugin, topicId))
+    .filter((plugin) => plugin.service.state !== "failed" && enabledFor(plugin, topicId))
     .flatMap((plugin) =>
       (plugin.provides.reply_controls ?? []).map((control) => ({
         plugin: plugin.name,
