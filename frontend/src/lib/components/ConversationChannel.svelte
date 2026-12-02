@@ -194,8 +194,12 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      {#if activeStream?.pendingApproval ?? streamingStore.pendingApproval}
-        <ApprovalCard approval={activeStream?.pendingApproval ?? streamingStore.pendingApproval!} />
+      {@const waitingQuestion = activeStream?.pendingApproval ?? streamingStore.pendingApproval}
+      {#if waitingQuestion}
+        <!-- Keyed, so the next question waiting starts with a fresh card. -->
+        {#key waitingQuestion.approval_id}
+          <ApprovalCard approval={waitingQuestion} />
+        {/key}
       {/if}
       <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}

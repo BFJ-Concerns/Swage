@@ -1704,4 +1704,31 @@ describe("approval card", () => {
     store.handleServerEvent({ type: "approval_confirmed", approval_id: "second", decision: "approved" });
     expect(store.pendingApproval).toBeNull();
   });
+
+  const actionQuestion = (approval_id: string, message_id: string): ServerEvent => ({
+    type: "approval_required", approval_id,
+    reply_action: { invocation_id: `${approval_id}-action`, message_id },
+    agent_id: "gateway", subject: { kind: "location", path: "/outside", access: "write" },
+    offered: ["once"], tool_name: "file_write",
+    prompt: "Plugin reply-notes asks to write location: /outside", timeout_policy: "reject",
+  });
+
+  it("shows each reply action's question in turn, hiding none behind a later one", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("notes", "first-reply"));
+    store.handleServerEvent(actionQuestion("python", "second-reply"));
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "python", decision: "rejected" });
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "notes", decision: "approved" });
+    expect(store.pendingApproval).toBeNull();
+  });
+
+  it("keeps a reply action's question when a cancelled turn's question goes", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("notes", "reply"));
+    store.handleServerEvent(question("turn-question", "shell"));
+    store.handleServerEvent({ type: "cancelled" });
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+  });
 });
