@@ -61,7 +61,7 @@ fn declared_section(name: &str) -> Option<&'static dyn DeclaredSection> {
 }
 
 /// Walk a declared section's table: unknown fields, kinds, then the
-/// declaration's semantics over the typed value.
+/// declaration's semantics over the typed value at the install level.
 fn validate_declared_section(
     section: &dyn DeclaredSection,
     level: &HierarchyLevel,
@@ -111,6 +111,10 @@ fn validate_declared_section(
         return problems;
     }
     match section.problems(table) {
+        // A topic or agent table is sparse: what it leaves out comes from
+        // the layers beneath it, so its semantics are checked once merged
+        // (`resolve`). The install's table rests on the defaults alone.
+        Ok(_) if *level != HierarchyLevel::Global => {}
         Ok(semantic) => problems.extend(semantic.into_iter().map(|problem| {
             make_problem(
                 file_path,

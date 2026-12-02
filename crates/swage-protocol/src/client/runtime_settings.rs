@@ -86,6 +86,19 @@ macro_rules! runtime_settings {
             }
         }
 
+        impl RuntimeSettings {
+            /// What every section refuses, each named `section.field`.
+            pub fn problems(&self) -> Vec<SettingsProblem> {
+                let mut problems = Vec::new();
+                $(problems.extend(
+                    SettingsSection::problems(&self.$table)
+                        .into_iter()
+                        .map(|problem| problem.under(stringify!($table))),
+                );)+
+                problems
+            }
+        }
+
         /// Supply the declared section types to the configuration file walker.
         #[macro_export]
         macro_rules! with_runtime_settings_sections {

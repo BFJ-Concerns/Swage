@@ -192,6 +192,9 @@ fn resolve_layers(
         if let Some(partial) = try_load_file(&path, level, &mut problems) {
             has_layer_config = true;
             config_chain.push(partial);
+            if *level != HierarchyLevel::Global {
+                problems.extend(layer_problems(&config_chain, &path));
+            }
         }
     }
 
@@ -233,6 +236,36 @@ fn resolve_layers(
     resolved.instruction_sources.extend(layer_sources);
 
     Ok(resolved)
+}
+
+/// What the chain's last layer makes the declared sections refuse once
+/// merged over the layers beneath it, named against that layer's file. A
+/// topic or agent file is sparse: a field it leaves out is inherited, so its
+/// values are judged only in the configuration they produce. A refusal the
+/// layers beneath already held belongs to them, not to this file.
+fn layer_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
+    let runtime_problems = |layers: &[PartialConfig]| {
+        layers
+            .iter()
+            .cloned()
+            .map(|partial| partial.runtime)
+            .reduce(|base, child| base.overlay(child))
+            .unwrap_or_default()
+            .resolve()
+            .problems()
+    };
+    let inherited = runtime_problems(&chain[..chain.len() - 1]);
+    runtime_problems(chain)
+        .into_iter()
+        .filter(|problem| !inherited.contains(problem))
+        .map(|problem| ConfigProblem {
+            file_path: path.to_path_buf(),
+            field_path: Some(problem.field),
+            kind: ConfigProblemKind::SemanticError {
+                message: problem.message,
+            },
+        })
+        .collect()
 }
 
 /// Apply a programmatic overlay (e.g. a task definition) to a resolved config.
@@ -489,6 +522,44 @@ api_key = "x"
             error.to_string().contains("api_key"),
             "field must be named: {error}"
         );
+    }
+
+    #[test]
+    fn a_sparse_layer_is_judged_with_what_it_inherits() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("config.toml"),
+            "[tools.search]\nprovider_type = \"searxng\"\nbase_url = \"http://search.invalid\"\n\
+             [communication.context_transfer]\nmode = \"explicit\"\n",
+        )
+        .unwrap();
+        let agent_dir = ScopeLocation::General.agent_dir(tmp.path(), "bot");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("config.toml"),
+            "[tools.search]\nprovider_type = \"searxng\"\n\
+             [communication.context_transfer]\nallowed_fields = [\"user\"]\n",
+        )
+        .unwrap();
+        let resolved = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
+            .expect("fields the agent file leaves out are inherited");
+        let search = resolved.runtime.tools.search.expect("search inherited");
+        assert_eq!(search.base_url, "http://search.invalid");
+
+        fs::write(
+            agent_dir.join("config.toml"),
+            "[tools.search]\nprovider_type = \"brave\"\n",
+        )
+        .unwrap();
+        let error = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
+            .expect_err("a value the layer introduces is still refused");
+        let problem = &error.problems[0];
+        assert_eq!(problem.file_path, agent_dir.join("config.toml"));
+        assert_eq!(
+            problem.field_path.as_deref(),
+            Some("tools.search.provider_type")
+        );
+        assert_eq!(error.problems.len(), 1, "{error}");
     }
 
     #[test]
