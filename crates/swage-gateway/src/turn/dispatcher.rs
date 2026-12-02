@@ -1656,7 +1656,6 @@ pub(crate) async fn build_gateway_dispatcher(
             super::TurnAttendance::Unattended
         },
         sandboxed: isolation == ExecutionIsolation::Isolated,
-        caller_reviewed: false,
     };
     let dispatcher = dispatcher.with_call_policy(call_policy);
 
@@ -1690,34 +1689,30 @@ pub(crate) async fn build_gateway_dispatcher(
                 message: error.to_string(),
             })?;
     }
-    // A Python program's calls run under the answer already given for the
-    // `python_execute` call that runs it — the person's approval, or the
-    // turn's pass that asked nothing — so they keep the turn's grants and
-    // denials and ask nothing again.
-    let nested_permissions = swage_tool::permission::PermissionConfig {
-        require_approval: Vec::new(),
-        ..permissions
-    };
+    // A Python program's calls meet the gates the model's own calls meet:
+    // the turn's grants, denials, approval list and preset. A call that
+    // needs a question raises its own, through the program's call
+    // (`NestedToolRuntime`).
     let nested_dispatcher = ToolDispatcher::new(
         Arc::new(nested_registry),
-        nested_permissions,
+        permissions,
         Arc::new(RateLimiter::new()),
         RateLimitConfig::default(),
         Arc::new(LeakDetector::default()),
         false,
     )
-    .with_call_policy(swage_tool::session_policy::TurnCallPolicy {
-        caller_reviewed: true,
-        ..call_policy
-    })
-    .with_execution_strategy(Arc::new(GatewayExecutionStrategy::new(
-        inner_strategy.clone(),
-        ws_tx.clone(),
-        device.clone(),
-        state.secret_manager.clone(),
-        state.storage.clone(),
-        Some(state.clone()),
-    )));
+    .with_call_policy(call_policy)
+    .with_execution_strategy(Arc::new(
+        GatewayExecutionStrategy::new(
+            inner_strategy.clone(),
+            ws_tx.clone(),
+            device.clone(),
+            state.secret_manager.clone(),
+            state.storage.clone(),
+            Some(state.clone()),
+        )
+        .with_call_policy(call_policy),
+    ));
     // A turn the person runs without the sandbox confines nothing, its
     // Python's network included.
     let python_egress = egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled);
@@ -1738,7 +1733,8 @@ pub(crate) async fn build_gateway_dispatcher(
                 state.storage.clone(),
                 Some(state.clone()),
             )
-            .with_process_placement(Arc::clone(&process_placement)),
+            .with_process_placement(Arc::clone(&process_placement))
+            .with_call_policy(call_policy),
         )),
     );
     Ok(GatewayDispatcherBuild {
@@ -1753,7 +1749,8 @@ pub(crate) async fn build_gateway_dispatcher(
             )
             .with_python_execution(python_execution)
             .with_session_dispatcher(session_dispatcher)
-            .with_process_placement(process_placement),
+            .with_process_placement(process_placement)
+            .with_call_policy(call_policy),
         )),
         sandbox_guard,
         isolation,

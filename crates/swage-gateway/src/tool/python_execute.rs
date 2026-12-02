@@ -122,7 +122,8 @@ impl Tool for PythonExecuteTool {
             parent_call_id.to_string(),
             serialise_tool_context(ctx),
         )
-        .with_app_state(gateway_ctx.app_state().cloned());
+        .with_app_state(gateway_ctx.app_state().cloned())
+        .with_questions(ctx.questions());
 
         // The policy the turn's commands run under at this call, held to
         // the call's end: the host services it names live as long as it

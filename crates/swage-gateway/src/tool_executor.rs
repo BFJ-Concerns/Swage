@@ -38,6 +38,9 @@ pub struct PythonExecution {
 
 pub struct GatewayToolContext {
     questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
+    /// The policy the turn's dispatcher decides this call under, for a tool
+    /// that decides its own reach — a browser destination — the same way.
+    call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -66,6 +69,7 @@ impl GatewayToolContext {
     ) -> Self {
         Self {
             questions: ctx.questions(),
+            call_policy: None,
             base: serialise_tool_context(ctx),
             python_execution: None,
             ws_tx,
@@ -74,6 +78,30 @@ impl GatewayToolContext {
             session_dispatcher: None,
             process_placement: None,
         }
+    }
+
+    /// Decide this call's reach under the turn's call policy.
+    pub fn with_call_policy(
+        mut self,
+        policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    ) -> Self {
+        self.call_policy = policy;
+        self
+    }
+
+    /// The policy the turn decides this call under; absent outside a turn.
+    pub fn call_policy(&self) -> Option<swage_tool::session_policy::TurnCallPolicy> {
+        self.call_policy
+    }
+
+    /// Carry the question gate of the call this context is built for — a
+    /// nested call raises its questions through the call that runs it.
+    pub fn with_questions(
+        mut self,
+        questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
+    ) -> Self {
+        self.questions = questions;
+        self
     }
 
     /// Attach where the turn places processes started on the session's
@@ -247,6 +275,9 @@ pub struct GatewayExecutionStrategy {
     session_dispatcher: Option<Arc<ToolDispatcher>>,
     /// Where this turn places processes started on the session's behalf.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    /// The policy the dispatcher this strategy serves decides its calls
+    /// under, handed to each call's context.
+    call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
 }
 
 impl GatewayExecutionStrategy {
@@ -268,6 +299,7 @@ impl GatewayExecutionStrategy {
             app_state,
             session_dispatcher: None,
             process_placement: None,
+            call_policy: None,
         }
     }
 
@@ -288,6 +320,13 @@ impl GatewayExecutionStrategy {
 
     pub fn with_python_execution(mut self, execution: PythonExecution) -> Self {
         self.python_execution = Some(execution);
+        self
+    }
+
+    /// The policy the dispatcher this strategy serves decides its calls
+    /// under.
+    pub fn with_call_policy(mut self, policy: swage_tool::session_policy::TurnCallPolicy) -> Self {
+        self.call_policy = Some(policy);
         self
     }
 }
@@ -316,7 +355,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             GatewayToolContext::new(ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
                 .with_app_state(self.app_state.clone())
                 .with_session_dispatcher(self.session_dispatcher.clone())
-                .with_process_placement(self.process_placement.clone());
+                .with_process_placement(self.process_placement.clone())
+                .with_call_policy(self.call_policy);
         gateway_ctx.python_execution = self.python_execution.clone();
 
         if let Some(device) = self

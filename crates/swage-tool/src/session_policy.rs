@@ -52,10 +52,6 @@ pub struct TurnCallPolicy {
     pub session: SessionPolicy,
     pub attendance: TurnAttendance,
     pub sandboxed: bool,
-    /// The calls are made by another call the session already let run — a
-    /// Python program's calls to tools — whose review covers them. Grants
-    /// and the preset's refusals still apply to each.
-    pub caller_reviewed: bool,
 }
 
 /// The root to use for a file operation, or () for a browser destination.

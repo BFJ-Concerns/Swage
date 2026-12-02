@@ -344,15 +344,16 @@ impl ToolDispatcher {
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
         let review = match &self.call_policy {
-            // A remembered answer passes the review in the agent loop, which
-            // holds the answers given during the turn as well.
+            // A remembered answer passes the review where the review is
+            // held — the agent loop, or a Python program's nested runtime —
+            // which knows the answers given during the turn as well.
             Some(policy) => policy.session.check_call(
                 &self.permissions,
                 tool.as_ref(),
                 &params,
                 policy.attendance,
                 policy.sandboxed,
-                |_| policy.caller_reviewed,
+                |_| false,
             )?,
             None => check_permission(&self.permissions, tool_name)?,
         };

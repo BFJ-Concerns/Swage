@@ -14,6 +14,7 @@ use swage_storage::model::NewToolCall;
 use swage_storage::store::Storage;
 use swage_tool::context::{SerializableToolContext, ToolContext};
 use swage_tool::dispatch::ToolDispatcher;
+use swage_tool::question::{AskQuestion, ToolQuestion};
 
 use crate::websocket::ServerEvent;
 
@@ -28,6 +29,10 @@ pub struct NestedToolRuntime {
     /// private places (`tool::workspace::private_places`) as they do for the
     /// turn's own calls.
     app_state: Option<crate::state::AppState>,
+    /// The question gate of the `python_execute` call running the program:
+    /// a nested call that needs an answer asks through it, as the model's
+    /// own call would. Absent where nobody can be asked.
+    questions: Option<Arc<dyn AskQuestion>>,
     position_counter: AtomicI32,
 }
 
@@ -48,8 +53,15 @@ impl NestedToolRuntime {
             parent_call_id,
             base_context,
             app_state: None,
+            questions: None,
             position_counter: AtomicI32::new(0),
         }
+    }
+
+    /// Ask the nested calls' questions through the running call's gate.
+    pub fn with_questions(mut self, questions: Option<Arc<dyn AskQuestion>>) -> Self {
+        self.questions = questions;
+        self
     }
 
     /// Run the nested calls in this gateway.
@@ -133,12 +145,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // Nested native file tools run on the gateway through a no-strategy
         // dispatcher. Their wire context has no attachment authority, so check
         // the gateway's stored permissions before entering that dispatcher.
-        let gateway_ctx = crate::tool_executor::GatewayToolContext::new(
-            &ctx,
-            self.ws_tx.clone(),
-            self.storage.clone(),
-        )
-        .with_app_state(self.app_state.clone());
+        let gateway_ctx = self.gateway_context(&ctx);
         let dispatched = match crate::tool::workspace::require_native_file_write_access(
             tool_name,
             &arguments,
@@ -148,72 +155,8 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         .await
         {
             Ok(()) => {
-                match self
-                    .dispatcher
-                    .dispatch(tool_name, arguments.clone(), &gateway_ctx, &agent_id)
+                self.dispatch_reviewed(&ctx, tool_name, arguments, &agent_id)
                     .await
-                {
-                    // A location the person has already allowed, with the
-                    // access the call asks for, is reached as the turn's own
-                    // gate reaches it: this call runs with it granted.
-                    Err(swage_core::ToolError::RequiresLocationApproval {
-                        name,
-                        path,
-                        access,
-                        holds,
-                        within_private,
-                        timeout_secs,
-                        timeout_policy,
-                    }) => {
-                        let root = match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
-                            (Some(state), Ok(session_id)) => {
-                                crate::question::remembered_location_root(
-                                    state,
-                                    session_id,
-                                    std::path::Path::new(&path),
-                                    access,
-                                    within_private.as_deref().map(std::path::Path::new),
-                                )
-                                .await
-                            }
-                            _ => None,
-                        };
-                        // Reach nobody answered for is the preset's to
-                        // decide: an unrestricted session allows it and
-                        // records it, as the turn's own gate does.
-                        let root = match root {
-                            Some(root) => Some(root),
-                            None => {
-                                self.allowed_unanswered(&ctx, &path, access, tool_name)
-                                    .await
-                            }
-                        };
-                        if let Some(root) = root {
-                            let mut allowed = ctx.clone();
-                            allowed.allowed_paths.push(root);
-                            let allowed = crate::tool_executor::GatewayToolContext::new(
-                                &allowed,
-                                self.ws_tx.clone(),
-                                self.storage.clone(),
-                            )
-                            .with_app_state(self.app_state.clone());
-                            self.dispatcher
-                                .dispatch(tool_name, arguments, &allowed, &agent_id)
-                                .await
-                        } else {
-                            Err(swage_core::ToolError::RequiresLocationApproval {
-                                name,
-                                path,
-                                access,
-                                holds,
-                                within_private,
-                                timeout_secs,
-                                timeout_policy,
-                            })
-                        }
-                    }
-                    other => other,
-                }
             }
             Err(error) => Err(error),
         };
@@ -290,54 +233,196 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
 }
 
 impl NestedToolRuntime {
-    /// The location itself, where the session's preset allows reach nobody
-    /// answered for; the allowance is recorded before the call runs, and a
-    /// record that cannot be written allows nothing.
-    async fn allowed_unanswered(
+    fn gateway_context(
         &self,
         ctx: &SerializableToolContext,
+    ) -> crate::tool_executor::GatewayToolContext {
+        crate::tool_executor::GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
+            .with_app_state(self.app_state.clone())
+            .with_questions(self.questions.clone())
+    }
+
+    /// Run a nested call through the turn's gates, settling each question it
+    /// raises as the model's own call would: a review the session already
+    /// answered passes, and otherwise the person is asked through the
+    /// running call; a location the session has answered for, or that its
+    /// preset allows unanswered, is reached, and otherwise asked about. A
+    /// question nobody can answer, or a refusal, ends the call.
+    async fn dispatch_reviewed(
+        &self,
+        ctx: &SerializableToolContext,
+        tool_name: &str,
+        arguments: Value,
+        agent_id: &str,
+    ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+        let mut reached = ctx.clone();
+        let mut opened: Vec<std::path::PathBuf> = Vec::new();
+        let mut reviewed = false;
+        loop {
+            let gateway_ctx = self.gateway_context(&reached);
+            let result = if reviewed {
+                self.dispatcher
+                    .dispatch_approved(tool_name, arguments.clone(), &gateway_ctx, agent_id)
+                    .await
+            } else {
+                self.dispatcher
+                    .dispatch(tool_name, arguments.clone(), &gateway_ctx, agent_id)
+                    .await
+            };
+            match result {
+                Err(swage_core::ToolError::RequiresApproval { .. }) if !reviewed => {
+                    let subject = QuestionSubject::ToolCall {
+                        tool: tool_name.to_string(),
+                    };
+                    if !self.answered(ctx, &subject).await {
+                        (&gateway_ctx as &dyn ToolContext)
+                            .ask(ToolQuestion {
+                                subject,
+                                tool_name: tool_name.to_string(),
+                                arguments: arguments.clone(),
+                                prompt: format!(
+                                    "Approval required to execute tool: {tool_name} (called by a Python program)"
+                                ),
+                                context: None,
+                            })
+                            .await?;
+                    }
+                    reviewed = true;
+                }
+                Err(swage_core::ToolError::RequiresLocationApproval {
+                    name,
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    // A location an answer here already opened and still refused
+                    // is not asked about again; a private place inside a granted
+                    // one is, like any other.
+                }) if !opened
+                    .iter()
+                    .any(|root| std::path::Path::new(&path).starts_with(root)) =>
+                {
+                    let refusal = swage_core::ToolError::RequiresLocationApproval {
+                        name,
+                        path: path.clone(),
+                        access,
+                        holds: holds.clone(),
+                        within_private: within_private.clone(),
+                        timeout_secs,
+                        timeout_policy,
+                    };
+                    let root = self
+                        .reach_location(
+                            ctx,
+                            &gateway_ctx,
+                            tool_name,
+                            &arguments,
+                            &path,
+                            access,
+                            holds,
+                            within_private,
+                        )
+                        .await?;
+                    match root {
+                        Some(root) => {
+                            opened.push(root.clone());
+                            reached.allowed_paths.push(root);
+                        }
+                        None => return Err(refusal),
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Whether an answer the session keeps covers `subject`.
+    async fn answered(&self, ctx: &SerializableToolContext, subject: &QuestionSubject) -> bool {
+        match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
+            (Some(state), Ok(session_id)) => {
+                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                    .await
+                    .cover(subject)
+            }
+            _ => false,
+        }
+    }
+
+    /// The root through which a nested call reaches `path`: an answer the
+    /// session already gave; the location itself where the preset allows
+    /// unanswered reach, recorded first; or the person's answer to the
+    /// question, asked through the running call. `None` where the preset
+    /// refuses the reach.
+    #[allow(clippy::too_many_arguments)]
+    async fn reach_location(
+        &self,
+        ctx: &SerializableToolContext,
+        gateway_ctx: &crate::tool_executor::GatewayToolContext,
+        tool_name: &str,
+        arguments: &Value,
         path: &str,
         access: swage_protocol::client::question::LocationAccess,
-        tool_name: &str,
-    ) -> Option<std::path::PathBuf> {
+        holds: Option<String>,
+        within_private: Option<String>,
+    ) -> Result<Option<std::path::PathBuf>, swage_core::ToolError> {
         use swage_tool::session_policy::Reach;
-        let policy = self.dispatcher.call_policy()?;
+        if let (Some(state), Ok(session_id)) = (&self.app_state, Uuid::parse_str(ctx.session_id()))
+            && let Some(root) = crate::question::remembered_location_root(
+                state,
+                session_id,
+                std::path::Path::new(path),
+                access,
+                within_private.as_deref().map(std::path::Path::new),
+            )
+            .await
+        {
+            return Ok(Some(root));
+        }
+        let Some(policy) = self.dispatcher.call_policy() else {
+            return Ok(None);
+        };
         let subject = QuestionSubject::Location {
             path: path.to_string(),
             access,
         };
-        let Reach::AllowAndRecord((), subject) =
-            policy.session.unanswered((), subject, policy.attendance)
-        else {
-            return None;
-        };
-        let recorded = self
-            .storage
-            .create_audit_event(swage_storage::NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id: Uuid::parse_str(ctx.session_id()).ok(),
-                entity_kind: "turn".into(),
-                entity_id: self.turn_id.to_string(),
-                event_kind: "reach_allowed_unanswered".into(),
-                summary: format!(
-                    "{tool_name} allowed to {access} {path} without a question, under the {} preset",
-                    policy.session.preset.describe()
-                ),
-                metadata: serde_json::json!({
-                    "tool": tool_name,
-                    "parent_call_id": self.parent_call_id,
-                    "subject": subject,
-                    "preset": policy.session.preset,
-                    "skip_questions": policy.session.skip_questions,
-                }),
-            })
-            .await;
-        match recorded {
-            Ok(_) => Some(std::path::PathBuf::from(path)),
-            Err(error) => {
-                tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
-                None
+        match policy.session.unanswered((), subject, policy.attendance) {
+            Reach::AllowAndRecord((), subject) => {
+                let recorded = crate::question::record_unanswered_reach(
+                    self.storage.as_ref(),
+                    crate::question::UnansweredReach {
+                        session_id: Uuid::parse_str(ctx.session_id()).ok(),
+                        turn_id: self.turn_id,
+                        tool: tool_name,
+                        parent_call_id: Some(&self.parent_call_id),
+                        subject: &subject,
+                        reached: format!("{access} {path}"),
+                        policy: &policy.session,
+                    },
+                )
+                .await;
+                Ok(recorded.then(|| std::path::PathBuf::from(path)))
             }
+            Reach::Ask(subject) => {
+                let prompt = match holds {
+                    Some(holds) => {
+                        format!("Approval required to {access} location: {path}\n\n{holds}")
+                    }
+                    None => format!("Approval required to {access} location: {path}"),
+                };
+                (gateway_ctx as &dyn ToolContext)
+                    .ask(ToolQuestion {
+                        subject,
+                        tool_name: tool_name.to_string(),
+                        arguments: arguments.clone(),
+                        prompt,
+                        context: None,
+                    })
+                    .await?;
+                Ok(Some(std::path::PathBuf::from(path)))
+            }
+            Reach::Granted(()) | Reach::Refuse(_) => Ok(None),
         }
     }
 

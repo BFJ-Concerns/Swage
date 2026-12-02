@@ -803,18 +803,16 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ptc_nested_call_runs_under_the_answer_given_for_python_execute() {
-    // `shell` asks before it runs, and so does `python_execute` in an
-    // unsandboxed workspace session: once the person lets the program run,
-    // the program's own call to `shell` runs under that answer rather than
-    // asking again.
+/// Run a program whose own `shell` call is on the approval list, in an
+/// unsandboxed workspace session, answering the program's question and then
+/// the nested call's with `nested_decision`.
+async fn run_program_answering_its_nested_question(nested_decision: &str) -> Vec<Value> {
     let provider = MultiRoundProvider::new(vec![
         vec![
             StreamChunk::ToolUse {
                 call_id: "asking_parent".into(),
                 name: "python_execute".into(),
-                arguments: json!({"code": "print(swage.shell('echo nested-ran')['output'])"}),
+                arguments: json!({"code": "try:\n    print(swage.shell('echo nested-ran')['output'])\nexcept Exception as error:\n    print('nested-refused', error)"}),
             },
             StreamChunk::Done {
                 finish_reason: None,
@@ -855,46 +853,76 @@ async fn ptc_nested_call_runs_under_the_answer_given_for_python_execute() {
         json!({"type": "send_message", "content": "Run the shell from Python"}),
     )
     .await;
-    let question = loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), ws_recv(&mut read))
-            .await
-            .expect("timed out waiting for the program's question");
-        assert_ne!(event["type"], "turn_complete", "the program ran unasked");
-        if event["type"] == "approval_required" {
-            break event;
+    let mut events = Vec::new();
+    for (asking, decision) in [("python_execute", "approved"), ("shell", nested_decision)] {
+        let question = loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), ws_recv(&mut read))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for the {asking} question"));
+            assert_ne!(event["type"], "turn_complete", "{asking} ran unasked");
+            events.push(event.clone());
+            if event["type"] == "approval_required" {
+                break event;
+            }
+        };
+        assert_eq!(question["tool_name"], asking, "{question}");
+        if asking == "shell" {
+            assert_eq!(
+                question["tool_arguments"]["command"], "echo nested-ran",
+                "the nested call's own arguments are asked about: {question}"
+            );
         }
-    };
-    assert_eq!(question["tool_name"], "python_execute", "{question}");
-    ws_send(
-        &mut write,
-        json!({
-            "type": "approval_decision",
-            "approval_id": question["approval_id"],
-            "decision": "approved",
-        }),
-    )
-    .await;
-    let events = collect_events_until_complete(&mut read).await;
-    assert!(
-        !events
-            .iter()
-            .any(|event| event["type"] == "approval_required"),
-        "the nested shell asked again"
-    );
+        ws_send(
+            &mut write,
+            json!({
+                "type": "approval_decision",
+                "approval_id": question["approval_id"],
+                "decision": decision,
+            }),
+        )
+        .await;
+    }
+    events.extend(collect_events_until_complete(&mut read).await);
+    events
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_nested_call_raises_the_question_its_own_call_would() {
+    // `shell` asks before it runs, and so does `python_execute` in an
+    // unsandboxed workspace session. Letting the program run does not let
+    // its own `shell` call run unasked: that call is asked about with its
+    // own arguments, and runs once allowed.
+    let events = run_program_answering_its_nested_question("approved").await;
     let nested = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
         .expect("Python must attempt the nested shell call");
-    assert_eq!(
-        nested["status"], "success",
-        "nested shell was refused under the turn's answer: {nested}"
-    );
+    assert_eq!(nested["status"], "success", "{nested}");
     let parent = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "python_execute")
         .expect("python_execute must finish");
     assert!(
         parent["result"].to_string().contains("nested-ran"),
+        "{parent}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_nested_call_the_person_refuses_does_not_run() {
+    let events = run_program_answering_its_nested_question("rejected").await;
+    let nested = events
+        .iter()
+        .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
+        .expect("the refused nested call still ends");
+    assert_eq!(nested["status"], "error", "{nested}");
+    let parent = events
+        .iter()
+        .find(|event| event["type"] == "tool_end" && event["tool"] == "python_execute")
+        .expect("python_execute must finish");
+    let result = parent["result"].to_string();
+    assert!(
+        result.contains("nested-refused") && !result.contains("nested-ran"),
         "{parent}"
     );
 }

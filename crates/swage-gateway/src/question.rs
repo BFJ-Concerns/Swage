@@ -262,6 +262,60 @@ impl SessionAnswers {
     }
 }
 
+/// Reach a session's preset allowed with nobody asked: a location or a site
+/// beyond the session's answers, reached by `tool` under an unrestricted
+/// session or one that skips questions.
+pub(crate) struct UnansweredReach<'a> {
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) turn_id: Uuid,
+    pub(crate) tool: &'a str,
+    /// The call that made this one — a Python program's — where it was
+    /// made by another call.
+    pub(crate) parent_call_id: Option<&'a str>,
+    pub(crate) subject: &'a QuestionSubject,
+    /// What was reached, in the summary's words: "write /srv/notes",
+    /// "open example.org".
+    pub(crate) reached: String,
+    pub(crate) policy: &'a swage_tool::session_policy::SessionPolicy,
+}
+
+/// Record `reach` in the audit trail before it happens. A record that
+/// cannot be written allows nothing: `false` says the reach is refused.
+pub(crate) async fn record_unanswered_reach(
+    storage: &dyn swage_storage::Storage,
+    reach: UnansweredReach<'_>,
+) -> bool {
+    let recorded = storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: reach.session_id,
+            entity_kind: "turn".into(),
+            entity_id: reach.turn_id.to_string(),
+            event_kind: "reach_allowed_unanswered".into(),
+            summary: format!(
+                "{} allowed to {} without a question, under the {} preset",
+                reach.tool,
+                reach.reached,
+                reach.policy.preset.describe()
+            ),
+            metadata: serde_json::json!({
+                "tool": reach.tool,
+                "parent_call_id": reach.parent_call_id,
+                "subject": reach.subject,
+                "preset": reach.policy.preset,
+                "skip_questions": reach.policy.skip_questions,
+            }),
+        })
+        .await;
+    match recorded {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
