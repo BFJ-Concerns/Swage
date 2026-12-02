@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
-    StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage,
+    StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage, WorkflowRouteBudget,
     WorkflowWorkerPlacementRecord, WorkflowWorkerTermination,
 };
 use swage_storage::{
@@ -3080,4 +3080,91 @@ async fn a_named_agent_call_admits_only_a_visible_selectable_agent() {
             .is_empty(),
         "no worker session runs as the curator"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_named_agent_refusal_preserves_journal_replay() {
+    let (state, storage, provider, topic_id) =
+        fallback_test_state(vec![scripted_text_output("recorded work")]).await;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                try {
+                    await agent("must not run", { agent: "memory-curator" });
+                } catch (error) {
+                    if (!error.message.includes("platform's own agent")) throw error;
+                    return await agent("continue after the refusal", { model: "pinned" });
+                }
+                throw new Error("the named agent was admitted");
+            "#
+            .into(),
+            args: Value::Null,
+            budget: Some(WorkflowBudget {
+                per_route: [(
+                    "primary-route".into(),
+                    WorkflowRouteBudget {
+                        max_total_tokens: Some(100),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(
+        run.final_output,
+        Some(Value::String("recorded work".into()))
+    );
+    let journal = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+
+    storage
+        .update_workflow_run_state(started.id, "interrupted", None, None, None)
+        .await
+        .expect("simulate restart after the valid call was recorded");
+    resume_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("resume workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let resumed = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(
+        resumed.state,
+        "completed",
+        "resume failed: {:?}. Original journal positions: {:?}",
+        resumed.error_message,
+        journal
+            .iter()
+            .map(|entry| (&entry.kind, entry.seq))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(resumed.final_output, run.final_output);
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+
+    let call = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call")
+        .expect("recorded valid call");
+    assert_eq!(call.seq, 0);
+    assert_eq!(call.status, "completed");
+    assert_eq!(call.request["provider_route"], "primary-route");
 }

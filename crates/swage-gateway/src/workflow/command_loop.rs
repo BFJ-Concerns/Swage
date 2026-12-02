@@ -524,6 +524,10 @@ async fn run_host_commands_inner(
                 // judged against current spend. Every call settles to the
                 // provider route captured by the completed turn.
                 let budget_route = match existing_call
+                    .filter(|entry| {
+                        matches!(entry.kind.as_str(), "agent_call" | "wind_down")
+                            && entry.args_hash == request_hash
+                    })
                     .and_then(|entry| entry.request.get("provider_route"))
                     .and_then(Value::as_str)
                 {
@@ -531,7 +535,8 @@ async fn run_host_commands_inner(
                     None => match resolve_agent_budget_route(&state, topic_id, &request).await {
                         Ok(route) => route,
                         Err(error) => {
-                            seq.fetch_add(1, Ordering::SeqCst);
+                            // Admission can refuse a call without a journal row.
+                            // Leave the slot available for the next command.
                             let _ = reply.send(Err(WorkflowHostError::Message(format!(
                                 "AgentCallError: {error}"
                             ))));
