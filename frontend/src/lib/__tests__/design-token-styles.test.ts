@@ -16,7 +16,6 @@ import messageInput from "../components/MessageInput.svelte?raw";
 import operatorDashboard from "../components/OperatorDashboard.svelte?raw";
 import operatorHistoryPane from "../components/OperatorHistoryPane.svelte?raw";
 import scheduleAutomationPanel from "../components/ScheduleAutomationPanel.svelte?raw";
-import topicOperations from "../components/TopicOperations.svelte?raw";
 import sessionStart from "../components/SessionStart.svelte?raw";
 import surfaceLibrary from "../components/SurfaceLibrary.svelte?raw";
 import recentSessions from "../components/RecentSessions.svelte?raw";
@@ -43,7 +42,6 @@ const RETINTED_COMPONENTS = {
   OperatorDashboard: operatorDashboard,
   OperatorHistoryPane: operatorHistoryPane,
   ScheduleAutomationPanel: scheduleAutomationPanel,
-  TopicOperations: topicOperations,
   SessionStart: sessionStart,
   SurfaceLibrary: surfaceLibrary,
   RecentSessions: recentSessions,
