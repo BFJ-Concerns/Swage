@@ -26,6 +26,9 @@ pub(crate) struct ReplyAction {
     pub reply_turn_id: Option<Uuid>,
     pub place: QuestionPlace,
     plugin: String,
+    /// The session's question timers and policies, for the questions the
+    /// action asks.
+    hitl: swage_config::HitlConfig,
     calls: Mutex<Vec<RecordedCall>>,
     /// Why the action was interrupted, once it is: a question it asked ran
     /// out under the interrupt policy. No further call runs, and the action
@@ -44,7 +47,12 @@ pub(super) struct RecordedCall {
 }
 
 impl ReplyAction {
-    pub(super) fn new(plugin: &str, reply: &swage_storage::Message, place: QuestionPlace) -> Self {
+    pub(super) fn new(
+        plugin: &str,
+        reply: &swage_storage::Message,
+        place: QuestionPlace,
+        hitl: swage_config::HitlConfig,
+    ) -> Self {
         Self {
             reference: ReplyActionRef {
                 invocation_id: Uuid::new_v4(),
@@ -54,6 +62,7 @@ impl ReplyAction {
             reply_turn_id: reply.turn_id,
             place,
             plugin: plugin.to_owned(),
+            hitl,
             calls: Mutex::default(),
             interrupted: Mutex::default(),
         }
@@ -213,6 +222,128 @@ pub(crate) enum ActionAnswer {
 }
 
 impl ReplyAction {
+    /// Run a call of the action, asking in the reply's conversation about
+    /// each gate it meets, as a turn's call is asked about: the tool where
+    /// it needs approval, then each location outside what the session may
+    /// reach. The call runs once every gate is allowed; a refusal fails it
+    /// with the person's reason.
+    pub(crate) async fn dispatch_asking(
+        &self,
+        state: &crate::state::AppState,
+        dispatcher: &swage_tool::dispatch::ToolDispatcher,
+        mut context: crate::tool_executor::GatewayToolContext,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolOutput, HostCallFailure> {
+        use swage_tool::context::ToolContext;
+        let refuse = |name: &str, message: String| HostCallFailure {
+            name: name.to_owned(),
+            message,
+        };
+        let mut name = name.to_owned();
+        let mut arguments = arguments;
+        let mut tool_allowed = false;
+        let mut locations_asked = Vec::new();
+        let dispatched = loop {
+            let dispatched = if tool_allowed {
+                crate::tool::nested_tool_runtime::dispatch_approved_on_behalf(
+                    dispatcher,
+                    &name,
+                    arguments.clone(),
+                    &context,
+                )
+                .await
+            } else {
+                crate::tool::nested_tool_runtime::dispatch_on_behalf(
+                    dispatcher,
+                    &name,
+                    arguments.clone(),
+                    &context,
+                )
+                .await
+            };
+            let (subject, prompt, timeout_secs, timeout_policy) = match dispatched {
+                Err(swage_core::ToolError::RequiresApproval {
+                    name: gated_name,
+                    arguments: gated_arguments,
+                    timeout_secs,
+                    timeout_policy,
+                }) if !tool_allowed => {
+                    // The approval is of the call as the gates saw it.
+                    name = gated_name;
+                    arguments = gated_arguments;
+                    let prompt = format!("Plugin {} asks to run tool: {name}", self.plugin);
+                    let subject = QuestionSubject::ToolCall { tool: name.clone() };
+                    (subject, prompt, timeout_secs, timeout_policy)
+                }
+                Err(swage_core::ToolError::RequiresLocationApproval {
+                    path,
+                    access,
+                    holds,
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                }) if !locations_asked.contains(&path) => {
+                    let mut prompt =
+                        format!("Plugin {} asks to {access} location: {path}", self.plugin);
+                    if let Some(holds) = holds {
+                        prompt = format!("{prompt}\n\n{holds}");
+                    }
+                    locations_asked.push(path.clone());
+                    let subject = QuestionSubject::Location { path, access };
+                    (subject, prompt, timeout_secs, timeout_policy)
+                }
+                other => break other,
+            };
+            let timer = timeout_secs
+                .map(std::time::Duration::from_secs)
+                .or_else(|| self.hitl.timer_for(subject.kind()).map(|timer| timer.after))
+                .map(|after| swage_core::QuestionTimer {
+                    after,
+                    policy: timeout_policy
+                        .clone()
+                        .unwrap_or_else(|| self.hitl.policy_for(subject.kind())),
+                });
+            let location = match &subject {
+                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
+                _ => None,
+            };
+            let agent_id = context.agent_id().to_owned();
+            let answer = self
+                .ask(
+                    state,
+                    ActionQuestion {
+                        agent_id: &agent_id,
+                        subject,
+                        tool_name: Some(name.clone()),
+                        tool_arguments: Some(arguments.clone()),
+                        prompt,
+                        timer,
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    refuse(
+                        "HostUnavailableError",
+                        format!("'{name}' was not run: its question could not be asked ({error})"),
+                    )
+                })?;
+            match answer {
+                ActionAnswer::Allowed => match location {
+                    Some(path) => context = context.with_allowed_path(path),
+                    None => tool_allowed = true,
+                },
+                ActionAnswer::Refused(reason) => {
+                    return Err(refuse(
+                        "ToolError",
+                        format!("'{name}' was not run: {reason}"),
+                    ));
+                }
+            }
+        };
+        dispatched.map_err(|error| refuse("ToolError", error.to_string()))
+    }
+
     /// Put a question to the person in the reply's conversation and wait for
     /// the answer. The question is the action's own: it is stored, offered,
     /// answered, remembered and expired through the same rows and routes as
@@ -350,7 +481,8 @@ impl ReplyAction {
 /// The host a Python program run from a reply action calls tools through:
 /// each child call joins the action's account under the `python_execute`
 /// call that ran it, through the session's nested dispatcher, which carries
-/// the answer already given to that call.
+/// the answer already given to that call. A location the child reaches
+/// outside the session is asked about as the action's own question.
 pub(crate) struct ActionPythonHost {
     pub action: Arc<ReplyAction>,
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
@@ -373,17 +505,23 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                 tool_name,
                 &arguments,
                 |call_id| async {
-                    crate::tool::nested_tool_runtime::dispatch_on_behalf(
-                        &self.dispatcher,
-                        tool_name,
-                        arguments.clone(),
-                        &self.context.clone().with_call_id(call_id),
-                    )
-                    .await
-                    .map_err(|error| HostCallFailure {
-                        name: "ToolError".into(),
-                        message: error.to_string(),
-                    })
+                    let Some(state) = self.context.app_state() else {
+                        return Err(HostCallFailure {
+                            name: "HostUnavailableError".into(),
+                            message: format!(
+                                "'{tool_name}' was not run: the conversation's questions cannot be reached"
+                            ),
+                        });
+                    };
+                    self.action
+                        .dispatch_asking(
+                            state,
+                            &self.dispatcher,
+                            self.context.clone().with_call_id(call_id),
+                            tool_name,
+                            arguments.clone(),
+                        )
+                        .await
                 },
             )
             .await

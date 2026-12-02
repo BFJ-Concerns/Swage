@@ -16,7 +16,6 @@
 //! control did is reconstructable from the local record.
 
 mod action;
-use action::{ActionAnswer, ActionQuestion};
 pub(crate) use action::{ActionPythonHost, ReplyAction};
 
 use std::sync::Arc;
@@ -29,7 +28,6 @@ use swage_plugin::{
     runtime::reply_control::ReplyControlInput,
 };
 use swage_protocol::client::plugin::{InvokeReplyControlRequest, ReplyControlResult};
-use swage_protocol::client::question::QuestionSubject;
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::ThreadStore;
@@ -131,6 +129,7 @@ pub async fn invoke(
         call.plugin,
         &message,
         crate::question::session_question_place(session.id, &scope.topic),
+        scope.config.hitl.clone(),
     ));
     let invocation_id = action.reference.invocation_id;
     let context = InvocationContext {
@@ -457,119 +456,15 @@ impl ReplyControlHost {
             })?);
         }
         let tools = tools.as_ref().expect("built above");
-        let mut context = tools.context.clone().with_call_id(call_id);
-        let mut name = name.to_owned();
-        let mut arguments = arguments.clone();
-        let mut tool_allowed = false;
-        let mut locations_allowed = Vec::new();
-        // Each gate the call meets is asked about in the reply's
-        // conversation as the action's own question, as a turn's gates are:
-        // the tool where it needs approval, then a location outside what
-        // the session may reach. The call runs once every gate is allowed.
-        let dispatched = loop {
-            let dispatched = if tool_allowed {
-                crate::tool::nested_tool_runtime::dispatch_approved_on_behalf(
-                    &tools.build.dispatcher,
-                    &name,
-                    arguments.clone(),
-                    &context,
-                )
-                .await
-            } else {
-                crate::tool::nested_tool_runtime::dispatch_on_behalf(
-                    &tools.build.dispatcher,
-                    &name,
-                    arguments.clone(),
-                    &context,
-                )
-                .await
-            };
-            let (subject, prompt, timeout_secs, timeout_policy) = match dispatched {
-                Err(swage_core::ToolError::RequiresApproval {
-                    name: gated_name,
-                    arguments: gated_arguments,
-                    timeout_secs,
-                    timeout_policy,
-                }) if !tool_allowed => {
-                    // The approval is of the call as the gates saw it.
-                    name = gated_name;
-                    arguments = gated_arguments;
-                    let subject = QuestionSubject::ToolCall { tool: name.clone() };
-                    let prompt = format!("Plugin {} asks to run tool: {name}", self.plugin);
-                    (subject, prompt, timeout_secs, timeout_policy)
-                }
-                Err(swage_core::ToolError::RequiresLocationApproval {
-                    path,
-                    access,
-                    holds,
-                    timeout_secs,
-                    timeout_policy,
-                    ..
-                }) if !locations_allowed.contains(&path) => {
-                    let prompt = match holds {
-                        Some(holds) => format!(
-                            "Plugin {} asks to {access} location: {path}\n\n{holds}",
-                            self.plugin
-                        ),
-                        None => format!("Plugin {} asks to {access} location: {path}", self.plugin),
-                    };
-                    let subject = QuestionSubject::Location {
-                        path: path.clone(),
-                        access,
-                    };
-                    locations_allowed.push(path);
-                    (subject, prompt, timeout_secs, timeout_policy)
-                }
-                other => break other,
-            };
-            let hitl = &self.scope.config.hitl;
-            let timer = timeout_secs
-                .map(std::time::Duration::from_secs)
-                .or_else(|| hitl.timer_for(subject.kind()).map(|timer| timer.after))
-                .map(|after| swage_core::QuestionTimer {
-                    after,
-                    policy: timeout_policy
-                        .clone()
-                        .unwrap_or_else(|| hitl.policy_for(subject.kind())),
-                });
-            let location = match &subject {
-                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
-                _ => None,
-            };
-            let answer = self
-                .action
-                .ask(
-                    &self.state,
-                    ActionQuestion {
-                        agent_id: &self.scope.agent_config.agent_id,
-                        subject,
-                        tool_name: Some(name.clone()),
-                        tool_arguments: Some(arguments.clone()),
-                        prompt,
-                        timer,
-                    },
-                )
-                .await
-                .map_err(|error| {
-                    refuse(
-                        "HostUnavailableError",
-                        format!("'{name}' was not run: its question could not be asked ({error})"),
-                    )
-                })?;
-            match answer {
-                ActionAnswer::Allowed => match location {
-                    Some(path) => context = context.with_allowed_path(path),
-                    None => tool_allowed = true,
-                },
-                ActionAnswer::Refused(reason) => {
-                    return Err(refuse(
-                        "ToolError",
-                        format!("'{name}' was not run: {reason}"),
-                    ));
-                }
-            }
-        };
-        dispatched.map_err(|error| refuse("ToolError", error.to_string()))
+        self.action
+            .dispatch_asking(
+                &self.state,
+                &tools.build.dispatcher,
+                tools.context.clone().with_call_id(call_id),
+                name,
+                arguments.clone(),
+            )
+            .await
     }
 }
 
@@ -606,6 +501,7 @@ mod tests {
     use crate::tool::ToolDispatcher;
     use swage_protocol::client::conversation::MessageOrigin;
     use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
+    use swage_protocol::client::question::QuestionSubject;
     use swage_storage::SqliteStorage;
     use swage_storage::model::{NewMessage, NewThread};
     use swage_storage::store::{AuditStore, MessageStore, SessionStore, Storage, TopicStore};

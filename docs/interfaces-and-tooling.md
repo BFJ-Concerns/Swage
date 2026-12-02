@@ -1340,7 +1340,10 @@ the action under the program's call. Pressing the control answers no
 question. A call that needs the person's approval, such as `file_write`
 under the default settings, or that reaches a location outside what the
 session may reach, is asked in the reply's conversation as the action's
-own question — the tool first, then the location, as for a turn's call: an `approval_required` event names the action
+own question — the tool first, then the location, as for a turn's call.
+A Python program's call is covered by the answer to its `python_execute`
+call, except for a location, which is asked about the same way. An
+`approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's
 names `turn_id`, and the person answers it through the same decision
 routes, with the same remembered scopes. The call runs once allowed; a

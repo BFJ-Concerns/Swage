@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::tests::{Package, call_for, fixture_with_package};
 use super::*;
+use swage_protocol::client::question::QuestionSubject;
 
 const TOOLS_MANIFEST: &str = r#"
     name = "reply-tools"
@@ -167,11 +168,10 @@ async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
     assert!(!error.to_string().contains("another thread's"));
 }
 
-/// A Python program a reply action runs calls tools as the action: each
-/// child call is recorded before it runs and settled after, under the
-/// `python_execute` call that ran it, in the action's account.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_action() {
+/// `python_execute` without a sandbox. The tool is built before the
+/// fixture's store exists; a reply action's children are recorded in the
+/// action's account, not in this store.
+fn python_tool() -> Arc<dyn crate::tool::Tool> {
     let runtime =
         swage_python::PythonWorkerRuntime::new(swage_config::model::PythonExecuteToolConfig {
             require_sandbox: false,
@@ -179,17 +179,22 @@ async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_act
         })
         .expect("Python worker runtime");
     let pool = swage_python::WorkerPool::new(Arc::new(runtime)).expect("worker pool");
-    // The tool is built before the fixture's store exists; a reply action's
-    // children are recorded in the action's account, not in this store.
-    let python = crate::tool::python_execute::PythonExecuteTool::new(
+    Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
         Arc::clone(pool.runtime()),
         Arc::clone(&pool),
         Arc::new(swage_storage::SqliteStorage::in_memory().unwrap())
             as Arc<dyn swage_storage::Storage>,
-    );
+    ))
+}
+
+/// A Python program a reply action runs calls tools as the action: each
+/// child call is recorded before it runs and settled after, under the
+/// `python_execute` call that ran it, in the action's account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_action() {
     let fixture = tools_fixture(vec![
         Arc::new(EchoShell) as Arc<dyn crate::tool::Tool>,
-        Arc::new(python) as Arc<dyn crate::tool::Tool>,
+        python_tool(),
     ])
     .await;
 
@@ -229,6 +234,46 @@ async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_act
             "the child call's {kind} record"
         );
     }
+}
+
+/// A location a Python program's call reaches outside the session is
+/// asked about as the action's own question, as the control's own calls
+/// are, and reached once allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_program_asks_about_a_location_outside_the_session() {
+    let fixture = tools_fixture(vec![python_tool()]).await;
+    let outside = tempfile::tempdir().unwrap();
+    let destination = outside.path().join("scratch.txt");
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let program = format!(
+        "swage.write_file({:?}, 'from python')\nprint('written')",
+        destination.to_str().unwrap()
+    );
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
+    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
+    assert!(
+        matches!(&subject, QuestionSubject::Location { path, .. } if destination.starts_with(path)),
+        "{subject:?}"
+    );
+    super::tests::answer_question(
+        &fixture,
+        approval_id,
+        swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+        swage_protocol::client::question::AnswerScope::Once,
+    )
+    .await;
+    let ran = pressed.await.unwrap().expect("the program runs");
+    assert!(ran.message.contains("written"), "{}", ran.message);
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "from python"
+    );
 }
 
 const PERSISTENT_MANIFEST: &str = r#"
