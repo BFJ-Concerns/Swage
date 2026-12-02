@@ -519,20 +519,24 @@ async fn run_host_commands_inner(
                 let request_json =
                     serde_json::to_value(&request).expect("agent request serialises");
                 let request_hash = journal_args_hash(&request_json);
-                // A replayed entry keeps its recorded admission route. A
-                // started call already passed admission; only fresh calls are
-                // judged against current spend. Every call settles to the
-                // provider route captured by the completed turn.
-                let budget_route = match existing_call
-                    .filter(|entry| {
-                        matches!(entry.kind.as_str(), "agent_call" | "wind_down")
-                            && entry.args_hash == request_hash
-                    })
+                let matching_call = existing_call.filter(|entry| {
+                    matches!(entry.kind.as_str(), "agent_call" | "wind_down")
+                        && entry.args_hash == request_hash
+                });
+                let recorded_route = matching_call
                     .and_then(|entry| entry.request.get("provider_route"))
                     .and_then(Value::as_str)
-                {
-                    Some(route) => Some(route.to_string()),
-                    None => match resolve_agent_budget_route(&state, topic_id, &request).await {
+                    .map(str::to_owned);
+                let settled_call = matching_call.is_some_and(|entry| {
+                    entry.kind == "agent_call"
+                        && matches!(entry.status.as_str(), "completed" | "failed")
+                });
+                // Settled calls replay their recorded outcome, even when
+                // the journal has no admission route and the agent has gone.
+                let budget_route = if settled_call || recorded_route.is_some() {
+                    recorded_route
+                } else {
+                    match resolve_agent_budget_route(&state, topic_id, &request).await {
                         Ok(route) => route,
                         Err(error) => {
                             // Admission can refuse a call without a journal row.
@@ -542,7 +546,7 @@ async fn run_host_commands_inner(
                             ))));
                             continue;
                         }
-                    },
+                    }
                 };
                 let route_limit = budget_route
                     .as_ref()

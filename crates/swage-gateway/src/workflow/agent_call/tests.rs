@@ -3168,3 +3168,128 @@ async fn a_caught_named_agent_refusal_preserves_journal_replay() {
     assert_eq!(call.status, "completed");
     assert_eq!(call.request["provider_route"], "primary-route");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_named_agent_call_replays_after_definition_deletion() {
+    assert_named_call_replays_after_definition_deletion(
+        r#"return await agent("do the work", {agent: "replay-worker", model: "pinned"});"#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_named_held_worker_call_replays_after_definition_deletion() {
+    assert_named_call_replays_after_definition_deletion(
+        r#"
+            const worker = await session({agent: "replay-worker", model: "pinned"});
+            const answer = await send(worker, "do the work");
+            await close(worker);
+            return answer;
+        "#,
+    )
+    .await;
+}
+
+async fn assert_named_call_replays_after_definition_deletion(source: &str) {
+    let (state, storage, provider, topic_id) =
+        fallback_test_state(vec![scripted_text_output("recorded work")]).await;
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "replay-worker".into(),
+            topic_id: Some(topic_id),
+            display_name: "Replay worker".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("create named agent");
+
+    let start = || {
+        start_inline_run(
+            State(state.clone()),
+            Path(topic_id),
+            Json(StartInlineWorkflowRunRequest {
+                source: source.into(),
+                args: Value::Null,
+                budget: None,
+            }),
+        )
+    };
+    let Json(started) = start().await.expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let original = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(original.state, "completed", "{:?}", original.error_message);
+    assert_eq!(
+        original.final_output,
+        Some(Value::String("recorded work".into()))
+    );
+    let journal = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+    let call = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call")
+        .expect("recorded call");
+    assert_eq!(call.status, "completed");
+    assert!(call.request.get("provider_route").is_none());
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+
+    storage
+        .update_workflow_run_state(started.id, "interrupted", None, None, None)
+        .await
+        .expect("simulate interruption after the call was recorded");
+    crate::service::delete_agent_definition(
+        &state,
+        "replay-worker",
+        Some(topic_id),
+        "operator_http",
+        None,
+    )
+    .await
+    .expect("delete the named agent");
+
+    resume_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("resume workflow");
+    wait_for_terminal(&state, started.id).await;
+    let resumed = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(
+        resumed.state, "completed",
+        "resume failed: {:?}",
+        resumed.error_message
+    );
+    assert_eq!(resumed.final_output, original.final_output);
+
+    let Json(fresh) = start().await.expect("start a fresh workflow");
+    wait_for_terminal(&state, fresh.id).await;
+    let fresh = storage
+        .get_workflow_run(fresh.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(fresh.state, "failed");
+    assert!(
+        fresh
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("no agent definition named 'replay-worker'")),
+        "{:?}",
+        fresh.error_message
+    );
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+}
