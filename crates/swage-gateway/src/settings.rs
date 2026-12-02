@@ -144,9 +144,7 @@ fn settings_from_config(
         generation_presets: config.generation.presets.clone(),
         tool_runtime: tool_runtime_from_config(&config.tools)?,
         tool_permissions: try_wire_from_config(config.tools.permissions.clone())?,
-        hitl: try_wire_from_config(config.hitl.clone())?,
         sandbox: config.sandbox.clone(),
-        communication: try_wire_from_config(config.communication)?,
         runtime: config.runtime,
         restart_required,
         can_restart,
@@ -219,13 +217,8 @@ pub async fn save_settings(
         generation_presets,
         tool_runtime,
         tool_permissions,
-        hitl,
-        communication,
         runtime,
     } = request;
-
-    let hitl: Option<swage_config::HitlConfig> = config_from_wire(hitl)?;
-    let communication: Option<swage_config::CommunicationConfig> = config_from_wire(communication)?;
 
     let previous_config = state.active_config();
     let mut providers = HashMap::new();
@@ -299,8 +292,6 @@ pub async fn save_settings(
         RuntimeSectionUpdates {
             tool_runtime: tool_runtime.clone(),
             tool_permissions: tool_permissions.clone(),
-            hitl: hitl.clone(),
-            communication: communication.clone(),
         },
     )?;
     let body = toml::to_string_pretty(&partial)
@@ -376,9 +367,6 @@ pub async fn save_settings(
         runtime_config.tools.permissions.deny = grants.deny;
         runtime_config.tools.permissions.bundles = grants.bundles.into_iter().collect();
     }
-    runtime_config.hitl = hitl.unwrap_or_else(|| runtime_config.hitl.clone());
-    runtime_config.communication =
-        communication.unwrap_or_else(|| runtime_config.communication.clone());
     runtime.apply(&mut runtime_config.runtime);
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
@@ -638,7 +626,6 @@ fn settings_response_from_saved_config(
     models: HashMap<String, ModelSettings>,
     generation_presets: HashMap<String, swage_config::GenerationPresetConfig>,
     tool_permissions: swage_config::ToolPermissionConfig,
-    hitl: swage_config::HitlConfig,
     sandbox: swage_config::SandboxConfig,
 ) -> SettingsResponse {
     let active_config = state.active_config();
@@ -674,9 +661,7 @@ fn settings_response_from_saved_config(
         tool_runtime: tool_runtime_from_config(&active_config.tools)
             .expect("test runtime settings convert"),
         tool_permissions: wire_from_config(tool_permissions),
-        hitl: wire_from_config(hitl),
         sandbox: wire_from_config(sandbox),
-        communication: wire_from_config(active_config.communication),
         runtime: active_config.runtime,
         restart_required: true,
         can_restart: state.managed_gateway,
@@ -813,19 +798,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     if let Some(tool_runtime) = &request.tool_runtime {
         validate_tool_runtime_settings(tool_runtime)?;
     }
-    if let Some(hitl) = &request.hitl
-        && std::iter::once(hitl.timeout)
-            .chain(
-                [&hitl.tool_call, &hitl.location, &hitl.unsandboxed]
-                    .into_iter()
-                    .map(|timer| timer.as_ref().and_then(|timer| timer.timeout)),
-            )
-            .any(|timeout| timeout == Some(0))
-    {
-        return Err(ApiError::validation(
-            "hitl timeout must be positive; leave it out for no timer".to_string(),
-        ));
-    }
     if let Some(context) = &request.runtime.context {
         let catalogue = swage_config::ModelCatalogConfig {
             default: request.default_model.clone(),
@@ -859,13 +831,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
             }
         }
     }
-    if let Some(communication) = &request.communication
-        && (communication.message_ttl_secs == 0 || communication.expiry_interval_secs == 0)
-    {
-        return Err(ApiError::validation(
-            "communication TTL and expiry interval must be positive".to_string(),
-        ));
-    }
     // Declared sections carry their own semantic check: the same rule the
     // config file loader applies, so the API never admits what a file would
     // refuse.
@@ -882,8 +847,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
 struct RuntimeSectionUpdates {
     tool_runtime: Option<ToolRuntimeSettings>,
     tool_permissions: Option<swage_protocol::client::settings::ToolGrantSettings>,
-    hitl: Option<swage_config::HitlConfig>,
-    communication: Option<swage_config::CommunicationConfig>,
 }
 
 fn apply_runtime_settings_to_partial(
@@ -893,8 +856,6 @@ fn apply_runtime_settings_to_partial(
     let RuntimeSectionUpdates {
         tool_runtime,
         tool_permissions,
-        hitl,
-        communication,
     } = updates;
     if let Some(tool_runtime) = tool_runtime {
         let tools = partial.tools.get_or_insert_with(Default::default);
@@ -920,47 +881,6 @@ fn apply_runtime_settings_to_partial(
         tools.allow = Some(tool_permissions.allow);
         tools.deny = Some(tool_permissions.deny);
         tools.bundles = Some(tool_permissions.bundles.into_iter().collect());
-    }
-    if let Some(hitl) = hitl {
-        partial.hitl = Some(swage_config::merge::PartialHitlConfig {
-            timeout: hitl.timeout,
-            timeout_policy: Some(hitl.timeout_policy),
-            tool_call: hitl.tool_call,
-            location: hitl.location,
-            unsandboxed: hitl.unsandboxed,
-        });
-    }
-    if let Some(communication) = communication {
-        partial.communication = Some(swage_config::merge::PartialCommunicationConfig {
-            context_transfer: Some(swage_config::merge::PartialContextTransferConfig {
-                mode: Some(communication.context_transfer.mode),
-                allowed_fields: Some(communication.context_transfer.allowed_fields),
-                summary_budget: communication.context_transfer.summary_budget,
-                targets: if communication.context_transfer.targets.is_empty() {
-                    None
-                } else {
-                    Some(
-                        communication
-                            .context_transfer
-                            .targets
-                            .into_iter()
-                            .map(|(id, target)| {
-                                (
-                                    id,
-                                    swage_config::merge::PartialContextTransferTargetConfig {
-                                        mode: Some(target.mode),
-                                        allowed_fields: Some(target.allowed_fields),
-                                        summary_budget: target.summary_budget,
-                                    },
-                                )
-                            })
-                            .collect(),
-                    )
-                },
-            }),
-            message_ttl_secs: Some(communication.message_ttl_secs),
-            expiry_interval_secs: Some(communication.expiry_interval_secs),
-        });
     }
     Ok(())
 }
@@ -2207,15 +2127,6 @@ mod tests {
         >(
             json!({"allow": ["file_read"], "deny": ["shell"], "bundles": {"inspect": ["file_read"]}, "require_approval": [{"tool": "python_execute", "timeout": 120, "timeout_policy": "interrupt"}]}),
         );
-        assert_bidirectional_settings_bridge::<swage_config::HitlConfig, wire::HitlConfig>(
-            json!({"timeout": 600, "timeout_policy": "interrupt"}),
-        );
-        assert_bidirectional_settings_bridge::<
-            swage_config::CommunicationConfig,
-            wire::CommunicationConfig,
-        >(
-            json!({"context_transfer": {"mode": "explicit", "allowed_fields": ["system", "user", "assistant"], "summary_budget": 512, "targets": {"reviewer": {"mode": "summary", "allowed_fields": ["user"], "summary_budget": 256}}}, "message_ttl_secs": 7200, "expiry_interval_secs": 30}),
-        );
     }
 
     #[test]
@@ -2351,7 +2262,6 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
             wire_from_config(swage_config::ToolPermissionConfig::default()),
-            wire_from_config(swage_config::HitlConfig::default()),
             wire_from_config(swage_config::SandboxConfig::default()),
         );
 
@@ -2456,8 +2366,6 @@ mod tests {
                 deny: vec!["shell".to_string()],
                 bundles: Default::default(),
             }),
-            hitl: Some(wire_from_config(swage_config::HitlConfig::default())),
-            communication: None,
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 context: Some(swage_protocol::client::settings::ContextConfig {
                     timeout: 7,
@@ -2672,8 +2580,6 @@ mod tests {
             generation_presets: HashMap::new(),
             tool_runtime: None,
             tool_permissions: None,
-            hitl: None,
-            communication: None,
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 voice,
                 ..Default::default()
@@ -2955,8 +2861,6 @@ mod tests {
             generation_presets: HashMap::new(),
             tool_runtime: None,
             tool_permissions: None,
-            hitl: None,
-            communication: None,
             runtime: Default::default(),
         };
         save_settings(&state, request)
@@ -3068,8 +2972,6 @@ mod tests {
                 }),
             }),
             tool_permissions: None,
-            hitl: None,
-            communication: None,
             runtime: Default::default(),
         };
 
@@ -3225,10 +3127,9 @@ mod tests {
             generation_presets: HashMap::new(),
             tool_runtime: None,
             tool_permissions: None,
-            hitl: None,
-            communication: Some(wire_from_config(communication.clone())),
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 observability: Some(observability),
+                communication: Some(communication.clone()),
                 pricing: Some(pricing),
                 ..Default::default()
             },
@@ -3247,7 +3148,7 @@ mod tests {
                 .compute_cost("fast-wire", 1_000_000, 2_000_000),
             Some(60)
         );
-        assert_eq!(state.active_config().communication, communication);
+        assert_eq!(state.active_config().runtime.communication, communication);
         assert_eq!(
             state.active_agent_message_expiry_communication(),
             Some(communication)
@@ -3270,8 +3171,6 @@ mod tests {
                 deny: vec!["".into()],
                 bundles: Default::default(),
             }),
-            hitl: Some(wire_from_config(swage_config::HitlConfig::default())),
-            communication: None,
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 context: Some(Default::default()),
                 ..Default::default()
@@ -3286,17 +3185,14 @@ mod tests {
             deny: Vec::new(),
             bundles: Default::default(),
         });
-        request.hitl = Some(swage_protocol::client::settings::HitlConfig {
+        request.runtime.hitl = Some(swage_protocol::client::settings::HitlConfig {
             timeout: Some(0),
-            timeout_policy: swage_protocol::client::settings::ApprovalTimeoutPolicy::Reject,
-            tool_call: None,
-            location: None,
-            unsandboxed: None,
+            ..Default::default()
         });
         let error = validate_settings_request(&request).expect_err("zero HITL timeout is invalid");
-        assert!(error.message().contains("hitl timeout"));
+        assert!(error.message().contains("hitl.timeout: must be at least 1"));
 
-        request.hitl = Some(wire_from_config(swage_config::HitlConfig::default()));
+        request.runtime.hitl = Some(Default::default());
         request.runtime.context = Some(swage_protocol::client::settings::ContextConfig {
             timeout: 0,
             ..Default::default()
@@ -3366,8 +3262,6 @@ mod tests {
                 .collect(),
             tool_runtime: None,
             tool_permissions: None,
-            hitl: None,
-            communication: None,
             runtime: Default::default(),
         };
         validate_settings_request(&request).expect("an empty preset the loader takes saves back");
@@ -3421,7 +3315,8 @@ mod tests {
         let runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
             serde_json::from_value(json!({
                 "memory": {"curator_idle_minutes": 25},
-                "context": {"assembly": "compact", "timeout": 10, "budget": 8192}
+                "context": {"assembly": "compact", "timeout": 10, "budget": 8192},
+                "hitl": {"timeout": 600, "timeout_policy": "interrupt"}
             }))
             .unwrap();
         runtime.write_to(&mut partial.runtime);
@@ -3429,11 +3324,6 @@ mod tests {
             &mut partial,
             RuntimeSectionUpdates {
                 tool_permissions: Some(permissions),
-                hitl: Some(swage_config::HitlConfig {
-                    timeout: Some(600),
-                    timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
-                    ..Default::default()
-                }),
                 ..RuntimeSectionUpdates::default()
             },
         )

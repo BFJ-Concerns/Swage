@@ -21,7 +21,7 @@ it("names every Automation input and visibly labels approval-default, context an
     expect.soft(input).toHaveAccessibleName();
   }
   for (const name of [
-    "Approval timeout (seconds)", "Context assembly", "Context assembly timeout",
+    "Approval timeout", "Context assembly", "Context assembly timeout",
     "Context token budget", "Tool allow rules", "Tool deny rules", "Tool bundles",
   ]) {
     const label = [...document.querySelectorAll("label")].find((label) => label.textContent?.trim() === name);

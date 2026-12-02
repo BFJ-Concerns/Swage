@@ -3995,6 +3995,7 @@ impl Agent {
         asker_timeout: Option<std::time::Duration>,
         asker_policy: Option<swage_core::ApprovalTimeoutPolicy>,
     ) -> Option<swage_core::QuestionTimer> {
+        use swage_config::QuestionTimers;
         let timers = &self.config.question_timers;
         let after = asker_timeout.or(timers.timer_for(kind).map(|timer| timer.after))?;
         Some(swage_core::QuestionTimer {

@@ -201,7 +201,7 @@ describe("SettingsPage", () => {
           input.value = "added-model";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "automation") {
-          const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+          const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
           input.value = "301";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "voice") {
@@ -231,7 +231,7 @@ describe("SettingsPage", () => {
     await flushUi();
     vi.useFakeTimers();
     flushSync(() => {
-      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
       input.value = "";
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -248,7 +248,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(document.querySelector(".kind-timers")).toBeNull();
     flushSync(() => {
-      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
       input.value = "";
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -1709,12 +1709,11 @@ describe("SettingsPage", () => {
   it.each(["0", "1.5"])("keeps the last saved values for approval timeout %s and invalid context controls", async (approvalTimeout) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
-    const field = (label: string) => Array.from(document.querySelectorAll<HTMLInputElement>("label input")).find((input) => input.parentElement?.textContent?.startsWith(label))!;
     const named = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
     const assembly = named("Context assembly");
     const timeout = named("Context assembly timeout");
     const budget = named("Context token budget");
-    const approval = field("Approval timeout");
+    const approval = named("Approval timeout");
     for (const [input, value] of [[approval, approvalTimeout], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));

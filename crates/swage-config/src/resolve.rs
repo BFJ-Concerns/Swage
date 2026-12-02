@@ -633,7 +633,7 @@ api_key = "x"
             "the agent layer applies over the running configuration"
         );
         assert_eq!(
-            session.communication.message_ttl_secs, 73,
+            session.runtime.communication.message_ttl_secs, 73,
             "the topic layer applies"
         );
         assert_eq!(
@@ -679,7 +679,7 @@ api_key = "x"
         running.server.port = 4242;
         running.instructions = "RUNNING_INSTRUCTIONS".to_string();
         running.tools.shell_timeout_secs = 321;
-        running.communication.message_ttl_secs = 55;
+        running.runtime.communication.message_ttl_secs = 55;
         running.runtime.sessions.archive_after_days = 30;
         running.sandbox.allow_degraded_execution = true;
         running.experimentation.enabled = false;

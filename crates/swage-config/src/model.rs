@@ -612,49 +612,25 @@ impl Default for OutputConfig {
     }
 }
 
-/// How long a question to the person waits for an answer.
-///
-/// A question has no timer unless one is set: it waits until the person
-/// answers it or the turn is stopped. `timeout` sets a timer for every kind
-/// of question, and a table named for a kind (`[hitl.location]`, say) sets
-/// one for that kind alone, in place of the one for every kind. A tool's
-/// own entry in `require_approval` may set one for that tool's calls.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct HitlConfig {
-    /// Seconds a question waits before `timeout_policy` is applied. Absent:
-    /// it waits until answered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-    /// What a timer that runs out does to the turn.
-    #[serde(default)]
-    pub timeout_policy: ApprovalTimeoutPolicy,
-    /// The timer for a question about a tool's call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call: Option<QuestionTimerConfig>,
-    /// The timer for a question about a location outside the granted ones.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<QuestionTimerConfig>,
-    /// The timer for the question whether to run without the sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsandboxed: Option<QuestionTimerConfig>,
-}
+/// How long a question to the person waits for an answer, declared with the
+/// runtime settings.
+pub use swage_protocol::client::settings::{HitlConfig, QuestionTimerConfig};
 
-/// The timer for one kind of question. A field left out is taken from the
-/// timer for every kind.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct QuestionTimerConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
-}
-
-impl HitlConfig {
+/// The timers that apply to each kind of question, read from [`HitlConfig`].
+pub trait QuestionTimers {
     /// The timer a question of `kind` runs under, or `None` where it waits
     /// until answered.
-    pub fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer> {
-        let seconds = self
-            .for_kind(kind)
+    fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer>;
+    /// What a timer that runs out does to the turn, for a question of
+    /// `kind`: its kind's policy, or else the one for every kind. A timer
+    /// its asker sets without a policy (a tool's `require_approval` entry,
+    /// a hook's request) takes this one.
+    fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy;
+}
+
+impl QuestionTimers for HitlConfig {
+    fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer> {
+        let seconds = timer_for_kind(self, kind)
             .and_then(|timer| timer.timeout)
             .or(self.timeout)?;
         Some(QuestionTimer {
@@ -663,25 +639,21 @@ impl HitlConfig {
         })
     }
 
-    /// What a timer that runs out does to the turn, for a question of
-    /// `kind`: its kind's policy, or else the one for every kind. A timer
-    /// its asker sets without a policy (a tool's `require_approval` entry,
-    /// a hook's request) takes this one.
-    pub fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy {
-        self.for_kind(kind)
+    fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy {
+        timer_for_kind(self, kind)
             .and_then(|timer| timer.timeout_policy.clone())
             .unwrap_or_else(|| self.timeout_policy.clone())
     }
+}
 
-    fn for_kind(&self, kind: QuestionKind) -> Option<&QuestionTimerConfig> {
-        match kind {
-            QuestionKind::ToolCall => self.tool_call.as_ref(),
-            QuestionKind::Location => self.location.as_ref(),
-            // Nothing asks about a site yet, so a site question has no
-            // timer setting of its own and takes the one for every kind.
-            QuestionKind::Site => None,
-            QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
-        }
+fn timer_for_kind(hitl: &HitlConfig, kind: QuestionKind) -> Option<&QuestionTimerConfig> {
+    match kind {
+        QuestionKind::ToolCall => hitl.tool_call.as_ref(),
+        QuestionKind::Location => hitl.location.as_ref(),
+        // Nothing asks about a site yet, so a site question has no
+        // timer setting of its own and takes the one for every kind.
+        QuestionKind::Site => None,
+        QuestionKind::Unsandboxed => hitl.unsandboxed.as_ref(),
     }
 }
 
@@ -718,106 +690,11 @@ impl RequireApprovalEntry {
     }
 }
 
-// Re-exported from swage-core — single definition for both config and wire format.
-// The core type uses `serde(rename_all = "snake_case")` which is equivalent to
-// `lowercase` for all current single-word variants (None, Explicit, Summary).
-pub use swage_core::ContextTransferMode;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferField {
-    System,
-    User,
-    Assistant,
-}
-
-/// Context transfer policy for a single target agent.
-///
-/// Overrides the defaults in [`ContextTransferConfig`] for a specific
-/// sender → target pair.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextTransferTargetConfig {
-    /// Transfer mode for this specific target.
-    pub mode: ContextTransferMode,
-    /// For `Explicit` mode: which context element types to include.
-    #[serde(default)]
-    pub allowed_fields: Vec<ContextTransferField>,
-    /// For `Summary` mode: the length the summary is asked to keep to, in
-    /// tokens. The summariser is told it as a word count; nothing cuts a
-    /// summary that runs over.
-    pub summary_budget: Option<u32>,
-}
-
-impl Default for ContextTransferTargetConfig {
-    fn default() -> Self {
-        Self {
-            mode: ContextTransferMode::None,
-            allowed_fields: vec![],
-            summary_budget: None,
-        }
-    }
-}
-
-/// Context transfer configuration — default policy and per-target overrides.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextTransferConfig {
-    /// Default transfer mode for all targets not in `targets`.
-    pub mode: ContextTransferMode,
-    /// For `Explicit` mode: default allowed fields.
-    #[serde(default)]
-    pub allowed_fields: Vec<ContextTransferField>,
-    /// For `Summary` mode: the default length the summary is asked to keep
-    /// to, in tokens.
-    pub summary_budget: Option<u32>,
-    /// Per-target overrides keyed by recipient agent_id.
-    #[serde(default)]
-    pub targets: HashMap<String, ContextTransferTargetConfig>,
-}
-
-impl Default for ContextTransferConfig {
-    fn default() -> Self {
-        Self {
-            mode: ContextTransferMode::None,
-            allowed_fields: vec![],
-            summary_budget: None,
-            targets: HashMap::new(),
-        }
-    }
-}
-
-/// Inter-agent communication settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommunicationConfig {
-    /// Context transfer policy (default + per-target overrides).
-    #[serde(default)]
-    pub context_transfer: ContextTransferConfig,
-    /// How long a pending message survives before expiry (seconds).
-    /// Default: 86400 (24 hours).
-    #[serde(default = "default_message_ttl_secs")]
-    pub message_ttl_secs: u64,
-    /// How often the expiry task checks for stale messages (seconds).
-    /// Default: 60.
-    #[serde(default = "default_expiry_interval_secs")]
-    pub expiry_interval_secs: u64,
-}
-
-fn default_message_ttl_secs() -> u64 {
-    86400
-}
-
-fn default_expiry_interval_secs() -> u64 {
-    60
-}
-
-impl Default for CommunicationConfig {
-    fn default() -> Self {
-        Self {
-            context_transfer: ContextTransferConfig::default(),
-            message_ttl_secs: default_message_ttl_secs(),
-            expiry_interval_secs: default_expiry_interval_secs(),
-        }
-    }
-}
+/// Inter-agent communication settings, declared with the runtime settings.
+pub use swage_protocol::client::settings::{
+    CommunicationConfig, ContextTransferConfig, ContextTransferField, ContextTransferMode,
+    ContextTransferTargetConfig,
+};
 
 /// Scheduler settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -921,8 +798,6 @@ fn default_telegram_poll_timeout_secs() -> u64 {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub server: ServerConfig,
-    /// Human-in-the-loop approval settings: timeout duration and expiry policy.
-    pub hitl: HitlConfig,
     /// Canonical provider catalogue. Prefer this over the legacy singular
     /// `provider` field when selecting runtime backends.
     pub providers: ProviderCatalogConfig,
@@ -942,9 +817,6 @@ pub struct ResolvedConfig {
     /// populated after durable-definition resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_skills: Vec<String>,
-    /// Inter-agent communication settings — context transfer policy.
-    /// Defaults to no communication (context transfer mode = none).
-    pub communication: CommunicationConfig,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
     /// The declared runtime sections, such as `[judge]`, `[voice]` and
@@ -1847,9 +1719,12 @@ timeout_policy = "reject"
     #[test]
     fn resolved_config_default_includes_hitl_defaults() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(cfg.hitl.timeout, None, "a question has no timer by default");
         assert_eq!(
-            cfg.hitl.timeout_policy,
+            cfg.runtime.hitl.timeout, None,
+            "a question has no timer by default"
+        );
+        assert_eq!(
+            cfg.runtime.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Reject,
             "default HITL timeout policy should be Reject",
         );

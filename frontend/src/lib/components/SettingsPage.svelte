@@ -173,11 +173,6 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  function wholeNumberAtLeastOne(value: number | null | undefined): boolean {
-    const number = nullableNumber(value);
-    return number != null && Number.isInteger(number) && number >= 1;
-  }
-
   // The values the page refuses to send, each with what it says beside its
   // field. A refused field is sent as it was last saved, so it never blocks
   // a save of anything else.
@@ -204,8 +199,6 @@
       .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, current.generation_presets[binding], last) && !held(binding));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
-    const approvalTimeout = nullableNumber(current.hitl.timeout);
-    if (approvalTimeout != null && !wholeNumberAtLeastOne(approvalTimeout)) found.hitl_timeout = "Approval timeout must be a whole number of seconds, at least 1.";
     const search = current.tool_runtime.search;
     if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
     else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found.search_provider = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
@@ -271,8 +264,6 @@
       generation_presets: presets,
       tool_runtime: { ...current.tool_runtime, search: refused.search || refused.search_provider ? last.tool_runtime.search : current.tool_runtime.search },
       tool_permissions: grants,
-      hitl: { ...current.hitl, timeout: refused.hitl_timeout ? last.hitl.timeout : nullableNumber(current.hitl.timeout) },
-      communication: current.communication,
       ...runtimeSettingsForSave(current, last, refused),
     } satisfies SettingsPayload)) as SettingsPayload;
   }

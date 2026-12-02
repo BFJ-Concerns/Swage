@@ -22,28 +22,6 @@ pub struct TransferredContext {
     pub messages: Vec<ChatMessage>,
 }
 
-/// Resolve the effective transfer policy for a specific target agent.
-///
-/// Checks the per-target map first, falls back to the default policy.
-pub fn resolve_policy<'a>(
-    config: &'a ContextTransferConfig,
-    target_agent_id: &str,
-) -> (
-    &'a ContextTransferMode,
-    &'a [ContextTransferField],
-    Option<u32>,
-) {
-    if let Some(target_config) = config.targets.get(target_agent_id) {
-        (
-            &target_config.mode,
-            &target_config.allowed_fields,
-            target_config.summary_budget,
-        )
-    } else {
-        (&config.mode, &config.allowed_fields, config.summary_budget)
-    }
-}
-
 /// Evaluate the context transfer policy and produce the transferred context.
 ///
 /// - **None**: returns empty context (task description only).
@@ -246,7 +224,7 @@ pub fn transfer_context(
     target_agent_id: &str,
     sender_context: &[ChatMessage],
 ) -> TransferredContext {
-    let (mode, allowed_fields, summary_budget) = resolve_policy(config, target_agent_id);
+    let (mode, allowed_fields, summary_budget) = config.policy_for(target_agent_id);
     evaluate_transfer(mode, allowed_fields, summary_budget, sender_context)
 }
 
@@ -258,7 +236,7 @@ pub async fn transfer_context_async(
     provider: Option<&dyn LlmProvider>,
     model: Option<&str>,
 ) -> TransferredContext {
-    let (mode, allowed_fields, summary_budget) = resolve_policy(config, target_agent_id);
+    let (mode, allowed_fields, summary_budget) = config.policy_for(target_agent_id);
     evaluate_transfer_async(
         mode,
         allowed_fields,
@@ -705,8 +683,8 @@ mod tests {
                 m.insert(
                     "agent-b".to_string(),
                     ContextTransferTargetConfig {
-                        mode: ContextTransferMode::Explicit,
-                        allowed_fields: vec![ContextTransferField::System],
+                        mode: Some(ContextTransferMode::Explicit),
+                        allowed_fields: Some(vec![ContextTransferField::System]),
                         summary_budget: None,
                     },
                 );
@@ -714,13 +692,27 @@ mod tests {
             },
         };
 
-        let (mode, fields, _) = resolve_policy(&config, "agent-b");
+        let (mode, fields, _) = config.policy_for("agent-b");
         assert_eq!(*mode, ContextTransferMode::Explicit);
         assert_eq!(fields, &[ContextTransferField::System]);
 
         // Unspecified target falls back to default.
-        let (mode, _, _) = resolve_policy(&config, "agent-c");
+        let (mode, _, _) = config.policy_for("agent-c");
         assert_eq!(*mode, ContextTransferMode::None);
+
+        // A target that names only its mode takes the default fields and budget.
+        let mut config = config;
+        config.allowed_fields = vec![ContextTransferField::User];
+        config.targets.insert(
+            "agent-d".to_string(),
+            ContextTransferTargetConfig {
+                mode: Some(ContextTransferMode::Explicit),
+                ..Default::default()
+            },
+        );
+        let (mode, fields, _) = config.policy_for("agent-d");
+        assert_eq!(*mode, ContextTransferMode::Explicit);
+        assert_eq!(fields, &[ContextTransferField::User]);
     }
 
     #[test]

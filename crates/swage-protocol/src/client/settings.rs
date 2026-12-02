@@ -361,41 +361,6 @@ pub struct ToolPermissionConfig {
     pub bundles: BTreeMap<String, Vec<String>>,
     pub require_approval: Vec<RequireApprovalEntry>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct HitlConfig {
-    /// Seconds a question waits before `timeout_policy` is applied; absent,
-    /// it waits until answered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
-    pub timeout: Option<u64>,
-    pub timeout_policy: ApprovalTimeoutPolicy,
-    /// One kind of question's timer, in place of the one above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub tool_call: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub location: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub unsandboxed: Option<QuestionTimerConfig>,
-}
-
-/// One kind of question's timer. A field left out is taken from the timer
-/// for every kind.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct QuestionTimerConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
-    pub timeout: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
@@ -473,41 +438,17 @@ super::settings_section::settings_choice! {
         Assistant => "assistant",
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ContextTransferTargetConfig {
-    pub mode: ContextTransferMode,
-    pub allowed_fields: Vec<ContextTransferField>,
-    pub summary_budget: Option<u32>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ContextTransferConfig {
-    pub mode: ContextTransferMode,
-    pub allowed_fields: Vec<ContextTransferField>,
-    pub summary_budget: Option<u32>,
-    pub targets: HashMap<String, ContextTransferTargetConfig>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct CommunicationConfig {
-    pub context_transfer: ContextTransferConfig,
-    #[ts(type = "number")]
-    pub message_ttl_secs: u64,
-    #[ts(type = "number")]
-    pub expiry_interval_secs: u64,
-}
 
 pub use super::runtime_settings::{
-    ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, ContextConfig, JudgeConfig, MAX_ARCHIVE_AFTER_DAYS,
-    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing, ObservabilityConfig,
-    PartialAttachmentsConfig, PartialContextConfig, PartialJudgeConfig, PartialMemoryConfig,
-    PartialModelPricing, PartialObservabilityConfig, PartialPricingConfig, PartialSessionsConfig,
-    PartialVoiceConfig, PricingConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig,
-    VoiceConfig,
+    ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, CommunicationConfig, ContextConfig,
+    ContextTransferConfig, ContextTransferTargetConfig, HitlConfig, JudgeConfig,
+    MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing,
+    ObservabilityConfig, PartialAttachmentsConfig, PartialCommunicationConfig,
+    PartialContextConfig, PartialContextTransferConfig, PartialContextTransferTargetConfig,
+    PartialHitlConfig, PartialJudgeConfig, PartialMemoryConfig, PartialModelPricing,
+    PartialObservabilityConfig, PartialPricingConfig, PartialQuestionTimerConfig,
+    PartialSessionsConfig, PartialVoiceConfig, PricingConfig, QuestionTimerConfig, RuntimeSettings,
+    RuntimeSettingsUpdate, SessionsConfig, VoiceConfig,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -520,9 +461,7 @@ pub struct SettingsResponse {
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub tool_runtime: ToolRuntimeSettings,
     pub tool_permissions: ToolPermissionConfig,
-    pub hitl: HitlConfig,
     pub sandbox: SandboxConfig,
-    pub communication: CommunicationConfig,
     #[serde(flatten)]
     pub runtime: RuntimeSettings,
     pub restart_required: bool,
@@ -562,12 +501,6 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub tool_permissions: Option<ToolGrantSettings>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub hitl: Option<HitlConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub communication: Option<CommunicationConfig>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
 }

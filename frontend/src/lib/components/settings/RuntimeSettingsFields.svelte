@@ -1,6 +1,7 @@
 <script lang="ts">
   import { isIntegerField, rangeHint, runtimeControls, scalarInputValue, type RuntimeRefusals } from "../../runtime-settings";
   import type { SettingsResponse } from "../../types";
+  import type { Snippet } from "svelte";
 
   interface Props {
     panel: string;
@@ -8,9 +9,11 @@
     refusals: RuntimeRefusals;
     /** Holds the panel's fields still, as while it checks what they name. */
     disabled?: boolean;
+    /** Panel-specific guidance shown under a field's control, by field path. */
+    fieldNote?: Snippet<[string]>;
   }
 
-  let { panel, settings = $bindable(), refusals, disabled = false }: Props = $props();
+  let { panel, settings = $bindable(), refusals, disabled = false, fieldNote }: Props = $props();
   const id = $props.id();
   const controls = $derived(runtimeControls.filter((control) =>
     control.panel === panel && control.schema["x-settings-levels"].includes("Global"),
@@ -75,6 +78,7 @@
         />
       {/if}
       {#if problem}<small id={`${fieldId}-error`} role="alert">{problem}</small>{/if}
+      {@render fieldNote?.(control.path)}
     </div>
   </div>
 {/each}

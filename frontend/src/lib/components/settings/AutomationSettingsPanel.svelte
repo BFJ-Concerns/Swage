@@ -2,7 +2,7 @@
   import type { RuntimeFieldPath } from "../../runtime-settings";
 
   /** A field whose value the Settings page refuses to send. */
-  export type RefusedField = RuntimeFieldPath | "search" | "search_provider" | "generation_presets" | "hitl_timeout";
+  export type RefusedField = RuntimeFieldPath | "search" | "search_provider" | "generation_presets";
   /** The search backends the gateway's web search implements (`SUPPORTED_SEARCH_PROVIDERS`). */
   export const SUPPORTED_SEARCH_PROVIDERS: readonly string[] = ["searxng"];
 </script>
@@ -71,7 +71,10 @@
   }
 </script>
 
-<RuntimeSettingsFields panel="automation" bind:settings {refusals} />
+{#snippet kindTimersNote(path: string)}
+  {#if path === "hitl.timeout" && settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="kind-timers">With this empty, questions about {kindsKeepingTimers.join(", ")} still time out on their own timer from the configuration file; other questions wait until answered.</small>{/if}
+{/snippet}
+<RuntimeSettingsFields panel="automation" bind:settings {refusals} fieldNote={kindTimersNote} />
 <div class="field"><div class="key">{SETTINGS_LABELS["tool_runtime.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
   <label><input type="checkbox" aria-label="Enable web search" checked={settings.tool_runtime.search != null} onchange={(event) => {
     settings.tool_runtime.search = event.currentTarget.checked ? { provider_type: "searxng", base_url: "" } : null;
@@ -84,12 +87,8 @@
     {#if refusals.search_provider}<small role="alert">{refusals.search_provider}</small>{/if}
   {/if}
 </div></div>
-<div class="field"><div class="key">{SETTINGS_LABELS["hitl"]}<small>How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.</small></div><div class="val val-stack"><div class="search-row"><label>Approval timeout (seconds)<input type="number" class="text small" bind:value={settings.hitl.timeout} oninput={changed} min="1" step="1" placeholder="No timer" aria-invalid={refusals.hitl_timeout ? "true" : undefined} aria-describedby={refusals.hitl_timeout ? `${id}-hitl-timeout-error` : undefined}/></label><button type="button" class="opt" class:active={settings.hitl.timeout_policy === "reject"} onclick={() => {settings.hitl.timeout_policy="reject";changed();}}>Reject</button><button type="button" class="opt" class:active={settings.hitl.timeout_policy === "interrupt"} onclick={() => {settings.hitl.timeout_policy="interrupt";changed();}}>Interrupt</button></div>{#if refusals.hitl_timeout}<small id={`${id}-hitl-timeout-error`} role="alert">{refusals.hitl_timeout}</small>{/if}{#if settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="kind-timers">With this empty, questions about {kindsKeepingTimers.join(", ")} still time out on their own timer from the configuration file; other questions wait until answered.</small>{/if}</div></div>
 <div class="field"><div class="key"><label for={`${id}-allow`}>{SETTINGS_LABELS["tool_permissions.allow"]}</label><small>One rule per line. Use * for broad availability.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-allow`} value={lines(settings.tool_permissions.allow)} oninput={(event)=>{settings.tool_permissions.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
 <div class="field"><div class="key"><label for={`${id}-deny`}>{SETTINGS_LABELS["tool_permissions.deny"]}</label><small>One denied tool name or pattern per line.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-deny`} value={lines(settings.tool_permissions.deny)} oninput={(event)=>{settings.tool_permissions.deny=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
 <div class="field"><div class="key"><label for={`${id}-bundles`}>{SETTINGS_LABELS["tool_permissions.bundles"]}</label><small>JSON object mapping bundle names to tool arrays.</small></div><div class="val val-stack"><textarea class="text code" rows="7" id={`${id}-bundles`} value={bundlesDraft ?? JSON.stringify(settings.tool_permissions.bundles,null,2)} spellcheck="false" aria-label={SETTINGS_LABELS["tool_permissions.bundles"]} aria-invalid={bundlesError ? "true" : undefined} aria-describedby={bundlesError ? "tool-bundles-error" : undefined} oninput={(event)=>updateBundles(event.currentTarget.value)}></textarea>{#if bundlesError}<small id="tool-bundles-error" role="alert">{bundlesError}</small>{/if}</div></div>
 <p>Sandbox and approval-gated tools are configured in <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security settings</a>.</p>
 
-<style>
-  .search-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-</style>

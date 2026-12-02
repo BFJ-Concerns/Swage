@@ -7147,7 +7147,7 @@ async fn session_config_uses_root_retained_at_state_construction() {
 
     let loaded = load_session_config(&state, &ScopeLocation::General, "gateway")
         .expect("load config from retained root");
-    assert_eq!(loaded.communication.message_ttl_secs, 111);
+    assert_eq!(loaded.runtime.communication.message_ttl_secs, 111);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12683,12 +12683,14 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
                 .into_iter()
                 .collect(),
             },
-            communication: swage_config::CommunicationConfig {
-                context_transfer: swage_config::ContextTransferConfig {
-                    mode: swage_config::ContextTransferMode::Explicit,
-                    allowed_fields: vec![swage_config::ContextTransferField::User],
-                    summary_budget: None,
-                    targets: std::collections::HashMap::new(),
+            runtime: swage_protocol::client::settings::RuntimeSettings {
+                communication: swage_config::CommunicationConfig {
+                    context_transfer: swage_config::ContextTransferConfig {
+                        mode: swage_config::ContextTransferMode::Explicit,
+                        allowed_fields: vec![swage_config::ContextTransferField::User],
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -21529,8 +21531,8 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = Some(7);
-    turn_config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    turn_config.runtime.hitl.timeout = Some(7);
+    turn_config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let mut signals = state.broadcast.subscribe();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -21786,8 +21788,8 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = Some(0);
-    turn_config.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    turn_config.runtime.hitl.timeout = Some(0);
+    turn_config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel_token = CancellationToken::new();
@@ -24322,7 +24324,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     )
     .await;
     let mut config = state.active_config();
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
     config.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
@@ -24896,8 +24898,8 @@ async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, U
     )
     .await;
     let mut config = state.active_config();
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     config.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),

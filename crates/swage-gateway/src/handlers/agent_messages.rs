@@ -167,7 +167,11 @@ async fn execute_external_delegate_message(
     )
     .await;
     target_agent_config.approval_prompts_enabled = false;
-    let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+    let target_context_transfer_config = target_resolved
+        .runtime
+        .communication
+        .context_transfer
+        .clone();
     let composition = crate::turn::DispatchContextComposition::from_payload(&delegate_msg.payload)
         .map_err(|error| ApiError::validation(error.to_string()))?;
     // Delegated activity must not reach the parent WebSocket. Shared assembly

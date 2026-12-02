@@ -1265,7 +1265,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             });
         }
         target_agent_config.approval_prompts_enabled = false;
-        let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+        let target_context_transfer_config = target_resolved
+            .runtime
+            .communication
+            .context_transfer
+            .clone();
 
         // Delegated child agents execute within the gateway runtime, but their
         // internal tool activity is not surfaced on the parent conversation's

@@ -30,6 +30,139 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "context_transfer": {
+        "additionalProperties": false,
+        "default": {
+          "allowed_fields": [],
+          "mode": "none",
+          "summary_budget": null,
+          "targets": {}
+        },
+        "description": "Context transfer policy, with overrides for particular targets.",
+        "properties": {
+          "allowed_fields": {
+            "description": "For explicit transfer: which kinds of message are forwarded.",
+            "items": {
+              "enum": [
+                "system",
+                "user",
+                "assistant"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "description": "How much of the sender's context is forwarded: none, the message kinds in `allowed_fields`, or a summary.",
+            "enum": [
+              "none",
+              "explicit",
+              "summary"
+            ],
+            "type": "string"
+          },
+          "summary_budget": {
+            "description": "For summary transfer: the length the summary is asked to keep to,\nin tokens. The summariser is told it as a word count; nothing cuts\na summary that runs over.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "targets": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "description": "The context transfer policy for one target agent. A field left out\nis taken from the policy for every target.",
+              "properties": {
+                "allowed_fields": {
+                  "description": "For explicit transfer: which kinds of message reach this target.",
+                  "items": {
+                    "enum": [
+                      "system",
+                      "user",
+                      "assistant"
+                    ],
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "mode": {
+                  "description": "How much of the sender's context reaches this target.",
+                  "enum": [
+                    "none",
+                    "explicit",
+                    "summary",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary_budget": {
+                  "description": "For summary transfer: the length the summary is asked to keep to, in tokens.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "description": "Policies for particular target agents, by agent id.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "mode",
+          "allowed_fields",
+          "targets"
+        ],
+        "title": "Context transfer",
+        "type": "object",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      },
+      "expiry_interval_secs": {
+        "default": 60,
+        "description": "Seconds between checks for expired messages.",
+        "format": "uint64",
+        "minimum": 1,
+        "title": "Message expiry check interval",
+        "type": "integer",
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "message_ttl_secs": {
+        "default": 86400,
+        "description": "Seconds a pending message survives before it expires.",
+        "format": "uint64",
+        "minimum": 1,
+        "title": "Message lifetime",
+        "type": "integer",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      }
+    },
+    "panel": "none",
+    "saveRoute": "general",
+    "section": "communication"
+  },
+  {
+    "fields": {
       "alternatives": {
         "default": [],
         "description": "Named context assemblies registered as hidden alternatives to the\nconfigured default. Selection records the chosen name locally.",
@@ -141,6 +274,184 @@ export const settingsControls = [
     "panel": "automation",
     "saveRoute": "general",
     "section": "context"
+  },
+  {
+    "fields": {
+      "location": {
+        "additionalProperties": false,
+        "description": "The timer for a question about a location outside the granted ones.",
+        "properties": {
+          "timeout": {
+            "default": null,
+            "description": "Seconds this kind of question waits before its policy applies.",
+            "format": "uint64",
+            "minimum": 1,
+            "title": "Timeout",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
+          },
+          "timeout_policy": {
+            "default": null,
+            "description": "What a timer that runs out does to the turn, for this kind.",
+            "enum": [
+              "reject",
+              "interrupt",
+              null
+            ],
+            "title": "Timeout policy",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
+          }
+        },
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "timeout": {
+        "default": null,
+        "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",
+        "format": "uint64",
+        "minimum": 1,
+        "title": "Approval timeout",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ],
+        "x-unit": "seconds"
+      },
+      "timeout_policy": {
+        "default": "reject",
+        "description": "What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.",
+        "enum": [
+          "reject",
+          "interrupt"
+        ],
+        "title": "Timeout policy",
+        "type": "string",
+        "x-input-label": "Approval timeout policy",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      },
+      "tool_call": {
+        "additionalProperties": false,
+        "description": "The timer for a question about a tool's call.",
+        "properties": {
+          "timeout": {
+            "default": null,
+            "description": "Seconds this kind of question waits before its policy applies.",
+            "format": "uint64",
+            "minimum": 1,
+            "title": "Timeout",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
+          },
+          "timeout_policy": {
+            "default": null,
+            "description": "What a timer that runs out does to the turn, for this kind.",
+            "enum": [
+              "reject",
+              "interrupt",
+              null
+            ],
+            "title": "Timeout policy",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
+          }
+        },
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "unsandboxed": {
+        "additionalProperties": false,
+        "description": "The timer for the question whether to run without the sandbox.",
+        "properties": {
+          "timeout": {
+            "default": null,
+            "description": "Seconds this kind of question waits before its policy applies.",
+            "format": "uint64",
+            "minimum": 1,
+            "title": "Timeout",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
+          },
+          "timeout_policy": {
+            "default": null,
+            "description": "What a timer that runs out does to the turn, for this kind.",
+            "enum": [
+              "reject",
+              "interrupt",
+              null
+            ],
+            "title": "Timeout policy",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
+          }
+        },
+        "type": [
+          "object",
+          "null"
+        ]
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "hitl"
   },
   {
     "fields": {

@@ -370,8 +370,8 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     let mut config = ResolvedConfig::default();
     config.tools.permissions.require_approval =
         vec![RequireApprovalEntry::Simple(tool_name.to_string())];
-    config.hitl.timeout = Some(timeout_secs);
-    config.hitl.timeout_policy = policy
+    config.runtime.hitl.timeout = Some(timeout_secs);
+    config.runtime.hitl.timeout_policy = policy
         .parse::<ApprovalTimeoutPolicy>()
         .expect("invalid timeout policy");
     config
@@ -780,8 +780,14 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
     let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
-    config.communication.context_transfer.mode = swage_config::ContextTransferMode::Explicit;
-    config.communication.context_transfer.allowed_fields.clear();
+    config.runtime.communication.context_transfer.mode =
+        swage_config::ContextTransferMode::Explicit;
+    config
+        .runtime
+        .communication
+        .context_transfer
+        .allowed_fields
+        .clear();
     let (router, addr, storage) = start_test_server_with_tools(
         provider,
         config,

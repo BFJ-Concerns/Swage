@@ -707,19 +707,47 @@
       },
       "CommunicationConfig": {
         "additionalProperties": false,
+        "description": "Messaging between agents: what a delegation carries and how long a\nmessage waits. It has no Settings control; the file sets it and a\ngeneral save carries it unchanged.",
         "properties": {
           "context_transfer": {
-            "$ref": "#/components/schemas/ContextTransferConfig"
+            "$ref": "#/components/schemas/ContextTransferConfig",
+            "default": {
+              "allowed_fields": [],
+              "mode": "none",
+              "summary_budget": null,
+              "targets": {}
+            },
+            "description": "Context transfer policy, with overrides for particular targets.",
+            "title": "Context transfer",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           },
           "expiry_interval_secs": {
+            "default": 60,
+            "description": "Seconds between checks for expired messages.",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 1,
+            "title": "Message expiry check interval",
+            "type": "integer",
+            "x-settings-levels": [
+              "Global"
+            ]
           },
           "message_ttl_secs": {
+            "default": 86400,
+            "description": "Seconds a pending message survives before it expires.",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 1,
+            "title": "Message lifetime",
+            "type": "integer",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           }
         },
         "required": [
@@ -727,7 +755,9 @@
           "message_ttl_secs",
           "expiry_interval_secs"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "none",
+        "x-settings-save-route": "general"
       },
       "CompactionRecord": {
         "properties": {
@@ -950,17 +980,21 @@
       },
       "ContextTransferConfig": {
         "additionalProperties": false,
+        "description": "How much of a delegating agent's context reaches the agent it\ndelegates to, with overrides for particular targets.",
         "properties": {
           "allowed_fields": {
+            "description": "For explicit transfer: which kinds of message are forwarded.",
             "items": {
               "$ref": "#/components/schemas/ContextTransferField"
             },
             "type": "array"
           },
           "mode": {
-            "$ref": "#/components/schemas/ContextTransferMode"
+            "$ref": "#/components/schemas/ContextTransferMode",
+            "description": "How much of the sender's context is forwarded: none, the message kinds in `allowed_fields`, or a summary."
           },
           "summary_budget": {
+            "description": "For summary transfer: the length the summary is asked to keep to,\nin tokens. The summariser is told it as a word count; nothing cuts\na summary that runs over.",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -972,6 +1006,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/ContextTransferTargetConfig"
             },
+            "description": "Policies for particular target agents, by agent id.",
             "type": "object"
           }
         },
@@ -1000,17 +1035,31 @@
       },
       "ContextTransferTargetConfig": {
         "additionalProperties": false,
+        "description": "The context transfer policy for one target agent. A field left out\nis taken from the policy for every target.",
         "properties": {
           "allowed_fields": {
+            "description": "For explicit transfer: which kinds of message reach this target.",
             "items": {
               "$ref": "#/components/schemas/ContextTransferField"
             },
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "mode": {
-            "$ref": "#/components/schemas/ContextTransferMode"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContextTransferMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How much of the sender's context reaches this target."
           },
           "summary_budget": {
+            "description": "For summary transfer: the length the summary is asked to keep to, in tokens.",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -1019,10 +1068,6 @@
             ]
           }
         },
-        "required": [
-          "mode",
-          "allowed_fields"
-        ],
         "type": "object"
       },
       "ConversationBranchListResponse": {
@@ -2391,6 +2436,7 @@
       },
       "HitlConfig": {
         "additionalProperties": false,
+        "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
         "properties": {
           "location": {
             "anyOf": [
@@ -2400,19 +2446,37 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "The timer for a question about a location outside the granted ones."
           },
           "timeout": {
-            "description": "Seconds a question waits before `timeout_policy` is applied; absent,\nit waits until answered.",
+            "default": null,
+            "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",
             "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
+            "title": "Approval timeout",
             "type": [
               "integer",
               "null"
-            ]
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
           },
           "timeout_policy": {
-            "$ref": "#/components/schemas/ApprovalTimeoutPolicy"
+            "$ref": "#/components/schemas/ApprovalTimeoutPolicy",
+            "default": "reject",
+            "description": "What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.",
+            "title": "Timeout policy",
+            "x-input-label": "Approval timeout policy",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           },
           "tool_call": {
             "anyOf": [
@@ -2423,7 +2487,7 @@
                 "type": "null"
               }
             ],
-            "description": "One kind of question's timer, in place of the one above."
+            "description": "The timer for a question about a tool's call."
           },
           "unsandboxed": {
             "anyOf": [
@@ -2433,13 +2497,16 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "The timer for the question whether to run without the sandbox."
           }
         },
         "required": [
           "timeout_policy"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "automation",
+        "x-settings-save-route": "general"
       },
       "HookAttachment": {
         "description": "A plugin's hook attached at a point.",
@@ -4397,15 +4464,24 @@
       },
       "QuestionTimerConfig": {
         "additionalProperties": false,
-        "description": "One kind of question's timer. A field left out is taken from the timer\nfor every kind.",
+        "description": "One kind of question's timer. A field left out is taken from the\ntimer for every kind.",
         "properties": {
           "timeout": {
+            "default": null,
+            "description": "Seconds this kind of question waits before its policy applies.",
             "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
+            "title": "Timeout",
             "type": [
               "integer",
               "null"
-            ]
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
           },
           "timeout_policy": {
             "anyOf": [
@@ -4415,6 +4491,14 @@
               {
                 "type": "null"
               }
+            ],
+            "default": null,
+            "description": "What a timer that runs out does to the turn, for this kind.",
+            "title": "Timeout policy",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
             ]
           }
         },
@@ -7254,9 +7338,7 @@
           "generation_presets",
           "tool_runtime",
           "tool_permissions",
-          "hitl",
           "sandbox",
-          "communication",
           "judge",
           "memory",
           "attachments",
@@ -7264,6 +7346,8 @@
           "observability",
           "context",
           "pricing",
+          "hitl",
+          "communication",
           "sessions",
           "restart_required",
           "can_restart"

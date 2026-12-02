@@ -12,7 +12,9 @@ mod example;
 mod save;
 use save::{GeneralSettingsSave, declare_section};
 
-use super::settings::CompactionThresholdConfig;
+use super::settings::{
+    ApprovalTimeoutPolicy, CompactionThresholdConfig, ContextTransferField, ContextTransferMode,
+};
 use super::settings_section::{SettingsField, SettingsFieldKind, SettingsProblem, SettingsSection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -182,6 +184,123 @@ crate::settings_section! {
             levels: [Global],
             at_least: 0,
         },
+    }
+}
+
+crate::settings_section! {
+    /// One kind of question's timer. A field left out is taken from the
+    /// timer for every kind.
+    section "hitl.kind" as QuestionTimerConfig / PartialQuestionTimerConfig {
+        /// Seconds this kind of question waits before its policy applies.
+        #[ts(as = "Option<u32>")]
+        timeout: Option<u64> = None => {
+            label: "Timeout",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            unit: "seconds",
+        },
+        /// What a timer that runs out does to the turn, for this kind.
+        timeout_policy: Option<ApprovalTimeoutPolicy> = None => {
+            label: "Timeout policy",
+            levels: [Global, Topic, Agent],
+        },
+    }
+}
+
+crate::settings_section! {
+    /// The context transfer policy for one target agent. A field left out
+    /// is taken from the policy for every target.
+    section "communication.context_transfer.targets" as ContextTransferTargetConfig / PartialContextTransferTargetConfig {
+        /// How much of the sender's context reaches this target.
+        mode: Option<ContextTransferMode> = None,
+        /// For explicit transfer: which kinds of message reach this target.
+        allowed_fields: Option<Vec<ContextTransferField>> = None,
+        /// For summary transfer: the length the summary is asked to keep to, in tokens.
+        summary_budget: Option<u32> = None,
+    }
+}
+
+crate::settings_section! {
+    /// How much of a delegating agent's context reaches the agent it
+    /// delegates to, with overrides for particular targets.
+    section "communication.context_transfer" as ContextTransferConfig / PartialContextTransferConfig {
+        /// How much of the sender's context is forwarded: none, the message kinds in `allowed_fields`, or a summary.
+        mode: ContextTransferMode = ContextTransferMode::None,
+        /// For explicit transfer: which kinds of message are forwarded.
+        allowed_fields: Vec<ContextTransferField> = Vec::new(),
+        /// For summary transfer: the length the summary is asked to keep to,
+        /// in tokens. The summariser is told it as a word count; nothing cuts
+        /// a summary that runs over.
+        summary_budget: Option<u32> = None,
+        /// Policies for particular target agents, by agent id.
+        targets: HashMap<String, ContextTransferTargetConfig> = HashMap::new(),
+    }
+    problems(section) {
+        let mut problems = transfer_policy_problems(
+            &section.mode,
+            &section.allowed_fields,
+            section.summary_budget,
+        );
+        for (name, target) in &section.targets {
+            let mode = target.mode.as_ref().unwrap_or(&section.mode);
+            let fields = target.allowed_fields.as_deref().unwrap_or(&[]);
+            problems.extend(
+                transfer_policy_problems(mode, fields, target.summary_budget)
+                    .into_iter()
+                    .map(|problem| problem.under(name).under("targets")),
+            );
+        }
+        problems
+    }
+}
+
+/// A transfer policy's fields must suit its mode: message kinds only for
+/// explicit transfer, a summary length (of at least one token) only for a
+/// summary.
+fn transfer_policy_problems(
+    mode: &ContextTransferMode,
+    allowed_fields: &[ContextTransferField],
+    summary_budget: Option<u32>,
+) -> Vec<SettingsProblem> {
+    let mut problems = Vec::new();
+    if *mode != ContextTransferMode::Explicit && !allowed_fields.is_empty() {
+        problems.push(SettingsProblem {
+            field: "allowed_fields".into(),
+            message: "allowed_fields is only valid when mode is explicit".into(),
+        });
+    }
+    match summary_budget {
+        Some(_) if *mode != ContextTransferMode::Summary => problems.push(SettingsProblem {
+            field: "summary_budget".into(),
+            message: "summary_budget is only valid when mode is summary".into(),
+        }),
+        Some(0) => problems.push(SettingsProblem {
+            field: "summary_budget".into(),
+            message: "summary_budget must be a positive integer".into(),
+        }),
+        _ => {}
+    }
+    problems
+}
+
+impl ContextTransferConfig {
+    /// The policy a delegation to `target` follows: the target's own fields,
+    /// each falling back to the policy for every target.
+    pub fn policy_for(
+        &self,
+        target: &str,
+    ) -> (&ContextTransferMode, &[ContextTransferField], Option<u32>) {
+        match self.targets.get(target) {
+            Some(policy) => (
+                policy.mode.as_ref().unwrap_or(&self.mode),
+                policy
+                    .allowed_fields
+                    .as_deref()
+                    .unwrap_or(&self.allowed_fields),
+                policy.summary_budget.or(self.summary_budget),
+            ),
+            None => (&self.mode, &self.allowed_fields, self.summary_budget),
+        }
     }
 }
 
@@ -362,6 +481,63 @@ runtime_settings! {
         models: HashMap<String, ModelPricing> = HashMap::new() => {
             label: "Model prices",
             levels: [Global],
+        },
+    }
+
+    /// How long a question to the person waits for an answer.
+    ///
+    /// A question has no timer unless one is set: it waits until the person
+    /// answers it or the turn is stopped. `timeout` sets a timer for every
+    /// kind of question, and a table named for a kind (`[hitl.location]`,
+    /// say) sets one for that kind alone, field by field. A tool's own entry
+    /// in `require_approval` may set one for that tool's calls. The tables
+    /// for each kind are unlabelled: they have no Settings control, and a
+    /// general save carries them unchanged.
+    section hitl in "automation" as HitlConfig / PartialHitlConfig {
+        /// How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.
+        #[ts(as = "Option<u32>")]
+        timeout: Option<u64> = None => {
+            label: "Approval timeout",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            unit: "seconds",
+        },
+        /// What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.
+        timeout_policy: ApprovalTimeoutPolicy = ApprovalTimeoutPolicy::Reject => {
+            label: "Timeout policy",
+            levels: [Global, Topic, Agent],
+            input_label: "Approval timeout policy",
+        },
+        /// The timer for a question about a tool's call.
+        tool_call: Option<QuestionTimerConfig> = None,
+        /// The timer for a question about a location outside the granted ones.
+        location: Option<QuestionTimerConfig> = None,
+        /// The timer for the question whether to run without the sandbox.
+        unsandboxed: Option<QuestionTimerConfig> = None,
+    }
+
+    /// Messaging between agents: what a delegation carries and how long a
+    /// message waits. It has no Settings control; the file sets it and a
+    /// general save carries it unchanged.
+    section communication in "none" as CommunicationConfig / PartialCommunicationConfig {
+        /// Context transfer policy, with overrides for particular targets.
+        context_transfer: ContextTransferConfig = ContextTransferConfig::default() => {
+            label: "Context transfer",
+            levels: [Global, Topic, Agent],
+        },
+        /// Seconds a pending message survives before it expires.
+        #[ts(type = "number")]
+        message_ttl_secs: u64 = 86_400 => {
+            label: "Message lifetime",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+        },
+        /// Seconds between checks for expired messages.
+        #[ts(type = "number")]
+        expiry_interval_secs: u64 = 60 => {
+            label: "Message expiry check interval",
+            levels: [Global],
+            at_least: 1,
         },
     }
 

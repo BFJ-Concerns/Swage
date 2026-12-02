@@ -3,15 +3,14 @@ use crate::model::AccessGateMode;
 use crate::model::Protocol;
 use crate::model::{
     BrowserScreenshotPolicy, BrowserToolConfig, ChannelsConfig, ExperimentLocationConfig,
-    ExperimentationConfig, GenerationConfig, GenerationPresetConfig, HitlConfig, LogLevel,
-    LoggingConfig, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, OutputConfig,
+    ExperimentationConfig, GenerationConfig, GenerationPresetConfig, LogLevel, LoggingConfig,
+    ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, OutputConfig,
     ProviderCatalogConfig, ProviderEndpointConfig, PythonExecuteToolConfig, PythonRuntimePolicy,
     RequireApprovalEntry, ResolvedConfig, SandboxConfig, SchedulingConfig, SearchProviderConfig,
     ServerConfig, TelegramChannelConfig, ToolConfig, ToolPermissionConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use swage_core::ApprovalTimeoutPolicy;
 pub use swage_protocol::client::settings::{
     PartialAttachmentsConfig, PartialJudgeConfig, PartialMemoryConfig, PartialSessionsConfig,
 };
@@ -163,49 +162,6 @@ pub struct PartialOutputConfig {
     pub max_retries: Option<u32>,
 }
 
-/// Partial mirror of `HitlConfig`. Each field is independently overridable.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialHitlConfig {
-    /// Override for the timer of every kind of question, in seconds.
-    pub timeout: Option<u64>,
-    /// Override for the action taken when a question's timer runs out.
-    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
-    /// Overrides for one kind of question's timer, each field overlaying
-    /// the same field of the table below it.
-    pub tool_call: Option<crate::model::QuestionTimerConfig>,
-    pub location: Option<crate::model::QuestionTimerConfig>,
-    pub unsandboxed: Option<crate::model::QuestionTimerConfig>,
-}
-
-/// Partial mirror of `ContextTransferTargetConfig`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialContextTransferTargetConfig {
-    pub mode: Option<crate::model::ContextTransferMode>,
-    pub allowed_fields: Option<Vec<crate::model::ContextTransferField>>,
-    pub summary_budget: Option<u32>,
-}
-
-/// Partial mirror of `ContextTransferConfig`.
-///
-/// `mode` uses overlay-or-base semantics. `allowed_fields` uses replacement
-/// semantics (overlay list replaces base entirely). `targets` merge map-style
-/// (per-target entry from overlay replaces base entry for the same key).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialContextTransferConfig {
-    pub mode: Option<crate::model::ContextTransferMode>,
-    pub allowed_fields: Option<Vec<crate::model::ContextTransferField>>,
-    pub summary_budget: Option<u32>,
-    pub targets: Option<HashMap<String, PartialContextTransferTargetConfig>>,
-}
-
-/// Partial mirror of `CommunicationConfig`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialCommunicationConfig {
-    pub context_transfer: Option<PartialContextTransferConfig>,
-    pub message_ttl_secs: Option<u64>,
-    pub expiry_interval_secs: Option<u64>,
-}
-
 /// Partial mirror of `SchedulingConfig`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartialSchedulingConfig {
@@ -225,8 +181,6 @@ pub struct PartialConfig {
     pub experimentation: Option<PartialExperimentationConfig>,
     pub tools: Option<PartialToolConfig>,
     pub output: Option<PartialOutputConfig>,
-    pub hitl: Option<PartialHitlConfig>,
-    pub communication: Option<PartialCommunicationConfig>,
     pub scheduling: Option<PartialSchedulingConfig>,
     #[serde(flatten)]
     pub runtime: PartialRuntimeSettings,
@@ -252,7 +206,6 @@ impl From<ResolvedConfig> for PartialConfig {
     fn from(r: ResolvedConfig) -> Self {
         let ResolvedConfig {
             server,
-            hitl,
             providers,
             models,
             sandbox,
@@ -261,7 +214,6 @@ impl From<ResolvedConfig> for PartialConfig {
             experimentation,
             output,
             declared_skills: _,
-            communication,
             scheduling,
             runtime,
             generation,
@@ -357,43 +309,6 @@ impl From<ResolvedConfig> for PartialConfig {
             output: Some(PartialOutputConfig {
                 schema: Some(output.schema),
                 max_retries: Some(output.max_retries),
-            }),
-            hitl: Some(PartialHitlConfig {
-                timeout: hitl.timeout,
-                timeout_policy: Some(hitl.timeout_policy),
-                tool_call: hitl.tool_call,
-                location: hitl.location,
-                unsandboxed: hitl.unsandboxed,
-            }),
-            communication: Some(PartialCommunicationConfig {
-                context_transfer: Some(PartialContextTransferConfig {
-                    mode: Some(communication.context_transfer.mode),
-                    allowed_fields: Some(communication.context_transfer.allowed_fields),
-                    summary_budget: communication.context_transfer.summary_budget,
-                    targets: if communication.context_transfer.targets.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            communication
-                                .context_transfer
-                                .targets
-                                .into_iter()
-                                .map(|(k, v)| {
-                                    (
-                                        k,
-                                        PartialContextTransferTargetConfig {
-                                            mode: Some(v.mode),
-                                            allowed_fields: Some(v.allowed_fields),
-                                            summary_budget: v.summary_budget,
-                                        },
-                                    )
-                                })
-                                .collect(),
-                        )
-                    },
-                }),
-                message_ttl_secs: Some(communication.message_ttl_secs),
-                expiry_interval_secs: Some(communication.expiry_interval_secs),
             }),
             scheduling: Some(PartialSchedulingConfig {
                 run_history_max_age_days: Some(scheduling.run_history_max_age_days),
@@ -494,19 +409,6 @@ impl_merge_overlay!(crate::model::QuestionTimerConfig {
     timeout_policy,
 });
 
-// A kind's timer overlays field by field, like the section around it, so a
-// layer that changes only a kind's policy keeps the timer it inherits.
-impl MergeOverlay for PartialHitlConfig {
-    fn merge_overlay(self, overlay: Self) -> Self {
-        Self {
-            timeout: overlay.timeout.or(self.timeout),
-            timeout_policy: overlay.timeout_policy.or(self.timeout_policy),
-            tool_call: merge_overlay_section(self.tool_call, overlay.tool_call),
-            location: merge_overlay_section(self.location, overlay.location),
-            unsandboxed: merge_overlay_section(self.unsandboxed, overlay.unsandboxed),
-        }
-    }
-}
 impl_merge_overlay!(PartialSchedulingConfig {
     run_history_max_age_days,
     run_history_max_per_schedule,
@@ -631,32 +533,6 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             }
         }),
         output: merge_overlay_section(base.output, overlay.output),
-        hitl: merge_overlay_section(base.hitl, overlay.hitl),
-        communication: merge_section(base.communication, overlay.communication, |b, o| {
-            let ct = merge_section(b.context_transfer, o.context_transfer, |bt, ot| {
-                // Targets merge map-style: overlay entry replaces base entry
-                // for the same key; base entries absent from overlay survive.
-                let targets = match (bt.targets, ot.targets) {
-                    (Some(mut base_t), Some(overlay_t)) => {
-                        base_t.extend(overlay_t);
-                        Some(base_t)
-                    }
-                    (base_t, overlay_t) => overlay_t.or(base_t),
-                };
-                PartialContextTransferConfig {
-                    mode: ot.mode.or(bt.mode),
-                    // Replacement semantics — overlay list replaces base.
-                    allowed_fields: ot.allowed_fields.or(bt.allowed_fields),
-                    summary_budget: ot.summary_budget.or(bt.summary_budget),
-                    targets,
-                }
-            });
-            PartialCommunicationConfig {
-                context_transfer: ct,
-                message_ttl_secs: o.message_ttl_secs.or(b.message_ttl_secs),
-                expiry_interval_secs: o.expiry_interval_secs.or(b.expiry_interval_secs),
-            }
-        }),
         scheduling: merge_overlay_section(base.scheduling, overlay.scheduling),
         runtime: base.runtime.overlay(overlay.runtime),
         generation: merge_section(base.generation, overlay.generation, |b, o| {
@@ -739,17 +615,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             host: s.host.unwrap_or(ds.host),
             port: s.port.unwrap_or(ds.port),
             access: s.access.unwrap_or(ds.access),
-        },
-        hitl: {
-            let dh = HitlConfig::default();
-            let h = partial.hitl.unwrap_or_default();
-            HitlConfig {
-                timeout: h.timeout.or(dh.timeout),
-                timeout_policy: h.timeout_policy.unwrap_or(dh.timeout_policy),
-                tool_call: h.tool_call.or(dh.tool_call),
-                location: h.location.or(dh.location),
-                unsandboxed: h.unsandboxed.or(dh.unsandboxed),
-            }
         },
         providers: provider_catalog,
         models: model_catalog,
@@ -868,49 +733,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             }
         },
         declared_skills: Vec::new(),
-        communication: {
-            use crate::model::{
-                CommunicationConfig, ContextTransferConfig, ContextTransferTargetConfig,
-            };
-            let c = partial.communication.unwrap_or_default();
-            let ct = c.context_transfer.unwrap_or_default();
-            let dc = ContextTransferConfig::default();
-
-            // Resolve top-level defaults first — per-target overrides inherit
-            // from the resolved policy, not from T::default().
-            let resolved_mode = ct.mode.unwrap_or(dc.mode);
-            let resolved_fields = ct.allowed_fields.unwrap_or(dc.allowed_fields);
-            let resolved_budget = ct.summary_budget.or(dc.summary_budget);
-
-            let targets = ct
-                .targets
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(k, v)| {
-                    (
-                        k,
-                        ContextTransferTargetConfig {
-                            mode: v.mode.unwrap_or_else(|| resolved_mode.clone()),
-                            allowed_fields: v
-                                .allowed_fields
-                                .unwrap_or_else(|| resolved_fields.clone()),
-                            summary_budget: v.summary_budget.or(resolved_budget),
-                        },
-                    )
-                })
-                .collect();
-
-            CommunicationConfig {
-                message_ttl_secs: c.message_ttl_secs.unwrap_or(86400),
-                expiry_interval_secs: c.expiry_interval_secs.unwrap_or(60),
-                context_transfer: ContextTransferConfig {
-                    mode: resolved_mode,
-                    allowed_fields: resolved_fields,
-                    summary_budget: resolved_budget,
-                    targets,
-                },
-            }
-        },
         scheduling: {
             let ds = SchedulingConfig::default();
             let s = partial.scheduling.unwrap_or_default();
@@ -939,6 +761,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
 mod tests {
     use super::*;
     use crate::model::ContextTransferField;
+    use swage_core::ApprovalTimeoutPolicy;
     use swage_core::QuestionTimer;
     use swage_protocol::client::question::QuestionKind;
 
@@ -1648,65 +1471,30 @@ mod tests {
 
     #[test]
     fn hitl_overlay_timeout_wins_over_base() {
-        use swage_core::ApprovalTimeoutPolicy;
-        let base = PartialConfig {
-            hitl: Some(PartialHitlConfig {
-                timeout: Some(60),
-                timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let overlay = PartialConfig {
-            hitl: Some(PartialHitlConfig {
-                timeout: Some(120),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let merged = merge_partial(base, overlay);
-        let hitl = merged.hitl.unwrap();
+        let base = partial("[hitl]\ntimeout = 60\ntimeout_policy = \"interrupt\"\n");
+        let overlay = partial("[hitl]\ntimeout = 120\n");
+        let hitl = resolve(merge_partial(base, overlay)).runtime.hitl;
         assert_eq!(hitl.timeout, Some(120), "overlay timeout should win");
         assert_eq!(
             hitl.timeout_policy,
-            Some(ApprovalTimeoutPolicy::Reject),
+            ApprovalTimeoutPolicy::Interrupt,
             "base policy should survive"
         );
     }
 
     #[test]
     fn hitl_three_level_chain() {
-        use swage_core::ApprovalTimeoutPolicy;
-        let global = PartialConfig {
-            hitl: Some(PartialHitlConfig {
-                timeout: Some(300),
-                timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let topic = PartialConfig {
-            hitl: Some(PartialHitlConfig {
-                timeout: Some(600),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let agent = PartialConfig {
-            hitl: Some(PartialHitlConfig {
-                timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let global = partial("[hitl]\ntimeout = 300\ntimeout_policy = \"reject\"\n");
+        let topic = partial("[hitl]\ntimeout = 600\n");
+        let agent = partial("[hitl]\ntimeout_policy = \"interrupt\"\n");
         let resolved = resolve(merge_chain(vec![global, topic, agent]));
         assert_eq!(
-            resolved.hitl.timeout,
+            resolved.runtime.hitl.timeout,
             Some(600),
             "topic timeout wins over global"
         );
         assert_eq!(
-            resolved.hitl.timeout_policy,
+            resolved.runtime.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Interrupt,
             "agent policy wins"
         );
@@ -1720,7 +1508,7 @@ mod tests {
             toml::from_str("[hitl.location]\ntimeout_policy = \"interrupt\"\n").unwrap();
         let resolved = resolve(merge_partial(install, topic));
         assert_eq!(
-            resolved.hitl.timer_for(QuestionKind::Location),
+            crate::QuestionTimers::timer_for(&resolved.runtime.hitl, QuestionKind::Location),
             Some(QuestionTimer {
                 after: std::time::Duration::from_secs(60),
                 policy: ApprovalTimeoutPolicy::Interrupt,
@@ -1730,14 +1518,13 @@ mod tests {
 
     #[test]
     fn hitl_resolve_defaults_when_absent() {
-        use swage_core::ApprovalTimeoutPolicy;
         let resolved = resolve(PartialConfig::default());
         assert_eq!(
-            resolved.hitl.timeout, None,
+            resolved.runtime.hitl.timeout, None,
             "a question has no timer by default"
         );
         assert_eq!(
-            resolved.hitl.timeout_policy,
+            resolved.runtime.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Reject,
             "default policy is Reject"
         );
@@ -1802,60 +1589,20 @@ mod tests {
 
     #[test]
     fn context_transfer_per_target_inherits_resolved_defaults() {
-        // Top-level sets mode=Summary with a budget; per-target entry only
-        // overrides allowed_fields. The target should inherit Summary mode
-        // and the budget — not fall back to None/empty.
-        let partial = PartialConfig {
-            communication: Some(PartialCommunicationConfig {
-                message_ttl_secs: None,
-                expiry_interval_secs: None,
-                context_transfer: Some(PartialContextTransferConfig {
-                    mode: Some(crate::model::ContextTransferMode::Summary),
-                    allowed_fields: Some(vec![
-                        ContextTransferField::System,
-                        ContextTransferField::Assistant,
-                    ]),
-                    summary_budget: Some(1024),
-                    targets: Some({
-                        let mut m = std::collections::HashMap::new();
-                        m.insert(
-                            "agent-b".into(),
-                            PartialContextTransferTargetConfig {
-                                mode: None,                                               // should inherit Summary
-                                allowed_fields: Some(vec![ContextTransferField::System]), // overrides
-                                summary_budget: None, // should inherit 1024
-                            },
-                        );
-                        m
-                    }),
-                }),
-            }),
-            ..Default::default()
-        };
-        let resolved = resolve(partial);
-        let ct = &resolved.communication.context_transfer;
-
-        // Top-level resolved correctly.
+        // Top-level sets mode=Summary with a budget; the per-target entry only
+        // overrides allowed_fields. The target's policy takes Summary mode
+        // and the budget from the top level.
+        let resolved = resolve(partial(
+            "[communication.context_transfer]\nmode = \"summary\"\nsummary_budget = 1024\n\
+             [communication.context_transfer.targets.agent-b]\nallowed_fields = [\"system\"]\n",
+        ));
+        let ct = &resolved.runtime.communication.context_transfer;
         assert_eq!(ct.mode, crate::model::ContextTransferMode::Summary);
         assert_eq!(ct.summary_budget, Some(1024));
-
-        // Per-target inherits from resolved top-level, not from T::default().
-        let target = ct.targets.get("agent-b").expect("target should exist");
-        assert_eq!(
-            target.mode,
-            crate::model::ContextTransferMode::Summary,
-            "per-target mode should inherit from resolved top-level"
-        );
-        assert_eq!(
-            target.allowed_fields,
-            vec![ContextTransferField::System],
-            "per-target allowed_fields should be the override value"
-        );
-        assert_eq!(
-            target.summary_budget,
-            Some(1024),
-            "per-target budget should inherit from resolved top-level"
-        );
+        let (mode, fields, budget) = ct.policy_for("agent-b");
+        assert_eq!(*mode, crate::model::ContextTransferMode::Summary);
+        assert_eq!(fields, &[ContextTransferField::System]);
+        assert_eq!(budget, Some(1024));
     }
 
     #[test]

@@ -307,7 +307,7 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
     agent_config.max_identical_tool_failures = config.tools.max_identical_failures;
-    agent_config.question_timers = config.hitl.clone();
+    agent_config.question_timers = config.runtime.hitl.clone();
     if !config.default_model_id().is_empty() {
         agent_config.model_id = Some(config.default_model_id().to_string());
     }
@@ -1025,7 +1025,7 @@ mod tests {
             reserved.instructions
         );
         assert_eq!(
-            reserved.communication.message_ttl_secs, 73,
+            reserved.runtime.communication.message_ttl_secs, 73,
             "the reserved workflow worker must retain its topic configuration overlay"
         );
         assert_eq!(
@@ -1058,7 +1058,7 @@ mod tests {
             (
                 ScopeLocation::General,
                 "gateway",
-                running.communication.message_ttl_secs,
+                running.runtime.communication.message_ttl_secs,
             ),
             (topic.clone(), "reviewer", 73),
             (topic.clone(), RESERVED_WORKFLOW_AGENT_ID, 73),
@@ -1071,7 +1071,7 @@ mod tests {
                 "{scope:?}/{agent_id}: the global layer is the running configuration, not the file"
             );
             assert_eq!(
-                config.communication.message_ttl_secs, expected_ttl,
+                config.runtime.communication.message_ttl_secs, expected_ttl,
                 "{scope:?}/{agent_id}: the topic layer applies where the session has one"
             );
             assert!(
