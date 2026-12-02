@@ -28,6 +28,9 @@ fn repo_root() -> PathBuf {
 fn typescript_bindings_are_regenerated() {
     let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
 
+    client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
+    write_settings_controls();
+
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
     plugin::ContextOperation::export_all(&cfg).expect("export context operations");
     plugin::ContextProgramInput::export_all(&cfg).expect("export context input");
@@ -381,6 +384,31 @@ fn declared_type(line: &str) -> Option<&str> {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()?;
     (!name.is_empty()).then_some(name)
+}
+
+/// Project just the editable sections into the browser bundle. Keep the keys
+/// literal so a control addresses the same section as the Settings payload.
+fn write_settings_controls() {
+    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<client::runtime_settings::RuntimeSettings>()
+        .to_value();
+    schema.sort_all_objects();
+    let mut sections = Vec::new();
+    for (section, definition) in schema["properties"].as_object().expect("runtime sections") {
+        sections.push(serde_json::json!({
+            "section": section,
+            "panel": definition["x-settings-panel"].as_str().expect("settings panel"),
+            "fields": definition["properties"],
+        }));
+    }
+    let mut controls = serde_json::Value::from(sections);
+    controls.sort_all_objects();
+    let body = serde_json::to_string_pretty(&controls).expect("settings controls serialise");
+    std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
+        format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
+        .expect("write settings controls");
 }
 
 /// The field a `name: Type,` line declares, in a struct body or an

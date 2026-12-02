@@ -1,10 +1,8 @@
 use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::merge::PartialConfig;
-use crate::model::ResolvedConfig;
+use crate::model::{HierarchyLevel, ResolvedConfig};
 use std::path::Path;
-use swage_protocol::client::settings::{
-    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig,
-};
+use swage_protocol::client::settings::{AttachmentsConfig, JudgeConfig, SessionsConfig};
 use swage_protocol::client::settings_section::{
     SettingsProblem, SettingsSection, SettingsSectionSchema,
 };
@@ -51,15 +49,19 @@ where
     }
 }
 
-/// Every declared section, by table name. A new declaration joins this list;
-/// `KNOWN_SECTIONS` and the hand-written field tables below are for the
-/// sections not yet declared.
-const DECLARED_SECTIONS: &[&dyn DeclaredSection] = &[
-    &Declared::<SessionsConfig>(std::marker::PhantomData),
-    &Declared::<MemoryConfig>(std::marker::PhantomData),
-    &Declared::<JudgeConfig>(std::marker::PhantomData),
-    &Declared::<AttachmentsConfig>(std::marker::PhantomData),
-];
+/// Include the collected runtime sections alongside the standalone declarations.
+macro_rules! declared_sections {
+    ($($section:ty),+) => {
+        &[
+            $(&Declared::<$section>(std::marker::PhantomData),)+
+            &Declared::<SessionsConfig>(std::marker::PhantomData),
+            &Declared::<JudgeConfig>(std::marker::PhantomData),
+            &Declared::<AttachmentsConfig>(std::marker::PhantomData),
+        ]
+    };
+}
+const DECLARED_SECTIONS: &[&dyn DeclaredSection] =
+    swage_protocol::with_runtime_settings_sections!(declared_sections);
 
 fn declared_section(name: &str) -> Option<&'static dyn DeclaredSection> {
     DECLARED_SECTIONS
@@ -72,6 +74,7 @@ fn declared_section(name: &str) -> Option<&'static dyn DeclaredSection> {
 /// declaration's semantics over the typed value.
 fn validate_declared_section(
     section: &dyn DeclaredSection,
+    level: &HierarchyLevel,
     table: &Table,
     file_path: &Path,
 ) -> Vec<ConfigProblem> {
@@ -92,6 +95,15 @@ fn validate_declared_section(
             ));
             continue;
         };
+        if !field.levels.contains(level) {
+            problems.push(make_problem(
+                file_path,
+                Some(field_path.clone()),
+                ConfigProblemKind::SemanticError {
+                    message: format!("{field_path} cannot be set at the {level} level"),
+                },
+            ));
+        }
         let actual = toml_type_name(field_value);
         if actual != field.kind.name() {
             shape_ok = false;
@@ -1374,6 +1386,14 @@ pub fn validate_resolved_catalog_references(
 /// Step 2 — schema + semantics: unknown sections, unknown fields, type
 /// mismatches, and constraint violations are all collected.
 pub fn validate_toml_string(content: &str, file_path: &Path) -> Vec<ConfigProblem> {
+    validate_toml_at_level(content, file_path, &HierarchyLevel::Global)
+}
+
+fn validate_toml_at_level(
+    content: &str,
+    file_path: &Path,
+    level: &HierarchyLevel,
+) -> Vec<ConfigProblem> {
     // Step 1: syntax
     let table = match content.parse::<Table>() {
         Ok(table) => table,
@@ -1447,7 +1467,12 @@ pub fn validate_toml_string(content: &str, file_path: &Path) -> Vec<ConfigProble
         };
 
         if let Some(section) = declared {
-            problems.extend(validate_declared_section(section, section_table, file_path));
+            problems.extend(validate_declared_section(
+                section,
+                level,
+                section_table,
+                file_path,
+            ));
             continue;
         }
 
@@ -1504,14 +1529,23 @@ pub fn parse_and_validate(
     content: &str,
     file_path: &Path,
 ) -> Result<PartialConfig, Vec<ConfigProblem>> {
-    let problems = validate_toml_string(content, file_path);
+    parse_and_validate_at_level(content, file_path, &HierarchyLevel::Global)
+}
+
+/// Read one authored layer with its actual hierarchy level before it is merged.
+pub fn parse_and_validate_at_level(
+    content: &str,
+    file_path: &Path,
+    level: &HierarchyLevel,
+) -> Result<PartialConfig, Vec<ConfigProblem>> {
+    let problems = validate_toml_at_level(content, file_path, level);
     if !problems.is_empty() {
         return Err(problems);
     }
 
     // Validation passed — safe to deserialize. All types and sections are
     // schema-conformant so serde deserialization should not fail.
-    toml::from_str(content).map_err(|e| {
+    let partial = toml::from_str(content).map_err(|e| {
         // This branch should never be reached after successful validation;
         // guard it anyway so errors surface rather than panic.
         vec![make_problem(
@@ -1522,7 +1556,54 @@ pub fn parse_and_validate(
                 message: format!("unexpected deserialization error: {e}"),
             },
         )]
-    })
+    })?;
+    if *level != HierarchyLevel::Global {
+        let problems = install_only_problems(&partial, file_path);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+    }
+    Ok(partial)
+}
+
+/// A setting a topic's or an agent's file cannot hold, because the gateway
+/// reads it once for the whole install.
+struct InstallOnlySetting {
+    /// Its dotted path in `config.toml`.
+    field: &'static str,
+    /// Why it is the install's alone, for the person who set it.
+    why: &'static str,
+    /// Whether a file's configuration sets it.
+    is_set: fn(&PartialConfig) -> bool,
+}
+
+const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
+    field: "sandbox.environment_passthrough",
+    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
+    is_set: |partial| {
+        partial
+            .sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+    },
+}];
+
+/// A problem for each install-only setting a topic's or an agent's file sets.
+fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
+    INSTALL_ONLY_SETTINGS
+        .iter()
+        .filter(|setting| (setting.is_set)(partial))
+        .map(|setting| ConfigProblem {
+            file_path: path.to_path_buf(),
+            field_path: Some(setting.field.to_owned()),
+            kind: ConfigProblemKind::SemanticError {
+                message: format!(
+                    "{} is set in the install's own config.toml only: {}",
+                    setting.field, setting.why
+                ),
+            },
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2424,6 +2505,19 @@ allowed_fields = ["user"]
             "valid [memory] should pass, got: {problems:?}"
         );
 
+        for level in [HierarchyLevel::Topic, HierarchyLevel::Agent] {
+            let errors = parse_and_validate_at_level(
+                "[memory]\ncurator_idle_minutes = 30\n",
+                &path("config.toml"),
+                &level,
+            )
+            .unwrap_err();
+            assert_eq!(
+                errors[0].field_path.as_deref(),
+                Some("memory.curator_idle_minutes")
+            );
+        }
+
         let problems =
             validate_toml_string("[memory]\ncurator_idle_minutes = 0\n", &path("config.toml"));
         assert_eq!(
@@ -2433,7 +2527,7 @@ allowed_fields = ["user"]
         );
         assert!(matches!(
             &problems[0].kind,
-            ConfigProblemKind::SemanticError { message } if message.contains("memory.curator_idle_minutes")
+            ConfigProblemKind::SemanticError { message } if message.contains("must be between")
         ));
         assert_eq!(
             problems[0].field_path.as_deref(),

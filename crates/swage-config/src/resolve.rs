@@ -39,7 +39,11 @@ pub fn configuration_hierarchy(
 /// Try to read and parse a config file. Returns `Some(partial)` on success,
 /// `None` if the file doesn't exist (silently skipped), and appends any
 /// validation problems to `problems`.
-fn try_load_file(path: &Path, problems: &mut Vec<ConfigProblem>) -> Option<PartialConfig> {
+fn try_load_file(
+    path: &Path,
+    level: &HierarchyLevel,
+    problems: &mut Vec<ConfigProblem>,
+) -> Option<PartialConfig> {
     if !path.exists() {
         return None;
     }
@@ -58,7 +62,7 @@ fn try_load_file(path: &Path, problems: &mut Vec<ConfigProblem>) -> Option<Parti
         }
     };
 
-    match validation::parse_and_validate(&content, path) {
+    match validation::parse_and_validate_at_level(&content, path, level) {
         Ok(partial) => Some(partial),
         Err(errs) => {
             problems.extend(errs);
@@ -185,10 +189,7 @@ fn resolve_layers(
     };
     for (level, directory) in layers {
         let path = directory.join("config.toml");
-        if let Some(partial) = try_load_file(&path, &mut problems) {
-            if *level != HierarchyLevel::Global {
-                problems.extend(install_only_problems(&partial, &path));
-            }
+        if let Some(partial) = try_load_file(&path, level, &mut problems) {
             has_layer_config = true;
             config_chain.push(partial);
         }
@@ -232,46 +233,6 @@ fn resolve_layers(
     resolved.instruction_sources.extend(layer_sources);
 
     Ok(resolved)
-}
-
-/// A setting a topic's or an agent's file cannot hold, because the gateway
-/// reads it once for the whole install.
-struct InstallOnlySetting {
-    /// Its dotted path in `config.toml`.
-    field: &'static str,
-    /// Why it is the install's alone, for the person who set it.
-    why: &'static str,
-    /// Whether a file's configuration sets it.
-    is_set: fn(&PartialConfig) -> bool,
-}
-
-const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
-    field: "sandbox.environment_passthrough",
-    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
-    is_set: |partial| {
-        partial
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
-    },
-}];
-
-/// A problem for each install-only setting a topic's or an agent's file sets.
-fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
-    INSTALL_ONLY_SETTINGS
-        .iter()
-        .filter(|setting| (setting.is_set)(partial))
-        .map(|setting| ConfigProblem {
-            file_path: path.to_path_buf(),
-            field_path: Some(setting.field.to_owned()),
-            kind: ConfigProblemKind::SemanticError {
-                message: format!(
-                    "{} is set in the install's own config.toml only: {}",
-                    setting.field, setting.why
-                ),
-            },
-        })
-        .collect()
 }
 
 /// Apply a programmatic overlay (e.g. a task definition) to a resolved config.

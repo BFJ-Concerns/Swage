@@ -963,8 +963,8 @@ pub struct ResolvedConfig {
     pub scheduling: SchedulingConfig,
     /// Session list housekeeping: the inactivity archive.
     pub sessions: SessionsConfig,
-    /// `[memory]` — when the curator passes over an attended conversation.
-    pub memory: MemoryConfig,
+    #[serde(flatten)]
+    pub runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
     /// `[judge]` — the model that decides a request beyond a session's grants.
     pub judge: JudgeConfig,
     /// Image reference schemes admitted before provider capability checks.
@@ -1031,26 +1031,7 @@ impl ResolvedConfig {
     }
 }
 
-/// Which level of the hierarchy a value or instruction came from.
-///
-/// Used by instruction assembly to attribute sections to their source level.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum HierarchyLevel {
-    Global,
-    Topic,
-    Agent,
-}
-
-impl std::fmt::Display for HierarchyLevel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Global => "Global",
-            Self::Topic => "Topic",
-            Self::Agent => "Agent",
-        };
-        write!(f, "{name}")
-    }
-}
+pub use swage_protocol::client::settings_section::HierarchyLevel;
 
 // ---------------------------------------------------------------------------
 // Tests

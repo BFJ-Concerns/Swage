@@ -635,32 +635,10 @@ settings_section! {
     }
 }
 
-/// The longest idle wait before a memory curation pass, in minutes: a week.
-pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
-
-settings_section! {
-    /// Memory curation: when the platform's curator reads an attended
-    /// conversation into the operator's memory.
-    section "memory" as MemoryConfig / PartialMemoryConfig {
-        /// Minutes a conversation the operator is in must have been idle before
-        /// the curator passes over what was said since its last pass.
-        #[ts(type = "number")]
-        curator_idle_minutes: u64 = 10,
-    }
-    problems(section) {
-        let mut problems = Vec::new();
-        if !(1..=MAX_CURATOR_IDLE_MINUTES).contains(&section.curator_idle_minutes) {
-            problems.push(SettingsProblem {
-                field: "curator_idle_minutes",
-                message: format!(
-                    "memory.curator_idle_minutes must be between 1 and {MAX_CURATOR_IDLE_MINUTES}, got {}",
-                    section.curator_idle_minutes
-                ),
-            });
-        }
-        problems
-    }
-}
+pub use super::runtime_settings::{
+    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, PartialMemoryConfig, RuntimeSettings,
+    RuntimeSettingsUpdate,
+};
 
 settings_section! {
     /// The judging model: who answers for a request a session's grants do
@@ -710,7 +688,8 @@ pub struct SettingsResponse {
     pub observability: ObservabilityConfig,
     pub communication: CommunicationConfig,
     pub sessions: SessionsConfig,
-    pub memory: MemoryConfig,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettings,
     pub judge: JudgeConfig,
     pub attachments: AttachmentsConfig,
     pub voice: VoiceConfig,
@@ -769,9 +748,8 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub sessions: Option<SessionsConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub memory: Option<MemoryConfig>,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettingsUpdate,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub judge: Option<JudgeConfig>,

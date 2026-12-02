@@ -1,10 +1,12 @@
 // Labels displayed by Settings and configuration history.
+import { runtimeControls } from "./runtime-settings";
+
 const API_KEY_LABEL = "API key";
 
 export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(runtimeControls.map(({ path, schema }) => [path, schema.title])),
   "attachments.accepted_schemes": "Image reference schemes",
   "default_model": "Default model",
-  "memory.curator_idle_minutes": "Memory curation",
   "sessions.archive_after_days": "Session archiving",
   "tool_runtime.search": "Web search",
   "tool_runtime.search.provider_type": "Provider type (required)",
