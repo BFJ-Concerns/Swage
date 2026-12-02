@@ -1,4 +1,4 @@
-<!-- generated from agent-docs/ by the project-docs skill (doc-indexes.sh); do not edit -->
+<!-- generated from agent-docs/ by doc-indexes.sh; do not edit -->
 
 
 <!-- source: agent-docs/agents-and-permissions.md -->
@@ -31,12 +31,13 @@ At each turn, the gateway overlays the session's topic and agent layers
 Agent) on the running configuration — the global layer as loaded at startup
 and replaced by Settings saves — then overlays the agent definition on top:
 
-1. Instructions are appended after operator instructions.
+1. Instructions are appended to the configuration's `instructions`
+   (`apply_agent_definition` in `turn/configuration.rs`).
 2. Tool permissions are intersected — allow sets are intersected, deny sets are
    unioned. A malformed overlay is logged and ignored (the config's own grants
    stand).
-3. Skills, output schema, and output retry limit are set directly from the
-   definition.
+3. `declared_skills` is replaced by the definition's skills; `output.schema`
+   and `output.max_retries` are replaced only when the definition sets them.
 
 ### Creating and editing definitions
 
@@ -213,10 +214,9 @@ The turn's assembly report records the resolution under
 }
 ```
 
-When the request was honoured as-is, `clamped_to` and `note` are absent.
-This data is stored in the assembly report JSON and available through
-`GET /api/turns/{id}/context`; the web UI's context inspector panel
-does not yet render it.
+When the request was honoured as-is, `clamped_to` and `note` are `null`.
+`GET /api/turns/{id}/context` returns it, and the inspector panel
+(`TurnContextInspector.svelte`) renders it under Effective request.
 
 ## Effective agent registry
 
@@ -267,8 +267,10 @@ Global guidance appears before workspace guidance, so workspace rules
 refine the operator's baseline rather than the reverse. Both layers append
 after the resolved instruction baseline (the merged `instructions/`
 content), extending it without replacing it. Agent-definition instructions
-then append after operator guidance, preserving the full chain:
-resolved instructions → operator guidance → agent-definition instructions.
+are appended to `config.instructions` before assembly, so they sit inside
+that baseline (`PromptsElement::from_resolved_instructions`): configuration
+instructions → agent-definition instructions → global `AGENTS.md` →
+workspace `AGENTS.md`.
 
 ### Error handling
 
@@ -414,7 +416,7 @@ context — enforcement is handled at the dispatch/permission seam via
 
 `CreateConversationRequest` (`swage-protocol/src/client/conversation.rs`)
 carries `#[serde(deny_unknown_fields)]`. Its only fields are
-`selected_model_id` and `agent_id` (both optional). Any unrecognised field —
+`selected_model_id`, `agent_id` and `effort` (all optional). Any unrecognised field —
 including `topic_id` — is rejected at deserialisation as a 422 error. This
 is a structural guarantee from `deny_unknown_fields`, not a
 topic_id-specific validation.
@@ -479,10 +481,13 @@ recorded, fails the call.
 Git in the sandbox runs on the operator's own system and global
 configuration; command-scope configuration and repository selectors in
 the gateway's environment do not cross. Authentication goes through the
-operator's agent and helpers: `SSH_AUTH_SOCK` is bound in, and git's ssh
-reads only `~/.ssh/config` (`ssh -F`) unless the operator sets
-`core.sshCommand`, since the system's root-owned ssh configuration shows
-as owned by nobody inside the user namespace. Over HTTPS the sandboxed
+operator's agent and helpers: `SSH_AUTH_SOCK` is bound in, and ssh reads
+`/etc/ssh/ssh_config` and `~/.ssh/config` with every file they include
+(`turn::dispatcher::ssh_configuration`, at most 256 files; private keys
+excluded). An included file the gateway's user does not own would show as
+owned by nobody inside the user namespace, which OpenSSH refuses, so it is
+shown as a user-owned copy kept under `<data root>/sandbox/ssh-configuration`
+(masked), refreshed with each policy. Over HTTPS the sandboxed
 git's one credential helper asks the gateway (`git_credential.rs`), which
 runs `git credential fill` on the host with the operator's helpers, never
 prompting; a secret registered with the gateway is never an answer.
@@ -502,8 +507,11 @@ are not confined by the bubblewrap and Landlock layers described here.
 The bubblewrap child's environment is cleared and rebuilt from a named
 list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings, git's configuration-file selectors) plus what the
-policy adds; no provider credential crosses. LLM completions use the host
-IPC proxy, so the child does not need provider credentials.
+policy adds; no provider credential crosses. The child's agent loop
+(`swage-sandbox/src/agent_loop.rs`) serves tool calls only and sends no
+completion request. The sandbox IPC defines one (`LlmRequest`/`LlmResponse`,
+the `sandbox` schema), which the host answers through `HostLlmHandler`, but
+no shipped sandboxed caller uses it.
 
 ### Sandbox configuration
 
@@ -527,12 +535,25 @@ on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
 topic inherits sandbox settings from the global configuration; an agent can
 override them. When `sandbox.enabled` resolves to `false`, local gateway turns
 run unsandboxed without requiring `allow_degraded_execution`. The persisted
-turn boundary is `SandboxDisabled`. The audit trail records the relaxation
-once: as the Security save that made it, or, for a `config.toml` edited by
-hand — the install's, a topic's or the turn's agent's — when the first turn
-runs under the edit, with the reading before and after it. No turn adds an
-event of its own for it; `Degraded` and `execution_isolation_degraded` are
-kept for a sandbox that was meant to run and could not.
+turn boundary is `SandboxDisabled`. The audit trail records each change to
+the security checks once, as a `configuration_change` event for
+`security_settings` with the readings before and after as `prior_state` and
+`new_state`: from a Security save (`action` `save_security_settings`), or,
+for a `config.toml` edited by hand, from the first turn or reply action that
+builds its tools after the edit applies (`action` `read_security_settings_file`, `source`
+`config_file`; `turn::dispatcher::record_build_audit` calls
+`security_settings::record_relaxations_set_in_files`). That comparison
+covers the install, the turn's topic when it is not the general topic, and
+the turn's agent (except the reserved workflow identity). The install is
+compared on its checks in force, which take a hand edit only at gateway
+restart; a topic or agent file is compared on its own overrides, read at
+every turn. Each is compared with its last record, or, with none, with the
+shipped defaults (install) or no overrides (topic, agent). A scope whose
+settings do not parse is skipped with a warning and compared once they do.
+Restoring a check is recorded the same way as relaxing it. No turn adds an
+event of its own for a disabled sandbox; `Degraded` and
+`execution_isolation_degraded` are kept for a sandbox that was meant to run
+and could not.
 
 No process the gateway starts for an agent inherits the gateway's
 environment, sandboxed or not — a command, the Python worker, the driven
@@ -589,7 +610,11 @@ reasons first still answers.
 
 A gate that needs the person raises a question: the turn pauses and an
 `ApprovalRequest` row and an `approval_required` event carry it to the
-connected client. `swage-protocol/src/client/question.rs` is the one
+connected client. A question's owner (`QuestionOwner`) is a turn or a
+plugin reply action (`reply_action`, with `invocation_id` and
+`message_id`); a reply action's `tool_call` and `location` questions are
+raised by `plugin/reply_control/action.rs` and wait beside the
+conversation's turns without pausing them. `swage-protocol/src/client/question.rs` is the one
 definition of what a question is and what an answer to it is remembered as;
 the gates, the decision routes, turn configuration, the wire events and the
 approval card all read it and none keeps a table of its own.
@@ -599,7 +624,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
 | `tool_call { tool }` | A call of a granted tool that needs review (`require_approval`, or a hook's request) | `once`, `session`, `topic`, `everywhere` |
-| `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
+| `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 
@@ -668,8 +693,14 @@ card and the Operator view's pending decisions both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
 
-Adding a kind of question is one `QuestionSubject` variant with its arm in
-`kind`, `offered_scopes` and `covers`.
+Adding a kind of question touches: a `QuestionSubject` variant with its arms
+in `kind`, `offered_scopes` and `covers`, and a `QuestionKind` variant with
+its `as_str` arm (`swage-protocol/src/client/question.rs`); the per-kind
+timer field on `HitlConfig` in `swage-config/src/model.rs` (with
+`timer_for`), `swage-config/src/merge.rs` and
+`swage-protocol/src/client/settings.rs`; the accepted `hitl` keys in
+`swage-config/src/validation.rs`; and the question's wording in
+`frontend/src/lib/question-words.ts`.
 
 ### Timeout and rejection
 
@@ -690,7 +721,7 @@ Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 
 ```toml
-require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]
+require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
 The object form accepts `tool` (required), `timeout` (seconds), and
@@ -699,9 +730,18 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 **Timeout policies:**
 
 - `Reject` — treat timeout as rejection; the agent receives feedback and the
-  turn continues.
+  turn continues. For an `unsandboxed` question a rejection, timed out or
+  answered, settles the turn `Failed` (`SandboxDegradationApproval::Rejected`
+  in `turn/dispatcher_settlement.rs`). For a reply action's question it
+  fails that one call.
 - `Interrupt` — mark the turn as Interrupted; no further tool calls or
-  completions are issued.
+  completions are issued. For a reply action's question it ends the action
+  as `interrupted`.
+
+At startup `shutdown::recover_expired_approvals` marks every question still
+`Pending` `Expired` — timed out during downtime, or unanswered at restart —
+and sets its turn `Interrupted` under either policy; a reply action's
+question has no turn to settle.
 
 ## Context configuration
 
@@ -737,7 +777,7 @@ uses the chat model. When a capability is unavailable — because the default
 provider is absent, its credentials are unavailable, its protocol has no
 audio API, or a model id is unset — `GET /api/voice/capabilities` returns an
 `unavailable_reason` naming what to address
-(see [Interfaces and tooling — Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
+(see [Interfaces and tooling — Voice capabilities](agent-docs/interfaces-and-tooling.md#voice-capabilities)).
 
 Config example:
 
@@ -818,9 +858,15 @@ Restart the gateway after changing either key.
 Location ids are application-defined strings. The shipped locations are
 `context.assembly`, `context.working_norms`,
 `context.material_quoting` (how much reference material a turn quotes whole), `task.prompt`,
-`prompts.memory_curator`, and `prompts.succession_summary` (the instruction a
+`prompts.memory_curator`, `prompts.succession_summary` (the instruction a
 conversation summary is written under, selected when a session first needs a
-summary).
+summary), `prompts.request_judge` (the request judge's instruction),
+`turn.closing_account_request` (the request for a final account when the last
+round after tool rounds returns none; sets
+`AgentConfig::closing_account_request`) and `prompts.delivered_material_frame`
+(the frame around material another conversation wrote — a delegated agent's
+result, a platform notice — drawn once per session). Constants:
+`LOCATION_*` in `swage-gateway/src/experimentation.rs`.
 
 ### Alternatives
 
@@ -973,7 +1019,7 @@ in it are optional — they give agents their own memory, file access and
 project guidance, but a conversation can start without any of them.
 
 Configure a provider and choose its default model through
-[Provider setup](interfaces-and-tooling.md#provider-setup) before sending a
+[Provider setup](agent-docs/interfaces-and-tooling.md#provider-setup) before sending a
 message. Provider setup comes before any sandbox or tool approval. A small
 first tool request, such as asking the shell to print its working directory,
 checks that the configured route can answer and run a tool.
@@ -997,7 +1043,8 @@ beneath their source (`entries[].automated` under a `conversation`,
 narrows the list to a topic; `?archived=` (boolean) lists the sessions the
 inactivity sweep has hidden (`[sessions] archive_after_days`, default 7;
 a turn on an archived session unarchives it). Every session records its
-origin (`direct`, `schedule_run`, `workflow_worker`, `delegation`).
+origin (`SessionOrigin`: `direct`, `schedule_run`, `workflow_worker`,
+`delegation`, `memory_curation`).
 Selecting an entry resumes it (`/conversations/{id}`, or
 `/conversations/{id}/surfaces/{surface_id}` with a surface open).
 
@@ -1029,8 +1076,9 @@ managed. Every topic is also listed in the settings section navigation.
 
 Open the topic's settings page and select its **Workspaces** tab.
 
-The workspace form takes a filesystem path to an existing repository
-directory. The gateway canonicalises whatever it receives, so a relative
+The workspace form takes a filesystem path that exists; the gateway checks
+only that it exists and canonicalises (`canonical_workspace_path`), not that
+it is a directory or a repository. The gateway canonicalises whatever it receives, so a relative
 path resolves against the gateway process's working directory — use an
 absolute path to avoid ambiguity. **Allow file changes** defaults on;
 **Trust this workspace** defaults off. Select the access and trust choices,
@@ -1046,17 +1094,20 @@ load its `AGENTS.md`.
 ## Trust the workspace
 
 Unless trusted during attachment, a newly attached workspace is untrusted.
-An untrusted workspace contributes nothing — no file access grants and no guidance. Its `AGENTS.md` is not
-read into agent context until the workspace is trusted.
+An untrusted workspace contributes no file access grants and no guidance:
+its `AGENTS.md` is not read into agent context until it is trusted. Its
+read-only restriction still applies (`FilesystemAuthority`): a read-only
+attachment refuses writes, including through a remembered location answer,
+and is mounted read-only inside any writable root.
 
 Select **Trust workspace** on an untrusted attachment. Its configured file
 permissions become active, and the workspace's `AGENTS.md` feeds the agent context for sessions in this
 topic.
 
-See [Agents and permissions — Operator guidance](agents-and-permissions.md#operator-guidance-agentsmd)
+See [Agents and permissions — Operator guidance](agent-docs/agents-and-permissions.md#operator-guidance-agentsmd)
 for how trusted workspace guidance layers into the instruction chain
-(global `AGENTS.md` → workspace `AGENTS.md` → agent-definition
-instructions).
+(configuration instructions → agent-definition instructions → global
+`AGENTS.md` → workspace `AGENTS.md`).
 
 ## Start a conversation with a chosen agent
 
@@ -1074,14 +1125,19 @@ The picker queries `GET /api/topics/{topicId}/agent-definitions`, or
 default. Every conversation read (`ConversationResponse`,
 `ConversationSummary`, `ConversationDetail`) carries the `agent_id` the
 session runs under. See
-[Agents and permissions — Effective agent registry](agents-and-permissions.md#effective-agent-registry)
+[Agents and permissions — Effective agent registry](agent-docs/agents-and-permissions.md#effective-agent-registry)
 for what the registry contains and how definitions shadow.
 
 ## Revoke trust and detach
 
 **Revoke trust** marks the workspace untrusted — its file grants and
 guidance are removed from future turns without changing its configured access mode. **Detach** removes the attachment
-entirely.
+row (the directory is untouched); `active_workspace_attachment_id` references
+to it become `NULL`, and later turns use the topic's remaining default
+attachment or session scratch — no other attachment is promoted. Detaching or
+untrusting the workspace a running turn works in makes its next sandboxed
+command fail (`no current workspace grant for the turn's working
+directory`), since the turn keeps its working directory.
 
 
 <!-- source: agent-docs/interfaces-and-tooling.md -->
@@ -1089,7 +1145,7 @@ entirely.
 # Interfaces and tooling
 
 CLI examples assume `swage` is on `PATH`; see the build and `PATH` steps in
-the [README quick start](../README.md#quick-start).
+the [README quick start](README.md#quick-start).
 
 ## Access gate beyond loopback
 
@@ -1119,11 +1175,21 @@ its hello frame) are ungated; assets outside `/api/` are never gated.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes the sandbox toggle, the approval list and, for the install
-only, the access gate; each save writes one `configuration_change` audit
-event naming the checks left relaxed. Every writer of a configuration file
-— general settings, security settings, permanent approvals — holds
-`AppState::config_updates` for its read-modify-write.
+and writes `sandbox_enabled`, `sandbox_network`, `require_approval` and,
+for the install only, `access_gate` (a topic request carrying it is
+refused). A response carries `effective`, the scope's own `overrides`, and
+`relaxed`: each check below the shipped default with the scope that
+relaxed it. A save that changes the scope's overrides writes one
+`configuration_change` audit event (`entity_kind` `security_settings`,
+`action` `save_security_settings`) whose `prior_state` and `new_state` are
+the readings before and after, and whose summary names how each check
+moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
+restored`, `restored`, or, for the approval list, `tightened`. A save that
+changes nothing records nothing. An edit made by hand is recorded by the
+first turn that runs under it, as described under *Sandbox configuration*
+in [agents-and-permissions](agent-docs/agents-and-permissions.md). The general
+settings save, the security save and that per-turn comparison hold
+`AppState::config_updates` for their read-modify-write.
 
 ## Requests from another site's page
 
@@ -1197,7 +1263,8 @@ The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.
 
 Two event families record what the gateway paid for and ran. A `tool_call`
-event is written by storage triggers (migration `067_tool_call_audit`) when a
+event is written by storage triggers (`trg_tool_calls_*_audit` in
+`swage-storage/src/sqlite/schema.sql`) when a
 `tool_calls` row's status is set, carrying the tool, status, arguments, result
 and duration, attributed to the turn's session. A `completion` event is
 written by `RecordingProvider` (`crates/swage-gateway/src/completion_record.rs`),
@@ -1230,9 +1297,15 @@ The inspector panel displays:
 
 | Section | Shown when | Content |
 |---|---|---|
-| Summary | Always | Assembly name, total tokens, element count, duration |
-| Elements | Always | Table: element name, source (with optional preview), token count |
-| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed |
+| Summary | Always | Assembly name, request total tokens, element count, duration |
+| Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
+| Provider requests | Full requests are recorded | Each round's request, destination and divergences |
+| Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
+| Tool settings | Tool permissions or workspace root recorded | Permissions and workspace root |
+| Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
+| Turn graph | The report carries the turn graph | Revision, each step's filler and fallback, hooks attached and skipped, branches |
+| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
+| Declared omissions | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -1240,7 +1313,9 @@ A `succession-degradation` compaction record's diagnosis details — the walls
 answered, each model call (stage, model, usage, report), the synthesis text,
 and the turn a reused diagnosis was originally written for — are held in the
 turn's recorded context report, returned by `GET /api/turns/{id}/context`,
-but are not rendered by the inspector panel. The report retains compaction
+and the panel's Compaction section shows each recorded model call; the
+walls answered and the reused-diagnosis turn are not rendered. The
+report retains compaction
 decisions from the first assembly and the successor in pass order, even when
 their names match.
 
@@ -1250,11 +1325,10 @@ their names match.
 imports the generated `AssemblyReport.ts` projection.
 
 The report's `provider_visible` object also records the resolved effort
-for the turn (see [Agents and permissions — Effort](agents-and-permissions.md#effort)):
+for the turn (see [Agents and permissions — Effort](agent-docs/agents-and-permissions.md#effort)):
 what was requested, what the adapter sent, and any clamp or substitution.
-This data is stored in the report JSON but is not yet rendered by the
-web UI's inspector panel; it is available through the
-`GET /api/turns/{id}/context` endpoint.
+The inspector panel shows it — requested effort, the level sent, any clamp
+and note — and `GET /api/turns/{id}/context` returns it.
 
 ## Turn identity in streamed messages
 
@@ -1449,7 +1523,7 @@ model_id = "<upstream-model-id>"
 ```
 
 Configure the provider and model before starting the first turn or handling
-sandbox/tool approvals. The [first-session procedure](first-session.md)
+sandbox/tool approvals. The [first-session procedure](agent-docs/first-session.md)
 starts after setup.
 
 ## Provider credentials
@@ -1613,8 +1687,8 @@ governed system.
 
 Surfaces are a session's work surfaces, assembled from ordered module
 instances. Each surface belongs to one session (`session_id` on
-`SurfaceResponse`; `sessions.session_id` in storage, cascading with the
-session) and carries its own module list, annotations, and provenance.
+`SurfaceResponse`; `surfaces.session_id` in storage, referencing
+`sessions(id)` and cascading with the session) and carries its own module list, annotations, and provenance.
 `GET/POST /api/sessions/{session_id}/surfaces` list and create a session's
 surfaces.
 
@@ -1708,7 +1782,7 @@ target kinds:
 
 | Kind | Fields | Destination |
 |---|---|---|
-| `channel` | `integration`, `account`, `conversation` | An external channel (Telegram, dev DM/thread) |
+| `channel` | `integration`, `account`, `conversation` | An external channel (Telegram). The development `dev_dm`/`dev_thread` integrations send nothing and record `not_sent` |
 | `local_storage` | — | The gateway's local store, as a log record |
 | `surface` | `surface_id` | A surface owned by the continuing session (schedules) or by a session in the run's topic (workflows) |
 | `webhook` | `url` | An HTTP endpoint |
@@ -1728,7 +1802,7 @@ produce this record:
 | Outcome | Run state | Reason recorded |
 |---|---|---|
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
-| Overlap skip | `skipped` (`skip_reason: overlap`) | "schedule run overlapped an in-flight run" |
+| Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
@@ -1877,7 +1951,7 @@ The device dials `GET /api/devices/connect` (WebSocket). The handshake:
 2. The gateway validates the credential and answers `Welcome` (with
    `heartbeat_interval_secs`) or `Rejected` (with a message) and closes.
 
-After the welcome the connection carries two frame types in each direction:
+After the welcome the connection carries these frames:
 
 | Direction | Frame | Purpose |
 |---|---|---|
@@ -1949,6 +2023,7 @@ returns a bare `404` with no body (the frontend fallback in
 | Code | Status | Meaning |
 |---|---|---|
 | `malformed_body` | 400 | Body was not valid JSON or could not be read |
+| `unauthorised` | 401 | Request reached a gateway bound beyond loopback without its token |
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
@@ -1958,8 +2033,10 @@ returns a bare `404` with no body (the frontend fallback in
 | `validation_error` | 422 | Body parsed but failed validation |
 | `sign_in_unsupported` | 422 | Provider offers no sign-in flow of the requested kind |
 | `internal_error` | 500 | Unexpected gateway failure |
+| `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
+| `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |
 
 The HTTP status is a projection of the code (`ErrorCode::status`), never an
@@ -1984,11 +2061,11 @@ Handlers construct refusals through `ApiError` rather than hand-built bodies.
 ## API reference
 
 The published client OpenAPI reference is
-[`client-openapi.json`](../crates/swage-protocol/schema/client-openapi.json).
+[`client-openapi.json`](crates/swage-protocol/schema/client-openapi.json).
 It covers a subset of client routes; secret operations are not included.
 See [Provider credentials](#provider-credentials) for those requests.
 JSON Schema contracts for the client, hosting, device and channel surfaces
-are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
+are in [`crates/swage-protocol/schema/`](crates/swage-protocol/schema).
 HTTP failures use the [wire error contract](#wire-error-contract).
 
 ## Verification gate
@@ -2002,26 +2079,27 @@ Most logic is Rust, but `xtask` shells out for some checks (e.g.
 
 | Recipe | What it runs |
 |---|---|
-| `just check-gate` | The six static stages below; no tests |
+| `just check-gate` | The seven static stages below; no tests |
 | `just check` | `cargo check --workspace` + frontend type check (`npm run check`) |
 | `just test` | Full test suite with failure aggregation (see below) |
 | `just verify` (alias: `just ci`) | `check-gate`, then the test and projection stages below; the gate CI runs |
 
 ### Verify stages
 
-`check-gate` runs stages 1–6 and aborts on the first failure (`?` operator).
-Stages 7–8 run regardless; their results are combined.
+`check-gate` runs stages 1–7 and aborts on the first failure (`?` operator).
+Stages 8–9 run regardless; their results are combined.
 
 | # | Stage | Short-circuits? |
 |---|---|---|
 | 1 | Tracked-local-state check (`scripts/check-tracked-local-state.sh`) | Yes |
-| 2 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
-| 3 | Type check (`cargo check --workspace` + frontend) | Yes |
-| 4 | Frontend design-token check | Yes |
-| 5 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
-| 6 | Clippy (`-D warnings`) | Yes |
-| 7 | Test suite (Rust, frontend, desktop smoke) | No |
-| 8 | Projection freshness (`git diff --exit-code` on generated files) | No |
+| 2 | Tracker-tag check (`xtask/src/tracker_tags.rs`, `check_tracker_tags`) | Yes |
+| 3 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
+| 4 | Type check (`cargo check --workspace` + frontend) | Yes |
+| 5 | Frontend design-token check | Yes |
+| 6 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
+| 7 | Clippy (`-D warnings`) | Yes |
+| 8 | Test suite (Rust, frontend, desktop smoke) | No |
+| 9 | Projection freshness (`check_projections_are_current`: `git diff --exit-code` over every tracked change, then no untracked files under `PROJECTION_DIRECTORIES`) | No |
 
 The Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
 variable. The Justfile defaults it to `nextest`, so `just verify` runs
@@ -2051,8 +2129,10 @@ Conversation links use `/conversations/{id}` and
 `/conversations/{id}/surfaces/{surface_id}`. Browser back/forward navigation
 to a conversation behaves as follows:
 
-- **Already active:** calls `checkConversationExists` — a lightweight `GET`
-  that confirms the conversation exists without re-fetching it. On 404,
+- **Already active:** calls `checkConversationExists`, which `App.svelte`
+  implements as a full `getConversation` fetch whose result is discarded:
+  it confirms the conversation still exists without replacing the loaded
+  state. On 404,
   clears the active conversation and falls back to root with a not-found
   notice. On transient failure (non-404), the conversation is kept and the
   error is swallowed.
@@ -2107,9 +2187,11 @@ turn passes through:
 | `Pending` | Queued but not yet started |
 | `Processing` | In flight |
 | `Completed` | Finished successfully |
-| `Incomplete` | The reply was cut short by the output token limit |
+| `Refused` | The provider refused the request |
+| `Incomplete` | The reply was cut short by the output token limit or a provider content filter |
 | `Failed` | An error ended the turn |
-| `Interrupted` | Cancelled by the user or a restart |
+| `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy |
+| `Cancelled` | Stopped by the user |
 | `AwaitingApproval` | Paused for a human approval decision |
 | `Delegating` | Dispatching a child turn |
 
@@ -2179,7 +2261,7 @@ The `unavailable_reason` names what to address. Three cases:
 When the provider is available but a `[voice]` model id is unset, the reason
 names the missing key — e.g. "set `transcription_model` in the [voice]
 settings to a model the default provider serves". See
-[Agents and permissions — Voice configuration](agents-and-permissions.md#voice-configuration)
+[Agents and permissions — Voice configuration](agent-docs/agents-and-permissions.md#voice-configuration)
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
@@ -2195,8 +2277,9 @@ flag (`swage-tool::Tool` trait) determines whether it executes in the
 gateway process or can run through the bubblewrap sandbox: `true` means
 the tool must execute in the gateway process (bypassing the sandbox);
 `false` (the trait default) means it is eligible for sandboxed execution.
-All built-in tools set `true` except `shell` and `memory`, which are the
-two sandbox-eligible tools.
+All built-in tools set `true` except `shell`, the one sandbox-eligible tool.
+`python_execute` sets `true` and runs its program under the turn's sandbox
+itself.
 
 ### Filesystem
 
@@ -2238,9 +2321,11 @@ two sandbox-eligible tools.
 |---|---|
 | `workflow_run` | `workflow_run.rs` |
 | `workflow_list` | `workflow_list.rs` |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves unclamped (`served_effort_capability`). |
+| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from
+`turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | `workflow_save.rs` |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
+| `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
 | `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
@@ -2263,7 +2348,7 @@ two sandbox-eligible tools.
 
 | Tool | Purpose |
 |---|---|
-| `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
+| `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agent-docs/agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
 | `task_definition` | Create or replace (`upsert`), list or delete reusable delegated work contracts; these do not appear in the new-session picker. An upsert replaces the whole definition, so omitted fields are cleared. |
 
 ### Session and memory
@@ -2271,8 +2356,8 @@ two sandbox-eligible tools.
 | Tool | Source |
 |---|---|
 | `session_values` | `session_variable.rs` |
-| `agent_memory` | `agent_memory.rs` |
-| `memory` | `memory.rs` — sandbox-eligible; reads and writes the shared memory files of the session's scope — the topic's memory when a topic is selected, the general memory otherwise |
+| `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
+| `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | `tool_result_read.rs` |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
@@ -2280,7 +2365,7 @@ two sandbox-eligible tools.
 
 | Tool | Source |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent definition. |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent: one with a stored definition, or one configured only by files, whose file configuration it runs under (`turn/delegation.rs`). |
 
 ### External
 
@@ -2310,9 +2395,9 @@ a non-truncated stream is reported inline and the artefact file is removed.
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
 never captures. `browser_snapshot` writes a full accessibility snapshot as
 text only when the rendered snapshot is truncated; otherwise the result is
-inline with no artefact. `url_fetch` writes `raw-body.html` only when the
-HTML body exceeds its capture limit; a body that fits is reported inline and
-the artefact file is removed.
+inline with no artefact. `url_fetch` keeps every successfully fetched body
+whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
+other text — and reports the artefact even when the body fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open text
 artefacts directly; it refuses binary content, so screenshots are not
@@ -2329,7 +2414,7 @@ Paired-device execution still stores artefacts in its working directory at
 Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `crates/swage-gateway/src/plugin/`, the install records, enablement and the
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
-manifest and a script; the manifest declares the tools it provides, the host
+manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
 Installing (`POST /api/plugins`, Settings → Plugins) copies the package under
 `<data root>/plugins/<name>/<revision>/`, records the revision, loads the
@@ -2341,6 +2426,97 @@ turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher
 registers as built in) is refused at install, the refusal naming the tool.
+
+### Plugin manifest and host API
+
+`plugin.toml` (`swage_plugin::PluginManifest`, unknown fields refused):
+`name` (`[a-z0-9-]+`), `version`, `description`, exactly one of `script` or
+`[process]`, `grants`, `secrets`, `variant_of`, `[limits]` and
+`[provides]`. `[limits]`: `heap_mib` (default 64, at least 4) and
+`continuous_execution_secs` (default 5); an isolate crossing one is
+terminated, recorded as `plugin_terminated`, and restarts on its next call.
+`[process]`: `command` (relative to the package), `args`, `idle_secs`
+(default 300); a process plugin provides tools only.
+
+Host grants (`HostGrant`) and the functions they add to `swage`; a function
+whose grant is absent is not defined:
+
+| Grant | Function |
+|---|---|
+| `tools` | `swage.callTool(name, arguments)` |
+| `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
+| `context` | `swage.context(request)` |
+
+Always present: `swage.log(message)` and the registration functions. Every
+declared item needs its handler, or loading fails naming it:
+
+| Manifest `[[provides.*]]` | Script registration |
+|---|---|
+| `tools` (`name`, `description`, `parameters`) | `swage.provide.tool(name, handler)` |
+| `providers` (`name`, `models_path`, `completion_path`) | `swage.provide.provider(name, { models, request, reply })` |
+| `slots` (`name`) | `swage.provide.slot(name, handler)` |
+| `hooks` (`point`, `mode`: `observe`, `rewrite` or `veto`) | `swage.provide.hook(point, handler)` |
+| `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
+| `settings_sections` (`name`, `label`, `fields.<key>` with `label` and `default`) | none |
+
+`variant_of = "slot.<slot>"` requires the plugin to provide that slot, and
+makes it a candidate drawn at experimentation location `slot.<slot>`.
+
+### Plugin model provider adapters
+
+A provider entry with `protocol = "plugin"` names its adapter as
+`adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
+either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+offers the `Plugin adapter` kind only while an installed plugin declares a
+provider. `swage_provider::TranslatedProvider` owns transport: it posts the
+body `request` returns to `<base_url>/<completion_path>` with
+`Authorization: Bearer <key>` when the entry has a key, reads one JSON
+answer, and passes it to `reply`; model discovery GETs
+`<base_url>/<models_path>` and passes the document to `models`
+(`plugin::provider::discover_models`). Shapes: the `plugin-provider` schema
+(`swage_protocol::plugin::provider`: `ProviderInput`, `ProviderReply`,
+`ProviderOutput` `text`/`reasoning`/`tool_call`); `models` returns
+`DiscoveredModel` (`id`, `name`, `context_window`). Example:
+`crates/swage-plugin/examples/catalogue-provider/`.
+
+`PluginEndpointTranslator` resolves the adapter at every round, for the
+topic of the session the round serves (`provider_adapter`); a plugin not
+installed, serving and enabled there fails the round with `InvalidConfig`
+and sends nothing. A translation that throws is a `ProviderAnomaly`. A
+completion a plugin requests through `swage.complete` cannot be served by
+that plugin's own adapter and is refused.
+
+### Reply controls and plugin settings
+
+| Route | Body | Errors |
+|---|---|---|
+| `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
+| `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlResult` (`message`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+
+A setting's type follows its `default` (`PluginSettingValue`: text,
+boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
+`{name}/{section}`. Every isolate handler receives the resolved values as
+`context.settings[section][field]`.
+
+`plugin::reply_control::invoke` runs the handler on a spawned task, so a
+dropped request does not end it. The handler receives `{ content, text }`
+and the context. `swage.callTool` runs on the reply's session with its
+registry, grants, deny list, sandbox and location checks; a call needing
+approval or reaching an ungranted location asks in the conversation as the
+action's question (`approval_required` names `reply_action` with
+`invocation_id` and `message_id`), answered through the ordinary decision
+routes and remembered scopes. Audit events, all with the session:
+
+| Event | When | Write failure |
+|---|---|---|
+| `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
+| `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
+| `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted` and every call | the action's effects stand unrecorded; the request returns 500 |
+
+A question timer running out under `interrupt`, or the gateway stopping,
+ends the action as `interrupted`.
 
 
 <!-- source: agent-docs/workflow-engine.md -->
@@ -2385,8 +2561,10 @@ callers rather than a hard gateway-wide limit.
 `launch_existing_run` is the shared path for new and resumed runs:
 
 1. Loads the journal replay from storage.
-2. Computes `initial_agent_calls` and `initial_spent_tokens` from
-   completed journal entries.
+2. Computes `initial_spent_tokens` from settled accounting and
+   `initial_agent_calls` from every positional `agent_call` entry except
+   those whose error starts `BudgetExceededError:` or
+   `BudgetUsageUnavailableError:` (`engine_supervision.rs`).
 3. Spawns the host-command loop (`run_host_commands`).
 4. Creates a `ChannelWorkflowHost` wrapping the command channel.
 5. Determines `ScriptCapabilities` — `composition` is disabled for child
@@ -2424,7 +2602,10 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). The header is parsed at save time and
+governing the workflow's arguments). Saved and carried workflows check
+their arguments against it at start; inline starts (`start_inline_run`,
+`WorkflowLauncher::start_inline`) pass no schema, so a script run from
+source is not checked. The header is parsed at save time and
 never exposed to the caged runtime.
 
 ### Defaults header
@@ -2508,7 +2689,7 @@ non-overlapping JSON value is validated against the schema in source order;
 the final schema-valid value wins. A model may reason through provisional
 values before delivering its result, so extraction tolerates surrounding
 text and intermediate candidates. When no value passes validation after
-`maxAttempts` retries, the call returns `null` (for `agent()`) or the
+`maxAttempts` attempts (the first plus `maxAttempts - 1` retries), the call returns `null` (for `agent()`) or the
 handle's `.result` is `null` (for `agentStart()`).
 
 ### Held workers
@@ -2615,7 +2796,9 @@ deterministic and independent of scheduler timing.
 Journal entries store `args_hash` — SHA-256 of the canonical JSON
 serialisation of the request (computed by `journal_args_hash`). On
 replay, the current request's hash is compared against the recorded
-entry's hash. A mismatch produces `NondeterministicReplayError`.
+entry's hash. A mismatch produces `NondeterministicReplayError`, which
+the script sees as `NondeterministicCallError` (the host-error name map in
+`swage-workflow` `engine.rs`).
 
 ### Replay behaviour by status
 
@@ -2645,7 +2828,7 @@ rank, preserving the original interleaving for deterministic scripts.
 | `event` | `postEvent()` / `deliverEvents()` | Event posts and delivery stamps. |
 | `gate` | `gate()` | Wake-gate evaluations, spawned like agent calls. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
-| `wind_down` | Agent admission or `budgetSnapshot()` | Written when working allowance is exhausted. When triggered by an agent call, that call is refused; when triggered by `budgetSnapshot()`, the snapshot succeeds. |
+| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
 ### Effect recovery
 
@@ -2687,8 +2870,10 @@ that entry's ceiling. Routes without a `per_route` entry fall back to the
 top-level `max_total_tokens`.
 
 When usage is unavailable for a call (the provider reported no token counts),
-the closing is charged only to the route the call resolved to. Route
-exhaustion refuses new calls on that route with `BudgetExceededError`
+no tokens are charged. The governing ledger's `usage_unavailable_calls`
+counter (the route's, or the top-level one) increments, its balances read
+as unknown, and every later fresh call against that ledger is refused with
+`BudgetUsageUnavailableError`. Route exhaustion refuses new calls on that route with `BudgetExceededError`
 without affecting other routes.
 
 `budgetSnapshot()` returns per-route balances in a `per_route` map when
@@ -2696,9 +2881,11 @@ per-route budgets are configured. Each entry reports `{spent, remaining,
 closing_remaining, usage_unavailable_calls}`. The terminal budget record
 written at run completion carries the same per-route shape.
 
-Validation at `start_run`: every `per_route` key must name a provider entry
-in the topic's configuration; `reserved_closing_tokens` on a route requires
-`max_total_tokens` on the same route and cannot exceed it.
+Validation at `start_run` (`validate_budget`): a `per_route` key must not be
+blank, and `reserved_closing_tokens` on a route requires `max_total_tokens`
+on the same route and cannot exceed it. Keys are not checked against the
+topic's provider entries; a key that names none is accepted and never
+matches a call.
 
 ### Two partitions
 
@@ -2717,14 +2904,15 @@ per-call reservation estimate. The trigger:
 
 1. Computes `working_limit = limit - reserve`.
 2. Computes `committed = spent + working_reserved + closing_reserved`.
-3. If `working_limit - committed < reservation`:
-   - Writes a `wind_down` journal entry with a budget reading.
-   - Latches `closing_limit = spent + reserve`.
+3. If `working_limit - committed < reservation`, latches
+   `closing_limit = spent + reserve`.
 
-When an agent call triggers this transition, that call is refused with
-`BudgetWindDownError`. When `budgetSnapshot()` triggers the transition,
-the snapshot succeeds and returns a reading with `winding_down: true` —
-it is the next agent call that is refused, not the snapshot itself.
+When an agent call triggers this transition, a `wind_down` journal entry
+is written with a budget reading and that call is refused with
+`BudgetWindDownError`. When `budgetSnapshot()` triggers it, no `wind_down`
+entry is written: the snapshot completes its `budget` entry with
+`winding_down: true` and succeeds, and the next agent call is admitted
+against `closing_limit`.
 
 Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
@@ -2784,7 +2972,7 @@ this run as in-process sleeps.
 A timer parks the run when all three hold:
 
 1. Remaining sleep ≥ `PARK_TIMER_THRESHOLD_MS`.
-2. No other timer is armed (`pending_timers` is empty).
+2. No other timer is armed (`armed_timers` is empty).
 3. No host work is outstanding (`in_flight == 0`).
 
 ### How parking works
@@ -2824,8 +3012,10 @@ A replayed timer entry in status `started` re-arms with remaining time:
 
 ### Boot recovery
 
-At gateway startup, `interrupt_running_workflow_runs` bulk-transitions
-all `running` runs to `interrupted`. The wake loop's first pass
+At gateway startup, `record_gateway_interruption` appends an interruption
+record (`detected_at`, `run_state`) to the `interruptions_json` of every
+`running` and `parked` run, then transitions the `running` runs to
+`interrupted`; parked runs stay parked. The wake loop's first pass
 (immediate at spawn) picks these up alongside due parked runs and
 relaunches them by replay.
 
@@ -2866,8 +3056,10 @@ agent granted the `workflow_hold` tool lists the open holds in its topic
 the set), the answering session recorded; the script names no decider. An
 answer outside the set is refused with feedback and the hold keeps waiting.
 The run resumes with `{ verdict }`; cancelling the run releases its holds.
-The raise, the answer and each refused answer are journalled, and a
-replayed `hold` returns its recorded verdict. A hold differs from
+The raise and the answer are journalled (the `hold` entry, settled by the
+waiting run); each refused answer is stored in
+`workflow_run_hold_rejections` and shown in the hold projection's
+`rejections`; a replayed `hold` returns its recorded verdict. A hold differs from
 `awaitEvent` in who validates the reply: the engine checks the answer
 against the declared set, so a script never loops over events to find an
 acceptable one. Reach for `hold` whenever the run needs an approve/postpone,
@@ -3226,15 +3418,18 @@ workflow in the topic.
 
 Each shipped skill carries its own workflows: the development-process
 skills — commission, maestro, assembly, and shakedown — carry their
-pipelines and waves, and the research skill carries its sweep. When a
-skill is active on a session, its carried workflows become available, and any available
-workflow starts by name through `workflow_run`. The research skill
-(`shipped/skills/research/`) carries `research-sweep`.
+pipelines and waves, and the research skill carries its sweep. A
+session's effective workflows (`workflow::list_scripts_for_session`) are
+the topic's saved scripts plus the workflows carried by every skill
+`discover_available_for_session` returns for it — available, not only
+activated. `workflow_list` projects that list, and `workflow_run` starts
+any entry by `name`. Starting a carried workflow does not activate its
+skill. The research skill (`shipped/skills/research/`) carries
+`research-sweep`.
 
 ### Running a research sweep
 
-Activate the research skill on a session (via `activate_skill`), then
-dispatch its carried workflow with `workflow_run`:
+Start the carried workflow with `workflow_run`:
 
 ```json
 { "name": "research-sweep", "args": { "subject": "…", "purpose": "…", "maxSources": 8 } }

@@ -415,7 +415,7 @@ context — enforcement is handled at the dispatch/permission seam via
 
 `CreateConversationRequest` (`swage-protocol/src/client/conversation.rs`)
 carries `#[serde(deny_unknown_fields)]`. Its only fields are
-`selected_model_id` and `agent_id` (both optional). Any unrecognised field —
+`selected_model_id`, `agent_id` and `effort` (all optional). Any unrecognised field —
 including `topic_id` — is rejected at deserialisation as a 422 error. This
 is a structural guarantee from `deny_unknown_fields`, not a
 topic_id-specific validation.

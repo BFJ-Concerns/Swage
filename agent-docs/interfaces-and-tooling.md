@@ -989,8 +989,10 @@ Conversation links use `/conversations/{id}` and
 `/conversations/{id}/surfaces/{surface_id}`. Browser back/forward navigation
 to a conversation behaves as follows:
 
-- **Already active:** calls `checkConversationExists` — a lightweight `GET`
-  that confirms the conversation exists without re-fetching it. On 404,
+- **Already active:** calls `checkConversationExists`, which `App.svelte`
+  implements as a full `getConversation` fetch whose result is discarded:
+  it confirms the conversation still exists without replacing the loaded
+  state. On 404,
   clears the active conversation and falls back to root with a not-found
   notice. On transient failure (non-404), the conversation is kept and the
   error is swallowed.
