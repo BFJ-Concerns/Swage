@@ -273,7 +273,8 @@ impl SessionAnswers {
                 QuestionSubject::Location { path, access } => Some((PathBuf::from(path), *access)),
                 QuestionSubject::ToolCall { .. }
                 | QuestionSubject::Site { .. }
-                | QuestionSubject::Unsandboxed => None,
+                | QuestionSubject::Unsandboxed
+                | QuestionSubject::Unrestricted => None,
             })
             .collect()
     }

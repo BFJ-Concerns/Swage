@@ -65,6 +65,10 @@ pub struct MemoryReadTool;
 
 #[async_trait]
 impl Tool for MemoryReadTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         MEMORY_READ_TOOL
     }

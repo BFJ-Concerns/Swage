@@ -17,6 +17,10 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) permissions: WorkspacePermissionSummary,
     pub(crate) active_workspace: Option<TrustedWorkspacePath>,
     pub(crate) attachments: Vec<TrustedWorkspacePath>,
+    /// Every attachment declared read-only, trusted or not. A sandbox mount
+    /// that writes over one holds it read-only, as the file tools refuse a
+    /// write there; a read answer holds nothing read-only.
+    pub(crate) read_only_limits: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +346,24 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
     Ok(())
 }
 
+/// The session's preset and the settings that relax its questions, as a
+/// turn under `config` applies them. Skipping permissions, in the turn's
+/// configuration or the gateway's, skips questions and nothing else: the
+/// grants still decide every call.
+pub(crate) fn session_policy(
+    config: &swage_config::ResolvedConfig,
+    startup_config: &swage_config::ResolvedConfig,
+) -> swage_tool::session_policy::SessionPolicy {
+    let skip_questions =
+        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    swage_tool::session_policy::SessionPolicy {
+        preset: config.permission_preset,
+        sandbox_enabled: config.sandbox.enabled,
+        skip_questions,
+        allow_unanswered_unattended: skip_questions,
+    }
+}
+
 /// The permission configuration a turn's dispatcher runs under. A tool the
 /// person has already allowed for this session leaves the approval list, so
 /// its calls run without a question.
@@ -350,14 +372,7 @@ pub(super) fn build_permission_config(
     startup_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
 ) -> PermissionConfig {
-    let skip_questions =
-        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
-    let policy = swage_tool::session_policy::SessionPolicy {
-        preset: Default::default(),
-        sandbox_enabled: config.sandbox.enabled,
-        skip_questions,
-        allow_unanswered_unattended: skip_questions,
-    };
+    let policy = session_policy(config, startup_config);
 
     let mut deny = config.tools.permissions.deny.clone();
     for entry in &startup_config.tools.permissions.deny {

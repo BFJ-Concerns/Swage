@@ -719,6 +719,8 @@ pub(crate) fn build_sandbox_config(
         builder = builder.read_only_path(&working_directory);
     }
 
+    // Read-only grants are mounted once every writable mount is known.
+    let mut read_only: Vec<PathBuf> = Vec::new();
     if let Some(policy) = workspace_policy {
         for grant in &policy.attachments {
             let path = sandbox_path(&grant.path);
@@ -745,7 +747,7 @@ pub(crate) fn build_sandbox_config(
                 writable.push(path.clone());
                 granted.push(path);
             } else if grant.can_read {
-                builder = builder.read_only_path(&path);
+                read_only.push(path.clone());
                 granted.push(path);
             }
         }
@@ -756,7 +758,8 @@ pub(crate) fn build_sandbox_config(
         writable.push(cache);
     }
     if let Some(directory) = temporary_directory(roots, &writable) {
-        builder = builder.write_path(directory);
+        builder = builder.write_path(&directory);
+        writable.push(directory);
     }
     for private in &masked {
         builder = builder.masked_path(private);
@@ -788,9 +791,44 @@ pub(crate) fn build_sandbox_config(
 
     if let Some(directory) = &agent_config.tool_output_directory {
         let directory = sandbox_path(directory);
+        writable.push(directory.clone());
         builder = builder
             .write_path(&directory)
             .tool_output_directory(directory);
+    }
+    // Every writable mount is now known — the workspace, its git metadata,
+    // the caches, temporary space and output storage. A read answer within
+    // one keeps its write; a read-only attachment within one holds there.
+    let limits: Vec<PathBuf> = workspace_policy
+        .map(|policy| {
+            policy
+                .read_only_limits
+                .iter()
+                .map(|path| sandbox_path(path))
+                .collect()
+        })
+        .unwrap_or_default();
+    let limited = |path: &Path| limits.iter().any(|limit| path.starts_with(limit));
+    for path in &read_only {
+        if within_writable(path, writable.iter()) && !limited(path) {
+            continue;
+        }
+        builder = builder.read_only_path(path);
+    }
+    let shown_through = |root: &Path, path: &Path| {
+        path.starts_with(root)
+            && path != root
+            && !masked
+                .iter()
+                .any(|mask| path.starts_with(mask) && !root.starts_with(mask))
+    };
+    for limit in &limits {
+        if read_only.contains(limit) || !limit.exists() {
+            continue;
+        }
+        if writable.iter().any(|root| shown_through(root, limit)) {
+            builder = builder.read_only_path(limit);
+        }
     }
     let mut policy = builder
         .build()
@@ -1155,7 +1193,9 @@ pub(super) fn grant_remembered_locations(
 /// write there (`require_attachment_write_access`). An untrusted attachment
 /// grants nothing, so it reaches the sandbox only this way: read-only, and
 /// only where the writable mount already shows it, with no private place
-/// between them whose mask would hide it.
+/// between them whose mask would hide it. Every read-only attachment is also
+/// kept as a limit, for the writable mounts the sandbox adds of its own —
+/// caches, temporary space, output storage (`build_sandbox_config`).
 pub(super) fn hold_read_only_attachments(
     workspace_policy: &mut Option<TrustedWorkspacePolicy>,
     attachments: &[TrustedWorkspacePath],
@@ -1164,6 +1204,11 @@ pub(super) fn hold_read_only_attachments(
     let Some(policy) = workspace_policy.as_mut() else {
         return;
     };
+    policy.read_only_limits = attachments
+        .iter()
+        .filter(|attachment| !attachment.can_write)
+        .map(|attachment| attachment.path.clone())
+        .collect();
     let writable: Vec<PathBuf> = policy
         .active_workspace
         .iter()
@@ -1581,6 +1626,19 @@ pub(crate) async fn build_gateway_dispatcher(
         Some(filter) => dispatcher.with_advertisement_filter(filter),
         None => dispatcher,
     };
+    // Every call of the turn, and every call made on its behalf, is decided
+    // under the session's preset within the same grants.
+    let call_policy = swage_tool::session_policy::TurnCallPolicy {
+        session: super::workspace::session_policy(config, startup_config),
+        attendance: if agent_config.approval_prompts_enabled {
+            super::TurnAttendance::Attended
+        } else {
+            super::TurnAttendance::Unattended
+        },
+        sandboxed: isolation == ExecutionIsolation::Isolated,
+        caller_reviewed: false,
+    };
+    let dispatcher = dispatcher.with_call_policy(call_policy);
 
     // Calls a host-side tool makes on the session's behalf — a plugin's
     // `callTool` — run through a dispatcher of the same registry and
@@ -1597,7 +1655,8 @@ pub(crate) async fn build_gateway_dispatcher(
         RateLimitConfig::default(),
         Arc::new(LeakDetector::default()),
         false,
-    );
+    )
+    .with_call_policy(call_policy);
     let mut nested_registry = swage_tool::registry::ToolRegistry::new();
     for name in dispatcher
         .registry()
@@ -1627,6 +1686,10 @@ pub(crate) async fn build_gateway_dispatcher(
         Arc::new(LeakDetector::default()),
         false,
     )
+    .with_call_policy(swage_tool::session_policy::TurnCallPolicy {
+        caller_reviewed: true,
+        ..call_policy
+    })
     .with_execution_strategy(Arc::new(GatewayExecutionStrategy::new(
         inner_strategy.clone(),
         ws_tx.clone(),
@@ -3007,6 +3070,7 @@ mod tests {
         let masks = masked_paths(&roots);
         assert!(masks.contains(&sandbox_path(&keys)), "{masks:?}");
         let mut workspace_policy = Some(TrustedWorkspacePolicy {
+            read_only_limits: Vec::new(),
             attachments: attachments.to_vec(),
             ..TrustedWorkspacePolicy::default()
         });
@@ -3053,6 +3117,7 @@ mod tests {
             restricting(&behind_mask),
         ];
         let mut held = Some(TrustedWorkspacePolicy {
+            read_only_limits: Vec::new(),
             attachments: attachments.to_vec(),
             ..TrustedWorkspacePolicy::default()
         });
@@ -3110,6 +3175,82 @@ mod tests {
         assert_eq!(
             expand_ssh_environment("${SWAGE_SURELY_UNSET_VARIABLE}/x"),
             None
+        );
+    }
+
+    #[test]
+    fn a_read_answer_keeps_a_cache_writable_and_a_read_only_attachment_holds_within_it() {
+        use swage_protocol::client::question::{
+            LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        let data_root = home.join(".swage");
+        let cache = home.join(".cache");
+        let packages = cache.join("packages");
+        let reference = cache.join("reference");
+        for path in [&workspace, &data_root, &packages, &reference] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let place = QuestionPlace {
+            session_id: Uuid::from_u128(1),
+            topic_id: None,
+        };
+        let answers = crate::question::SessionAnswers::applying(
+            [RememberedAnswer {
+                subject: QuestionSubject::Location {
+                    path: packages.to_string_lossy().into_owned(),
+                    access: LocationAccess::Read,
+                },
+                remembered_for: RememberedFor::Session {
+                    session_id: place.session_id,
+                },
+            }],
+            &place,
+        );
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: sandbox_path(&data_root),
+            environment: LocationEnvironment::default(),
+        };
+        let declared = [TrustedWorkspacePath {
+            path: reference.clone(),
+            is_trusted: false,
+            can_read: true,
+            can_write: false,
+        }];
+        let masks = masked_paths(&roots);
+        let mut policy = None;
+        grant_remembered_locations(&mut policy, &answers, None, Some(&declared), &masks);
+        hold_read_only_attachments(&mut policy, &declared, &masks);
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            policy.as_ref(),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+
+        assert!(
+            sandbox.write_paths.contains(&sandbox_path(&cache)),
+            "{:?}",
+            sandbox.write_paths
+        );
+        assert!(
+            !sandbox.read_only_paths.contains(&sandbox_path(&packages)),
+            "a read answer within the cache does not take its write away: {:?}",
+            sandbox.read_only_paths
+        );
+        assert!(
+            sandbox.read_only_paths.contains(&sandbox_path(&reference)),
+            "a read-only attachment within the cache holds there: {:?}",
+            sandbox.read_only_paths
         );
     }
 }

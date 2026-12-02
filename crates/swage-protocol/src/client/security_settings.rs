@@ -13,6 +13,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::access::AccessGateMode;
+use super::permission::PermissionPreset;
 use super::settings::{RequireApprovalEntry, SandboxNetwork};
 
 /// The scope a set of security settings belongs to.
@@ -47,6 +48,9 @@ pub enum SecurityCheck {
     /// The token a client must carry to reach a gateway bound beyond
     /// loopback. Install-wide: it admits a client before any topic is chosen.
     AccessGate,
+    /// The preset a new session starts under: workspace asks at the
+    /// boundary and runs sandboxed.
+    SessionPreset,
 }
 
 /// One check standing below the shipped default, and where it was relaxed.
@@ -73,6 +77,12 @@ pub struct EffectiveSecurityChecks {
     pub require_approval: Vec<RequireApprovalEntry>,
     /// How a binding beyond loopback gates requests; loopback is never gated.
     pub access_gate: AccessGateMode,
+    /// The preset a new session in the scope starts under.
+    pub permission_preset: PermissionPreset,
+    /// Whether `dangerously_skip_permissions` is set for the scope or the
+    /// gateway: questions are skipped, while the grants still decide every
+    /// call.
+    pub questions_skipped: bool,
 }
 
 /// What one scope's own configuration says. Each field is absent where the
@@ -95,6 +105,9 @@ pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub access_gate: Option<AccessGateMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_preset: Option<PermissionPreset>,
 }
 
 /// A scope's security settings as the settings surface reads them.
@@ -145,6 +158,13 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional)]
     pub access_gate: Option<Option<AccessGateMode>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional)]
+    pub permission_preset: Option<Option<PermissionPreset>>,
 }
 
 // Serde calls this only for a present field, preserving explicit null as

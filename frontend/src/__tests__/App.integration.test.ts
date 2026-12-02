@@ -463,7 +463,7 @@ describe("App", () => {
   });
 
   it("starts a general-assistant session from the front door and creates it on the first message", async () => {
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace", 
       id: "conv-general",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -524,7 +524,7 @@ describe("App", () => {
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockImplementation(
       async (topicId) => topicId === topic.id ? [agent] : [],
     );
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
       id: "conv-topic-reviewer",
       topic_id: topic.id,
       agent_id: agent.id,
@@ -616,7 +616,7 @@ describe("App", () => {
     flushSync(() => allSessions!.click());
     await settleUi();
 
-    resolveCreation({
+    resolveCreation({ permission_preset: "workspace", 
       id: "conv-late",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -931,7 +931,7 @@ describe("App", () => {
       );
 
     const deletedConversation = makeConversationSummary({ id: "deleted-id" });
-    const replacementConversation: ConversationResponse = {
+    const replacementConversation: ConversationResponse = { permission_preset: "workspace", 
       id: "replacement-id",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1299,7 +1299,7 @@ describe("App", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(makeSettings({
       global: entry, "topic-a": entry,
     }));
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1325,7 +1325,7 @@ describe("App", () => {
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
     const entry = { provider_id: "local", model_id: "wire", aliases: [], generation_preset: null, default_effort: null };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(makeSettings({ global: entry }));
-    if (model) vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    if (model) vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1366,7 +1366,7 @@ describe("App", () => {
     vi.mocked(settingsApi.saveSettings).mockResolvedValue(saved);
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]).mockResolvedValueOnce([{ ...topic, effective_default_model: "new-model" }]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValue([]);
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
       id: "created-topic-session", topic_id: topic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1403,7 +1403,7 @@ describe("App", () => {
 
   it("creates and navigates on the first send from a sidebar draft", async () => {
     const defaultTopic = makeTopic({ effective_default_model: "local:reasoning" });
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace", 
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1459,7 +1459,7 @@ describe("App", () => {
   it("offers the agent choice in the draft opened by either New control", async () => {
     const defaultTopic = makeTopic();
     const existing = makeConversationSummary({ id: "conv-existing" });
-    const createdFromChannel: ConversationResponse = {
+    const createdFromChannel: ConversationResponse = { permission_preset: "workspace", 
       id: "conv-channel-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1467,7 +1467,7 @@ describe("App", () => {
       created_at: "2026-04-07T12:03:00Z",
       last_activity: "2026-04-07T12:03:00Z",
     };
-    const createdFromSidebar: ConversationResponse = {
+    const createdFromSidebar: ConversationResponse = { permission_preset: "workspace", 
       id: "conv-sidebar-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1529,7 +1529,7 @@ describe("App", () => {
 
   it("connects exactly once when the composer auto-creates a conversation", async () => {
     const defaultTopic = makeTopic();
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace", 
       id: "conv-auto",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1567,7 +1567,7 @@ describe("App", () => {
 
   it("creates the conversation under the agent chosen in the composer", async () => {
     const defaultTopic = makeTopic();
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace", 
       id: "conv-agent",
       agent_id: "gateway",
       agent_display_name: "Swage default",

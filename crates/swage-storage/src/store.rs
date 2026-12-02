@@ -169,6 +169,13 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         workspace_id: Option<Uuid>,
     ) -> Result<Session, StorageError>;
+    /// Keep the preset the session runs under: the default it started with,
+    /// or the one the person switched it to.
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
         id: Uuid,
@@ -1988,6 +1995,13 @@ mod tests {
             &self,
             _: Uuid,
             _: Option<Uuid>,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn set_session_permission_preset(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::permission::PermissionPreset,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }

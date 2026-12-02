@@ -116,6 +116,8 @@ pub struct ClientSurface {
     save_settings: settings::SaveSettingsRequest,
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
+    switch_permission_preset: permission::SwitchPermissionPresetRequest,
+    permission_preset: permission::PermissionPresetResponse,
     access_status: access::AccessStatusResponse,
     pairing_code: access::PairingCodeResponse,
     pair_client_request: access::PairClientRequest,

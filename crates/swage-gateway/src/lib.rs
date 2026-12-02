@@ -72,6 +72,7 @@ pub mod memory_curation;
 pub mod onboarding;
 pub mod operator;
 pub mod page_token;
+mod permission_preset;
 pub mod plugin;
 pub mod presence;
 pub mod provider_credential_exposure;

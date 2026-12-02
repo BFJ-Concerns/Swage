@@ -29,16 +29,33 @@ pub enum CallEffect {
     Observe,
     /// Can change state outside the conversation.
     Act,
+    /// Runs commands or code that the turn's sandbox confines. Outside the
+    /// sandbox nothing confines it, so a session that asks reviews each call.
+    Run,
 }
 
 /// Inputs resolved for a session. The person's confirmation of a switch to
 /// unrestricted precedes storing the selection. A requested sandbox that
 /// fails to start still goes through the sandbox failure decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionPolicy {
     pub preset: PermissionPreset,
     pub sandbox_enabled: bool,
     pub skip_questions: bool,
     pub allow_unanswered_unattended: bool,
+}
+
+/// A session's policy as one turn's dispatcher applies it to every call:
+/// who can answer the turn, and whether its commands run in the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnCallPolicy {
+    pub session: SessionPolicy,
+    pub attendance: TurnAttendance,
+    pub sandboxed: bool,
+    /// The calls are made by another call the session already let run — a
+    /// Python program's calls to tools — whose review covers them. Grants
+    /// and the preset's refusals still apply to each.
+    pub caller_reviewed: bool,
 }
 
 /// The root to use for a file operation, or () for a browser destination.
@@ -73,8 +90,8 @@ impl SessionPolicy {
     ) -> Result<PermissionCheckResult, ToolError> {
         use PermissionCheckResult::{Allowed, RequiresApproval};
         let review = check_permission(grants, tool.name())?;
-        let acts = tool.effect(args) == CallEffect::Act;
-        if acts && !self.preset.allows_changes() {
+        let effect = tool.effect(args);
+        if effect != CallEffect::Observe && !self.preset.allows_changes() {
             return Err(ToolError::PermissionDenied {
                 name: tool.name().into(),
                 reason: PermissionDeniedReason::ReadOnlySession,
@@ -83,7 +100,7 @@ impl SessionPolicy {
         if !self.reviews_calls() || attendance == TurnAttendance::Unattended {
             return Ok(Allowed);
         }
-        let review = if acts && !sandboxed && review == Allowed {
+        let review = if effect == CallEffect::Run && !sandboxed && review == Allowed {
             RequiresApproval {
                 timeout_secs: None,
                 timeout_policy: None,
@@ -150,7 +167,9 @@ impl SessionPolicy {
         }
     }
 
-    fn unanswered<T>(
+    /// What happens to reach nobody has answered for: a location or site
+    /// outside the session's grants and remembered answers.
+    pub fn unanswered<T>(
         &self,
         target: T,
         subject: QuestionSubject,
@@ -167,5 +186,205 @@ impl SessionPolicy {
             (_, TurnAttendance::Attended) if !self.skip_questions => Reach::Ask(subject),
             _ => Reach::AllowAndRecord(target, subject),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    use super::*;
+    use crate::context::ToolContext;
+    use crate::permission::RequireApprovalEntry;
+
+    struct Probe {
+        name: &'static str,
+        effect: CallEffect,
+    }
+
+    #[async_trait]
+    impl Tool for Probe {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "probe"
+        }
+        fn effect(&self, _params: &Value) -> CallEffect {
+            self.effect
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _params: Value,
+            _ctx: &dyn ToolContext,
+        ) -> Result<Value, ToolError> {
+            Ok(Value::Null)
+        }
+    }
+
+    const READ: Probe = Probe {
+        name: "file_read",
+        effect: CallEffect::Observe,
+    };
+    const WRITE: Probe = Probe {
+        name: "file_write",
+        effect: CallEffect::Act,
+    };
+    const SHELL: Probe = Probe {
+        name: "shell",
+        effect: CallEffect::Run,
+    };
+
+    fn grants(allow: &[&str], deny: &[&str], approve: &[&str]) -> PermissionConfig {
+        PermissionConfig {
+            allow: allow.iter().map(|tool| tool.to_string()).collect(),
+            deny: deny.iter().map(|tool| tool.to_string()).collect(),
+            bundles: HashMap::new(),
+            require_approval: approve
+                .iter()
+                .map(|tool| RequireApprovalEntry {
+                    tool_name: tool.to_string(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn policy(preset: PermissionPreset, skip_questions: bool) -> SessionPolicy {
+        SessionPolicy {
+            preset,
+            sandbox_enabled: true,
+            skip_questions,
+            allow_unanswered_unattended: skip_questions,
+        }
+    }
+
+    fn check(
+        policy: SessionPolicy,
+        grants: &PermissionConfig,
+        tool: &Probe,
+        sandboxed: bool,
+    ) -> Result<PermissionCheckResult, ToolError> {
+        policy.check_call(
+            grants,
+            tool,
+            &Value::Null,
+            TurnAttendance::Attended,
+            sandboxed,
+            |_| false,
+        )
+    }
+
+    fn asks(result: Result<PermissionCheckResult, ToolError>) -> bool {
+        matches!(result, Ok(PermissionCheckResult::RequiresApproval { .. }))
+    }
+
+    #[test]
+    fn a_read_only_session_refuses_acting_and_running_but_reads() {
+        let read_only = policy(PermissionPreset::ReadOnly, false);
+        let all = grants(&["*"], &[], &[]);
+        assert_eq!(
+            check(read_only, &all, &READ, true).unwrap(),
+            PermissionCheckResult::Allowed
+        );
+        for tool in [&WRITE, &SHELL] {
+            assert!(matches!(
+                check(read_only, &all, tool, true),
+                Err(ToolError::PermissionDenied {
+                    reason: PermissionDeniedReason::ReadOnlySession,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_workspace_session_asks_about_commands_only_outside_the_sandbox() {
+        let workspace = policy(PermissionPreset::Workspace, false);
+        let all = grants(&["*"], &[], &[]);
+        assert!(!asks(check(workspace, &all, &SHELL, true)));
+        assert!(!asks(check(workspace, &all, &WRITE, false)));
+        assert!(asks(check(workspace, &all, &SHELL, false)));
+    }
+
+    #[test]
+    fn relaxing_questions_never_widens_the_grants() {
+        let denied = grants(&["*"], &["shell"], &["file_write"]);
+        let narrow = grants(&["file_read"], &[], &[]);
+        for policy in [
+            policy(PermissionPreset::Unrestricted, false),
+            policy(PermissionPreset::Workspace, true),
+        ] {
+            assert!(check(policy, &denied, &SHELL, false).is_err());
+            assert!(check(policy, &narrow, &WRITE, false).is_err());
+            assert_eq!(
+                check(policy, &denied, &WRITE, false).unwrap(),
+                PermissionCheckResult::Allowed,
+                "an approval entry asks nothing when questions are relaxed"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_or_a_reviewed_caller_passes_the_review() {
+        let workspace = policy(PermissionPreset::Workspace, false);
+        let gated = grants(&["*"], &[], &["file_write"]);
+        let answered = workspace.check_call(
+            &gated,
+            &WRITE,
+            &Value::Null,
+            TurnAttendance::Attended,
+            true,
+            |_| true,
+        );
+        assert_eq!(answered.unwrap(), PermissionCheckResult::Allowed);
+        let unattended = workspace.check_call(
+            &gated,
+            &WRITE,
+            &Value::Null,
+            TurnAttendance::Unattended,
+            true,
+            |_| false,
+        );
+        assert_eq!(unattended.unwrap(), PermissionCheckResult::Allowed);
+    }
+
+    #[test]
+    fn reach_nobody_answered_for_follows_the_preset() {
+        let site = || QuestionSubject::Site {
+            host: "example.org".into(),
+        };
+        let attended = TurnAttendance::Attended;
+        let unattended = TurnAttendance::Unattended;
+        assert!(matches!(
+            policy(PermissionPreset::Workspace, false).unanswered((), site(), attended),
+            Reach::Ask(_)
+        ));
+        assert!(matches!(
+            policy(PermissionPreset::Workspace, false).unanswered((), site(), unattended),
+            Reach::Refuse(_)
+        ));
+        assert!(matches!(
+            policy(PermissionPreset::ReadOnly, true).unanswered((), site(), attended),
+            Reach::Refuse(_)
+        ));
+        assert!(matches!(
+            policy(PermissionPreset::Unrestricted, false).unanswered((), site(), unattended),
+            Reach::AllowAndRecord((), _)
+        ));
+    }
+
+    #[test]
+    fn only_a_session_that_is_not_unrestricted_asks_for_the_sandbox() {
+        assert!(policy(PermissionPreset::Workspace, false).requests_sandbox());
+        assert!(policy(PermissionPreset::ReadOnly, false).requests_sandbox());
+        assert!(!policy(PermissionPreset::Unrestricted, false).requests_sandbox());
     }
 }

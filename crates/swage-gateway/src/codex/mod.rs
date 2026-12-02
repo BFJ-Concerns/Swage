@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::state::AppState;
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::provider_signin::{
     ProviderAccount, ProviderSignInState, ProviderSignInStatus, SignInMethod,
     StartProviderSignInRequest, StartProviderSignInResponse,
@@ -267,6 +268,7 @@ async fn run_turn_inner(
         .storage
         .get_codex_tools_json(request.thread_id)
         .await?;
+    let preset = request.agent_config.permission_preset;
     let codex_thread_id =
         match stored_thread_id.filter(|_| stored_tools_json.as_deref() == Some(&tools_json)) {
             Some(thread_id) => {
@@ -302,7 +304,7 @@ async fn run_turn_inner(
             None => {
                 let start_request = json!({
                     "model": request.model,
-                    "sandbox": sandbox_mode(&request.permissions),
+                    "sandbox": sandbox_mode(&request.permissions, preset),
                     "approvalPolicy": "on-request",
                     "cwd": request.agent_config.working_directory,
                     "developerInstructions": developer_instructions,
@@ -357,7 +359,11 @@ async fn run_turn_inner(
             }
         };
 
-    let sandbox_policy = sandbox_policy(&request.permissions, &request.agent_config.allowed_paths);
+    let sandbox_policy = sandbox_policy(
+        &request.permissions,
+        preset,
+        &request.agent_config.allowed_paths,
+    );
     let validator = request
         .agent_config
         .output_schema
@@ -745,8 +751,12 @@ fn render_context(messages: &[ChatMessage]) -> String {
         .join("\n\n")
 }
 
-fn sandbox_mode(permissions: &PermissionConfig) -> &'static str {
-    if permits(permissions, "shell")
+/// Codex writes within the workspace only where the session's preset allows
+/// changes and a write-capable tool is granted without asking.
+fn sandbox_mode(permissions: &PermissionConfig, preset: PermissionPreset) -> &'static str {
+    if !preset.allows_changes() {
+        "read-only"
+    } else if permits(permissions, "shell")
         || permits(permissions, "file_write")
         || permits(permissions, "file_edit")
     {
@@ -756,8 +766,12 @@ fn sandbox_mode(permissions: &PermissionConfig) -> &'static str {
     }
 }
 
-fn sandbox_policy(permissions: &PermissionConfig, roots: &[std::path::PathBuf]) -> Value {
-    if sandbox_mode(permissions) == "workspace-write" {
+fn sandbox_policy(
+    permissions: &PermissionConfig,
+    preset: PermissionPreset,
+    roots: &[std::path::PathBuf],
+) -> Value {
+    if sandbox_mode(permissions, preset) == "workspace-write" {
         json!({"type":"workspaceWrite","writableRoots":roots,"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true})
     } else {
         json!({"type":"readOnly","networkAccess":false})
@@ -1970,14 +1984,22 @@ mod tests {
 
     #[test]
     fn sandbox_defaults_to_read_only_without_mutation_grants() {
-        let policy = sandbox_policy(&permissions(&["file_read"], &[]), &["/work".into()]);
+        let policy = sandbox_policy(
+            &permissions(&["file_read"], &[]),
+            PermissionPreset::Workspace,
+            &["/work".into()],
+        );
         assert_eq!(policy["type"], "readOnly");
         assert_eq!(policy["networkAccess"], false);
     }
 
     #[test]
     fn workspace_write_never_opens_network_or_tmp() {
-        let policy = sandbox_policy(&permissions(&["file_write"], &[]), &["/work".into()]);
+        let policy = sandbox_policy(
+            &permissions(&["file_write"], &[]),
+            PermissionPreset::Workspace,
+            &["/work".into()],
+        );
         assert_eq!(policy["type"], "workspaceWrite");
         assert_eq!(policy["writableRoots"], json!(["/work"]));
         assert_eq!(policy["networkAccess"], false);
@@ -1989,6 +2011,17 @@ mod tests {
     fn approval_gated_mutation_does_not_widen_sandbox() {
         let policy = sandbox_policy(
             &permissions(&["file_read"], &["file_write"]),
+            PermissionPreset::Workspace,
+            &["/work".into()],
+        );
+        assert_eq!(policy["type"], "readOnly");
+    }
+
+    #[test]
+    fn a_read_only_session_keeps_codex_read_only_whatever_it_is_granted() {
+        let policy = sandbox_policy(
+            &permissions(&["file_write", "shell"], &[]),
+            PermissionPreset::ReadOnly,
             &["/work".into()],
         );
         assert_eq!(policy["type"], "readOnly");

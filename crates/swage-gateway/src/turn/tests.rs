@@ -3740,6 +3740,7 @@ impl SessionStore for MockStorage {
             metadata: session.metadata,
             selected_model_id: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
+            permission_preset: None,
         };
         self.db.lock().await.sessions.insert(s.id, s.clone());
         Ok(s)
@@ -4000,6 +4001,23 @@ impl SessionStore for MockStorage {
             })?;
         session.selected_model_id = selected_model_id;
         session.updated_at = chrono::Utc::now();
+        Ok(session.clone())
+    }
+
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.permission_preset = Some(preset);
         Ok(session.clone())
     }
 
@@ -7510,6 +7528,9 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
     let _guard = SwageHomeGuard::isolate();
     let mut config = codex_turn_config();
     config.sandbox.enabled = true;
+    // A read-only session keeps Codex's own sandbox read-only, whatever the
+    // grants would otherwise open.
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
     assert!(!config.sandbox.allow_degraded_execution);
     let (mut state, session_id) = make_state_with_config(Vec::new(), config).await;
 
@@ -18380,6 +18401,7 @@ fn sandbox_config_skips_missing_trusted_workspace_paths() {
     let agent_config = AgentConfig::new("agent")
         .with_workspace(&working_directory, vec![working_directory.clone()]);
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -18640,6 +18662,7 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
     // The grant's own route: a trusted workspace at `~/.ssh` held read-only
     // reopens it read-only beside its mask, and writes nothing.
     let read_only_policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: false,
@@ -19189,6 +19212,7 @@ fn worker_placement_replaces_other_filesystem_authority() {
     let agent_config =
         AgentConfig::new("worker").with_workspace(&placement, vec![placement.clone()]);
     let mut policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -19288,6 +19312,7 @@ fn agent_workspace_uses_active_workspace_and_attachment_grants() {
     std::fs::create_dir_all(&attachment_workspace).unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -19987,6 +20012,7 @@ fn operator_guidance_reads_global_before_trusted_workspace() {
     std::fs::write(workspace.path().join("AGENTS.md"), "WORKSPACE GUIDANCE").unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), true)),
         ..Default::default()
     };
@@ -20011,6 +20037,7 @@ fn operator_guidance_ignores_untrusted_workspace() {
     std::fs::write(workspace.path().join("AGENTS.md"), "MUST NOT APPEAR").unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), false)),
         ..Default::default()
     };
@@ -20032,6 +20059,7 @@ fn operator_guidance_absent_files_contribute_nothing() {
     let workspace = tempfile::tempdir().unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), true)),
         ..Default::default()
     };
@@ -20050,6 +20078,7 @@ fn operator_guidance_includes_trusted_attachments_once() {
     std::fs::write(attachment.path().join("AGENTS.md"), "ATTACHED").unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         active_workspace: Some(guidance_workspace(active.path(), true)),
         attachments: vec![
             guidance_workspace(active.path(), true),
@@ -23088,8 +23117,12 @@ async fn operation_outcome_turn(
     Vec<ServerEvent>,
     Vec<CompletionRequest>,
 ) {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
+    // Host tools run unsandboxed here; an unrestricted session runs them
+    // without asking.
+    let config = swage_config::ResolvedConfig {
+        permission_preset: swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        ..Default::default()
+    };
     Box::pin(operation_outcome_turn_with_config(
         calls,
         config,
@@ -25235,6 +25268,7 @@ async fn orientation_environment_includes_subdirectory_placement_with_its_write_
     let topic = storage.general_scope().await.unwrap();
     let mut session = storage.create_session(new_session(topic.id)).await.unwrap();
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
         attachments: vec![TrustedWorkspacePath {
             path: parent,
             is_trusted: true,

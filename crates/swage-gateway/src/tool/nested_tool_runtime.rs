@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use swage_core::extract_tool_result_metadata;
+use swage_protocol::client::question::QuestionSubject;
 use swage_python::worker_protocol::WorkerToolError;
 use swage_storage::model::NewToolCall;
 use swage_storage::store::Storage;
@@ -177,6 +178,16 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                             }
                             _ => None,
                         };
+                        // Reach nobody answered for is the preset's to
+                        // decide: an unrestricted session allows it and
+                        // records it, as the turn's own gate does.
+                        let root = match root {
+                            Some(root) => Some(root),
+                            None => {
+                                self.allowed_unanswered(&ctx, &path, access, tool_name)
+                                    .await
+                            }
+                        };
                         if let Some(root) = root {
                             let mut allowed = ctx.clone();
                             allowed.allowed_paths.push(root);
@@ -279,6 +290,57 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
 }
 
 impl NestedToolRuntime {
+    /// The location itself, where the session's preset allows reach nobody
+    /// answered for; the allowance is recorded before the call runs, and a
+    /// record that cannot be written allows nothing.
+    async fn allowed_unanswered(
+        &self,
+        ctx: &SerializableToolContext,
+        path: &str,
+        access: swage_protocol::client::question::LocationAccess,
+        tool_name: &str,
+    ) -> Option<std::path::PathBuf> {
+        use swage_tool::session_policy::Reach;
+        let policy = self.dispatcher.call_policy()?;
+        let subject = QuestionSubject::Location {
+            path: path.to_string(),
+            access,
+        };
+        let Reach::AllowAndRecord((), subject) =
+            policy.session.unanswered((), subject, policy.attendance)
+        else {
+            return None;
+        };
+        let recorded = self
+            .storage
+            .create_audit_event(swage_storage::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Uuid::parse_str(ctx.session_id()).ok(),
+                entity_kind: "turn".into(),
+                entity_id: self.turn_id.to_string(),
+                event_kind: "reach_allowed_unanswered".into(),
+                summary: format!(
+                    "{tool_name} allowed to {access} {path} without a question, under the {} preset",
+                    policy.session.preset.describe()
+                ),
+                metadata: serde_json::json!({
+                    "tool": tool_name,
+                    "parent_call_id": self.parent_call_id,
+                    "subject": subject,
+                    "preset": policy.session.preset,
+                    "skip_questions": policy.session.skip_questions,
+                }),
+            })
+            .await;
+        match recorded {
+            Ok(_) => Some(std::path::PathBuf::from(path)),
+            Err(error) => {
+                tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
+                None
+            }
+        }
+    }
+
     /// Settle the call's row and tell the client it ended. The settlement's
     /// failure is returned, never dropped: the caller decides what a call
     /// with no recorded outcome means to the model.

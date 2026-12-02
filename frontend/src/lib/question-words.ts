@@ -14,7 +14,7 @@ const REACH: Record<Exclude<AnswerScope, "once">, string> = {
 
 /** The card's button for allowing `subject` with `scope`. */
 export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string {
-  if (scope === "once") return "Allow once";
+  if (scope === "once") return subject.kind === "unrestricted" ? "Switch" : "Allow once";
   const reach = REACH[scope];
   switch (subject.kind) {
     case "tool_call":
@@ -25,6 +25,8 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
       return `Allow ${subject.host} ${reach}`;
     case "unsandboxed":
       return `Run without the sandbox ${reach}`;
+    case "unrestricted":
+      return "Switch, and don't ask again";
   }
 }
 
@@ -39,6 +41,8 @@ export function allowedWords(subject: QuestionSubject): string {
       return `Use the browser on ${subject.host}`;
     case "unsandboxed":
       return "Run commands without the sandbox";
+    case "unrestricted":
+      return "Switch a session to unrestricted without confirming";
   }
 }
 

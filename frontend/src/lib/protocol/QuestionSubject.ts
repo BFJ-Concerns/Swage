@@ -4,4 +4,4 @@ import type { LocationAccess } from "./LocationAccess";
 /**
  * What the person is asked to allow.
  */
-export type QuestionSubject = { "kind": "tool_call", tool: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" };
+export type QuestionSubject = { "kind": "tool_call", tool: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };

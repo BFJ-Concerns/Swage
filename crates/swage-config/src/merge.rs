@@ -282,6 +282,9 @@ pub struct PartialConfig {
     /// Mirrors `ResolvedConfig::dangerously_skip_permissions`.
     #[serde(default)]
     pub dangerously_skip_permissions: Option<bool>,
+    /// Mirrors `ResolvedConfig::permission_preset`.
+    #[serde(default)]
+    pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +325,7 @@ impl From<ResolvedConfig> for PartialConfig {
             instructions: _,
             instruction_sources: _,
             dangerously_skip_permissions,
+            permission_preset,
         } = r;
         PartialConfig {
             server: Some(PartialServerConfig {
@@ -502,6 +506,7 @@ impl From<ResolvedConfig> for PartialConfig {
                     }),
             }),
             dangerously_skip_permissions: Some(dangerously_skip_permissions),
+            permission_preset: Some(permission_preset),
         }
     }
 }
@@ -788,6 +793,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
         dangerously_skip_permissions: overlay
             .dangerously_skip_permissions
             .or(base.dangerously_skip_permissions),
+        permission_preset: overlay.permission_preset.or(base.permission_preset),
     }
 }
 
@@ -1080,6 +1086,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         instructions: String::new(),
         instruction_sources: Vec::new(),
         dangerously_skip_permissions: partial.dangerously_skip_permissions.unwrap_or(false),
+        permission_preset: partial.permission_preset.unwrap_or_default(),
     }
 }
 

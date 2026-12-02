@@ -50,6 +50,9 @@ pub enum QuestionSubject {
     Site { host: String },
     /// Running the turn's commands without the sandbox.
     Unsandboxed,
+    /// Switching a session to the unrestricted preset, where it asks
+    /// nothing and runs its commands without the sandbox.
+    Unrestricted,
 }
 
 /// The kinds of question, for a setting or a record that is kept per kind.
@@ -60,6 +63,7 @@ pub enum QuestionKind {
     Location,
     Site,
     Unsandboxed,
+    Unrestricted,
 }
 
 impl QuestionKind {
@@ -69,6 +73,7 @@ impl QuestionKind {
             Self::Location => "location",
             Self::Site => "site",
             Self::Unsandboxed => "unsandboxed",
+            Self::Unrestricted => "unrestricted",
         }
     }
 }
@@ -255,6 +260,7 @@ impl QuestionSubject {
             Self::Location { .. } => QuestionKind::Location,
             Self::Site { .. } => QuestionKind::Site,
             Self::Unsandboxed => QuestionKind::Unsandboxed,
+            Self::Unrestricted => QuestionKind::Unrestricted,
         }
     }
 
@@ -277,6 +283,8 @@ impl QuestionSubject {
             // Asked once and kept for the session. Running a topic or the
             // install without the sandbox is a setting, not an answer.
             Self::Unsandboxed => &[AnswerScope::Session],
+            // Confirmed for this switch, or never asked again.
+            Self::Unrestricted => &[AnswerScope::Once, AnswerScope::Everywhere],
         };
         kind_offers
             .iter()
@@ -304,11 +312,13 @@ impl QuestionSubject {
             }
             (Self::Site { host }, Self::Site { host: asked }) => host == asked,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
+            (Self::Unrestricted, Self::Unrestricted) => true,
             (
                 Self::ToolCall { .. }
                 | Self::Location { .. }
                 | Self::Site { .. }
-                | Self::Unsandboxed,
+                | Self::Unsandboxed
+                | Self::Unrestricted,
                 _,
             ) => false,
         }
@@ -355,6 +365,7 @@ mod tests {
                 host: "example.org".to_string(),
             },
             QuestionSubject::Unsandboxed,
+            QuestionSubject::Unrestricted,
         ];
         for allowed in &subjects {
             for asked in &subjects {

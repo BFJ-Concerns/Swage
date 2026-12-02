@@ -776,7 +776,7 @@ describe("turns that ended without a reply, as loaded", () => {
 
   it("shows a running call stopped live as cancelled before any reload", async () => {
     const api = await import("../api/conversations");
-    vi.spyOn(api, "createConversation").mockResolvedValue({
+    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace", 
       id: "conv-live",
       agent_id: "gateway",
       agent_display_name: "Swage default",

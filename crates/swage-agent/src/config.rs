@@ -61,6 +61,11 @@ pub struct AgentConfig {
     /// have explicitly opted out of the approval system.
     #[serde(default)]
     pub skip_permissions: bool,
+    /// The session's permission preset: read-only refuses reach nobody has
+    /// answered for without asking, and unrestricted allows it and records
+    /// it. Calls themselves are decided by the dispatcher's policy.
+    #[serde(default)]
+    pub permission_preset: swage_protocol::client::permission::PermissionPreset,
     /// Whether this turn may pause for an operator approval decision.
     /// Unattended callers disable this while retaining normal tool grant
     /// evaluation and call auditing.
@@ -128,6 +133,7 @@ impl AgentConfig {
             replay_reasoning: false,
             model_id: None,
             skip_permissions: false,
+            permission_preset: Default::default(),
             approval_prompts_enabled: true,
             session_has_topic: false,
             remembered_answers: Vec::new(),

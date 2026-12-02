@@ -39,6 +39,11 @@ impl BrowserNavigateTool {
 
 #[async_trait]
 impl Tool for BrowserNavigateTool {
+    /// Browsing is reading: the site itself is decided by its allowance.
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "browser_navigate"
     }
@@ -86,6 +91,10 @@ impl BrowserSnapshotTool {
 
 #[async_trait]
 impl Tool for BrowserSnapshotTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "browser_snapshot"
     }
@@ -270,6 +279,10 @@ impl BrowserScrollTool {
 
 #[async_trait]
 impl Tool for BrowserScrollTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "browser_scroll"
     }

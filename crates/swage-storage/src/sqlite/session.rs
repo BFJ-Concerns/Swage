@@ -10,13 +10,22 @@ use crate::model::{
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::SessionStore;
+use swage_protocol::client::permission::PermissionPreset;
 
 /// The session columns every read selects, in `row_to_session` order.
 /// Table-qualified so the activity join can add its own `created_at`.
 const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id, \
     sessions.metadata_json, sessions.selected_model_id, \
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
-    sessions.origin_kind, sessions.origin_source_id, sessions.archived_at";
+    sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
+    sessions.permission_preset";
+
+fn preset_column(preset: PermissionPreset) -> String {
+    match serde_json::to_value(preset) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => unreachable!("a preset serialises as its name"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -34,6 +43,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
     let origin_kind: String = row.get(8)?;
     let origin_source_id: Option<String> = row.get(9)?;
     let archived_at: Option<String> = row.get(10)?;
+    let permission_preset: Option<String> = row.get(11)?;
 
     let origin = SessionOrigin::from_columns(
         &origin_kind,
@@ -55,6 +65,17 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
             .map(parse_uuid)
             .transpose()?,
         archived_at: archived_at.as_deref().map(parse_dt).transpose()?,
+        permission_preset: permission_preset
+            .map(|preset| {
+                serde_json::from_value(serde_json::Value::String(preset)).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        11,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
         created_at: parse_dt(&created)?,
         updated_at: parse_dt(&updated)?,
     })
@@ -63,9 +84,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(11)?;
-    let latest_message: Option<String> = row.get(12)?;
-    let has_interrupted_turn: bool = row.get(13)?;
+    let last_activity: String = row.get(12)?;
+    let latest_message: Option<String> = row.get(13)?;
+    let has_interrupted_turn: bool = row.get(14)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -83,18 +104,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(16)?;
+    let has_processing_turn = row.get(17)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(14, 15)?,
+        latest_turn: read_turn(15, 16)?,
         active_turn: if has_processing_turn {
-            read_turn(17, 18)?
+            read_turn(18, 19)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(19)?,
+        opening_message: row.get(20)?,
         has_interrupted_turn,
         session,
     })
@@ -241,6 +262,7 @@ impl SessionStore for SqliteStorage {
                 selected_model_id: None,
                 active_workspace_attachment_id: session.active_workspace_attachment_id,
                 archived_at: None,
+                permission_preset: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -518,6 +540,34 @@ impl SessionStore for SqliteStorage {
                      SET selected_model_id = ?2, updated_at = ?3
                      WHERE id = ?1",
                     params![id.to_string(), selected_model_id, now_str],
+                )
+            })
+            .await?;
+        if affected == 0 {
+            return Err(StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            });
+        }
+        self.get_session(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })
+    }
+
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let stored = preset_column(preset);
+        let affected = self
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE sessions SET permission_preset = ?2 WHERE id = ?1",
+                    params![id.to_string(), stored],
                 )
             })
             .await?;

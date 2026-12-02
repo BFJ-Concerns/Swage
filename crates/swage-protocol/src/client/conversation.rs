@@ -132,6 +132,8 @@ pub struct ConversationResponse {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// How much the session asks before it acts.
+    pub permission_preset: super::permission::PermissionPreset,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
 }
@@ -168,6 +170,8 @@ pub struct ConversationDetail {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// How much the session asks before it acts.
+    pub permission_preset: super::permission::PermissionPreset,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     /// The thread the conversation started on. `messages` are its messages;

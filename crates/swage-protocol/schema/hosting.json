@@ -1609,6 +1609,19 @@
             "kind"
           ],
           "type": "object"
+        },
+        {
+          "description": "Switching a session to the unrestricted preset, where it asks\nnothing and runs its commands without the sandbox.",
+          "properties": {
+            "kind": {
+              "const": "unrestricted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         }
       ]
     },

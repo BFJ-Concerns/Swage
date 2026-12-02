@@ -92,13 +92,20 @@ impl LlmProvider for MultiRoundProvider {
 async fn start_ptc_test_server(
     provider: impl LlmProvider + 'static,
 ) -> (Router, SocketAddr, Arc<SqliteStorage>, tempfile::TempDir) {
-    start_ptc_test_server_with_permissions(provider, vec![], vec![]).await
+    start_ptc_test_server_with_permissions(
+        provider,
+        swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        vec![],
+        vec![],
+    )
+    .await
 }
 
-/// As [`start_ptc_test_server`], with the turn denied the tools in `deny`
-/// and asking before it runs the tools in `ask`.
+/// As [`start_ptc_test_server`], with the session under `preset`, the turn
+/// denied the tools in `deny` and asking before it runs the tools in `ask`.
 async fn start_ptc_test_server_with_permissions(
     provider: impl LlmProvider + 'static,
+    preset: swage_protocol::client::permission::PermissionPreset,
     deny: Vec<String>,
     ask: Vec<&str>,
 ) -> (Router, SocketAddr, Arc<SqliteStorage>, tempfile::TempDir) {
@@ -130,11 +137,15 @@ async fn start_ptc_test_server_with_permissions(
         shell_tool,
         Arc::new(ptc_tool) as Arc<dyn swage_gateway::tool::Tool>,
     ]);
-    let mut config = swage_config::ResolvedConfig::default();
+    let mut config = swage_config::ResolvedConfig {
+        permission_preset: preset,
+        ..Default::default()
+    };
     // These tests exercise Python tool chaining itself. Approval routing and
-    // the workspace permission gate are covered separately, so keep
-    // python_execute ungated and grant the topic full workspace permissions
-    // in this harness.
+    // the workspace permission gate are covered separately, so the programs
+    // run on the host, python_execute is gated only where a test asks for it,
+    // and the topic has full workspace permissions. An unsandboxed workspace
+    // session asks before each program runs; an unrestricted one does not.
     config.tools.permissions.require_approval = ask
         .into_iter()
         .map(|tool_name| swage_config::model::RequireApprovalEntry::Simple(tool_name.to_owned()))
@@ -748,8 +759,13 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
             },
         ],
     ]);
-    let (_, addr, _, _workspace) =
-        start_ptc_test_server_with_permissions(provider, vec!["shell".into()], vec![]).await;
+    let (_, addr, _, _workspace) = start_ptc_test_server_with_permissions(
+        provider,
+        swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        vec!["shell".into()],
+        vec![],
+    )
+    .await;
     let body: Value = reqwest::Client::new()
         .post(format!("http://{addr}/api/conversations"))
         .send()
@@ -789,9 +805,10 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_call_runs_under_the_answer_given_for_python_execute() {
-    // `shell` asks before it runs and `python_execute` does not: the turn
-    // let the program run without asking, so the program's own call to
-    // `shell` runs under that answer rather than asking again.
+    // `shell` asks before it runs, and so does `python_execute` in an
+    // unsandboxed workspace session: once the person lets the program run,
+    // the program's own call to `shell` runs under that answer rather than
+    // asking again.
     let provider = MultiRoundProvider::new(vec![
         vec![
             StreamChunk::ToolUse {
@@ -812,8 +829,13 @@ async fn ptc_nested_call_runs_under_the_answer_given_for_python_execute() {
             },
         ],
     ]);
-    let (_, addr, _, _workspace) =
-        start_ptc_test_server_with_permissions(provider, vec![], vec!["shell"]).await;
+    let (_, addr, _, _workspace) = start_ptc_test_server_with_permissions(
+        provider,
+        swage_protocol::client::permission::PermissionPreset::Workspace,
+        vec![],
+        vec!["shell"],
+    )
+    .await;
     let body: Value = reqwest::Client::new()
         .post(format!("http://{addr}/api/conversations"))
         .send()
@@ -833,7 +855,32 @@ async fn ptc_nested_call_runs_under_the_answer_given_for_python_execute() {
         json!({"type": "send_message", "content": "Run the shell from Python"}),
     )
     .await;
+    let question = loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), ws_recv(&mut read))
+            .await
+            .expect("timed out waiting for the program's question");
+        assert_ne!(event["type"], "turn_complete", "the program ran unasked");
+        if event["type"] == "approval_required" {
+            break event;
+        }
+    };
+    assert_eq!(question["tool_name"], "python_execute", "{question}");
+    ws_send(
+        &mut write,
+        json!({
+            "type": "approval_decision",
+            "approval_id": question["approval_id"],
+            "decision": "approved",
+        }),
+    )
+    .await;
     let events = collect_events_until_complete(&mut read).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "approval_required"),
+        "the nested shell asked again"
+    );
     let nested = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")

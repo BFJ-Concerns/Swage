@@ -345,18 +345,11 @@ impl Default for ToolPermissionConfig {
             allow: vec!["*".into()],
             deny: vec![],
             bundles,
-            require_approval: default_high_risk_tool_approvals(),
+            // Nothing inside the workspace asks: the sandbox is the
+            // boundary, and the session's preset decides what asks beyond it.
+            require_approval: Vec::new(),
         }
     }
-}
-
-/// Tools that run commands or code or write files, and so prompt before each
-/// call in an attended session. Unattended sessions run on their grants alone.
-fn default_high_risk_tool_approvals() -> Vec<RequireApprovalEntry> {
-    ["shell", "file_edit", "file_write", "python_execute"]
-        .into_iter()
-        .map(|tool| RequireApprovalEntry::Simple(tool.to_string()))
-        .collect()
 }
 
 /// Settings for the gateway-hosted browser tools.
@@ -675,6 +668,8 @@ impl HitlConfig {
             QuestionKind::Location => self.location.as_ref(),
             QuestionKind::Site => self.site.as_ref(),
             QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
+            // Asked when the person switches the preset, and answered then.
+            QuestionKind::Unrestricted => None,
         }
     }
 }
@@ -985,6 +980,12 @@ pub struct ResolvedConfig {
     /// Tool grants and explicit denies still govern every call.
     #[serde(default)]
     pub dangerously_skip_permissions: bool,
+    /// The preset a new session in this scope starts under. A topic's
+    /// setting overlays the install's; a session keeps the preset it
+    /// started with, or the one the person switched it to, and a turn's
+    /// configuration carries its session's preset here.
+    #[serde(default)]
+    pub permission_preset: swage_protocol::client::permission::PermissionPreset,
 }
 
 impl ResolvedConfig {
@@ -1461,7 +1462,7 @@ timeout_policy = "reject"
     // --- ToolPermissionConfig tests ---
 
     #[test]
-    fn tool_permission_config_default_gates_high_risk_tools() {
+    fn tool_permission_config_default_grants_everything_and_asks_nothing() {
         let cfg = ToolPermissionConfig::default();
         assert_eq!(cfg.allow, vec!["*".to_string()]);
         assert!(cfg.deny.is_empty());
@@ -1515,12 +1516,9 @@ timeout_policy = "reject"
                 .expect("knowledge orientation curation bundle"),
             &vec!["knowledge_curate_orientation".to_string()]
         );
-        assert_eq!(
-            cfg.require_approval
-                .iter()
-                .map(RequireApprovalEntry::tool_name)
-                .collect::<Vec<_>>(),
-            vec!["shell", "file_edit", "file_write", "python_execute"]
+        assert!(
+            cfg.require_approval.is_empty(),
+            "nothing inside the workspace asks by default"
         );
     }
 
@@ -1681,17 +1679,6 @@ timeout_policy = "reject"
     }
 
     // --- require_approval field in ToolPermissionConfig tests ---
-
-    #[test]
-    fn tool_permission_config_require_approval_defaults_to_simple_entries() {
-        let cfg = ToolPermissionConfig::default();
-        assert!(!cfg.require_approval.is_empty());
-        assert!(
-            cfg.require_approval
-                .iter()
-                .all(|entry| matches!(entry, RequireApprovalEntry::Simple(_)))
-        );
-    }
 
     #[test]
     fn tool_permission_config_require_approval_simple_toml_round_trip() {

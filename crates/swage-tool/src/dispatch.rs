@@ -18,6 +18,7 @@ use crate::output::ToolOutput;
 use crate::permission::{PermissionCheckResult, PermissionConfig, check_permission};
 use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::registry::ToolRegistry;
+use crate::session_policy::TurnCallPolicy;
 use crate::tool::Tool;
 use crate::validation::validate_tool_schema;
 
@@ -131,6 +132,9 @@ pub struct ToolDispatcher {
     advertisement_filter: Option<Arc<ToolAdvertisementFilter>>,
     /// Sees every call before the gates: a plugin's hook at `tool_call`.
     call_hook: Option<Arc<dyn ToolCallHook>>,
+    /// The session's preset as this turn applies it. Without one, the grants
+    /// and their approval entries alone decide.
+    call_policy: Option<TurnCallPolicy>,
 }
 
 impl ToolDispatcher {
@@ -153,6 +157,7 @@ impl ToolDispatcher {
             execution_strategy: None,
             call_hook: None,
             advertisement_filter: None,
+            call_policy: None,
         }
     }
 
@@ -183,6 +188,7 @@ impl ToolDispatcher {
             execution_strategy: None,
             call_hook: None,
             advertisement_filter: None,
+            call_policy: None,
         }
     }
 
@@ -213,6 +219,16 @@ impl ToolDispatcher {
     /// calling `tool.execute()` directly. This is the injection point for
     /// sandbox-aware execution in the gateway layer.
     /// Attach a hook that sees every call before the dispatcher's gates.
+    /// Decide each call under the session's preset, within the grants.
+    pub fn with_call_policy(mut self, policy: TurnCallPolicy) -> Self {
+        self.call_policy = Some(policy);
+        self
+    }
+
+    pub fn call_policy(&self) -> Option<&TurnCallPolicy> {
+        self.call_policy.as_ref()
+    }
+
     pub fn with_call_hook(mut self, hook: Arc<dyn ToolCallHook>) -> Self {
         self.call_hook = Some(hook);
         self
@@ -327,7 +343,20 @@ impl ToolDispatcher {
         // The agent loop owns the approval lifecycle — suspending the turn,
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
-        match check_permission(&self.permissions, tool_name)? {
+        let review = match &self.call_policy {
+            // A remembered answer passes the review in the agent loop, which
+            // holds the answers given during the turn as well.
+            Some(policy) => policy.session.check_call(
+                &self.permissions,
+                tool.as_ref(),
+                &params,
+                policy.attendance,
+                policy.sandboxed,
+                |_| policy.caller_reviewed,
+            )?,
+            None => check_permission(&self.permissions, tool_name)?,
+        };
+        match review {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {
                 timeout_secs,

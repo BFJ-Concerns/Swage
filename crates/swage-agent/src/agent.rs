@@ -1531,6 +1531,9 @@ mod compaction_caller_tests {
 #[derive(Debug, Default)]
 pub(crate) struct TurnApprovalScope {
     bypasses_permissions: bool,
+    /// A read-only session reaches nothing nobody has answered for, and asks
+    /// nobody.
+    refuses_reach: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
 }
@@ -1547,6 +1550,39 @@ impl TurnApprovalScope {
 
     fn bypass_permissions(&mut self) {
         self.bypasses_permissions = true;
+    }
+
+    fn refuse_reach(&mut self) {
+        self.refuses_reach = true;
+    }
+
+    /// The scope a turn of a session under `preset` starts with. Skipping
+    /// permissions relaxes asking as unrestricted does, but never opens a
+    /// read-only session.
+    fn for_preset(
+        allowed: Vec<QuestionSubject>,
+        preset: swage_protocol::client::permission::PermissionPreset,
+        skip_permissions: bool,
+        attended: bool,
+    ) -> Self {
+        use swage_protocol::client::permission::PermissionPreset;
+        let mut scope = Self::starting_with(allowed);
+        match preset {
+            PermissionPreset::ReadOnly => scope.refuse_reach(),
+            PermissionPreset::Unrestricted => scope.bypass_permissions(),
+            PermissionPreset::Workspace if skip_permissions => scope.bypass_permissions(),
+            PermissionPreset::Workspace => {}
+        }
+        if !attended && !scope.bypasses_permissions {
+            scope.mark_unattended();
+        }
+        scope
+    }
+
+    /// Whether `asked` is reached only because the session asks nothing,
+    /// with no answer covering it: such reach is recorded.
+    fn reached_unanswered(&self, asked: &QuestionSubject) -> bool {
+        self.bypasses_permissions && !self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
     fn mark_unattended(&mut self) {
@@ -1764,19 +1800,19 @@ impl Agent {
             .update_state(thread_id, ThreadState::Processing)
             .await?;
 
-        let mut approval_scope =
-            TurnApprovalScope::starting_with(self.config.remembered_answers.clone());
-        // Permissions disabled at the gateway pre-approve every gate this
-        // turn. An unattended caller is narrower: review gates on granted
-        // calls (tool, hook) pass without a prompt, while a request beyond
-        // the grants (a location) goes to the judge instead of being waved
-        // through — see TurnApprovalScope. Neither changes dispatcher grant
-        // decisions.
-        if self.config.skip_permissions {
-            approval_scope.bypass_permissions();
-        } else if !self.config.approval_prompts_enabled {
-            approval_scope.mark_unattended();
-        }
+        // The session's preset, or permissions skipped at the gateway, may
+        // pre-approve every gate this turn; a read-only session refuses
+        // reach instead. An unattended caller is narrower: review gates on
+        // granted calls (tool, hook) pass without a prompt, while a request
+        // beyond the grants (a location) goes to the judge instead of being
+        // waved through — see TurnApprovalScope. None changes dispatcher
+        // grant decisions.
+        let mut approval_scope = TurnApprovalScope::for_preset(
+            self.config.remembered_answers.clone(),
+            self.config.permission_preset,
+            self.config.skip_permissions,
+            self.config.approval_prompts_enabled,
+        );
 
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
@@ -3090,6 +3126,43 @@ impl Agent {
         }
     }
 
+    /// Record reach the session allowed without a question, before it runs:
+    /// a location nobody answered for, reached because the session asks
+    /// nothing. A failed write refuses the request.
+    async fn record_unanswered_reach(
+        &self,
+        execution: &TurnExecutionContext,
+        call: &ToolCall,
+        subject: &QuestionSubject,
+    ) -> Result<(), AgentError> {
+        let reached = match subject {
+            QuestionSubject::Location { path, access } => format!("{access} {path}"),
+            other => format!("{other:?}"),
+        };
+        self.storage
+            .create_audit_event(swage_storage::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(execution.session_id),
+                entity_kind: "turn".into(),
+                entity_id: execution.turn_id.to_string(),
+                event_kind: "reach_allowed_unanswered".into(),
+                summary: format!(
+                    "{} allowed to {reached} without a question, under the {} preset",
+                    call.name,
+                    self.config.permission_preset.describe()
+                ),
+                metadata: serde_json::json!({
+                    "tool": call.name,
+                    "call_id": call.call_id,
+                    "subject": subject,
+                    "preset": self.config.permission_preset,
+                    "skip_permissions": self.config.skip_permissions,
+                }),
+            })
+            .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_location_approval_and_dispatch(
         &self,
@@ -3136,6 +3209,10 @@ impl Agent {
             .push(std::path::PathBuf::from(&path));
 
         if let Some(root) = approval_scope.location_root(&subject, within_private.as_deref()) {
+            if approval_scope.reached_unanswered(&subject) {
+                self.record_unanswered_reach(execution, action, &subject)
+                    .await?;
+            }
             // The call runs through the root that grants it, which opens no
             // private place the person has not answered for.
             let mut granted_ctx = ctx.clone();
@@ -3155,6 +3232,16 @@ impl Agent {
                 )
                 .await?;
             return tool_dispatch_result(result);
+        }
+
+        if approval_scope.refuses_reach {
+            let result: ToolDispatchResult = (
+                crate::judge::read_only_location_feedback(&action.name, &path, access.as_str()),
+                true,
+                "refused".to_string(),
+            )
+                .into();
+            return Ok(result);
         }
 
         let reach = crate::judge::RequestedReach::Location {

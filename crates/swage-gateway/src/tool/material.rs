@@ -39,6 +39,10 @@ pub struct MaterialReadTool {
 
 #[async_trait]
 impl Tool for MaterialReadTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         MATERIAL_READ_TOOL
     }

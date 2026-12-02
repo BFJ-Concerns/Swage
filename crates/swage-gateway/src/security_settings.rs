@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use swage_config::RESERVED_WORKFLOW_AGENT_ID;
 use swage_core::ScopeLocation;
 use swage_protocol::client::access::AccessGateMode;
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::security_settings::{
     EffectiveSecurityChecks, RelaxedCheck, SaveSecuritySettingsRequest, SecurityCheck,
     SecurityOverrides, SecuritySettingsResponse, SettingsScope,
@@ -240,11 +241,20 @@ fn gated_tools_for(
     Ok(gated_tools(&config))
 }
 
-/// The tools a turn under `config` asks about, bundles expanded.
+/// The tools a turn under `config` asks about, bundles expanded: those its
+/// grants reach. An approval entry for a tool the grants do not reach asks
+/// about nothing.
 fn gated_tools(config: &swage_config::ResolvedConfig) -> Vec<String> {
+    let grants = swage_tool::permission::PermissionConfig {
+        allow: config.tools.permissions.allow.clone(),
+        deny: config.tools.permissions.deny.clone(),
+        bundles: config.tools.permissions.bundles.clone(),
+        require_approval: Vec::new(),
+    };
     crate::turn::expand_require_approval_entries(config)
         .into_iter()
         .map(|entry| entry.tool_name)
+        .filter(|tool| swage_tool::permission::check_permission(&grants, tool).is_ok())
         .collect()
 }
 
@@ -370,6 +380,9 @@ impl ResolvedScope {
             sandbox_network: config.sandbox.network,
             require_approval: wire_entries(&config.tools.permissions.require_approval)?,
             access_gate: config.server.access,
+            permission_preset: config.permission_preset,
+            questions_skipped: config.dangerously_skip_permissions
+                || state.config.dangerously_skip_permissions,
         };
         let relaxed = relaxations(&effective, &gated_tools, &layers);
         let overrides = layers
@@ -475,6 +488,10 @@ impl ResolvedScope {
                 .unwrap_or_else(|| base.require_approval.clone()),
             // The access gate is the install's alone.
             access_gate: base.access_gate,
+            permission_preset: overrides
+                .permission_preset
+                .unwrap_or(base.permission_preset),
+            questions_skipped: base.questions_skipped,
         };
         let gated_tools = gated_tools_for(&config, &effective)?;
         let mut layers = enclosing.layers;
@@ -517,6 +534,8 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
         require_approval: wire_entries(&permissions.require_approval)
             .expect("the shipped approval list is a valid wire list"),
         access_gate: swage_config::ServerConfig::default().access,
+        permission_preset: Default::default(),
+        questions_skipped: false,
     }
 }
 
@@ -563,6 +582,24 @@ fn relaxations(
                 missing.join(", ")
             ),
         });
+    } else if effective.questions_skipped {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::ApprovalPrompts,
+            // Set in a configuration file or the gateway's own, never here.
+            relaxed_by: SettingsScope::Install,
+            detail: "Questions are skipped (dangerously_skip_permissions): locations, sites and \
+                     approvals are allowed without asking. The grants still decide every call."
+                .into(),
+        });
+    }
+    if effective.permission_preset == PermissionPreset::Unrestricted {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::SessionPreset,
+            relaxed_by: relaxed_by(|overrides| overrides.permission_preset.is_some()),
+            detail: "New sessions start unrestricted: they ask nothing and run without the \
+                     sandbox."
+                .into(),
+        });
     }
     if defaults.access_gate == AccessGateMode::Token
         && effective.access_gate != AccessGateMode::Token
@@ -594,6 +631,7 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         SecurityCheck::Sandbox,
         SecurityCheck::ApprovalPrompts,
         SecurityCheck::AccessGate,
+        SecurityCheck::SessionPreset,
     ]
     .into_iter()
     .filter_map(|check| {
@@ -606,7 +644,9 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         };
         let (before, after) = (find(prior), find(current));
         let movement = match check {
-            SecurityCheck::Sandbox => relaxation_movement(before, after, || None)?,
+            SecurityCheck::Sandbox | SecurityCheck::SessionPreset => {
+                relaxation_movement(before, after, || None)?
+            }
             SecurityCheck::AccessGate => relaxation_movement(before, after, || {
                 let strictness = |mode: AccessGateMode| match mode {
                     AccessGateMode::Token => 2,
@@ -658,6 +698,7 @@ fn check_name(check: SecurityCheck) -> &'static str {
         SecurityCheck::Sandbox => "sandbox",
         SecurityCheck::ApprovalPrompts => "approval prompts",
         SecurityCheck::AccessGate => "access gate",
+        SecurityCheck::SessionPreset => "session preset",
     }
 }
 
@@ -698,6 +739,7 @@ fn overrides_from_partial(
             .map(|entries| wire_entries(entries))
             .transpose()?,
         access_gate: partial.server.as_ref().and_then(|server| server.access),
+        permission_preset: partial.permission_preset,
     })
 }
 
@@ -732,6 +774,9 @@ fn apply_overrides(
             .get_or_insert_with(Default::default)
             .require_approval = entries;
     }
+    if let Some(preset) = overrides.permission_preset {
+        partial.permission_preset = preset;
+    }
     if let Some(access) = overrides.access_gate {
         partial.server.get_or_insert_with(Default::default).access = access;
     }
@@ -759,6 +804,7 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
         .as_ref()
         .and_then(|tools| tools.require_approval.clone())
         .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
+    config.permission_preset = partial.permission_preset.unwrap_or_default();
     config.server.access = partial
         .server
         .as_ref()
@@ -878,6 +924,7 @@ mod tests {
             &state,
             SettingsScope::Install,
             save(SecurityOverrides {
+                permission_preset: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 access_gate: Some(AccessGateMode::Warn),
@@ -920,6 +967,7 @@ mod tests {
             &state,
             SettingsScope::Install,
             save(SecurityOverrides {
+                permission_preset: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 require_approval: Some(vec![]),
@@ -1110,6 +1158,7 @@ mod tests {
             && overrides.sandbox_network.is_none()
             && overrides.require_approval.is_none()
             && overrides.access_gate.is_none()
+            && overrides.permission_preset.is_none()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1196,9 +1245,9 @@ mod tests {
     async fn a_change_to_a_relaxed_check_is_recorded_in_its_direction() {
         let (state, storage, _root) = fixture().await;
         for body in [
-            serde_json::json!({"require_approval": []}),
-            serde_json::json!({"require_approval": ["shell"]}),
-            serde_json::json!({"require_approval": []}),
+            serde_json::json!({"sandbox_enabled": false, "permission_preset": "unrestricted"}),
+            serde_json::json!({"sandbox_enabled": true}),
+            serde_json::json!({"sandbox_enabled": true, "permission_preset": null}),
         ] {
             save_security_settings(
                 &state,
@@ -1220,9 +1269,9 @@ mod tests {
         assert_eq!(
             summaries,
             [
-                "security settings saved for the install: approval prompts relaxed",
-                "security settings saved for the install: approval prompts partly restored",
-                "security settings saved for the install: approval prompts relaxed further",
+                "security settings saved for the install: sandbox relaxed, session preset relaxed",
+                "security settings saved for the install: sandbox restored",
+                "security settings saved for the install: session preset restored",
             ]
         );
     }
@@ -1734,12 +1783,13 @@ mod tests {
         .expect("topic");
         let scope = SettingsScope::Topic { topic_id: topic.id };
 
-        // The install relaxes approvals; the topic inherits that, attributed to the install.
+        // The install starts sessions unrestricted; the topic inherits that,
+        // attributed to the install.
         save_security_settings(
             &state,
             SettingsScope::Install,
             save(SecurityOverrides {
-                require_approval: Some(vec![RequireApprovalEntry::Simple("shell".into())]),
+                permission_preset: Some(PermissionPreset::Unrestricted),
                 ..Default::default()
             }),
         )
@@ -1750,10 +1800,12 @@ mod tests {
             .expect("read");
         assert!(no_overrides(&inherited.overrides));
         assert_eq!(inherited.relaxed.len(), 1);
-        assert_eq!(inherited.relaxed[0].check, SecurityCheck::ApprovalPrompts);
+        assert_eq!(inherited.relaxed[0].check, SecurityCheck::SessionPreset);
         assert_eq!(inherited.relaxed[0].relaxed_by, SettingsScope::Install);
-        assert!(inherited.relaxed[0].detail.contains("file_write"));
-        assert!(!inherited.relaxed[0].detail.contains("shell"));
+        assert_eq!(
+            inherited.effective.permission_preset,
+            PermissionPreset::Unrestricted
+        );
 
         // The topic turns the sandbox off for itself: attributed to the topic,
         // written to the topic's own file, and read by a turn in the topic

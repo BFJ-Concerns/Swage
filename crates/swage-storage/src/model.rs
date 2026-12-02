@@ -362,6 +362,10 @@ pub struct Session {
     /// surfaces or queued continuations changes, and the next turn on the
     /// session clears it.
     pub archived_at: Option<DateTime<Utc>>,
+    /// The permission preset the session runs under, kept when it is first
+    /// resolved from its scope's default and when the person switches it.
+    /// `None` until then.
+    pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -164,6 +164,10 @@ pub struct KnowledgeSearchTool;
 
 #[async_trait]
 impl Tool for KnowledgeSearchTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         SEARCH_TOOL
     }

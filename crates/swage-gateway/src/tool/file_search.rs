@@ -42,6 +42,10 @@ const SKIP_DIRS: &[&str] = &[
 
 #[async_trait]
 impl Tool for FileSearchTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "file_search"
     }

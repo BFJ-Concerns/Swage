@@ -306,6 +306,7 @@ pub(crate) fn build_agent_config_with_workspace(
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
+    agent_config.permission_preset = config.permission_preset;
     agent_config.max_identical_tool_failures = config.tools.max_identical_failures;
     agent_config.question_timers = config.hitl.clone();
     if !config.default_model_id().is_empty() {

@@ -221,6 +221,10 @@ pub struct SurfaceReadTool;
 
 #[async_trait]
 impl Tool for SurfaceReadTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         READ_TOOL
     }

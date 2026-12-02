@@ -81,7 +81,8 @@ CREATE TABLE sessions (
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',
     origin_source_id TEXT,
-    archived_at TEXT
+    archived_at TEXT,
+    permission_preset TEXT
 );
 
 CREATE INDEX idx_sessions_topic_id ON sessions(topic_id);
