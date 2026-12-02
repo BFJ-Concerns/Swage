@@ -386,7 +386,7 @@ impl NestedToolRuntime {
                                 tool_name: tool_name.to_string(),
                                 arguments: arguments.clone(),
                                 prompt: format!(
-                                    "Approval required to execute tool: {tool_name} (called by a Python program)"
+                                    "Approval required to execute tool: {tool_name} (nested tool call)"
                                 ),
                                 context: None,
                                 timeout_secs,
