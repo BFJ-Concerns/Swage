@@ -80,27 +80,35 @@ fn scan_index(denylist: &str, root: &Path) -> Result<()> {
 
     let paths = Command::new("git")
         .current_dir(root)
-        .args(["ls-files", "--cached", "--full-name", "--deduplicate", "-z"])
+        .args(["ls-files", "--stage", "--full-name", "-z"])
         .output()?;
     if !paths.status.success() {
         return Err(format!("git ls-files could not list the index ({})", paths.status).into());
     }
 
     let content_matches: HashSet<_> = nul_separated(&matches.stdout).collect();
-    let mut path_matches = 0;
+    let mut withheld_paths = HashSet::new();
+    let mut reported_paths = HashSet::new();
     let mut details = Vec::new();
-    for path in nul_separated(&paths.stdout) {
-        if terms.iter().any(|term| {
-            path.windows(term.len())
-                .any(|part| part.eq_ignore_ascii_case(term.as_bytes()))
-        }) {
-            path_matches += 1;
-        } else if content_matches.contains(path) {
+    for entry in nul_separated(&paths.stdout) {
+        // --stage writes mode, object ID and stage before the first tab.
+        let mut fields = entry.splitn(2, |&byte| byte == b'\t');
+        let metadata = fields.next().unwrap_or_default();
+        let path = fields.next().ok_or("malformed Git index entry")?;
+        if contains_term(path, &terms) {
+            withheld_paths.insert(path);
+        } else if (content_matches.contains(path)
+            || symlink_target_matches(metadata, root, &terms)?)
+            && reported_paths.insert(path)
+        {
             details.push(format!("  {:?}", String::from_utf8_lossy(path)));
         }
     }
-    if path_matches > 0 {
-        details.push(format!("  Matching paths withheld ({path_matches})"));
+    if !withheld_paths.is_empty() {
+        details.push(format!(
+            "  Matching paths withheld ({})",
+            withheld_paths.len()
+        ));
     }
     if details.is_empty() {
         return Ok(());
@@ -110,6 +118,39 @@ fn scan_index(denylist: &str, root: &Path) -> Result<()> {
         details.join("\n")
     )
     .into())
+}
+
+fn symlink_target_matches(metadata: &[u8], root: &Path, terms: &[&str]) -> Result<bool> {
+    let Some(link_entry) = metadata.strip_prefix(b"120000 ") else {
+        return Ok(false);
+    };
+    let object_id = link_entry
+        .split(|&byte| byte == b' ')
+        .next()
+        .unwrap_or_default();
+    // git grep skips symlinks. Read the staged blob directly so neither the
+    // working-tree link nor the file it points to can affect the scan.
+    let target = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "blob", std::str::from_utf8(object_id)?])
+        .stderr(Stdio::null())
+        .output()?;
+    if !target.status.success() {
+        return Err(format!(
+            "git cat-file could not read a staged symlink ({})",
+            target.status
+        )
+        .into());
+    }
+    Ok(contains_term(&target.stdout, terms))
+}
+
+fn contains_term(bytes: &[u8], terms: &[&str]) -> bool {
+    terms.iter().any(|term| {
+        bytes
+            .windows(term.len())
+            .any(|part| part.eq_ignore_ascii_case(term.as_bytes()))
+    })
 }
 
 fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -187,6 +228,29 @@ mod tests {
         repo.write("tracked.txt", "xtask.private+test");
         repo.write("untracked.txt", "xtask.private+test");
         scan_index("\nxtask.private+test\n", &repo.0).expect("clean index");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checks_staged_symlink_targets_without_following_links() {
+        use std::os::unix::fs::symlink;
+
+        let repo = Repository::new();
+        let link = repo.0.join("public\tlink");
+        symlink("private/XtAsK.PrIvAtE+TeSt", &link).expect("create symlink");
+        repo.git(&["add", "--", "public\tlink"]);
+        fs::remove_file(&link).expect("remove working-tree link");
+        repo.write("ordinary-target", "xtask.private+test");
+        symlink("ordinary-target", &link).expect("replace working-tree link");
+
+        let error = scan_index("xtask.private+test", &repo.0)
+            .expect_err("staged symlink target should be refused")
+            .to_string();
+        assert!(error.contains(r"public\tlink"), "{error}");
+        assert!(!error.to_ascii_lowercase().contains("xtask.private+test"));
+
+        repo.git(&["add", "--", "public\tlink"]);
+        scan_index("xtask.private+test", &repo.0).expect("clean staged target text");
     }
 
     #[test]
