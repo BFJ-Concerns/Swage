@@ -612,7 +612,7 @@ fn names_workspace(gitdir: &Path, workspace: &Path) -> bool {
     std::process::Command::new("git")
         .env_clear()
         .envs(swage_sandbox::constructed_environment(
-            swage_sandbox::CommandPlacement::OperatorProgram,
+            swage_sandbox::CommandPlacement::Host,
         ))
         .arg("config")
         .arg("--file")
