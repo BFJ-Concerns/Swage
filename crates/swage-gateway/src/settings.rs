@@ -97,6 +97,7 @@ fn settings_from_config(
             Ok((
                 id.clone(),
                 ProviderSettings {
+                    adapter: provider.adapter.clone(),
                     display_name: provider.display_name.clone(),
                     protocol: try_wire_from_config(provider.protocol.clone())?,
                     worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
@@ -247,6 +248,7 @@ pub async fn save_settings(
         providers.insert(
             provider_id.clone(),
             swage_config::ProviderEndpointConfig {
+                adapter: provider.adapter.clone(),
                 display_name: provider.display_name.clone(),
                 worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                 protocol: config_from_wire(provider.protocol.clone())?,
@@ -422,9 +424,7 @@ pub async fn save_settings(
             ));
         }
     }
-    let provider =
-        crate::startup::create_provider(&runtime_config, &state.secret_manager, &state.storage)
-            .await;
+    let provider = crate::startup::create_state_provider(state, &runtime_config).await;
     let tool_dispatcher = crate::startup::build_tool_dispatcher(
         &runtime_config,
         state.storage.clone(),
@@ -532,6 +532,51 @@ pub async fn discover_models(
                 known_models(&["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"])
             }
         }
+        swage_config::Protocol::Plugin => {
+            let adapter = provider
+                .adapter
+                .as_deref()
+                .and_then(crate::plugin::provider::AdapterRef::parse)
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        "a plugin provider names its adapter as '<plugin>/<provider>'".to_owned(),
+                    )
+                })?;
+            let base_url = provider
+                .base_url
+                .as_deref()
+                .filter(|url| !url.trim().is_empty())
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        "a plugin provider needs the base URL of the endpoint it speaks for"
+                            .to_owned(),
+                    )
+                })?;
+            let api_key = match draft_api_key {
+                Some(key) => Some(key),
+                None => discovery_credential(state, &provider).await,
+            };
+            let verdict = swage_provider::PlaintextCredentialVerdict::judge(
+                swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
+                provider.plaintext_credentials,
+            );
+            crate::provider_credential_exposure::judge(
+                state.storage.as_ref(),
+                &provider_id,
+                verdict,
+            )
+            .await
+            .map_err(ApiError::validation)?;
+            crate::plugin::provider::discover_models(
+                &state.plugins,
+                state.storage.as_ref(),
+                &adapter,
+                base_url,
+                api_key.as_deref(),
+            )
+            .await
+            .map_err(|error| ApiError::validation(error.to_string()))?
+        }
         swage_config::Protocol::Anthropic => known_models(&[
             "claude-fable-5",
             "claude-opus-5",
@@ -597,6 +642,7 @@ fn save_provider_into_endpoint_config(
     provider: SaveProviderSettings,
 ) -> Result<swage_config::ProviderEndpointConfig, ApiError> {
     Ok(swage_config::ProviderEndpointConfig {
+        adapter: provider.adapter,
         display_name: provider.display_name.clone(),
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
         protocol: config_from_wire(provider.protocol)?,
@@ -633,6 +679,7 @@ fn settings_response_from_saved_config(
             (
                 id.clone(),
                 ProviderSettings {
+                    adapter: provider.adapter.clone(),
                     display_name: provider.display_name.clone(),
                     protocol: wire_from_config(provider.protocol.clone()),
                     worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
@@ -1442,6 +1489,7 @@ mod tests {
             home.path().to_path_buf(),
         );
         let draft = |policy| SaveProviderSettings {
+            adapter: None,
             display_name: None,
             protocol: swage_protocol::client::settings::ProviderProtocol::OpenAi,
             worker_staleness_threshold_ms: None,
@@ -2418,6 +2466,7 @@ mod tests {
         providers.insert(
             "llama-cpp".to_string(),
             swage_config::ProviderEndpointConfig {
+                adapter: None,
                 display_name: None,
                 worker_staleness_threshold_ms: None,
                 protocol: swage_config::Protocol::OpenAi,
@@ -2493,6 +2542,7 @@ mod tests {
             providers: [(
                 "local".to_string(),
                 SaveProviderSettings {
+                    adapter: None,
                     display_name: None,
                     protocol: swage_protocol::client::settings::ProviderProtocol::OpenAi,
                     worker_staleness_threshold_ms: None,
@@ -2734,6 +2784,7 @@ mod tests {
             providers: [(
                 "local".to_string(),
                 SaveProviderSettings {
+                    adapter: None,
                     display_name: None,
                     protocol: swage_protocol::client::settings::ProviderProtocol::OpenAi,
                     worker_staleness_threshold_ms: None,
@@ -2982,6 +3033,7 @@ mod tests {
             initial_config.providers.entries.insert(
                 id.to_string(),
                 swage_config::ProviderEndpointConfig {
+                    adapter: None,
                     display_name: None,
                     worker_staleness_threshold_ms: threshold,
                     protocol: swage_config::Protocol::OpenAi,
@@ -3023,6 +3075,7 @@ mod tests {
                 (
                     id.clone(),
                     SaveProviderSettings {
+                        adapter: None,
                         display_name: None,
                         protocol: provider.protocol.clone(),
                         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
@@ -3123,6 +3176,7 @@ mod tests {
             providers: [(
                 "local".to_string(),
                 SaveProviderSettings {
+                    adapter: None,
                     display_name: None,
                     protocol: swage_protocol::client::settings::ProviderProtocol::OpenAi,
                     worker_staleness_threshold_ms: None,
@@ -3294,6 +3348,7 @@ mod tests {
             providers: [(
                 "local".to_string(),
                 SaveProviderSettings {
+                    adapter: None,
                     display_name: None,
                     protocol: swage_protocol::client::settings::ProviderProtocol::OpenAi,
                     worker_staleness_threshold_ms: None,

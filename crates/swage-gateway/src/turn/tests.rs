@@ -1750,6 +1750,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
             content: summary,
             input_tokens: 10,
             output_tokens: 10,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -2116,6 +2117,7 @@ impl LlmProvider for SummarisingCapturingProvider {
             content: SUCCESSOR_SUMMARY.into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -2362,6 +2364,7 @@ impl LlmProvider for MockProvider {
             content: "Compacted history".to_string(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -23433,6 +23436,7 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
         config.providers.entries.insert(
             provider_id.into(),
             swage_config::ProviderEndpointConfig {
+                adapter: None,
                 display_name: None,
                 worker_staleness_threshold_ms: None,
                 protocol,
@@ -23766,6 +23770,7 @@ async fn turn_against_single_provider(
     config.providers.entries.insert(
         "configured-endpoint".into(),
         swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             worker_staleness_threshold_ms: None,
             protocol,

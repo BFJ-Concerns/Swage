@@ -13,10 +13,12 @@
 //! the runtime records it, and the next invocation builds a fresh isolate
 //! from the same script. One plugin's exhaustion is its own.
 
+mod provider;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use swage_isolate::{HostCalls, IsolateError, Program, Termination};
 use tokio::sync::{mpsc, oneshot};
@@ -110,13 +112,15 @@ pub enum PluginRuntimeState {
     Terminated(Termination),
 }
 
-/// What a plugin is asked to run: a tool for the model, a turn slot in the
-/// kernel's place, or a hook over a platform event.
+/// The handler the isolate runs for an invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvocationKind {
     Tool,
     Slot,
     Hook,
+    ProviderModels,
+    ProviderRequest,
+    ProviderReply,
 }
 
 impl InvocationKind {
@@ -125,19 +129,19 @@ impl InvocationKind {
             InvocationKind::Tool => "invokeTool",
             InvocationKind::Slot => "invokeSlot",
             InvocationKind::Hook => "invokeHook",
+            InvocationKind::ProviderModels => "providerModels",
+            InvocationKind::ProviderRequest => "providerRequest",
+            InvocationKind::ProviderReply => "providerReply",
         }
     }
 }
 
 struct Invocation {
     kind: InvocationKind,
-    tool: String,
+    name: String,
     params_json: String,
     context_json: String,
-    host: Arc<dyn PluginHost>,
-    /// The caller's runtime, on which the host's work runs: the isolate's
-    /// thread only waits for it.
-    caller: tokio::runtime::Handle,
+    serving: Option<Serving>,
     reply: oneshot::Sender<Result<String, PluginError>>,
 }
 
@@ -224,16 +228,16 @@ impl PluginRuntime {
                             }
                         }
                         let live = program.as_mut().expect("the isolate was just built");
-                        host_calls.enter(invocation.host, invocation.caller);
+                        host_calls.set_serving(invocation.serving);
                         let result = invoke(
                             live,
                             invocation.kind,
-                            &invocation.tool,
+                            &invocation.name,
                             &invocation.params_json,
                             &invocation.context_json,
                         )
                         .await;
-                        host_calls.leave();
+                        host_calls.set_serving(None);
                         if let Err(PluginError::Terminated(termination)) = &result {
                             set_state(&thread_state, PluginRuntimeState::Terminated(*termination));
                             program = None;
@@ -273,7 +277,7 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> Result<Value, PluginError> {
-        self.invoke(InvocationKind::Tool, tool, params, context, host)
+        self.invoke(InvocationKind::Tool, tool, params, Some((context, host)))
             .await
     }
 
@@ -286,7 +290,7 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> Result<Value, PluginError> {
-        self.invoke(InvocationKind::Slot, slot, input, context, host)
+        self.invoke(InvocationKind::Slot, slot, input, Some((context, host)))
             .await
     }
 
@@ -299,40 +303,43 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> Result<Value, PluginError> {
-        self.invoke(InvocationKind::Hook, point, event, context, host)
+        self.invoke(InvocationKind::Hook, point, event, Some((context, host)))
             .await
     }
 
-    async fn invoke(
+    async fn invoke<T: DeserializeOwned>(
         &self,
         kind: InvocationKind,
-        tool: &str,
-        params: &Value,
-        context: &InvocationContext,
-        host: Arc<dyn PluginHost>,
-    ) -> Result<Value, PluginError> {
+        name: &str,
+        input: &impl Serialize,
+        session: Option<(&InvocationContext, Arc<dyn PluginHost>)>,
+    ) -> Result<T, PluginError> {
         let (reply, response) = oneshot::channel();
         self.invocations
             .send(Invocation {
                 kind,
-                tool: tool.to_owned(),
-                params_json: params.to_string(),
-                context_json: serde_json::to_string(context).expect("a context serialises"),
-                host,
-                caller: tokio::runtime::Handle::current(),
+                name: name.to_owned(),
+                params_json: serde_json::to_string(input)
+                    .map_err(|error| PluginError::Engine(error.to_string()))?,
+                context_json: serde_json::to_string(&session.as_ref().map(|(context, _)| context))
+                    .expect("a context serialises"),
+                serving: session.map(|(_, host)| Serving {
+                    host,
+                    caller: tokio::runtime::Handle::current(),
+                }),
                 reply,
             })
             .map_err(|_| PluginError::Stopped)?;
         let result = response.await.map_err(|_| PluginError::Stopped)??;
-        serde_json::from_str(&result).map_err(|error| {
-            PluginError::Engine(format!("the handler's result was not JSON: {error}"))
-        })
+        serde_json::from_str(&result)
+            .map_err(|error| PluginError::Engine(format!("invalid result from '{name}': {error}")))
     }
 }
 
 /// What the script registered, by kind, as `__swagePlugin.provided()` lists it.
 #[derive(Deserialize)]
 struct ProvidedHandlers {
+    providers: Vec<String>,
     tools: Vec<String>,
     slots: Vec<String>,
     hooks: Vec<String>,
@@ -371,6 +378,14 @@ fn load_program(
             return Err(PluginError::Script(format!(
                 "the manifest declares tool '{}' but the script provides no handler for it: call swage.provide.tool(\"{}\", handler)",
                 tool.name, tool.name
+            )));
+        }
+    }
+    for provider in &manifest.provides.providers {
+        if !provided.providers.contains(&provider.name) {
+            return Err(PluginError::Script(format!(
+                "the manifest declares provider '{}' but the script did not register it with swage.provide.provider",
+                provider.name
             )));
         }
     }
@@ -439,6 +454,9 @@ fn host_shim(manifest: &PluginManifest) -> String {
     const handlers = Object.create(null);
     const slots = Object.create(null);
     const hooks = Object.create(null);
+    const models = Object.create(null);
+    const requests = Object.create(null);
+    const replies = Object.create(null);
     const register = (table, what, name, handler) => {
         if (typeof name !== "string" || typeof handler !== "function") {
             throw new TypeError(`swage.provide.${what}(name, handler) takes a name and a function`);
@@ -448,6 +466,15 @@ fn host_shim(manifest: &PluginManifest) -> String {
     const swage = {
         provide: Object.freeze({
             tool(name, handler) { register(handlers, "tool", name, handler); },
+            provider(name, adapter) {
+                const { models: list, request, reply } = adapter;
+                if (typeof name !== "string" || [list, request, reply].some(fn => typeof fn !== "function")) {
+                    throw new TypeError("swage.provide.provider requires a name and models, request and reply functions");
+                }
+                models[name] = list;
+                requests[name] = request;
+                replies[name] = reply;
+            },
             slot(name, handler) { register(slots, "slot", name, handler); },
             hook(point, handler) { register(hooks, "hook", point, handler); },
         }),
@@ -491,9 +518,12 @@ fn host_shim(manifest: &PluginManifest) -> String {
             async invokeHook(point, eventJson, contextJson) {
                 return run(hooks, "hook", point, eventJson, contextJson);
             },
+            providerModels(name, input, context) { return run(models, "provider", name, input, context); },
+            providerRequest(name, input, context) { return run(requests, "provider", name, input, context); },
+            providerReply(name, input, context) { return run(replies, "provider", name, input, context); },
             provided() {
                 return JSON.stringify({
-                    tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
+                    providers: Object.keys(models), tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
                 });
             },
         }),
@@ -561,18 +591,11 @@ impl PluginHostCalls {
         }
     }
 
-    fn enter(&self, host: Arc<dyn PluginHost>, caller: tokio::runtime::Handle) {
+    fn set_serving(&self, serving: Option<Serving>) {
         *self
             .serving
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Serving { host, caller });
-    }
-
-    fn leave(&self) {
-        *self
-            .serving
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = serving;
     }
 
     fn serving(&self) -> Option<Serving> {

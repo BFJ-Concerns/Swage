@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
-    continuable_output_value, create_tool_output_artifact, tool_output_artifact_path,
+    continuable_output_value, create_pending_tool_output_artifact, tool_output_artifact_path,
     truncated_output_value,
 };
 
@@ -205,24 +205,18 @@ impl UrlFetchTool {
         let final_url = response.url().to_string();
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: format!("HTTP {status}: {final_url}\n{body}"),
-            });
+            return Err(self.fetch_error(format!("HTTP {status}: {final_url}")));
         }
 
-        // Determine content type before consuming the body.
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
-
-        let is_html = content_type.contains("text/html");
-        let is_text_response =
-            content_type.contains("text/") || content_type.contains("application/json");
+            .unwrap_or("application/octet-stream");
+        let Some(is_html) = text_content_type(content_type) else {
+            return Err(self.fetch_error(format!("Unsupported content type: {content_type}")));
+        };
+        let content_type = content_type.to_owned();
         if offset_bytes > 0 && is_html {
             return Err(ToolError::InvalidParameters {
                 name: self.name().to_owned(),
@@ -249,14 +243,12 @@ impl UrlFetchTool {
                 RAW_TEXT_ARTIFACT_FILENAME
             },
         );
-        let mut raw_body_artifact_writer = Some(
-            create_tool_output_artifact(ctx, &raw_body_artifact_path.absolute)
+        let (mut writer, pending) =
+            create_pending_tool_output_artifact(ctx, &raw_body_artifact_path.absolute)
                 .await
-                .map_err(|error| ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Failed to create raw body artifact: {error}"),
-                })?,
-        );
+                .map_err(|error| {
+                    self.fetch_error(format!("Failed to create raw body artifact: {error}"))
+                })?;
         let mut body_bytes: Vec<u8> = Vec::new();
         let mut total_body_bytes = 0usize;
         loop {
@@ -268,46 +260,24 @@ impl UrlFetchTool {
                     message: format!("Failed to read response body at {final_url}: {e}"),
                 })?;
             let Some(chunk) = chunk else { break };
-            if let Some(writer) = raw_body_artifact_writer.as_mut() {
-                writer
-                    .write_all(&chunk)
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed {
-                        name: self.name().to_owned(),
-                        message: format!("Failed to write raw HTML artifact: {error}"),
-                    })?;
-            }
+            writer.write_all(&chunk).await.map_err(|error| {
+                self.fetch_error(format!("Failed to write raw body artifact: {error}"))
+            })?;
             total_body_bytes += chunk.len();
             let remaining = capture_limit.saturating_sub(body_bytes.len());
             let to_take = chunk.len().min(remaining);
             body_bytes.extend_from_slice(&chunk[..to_take]);
         }
-        if let Some(writer) = raw_body_artifact_writer.as_mut() {
-            writer
-                .flush()
-                .await
-                .map_err(|error| ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Failed to write raw HTML artifact: {error}"),
-                })?;
-        }
-        drop(raw_body_artifact_writer);
+        writer.flush().await.map_err(|error| {
+            self.fetch_error(format!("Failed to write raw body artifact: {error}"))
+        })?;
+        drop(writer);
 
         // Dispatch on content type.
         let text = if is_html {
-            // Convert HTML to readable plain text.
             html_to_text(&body_bytes)
-        } else if is_text_response {
-            // Plain text and JSON can be returned as-is.
-            String::from_utf8_lossy(&body_bytes).into_owned()
         } else {
-            // Binary content types — reject with a clear message, and keep
-            // nothing: an unsupported body is not a capture candidate.
-            let _ = tokio::fs::remove_file(&raw_body_artifact_path.absolute).await;
-            return Err(ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: format!("Unsupported content type: {content_type}"),
-            });
+            String::from_utf8_lossy(&body_bytes).into_owned()
         };
 
         let retained = RetainedBody {
@@ -338,7 +308,34 @@ impl UrlFetchTool {
             })?
         };
         value["final_url"] = json!(final_url);
+        pending.commit();
         Ok(value)
+    }
+}
+
+/// Returns whether a supported media type is HTML. Parameter values do not
+/// affect how the body is handled.
+pub(super) fn text_content_type(header: &str) -> Option<bool> {
+    let media_type = header.split(';').next()?.trim();
+    let (kind, subtype) = media_type.split_once('/')?;
+    if subtype.is_empty()
+        || !subtype
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    {
+        return None;
+    }
+    if kind.eq_ignore_ascii_case("text") {
+        Some(subtype.eq_ignore_ascii_case("html"))
+    } else if kind.eq_ignore_ascii_case("application")
+        && (subtype.eq_ignore_ascii_case("json")
+            || subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
+                !name.is_empty() && suffix.eq_ignore_ascii_case("json")
+            }))
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -698,6 +695,24 @@ mod tests {
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    #[test]
+    fn classifies_media_types_independently_of_case_and_parameters() {
+        assert_eq!(text_content_type("Text/HTML; charset=UTF-8"), Some(true));
+        assert_eq!(text_content_type("text/plain"), Some(false));
+        assert_eq!(
+            text_content_type("Application/JSON; charset=utf-8"),
+            Some(false)
+        );
+        assert_eq!(
+            text_content_type("application/octet-stream; profile=\"text/plain\""),
+            None
+        );
+        assert_eq!(
+            text_content_type("application/json-patch+json"),
+            Some(false)
+        );
     }
 
     #[test]

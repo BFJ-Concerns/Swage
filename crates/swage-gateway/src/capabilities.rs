@@ -76,6 +76,15 @@ impl WorkflowCapabilities {
             // The first App Server integration contributes assembled text;
             // attachment projection is a separate wire capability.
             swage_config::Protocol::Codex => Self::default(),
+            // A plugin adapter declares no image mapping, so images are
+            // refused at intake rather than handed to a script that may
+            // drop them.
+            swage_config::Protocol::Plugin => Self {
+                text: true,
+                images: None,
+                embeddings: false,
+                image_generation: false,
+            },
         }
     }
 

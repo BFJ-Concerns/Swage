@@ -149,6 +149,8 @@ pub enum ProviderProtocol {
     Google,
     OpenRouter,
     Codex,
+    /// An endpoint an installed plugin's provider adapter speaks for.
+    Plugin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -166,6 +168,10 @@ pub struct ProviderSettings {
     pub api_key_env: Option<String>,
     pub has_credential: bool,
     pub command: Option<String>,
+    /// For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub adapter: Option<String>,
     pub state_dir: Option<PathBuf>,
     /// The provider's plaintext-credential policy; `warn` when unset.
     #[serde(default)]
@@ -192,6 +198,10 @@ pub struct SaveProviderSettings {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub command: Option<String>,
+    /// For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub adapter: Option<String>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub state_dir: Option<PathBuf>,

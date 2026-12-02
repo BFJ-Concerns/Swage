@@ -258,6 +258,7 @@
         api_key_env: provider.api_key_env,
         api_key: provider.api_key,
         command: provider.command,
+        adapter: provider.adapter,
         state_dir: provider.state_dir,
         plaintext_credentials: provider.plaintext_credentials,
       };

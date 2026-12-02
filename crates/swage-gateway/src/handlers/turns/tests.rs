@@ -55,6 +55,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
                 content: "Compacted history".to_string(),
                 input_tokens: 10,
                 output_tokens: 2,
+                usage_reported: true,
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
