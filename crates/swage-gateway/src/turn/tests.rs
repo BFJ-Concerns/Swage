@@ -20666,7 +20666,7 @@ async fn assembly_report_persisted_as_context_snapshot() {
     );
     assert_eq!(
         parsed["effective_tool_permissions"],
-        crate::turn::effective_tool_permissions_record(&state.active_config()),
+        crate::turn::effective_tool_permissions_record(&state.active_config(), &[]),
         "an ordinary turn's diagnostics must record what its tools may do"
     );
     let provider_request = &parsed["provider_visible"]["requests"][0];

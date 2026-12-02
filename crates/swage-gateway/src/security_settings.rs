@@ -274,55 +274,39 @@ fn gated_tools_for(
 }
 
 /// The tools a turn under `config` with `checks` in force asks about before
-/// each call, sorted: those an approval entry names, bundles expanded, and
-/// those of `tools` the session policy reviews of its own — without the
-/// sandbox, every call that can change something. Only tools the grants
-/// reach are counted, and none where the call policy reviews no call —
-/// questions skipped, or a session preset that asks nothing.
+/// each call, sorted, as a turn's dispatcher decides them
+/// (`swage_tool::dispatch::enforced_approvals`): those an approval entry
+/// names, bundles expanded, and those of `tools` the session policy reviews
+/// of its own — without the sandbox, every call that can change something.
+/// Only tools the grants reach are counted, and none where the call policy
+/// reviews no call — questions skipped, or a session preset that asks
+/// nothing.
 fn gated_tools(
     config: &swage_config::ResolvedConfig,
     checks: &EffectiveSecurityChecks,
     tools: &[Arc<dyn swage_tool::tool::Tool>],
 ) -> Vec<String> {
-    let policy = swage_tool::session_policy::SessionPolicy {
+    let session = swage_tool::session_policy::SessionPolicy {
         preset: checks.permission_preset,
         sandbox_enabled: checks.sandbox_enabled,
         skip_questions: checks.questions_skipped,
         allow_unanswered_unattended: checks.questions_skipped,
     };
-    if !policy.reviews_calls() {
-        return Vec::new();
-    }
+    let policy = swage_tool::session_policy::TurnCallPolicy {
+        session,
+        attendance: swage_tool::session_policy::TurnAttendance::Attended,
+        sandboxed: session.requests_sandbox(),
+    };
     let grants = swage_tool::permission::PermissionConfig {
         allow: config.tools.permissions.allow.clone(),
         deny: config.tools.permissions.deny.clone(),
         bundles: config.tools.permissions.bundles.clone(),
-        require_approval: Vec::new(),
+        require_approval: crate::turn::expand_require_approval_entries(config),
     };
-    let mut gated: Vec<String> = crate::turn::expand_require_approval_entries(config)
+    swage_tool::dispatch::enforced_approvals(&grants, Some(&policy), tools)
         .into_iter()
         .map(|entry| entry.tool_name)
-        .filter(|tool| swage_tool::permission::check_permission(&grants, tool).is_ok())
-        .collect();
-    for tool in tools {
-        let reviewed = policy.check_call(
-            &grants,
-            tool.as_ref(),
-            &serde_json::Value::Null,
-            swage_tool::session_policy::TurnAttendance::Attended,
-            policy.requests_sandbox(),
-            |_| false,
-        );
-        if matches!(
-            reviewed,
-            Ok(swage_tool::permission::PermissionCheckResult::RequiresApproval { .. })
-        ) {
-            gated.push(tool.name().to_string());
-        }
-    }
-    gated.sort();
-    gated.dedup();
-    gated
+        .collect()
 }
 
 /// The tools turns run with, as the settings account weighs them.

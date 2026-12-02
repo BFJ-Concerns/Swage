@@ -217,7 +217,10 @@ async fn execute_external_delegate_message(
             delegate_msg.recipient_agent_id.clone(),
             tool_root,
             silent_ws_tx,
-            crate::turn::effective_tool_permissions_record(&effective_target_resolved),
+            crate::turn::effective_tool_permissions_record(
+                &effective_target_resolved,
+                &dispatcher_build.dispatcher.enforced_approvals(),
+            ),
             composition,
             dispatcher_build.dispatcher.offered(),
         ),

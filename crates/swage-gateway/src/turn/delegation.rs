@@ -1364,7 +1364,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_agent_id.to_string(),
                 tool_root,
                 silent_ws_tx,
-                effective_tool_permissions_record(&effective_target_resolved),
+                effective_tool_permissions_record(
+                    &effective_target_resolved,
+                    &target_dispatcher.enforced_approvals(),
+                ),
                 composition.clone(),
                 target_dispatcher.offered(),
             ),

@@ -916,7 +916,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     assembly_report.tool_scope = Some(serde_json::json!({
         "effective_root": tool_root.path,
     }));
-    assembly_report.effective_tool_permissions = Some(effective_tool_permissions_record(&config));
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.
@@ -992,6 +991,12 @@ pub(super) async fn process_turn_with_composition_and_focus(
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
     let dispatcher = dispatcher_build.dispatcher;
+    // What the turn's tools may do, as its dispatcher decides their calls,
+    // in both the stored report and the one the live event carries.
+    let effective_tool_permissions =
+        effective_tool_permissions_record(&config, &dispatcher.enforced_approvals());
+    report_json["effective_tool_permissions"] = effective_tool_permissions.clone();
+    assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
 
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();

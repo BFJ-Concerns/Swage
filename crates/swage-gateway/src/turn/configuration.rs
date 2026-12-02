@@ -733,17 +733,35 @@ fn expanded_approval_entries(
         .collect()
 }
 
+/// What a turn's tools may do: the grants of `config`, bundles expanded,
+/// and the `approvals` its calls meet as its dispatcher enforces them
+/// (`ToolDispatcher::enforced_approvals`), written as approval entries are
+/// configured.
 pub(crate) fn effective_tool_permissions_record(
     config: &swage_config::ResolvedConfig,
+    approvals: &[swage_tool::permission::RequireApprovalEntry],
 ) -> serde_json::Value {
     let permissions = &config.tools.permissions;
     let allow = expanded_allow(permissions)
         .map(|tools| tools.into_iter().collect::<Vec<_>>())
         .unwrap_or_else(|| vec!["*".to_string()]);
+    let approvals: Vec<_> = approvals
+        .iter()
+        .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {
+            (None, None) => {
+                swage_config::model::RequireApprovalEntry::Simple(entry.tool_name.clone())
+            }
+            (timeout, timeout_policy) => swage_config::model::RequireApprovalEntry::WithOptions {
+                tool: entry.tool_name.clone(),
+                timeout,
+                timeout_policy: timeout_policy.clone(),
+            },
+        })
+        .collect();
     serde_json::json!({
         "allow": allow,
         "deny": permissions.deny,
-        "require_approval": expanded_approval_entries(permissions),
+        "require_approval": approvals,
     })
 }
 
@@ -1305,6 +1323,78 @@ mod tests {
         );
     }
 
+    /// The record of a turn whose dispatcher runs under `config`'s grants
+    /// and `policy`, with `tools` registered.
+    fn record(
+        config: &swage_config::ResolvedConfig,
+        policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+        tools: &[std::sync::Arc<dyn swage_tool::tool::Tool>],
+    ) -> serde_json::Value {
+        let grants = swage_tool::permission::PermissionConfig {
+            allow: config.tools.permissions.allow.clone(),
+            deny: config.tools.permissions.deny.clone(),
+            bundles: config.tools.permissions.bundles.clone(),
+            require_approval: crate::turn::expand_require_approval_entries(config),
+        };
+        effective_tool_permissions_record(
+            config,
+            &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
+        )
+    }
+
+    /// The record's approvals are the ones the turn's call policy enforces:
+    /// none where the preset asks nothing or questions are skipped, and
+    /// every acting tool where an attended workspace turn runs without the
+    /// sandbox.
+    #[test]
+    fn effective_permission_record_lists_the_approvals_the_session_policy_enforces() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        let mut config = swage_config::ResolvedConfig::default();
+        config.tools.permissions.allow = vec!["shell".into(), "file_write".into()];
+        config.tools.permissions.deny = vec![];
+        config.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::Simple(
+                "shell".into(),
+            )];
+        let tools: Vec<std::sync::Arc<dyn swage_tool::tool::Tool>> = vec![
+            std::sync::Arc::new(crate::test_support::NamedTool::new("shell")),
+            std::sync::Arc::new(crate::test_support::NamedTool::new("file_write")),
+        ];
+        let policy = |preset, skip_questions, sandboxed| TurnCallPolicy {
+            session: SessionPolicy {
+                preset,
+                sandbox_enabled: sandboxed,
+                skip_questions,
+                allow_unanswered_unattended: skip_questions,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed,
+        };
+        let approvals = |policy| record(&config, Some(policy), &tools)["require_approval"].clone();
+
+        assert_eq!(
+            approvals(policy(PermissionPreset::Workspace, false, true)),
+            serde_json::json!(["shell"])
+        );
+        assert_eq!(
+            approvals(policy(PermissionPreset::Unrestricted, false, false)),
+            serde_json::json!([]),
+            "unrestricted asks nothing, whatever is configured"
+        );
+        assert_eq!(
+            approvals(policy(PermissionPreset::Workspace, true, true)),
+            serde_json::json!([]),
+            "skipped questions suppress the configured approval"
+        );
+        assert_eq!(
+            approvals(policy(PermissionPreset::Workspace, false, false)),
+            serde_json::json!(["file_write", "shell"]),
+            "without the sandbox every acting tool is reviewed"
+        );
+    }
+
     #[test]
     fn effective_permission_record_includes_a_dispatchers_bound_deny() {
         let mut worker = swage_config::ResolvedConfig::default();
@@ -1319,7 +1409,7 @@ mod tests {
 
         let confined = apply_dispatch_bound(worker, &bound);
         assert_eq!(
-            effective_tool_permissions_record(&confined),
+            record(&confined, None, &[]),
             serde_json::json!({
                 "allow": ["file_read"],
                 "deny": ["file_read"],
@@ -1332,7 +1422,7 @@ mod tests {
     #[test]
     fn effective_permission_record_expands_bundle_labels_to_concrete_tools() {
         let mut confined = swage_config::ResolvedConfig::default();
-        confined.tools.permissions.allow = vec!["reading".into()];
+        confined.tools.permissions.allow = vec!["reading".into(), "changes".into()];
         confined.tools.permissions.deny = vec!["shell".into()];
         confined.tools.permissions.bundles = std::collections::HashMap::from([
             (
@@ -1352,13 +1442,12 @@ mod tests {
             }];
 
         assert_eq!(
-            effective_tool_permissions_record(&confined),
+            record(&confined, None, &[]),
             serde_json::json!({
-                "allow": ["file_read", "knowledge_search"],
+                "allow": ["file_read", "file_write", "knowledge_search", "shell"],
                 "deny": ["shell"],
                 "require_approval": [
                     {"tool": "file_write", "timeout": 30, "timeout_policy": "interrupt"},
-                    {"tool": "shell", "timeout": 30, "timeout_policy": "interrupt"},
                 ],
             }),
             "bundle labels must not be required to interpret the record"
