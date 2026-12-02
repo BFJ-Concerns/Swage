@@ -109,6 +109,9 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
+    client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
+        .expect("export offered reply control request");
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
     client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");

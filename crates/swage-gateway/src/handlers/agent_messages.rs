@@ -178,6 +178,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            tool_surface: None,
             config: &effective_target_resolved,
             agent_config: &target_agent_config,
             session_metadata: None,

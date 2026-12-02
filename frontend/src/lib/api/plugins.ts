@@ -1,4 +1,4 @@
-import type { PluginReplyControl } from "../protocol/PluginReplyControl";
+import type { OfferedReplyControl } from "../protocol/OfferedReplyControl";
 import type { PluginSettingsSectionValues } from "../protocol/PluginSettingsSectionValues";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import type { ReplyControlResult } from "../protocol/ReplyControlResult";
@@ -47,47 +47,22 @@ export async function savePluginSettingsSection(
   return generated.savePluginSettingsSection(name, section, values);
 }
 
-/** A control a plugin draws on assistant replies, with the revision that declares it. */
-export interface AvailableReplyControl {
-  plugin: string;
-  revision: number;
-  control: PluginReplyControl;
+export type AvailableReplyControl = OfferedReplyControl;
+
+/** The gateway's reply controls for this conversation. */
+export async function listReplyControls(conversationId: string): Promise<AvailableReplyControl[]> {
+  return (await generated.listReplyControls(conversationId)).controls;
 }
 
-/**
- * The reply controls of every plugin that can serve and is enabled for
- * `topicId` (the topic's own answer where it gave one, the install's
- * otherwise). A plugin whose isolate was terminated restarts on its next
- * call, so its controls stay; one that failed to load serves nothing.
- */
-export async function listReplyControls(topicId: string | null): Promise<AvailableReplyControl[]> {
-  const plugins = await listPlugins();
-  return plugins
-    .filter((plugin) => plugin.service.state !== "failed" && enabledFor(plugin, topicId))
-    .flatMap((plugin) =>
-      (plugin.provides.reply_controls ?? []).map((control) => ({
-        plugin: plugin.name,
-        revision: plugin.revision,
-        control,
-      })),
-    );
-}
-
-function enabledFor(plugin: PluginSummary, topicId: string | null): boolean {
-  if (topicId !== null && plugin.enabled_topics.includes(topicId)) return true;
-  if (topicId !== null && plugin.disabled_topics.includes(topicId)) return false;
-  return plugin.enabled_for_install;
-}
-
-/** Run a plugin's control on an assistant reply of the conversation. */
+/** Run the offered control on an assistant reply of the conversation. */
 export async function invokeReplyControl(
   conversationId: string,
   messageId: string,
   available: AvailableReplyControl,
   text: string | null,
 ): Promise<ReplyControlResult> {
-  return generated.invokeReplyControl(conversationId, messageId, available.plugin, available.control.name, {
-    revision: available.revision,
+  return generated.invokeOfferedReplyControl(conversationId, messageId, available.function, {
+    binding: available.binding,
     text,
   });
 }

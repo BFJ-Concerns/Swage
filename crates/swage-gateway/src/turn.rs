@@ -655,14 +655,24 @@ pub(super) async fn process_turn_with_composition_and_focus(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
+    let tool_surface = dispatcher::session_tool_surface(
+        state,
+        &config,
+        &agent_config.agent_id,
+        session.metadata.as_ref(),
+        Some(topic_id),
+        Some(session_id),
+        Some(prepared_turn_id),
+    )
+    .await;
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,
         &agent_config,
-        session.metadata.as_ref(),
+        &tool_surface.registry,
+        tool_surface.device.as_ref(),
         &remembered_answers,
-    )
-    .await;
+    );
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
         offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
     );
@@ -993,6 +1003,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let dispatcher_build = match settle_turn_dispatcher(
         state,
         DispatcherSettlement {
+            tool_surface,
             config: &config,
             agent_config: &agent_config,
             session_metadata: session.metadata.as_ref(),
@@ -1601,12 +1612,8 @@ mod output_scratch_regressions {
         config.sandbox.allow_degraded_execution = true;
         config.tools.max_output_bytes = 4;
         config.tools.permissions.require_approval.clear();
-        let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
-            &config,
-            storage.clone(),
-            None,
-            vec![],
-        );
+        let dispatcher =
+            crate::startup::build_tool_dispatcher_with_browser(&config, storage.clone(), None);
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),

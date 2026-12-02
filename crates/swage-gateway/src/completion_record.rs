@@ -178,7 +178,7 @@ impl CompletionAccount {
             StreamChunk::ProviderResponseWitness(witness) => {
                 self.provider_witness = Some(witness.clone());
             }
-            StreamChunk::ProviderRequestSent { request } => {
+            StreamChunk::ProviderRequestSent { request, .. } => {
                 self.sent_request = Some(request.clone());
             }
             StreamChunk::ProviderAttempt(_)
@@ -560,6 +560,7 @@ mod tests {
         ) -> Result<CompletionResponse, ProviderError> {
             report(StreamChunk::ProviderRequestSent {
                 request: json!({ "body": { "marker": "already-sent" } }),
+                destination: None,
             });
             self.complete(request).await
         }
@@ -571,6 +572,7 @@ mod tests {
         ) -> Result<ToolCompletionResponse, ProviderError> {
             report(StreamChunk::ProviderRequestSent {
                 request: json!({ "body": { "marker": "already-sent" } }),
+                destination: None,
             });
             tokio::time::sleep(self.delay).await;
             Ok(ToolCompletionResponse {

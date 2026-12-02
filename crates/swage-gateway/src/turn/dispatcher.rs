@@ -109,7 +109,51 @@ pub(crate) async fn record_turn_isolation(
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionToolSurface {
+    pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
+    pub(super) device: Option<crate::device::RegisteredDevice>,
+}
+
+pub(super) async fn session_tool_surface(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    agent_id: &str,
+    session_metadata: Option<&serde_json::Value>,
+    topic_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+) -> SessionToolSurface {
+    let device = crate::device::resolve_device(state, session_metadata).await;
+    let mut registry = state
+        .active_tool_dispatcher()
+        .registry()
+        .for_agent(agent_id);
+    // A gateway isolate cannot implement a tool forwarded to a paired device.
+    if device
+        .as_ref()
+        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
+    {
+        state
+            .plugins
+            .register_scoped_tools(
+                &mut registry,
+                state.storage.as_ref(),
+                &config.experimentation,
+                topic_id,
+                session_id,
+                turn_id,
+            )
+            .await;
+    }
+    SessionToolSurface {
+        registry: Arc::new(registry),
+        device,
+    }
+}
+
 pub(crate) struct GatewayDispatcherRequest<'a> {
+    pub(crate) tool_surface: Option<SessionToolSurface>,
     pub(crate) config: &'a swage_config::ResolvedConfig,
     pub(crate) agent_config: &'a AgentConfig,
     pub(crate) session_metadata: Option<&'a serde_json::Value>,
@@ -1432,6 +1476,7 @@ pub(crate) async fn build_gateway_dispatcher(
     request: GatewayDispatcherRequest<'_>,
 ) -> Result<GatewayDispatcherBuild, swage_core::SandboxError> {
     let GatewayDispatcherRequest {
+        tool_surface,
         config,
         agent_config,
         session_metadata,
@@ -1454,17 +1499,21 @@ pub(crate) async fn build_gateway_dispatcher(
     let startup_config = &state.config;
     let permissions = build_permission_config(config, startup_config, &remembered_answers);
 
-    // A tool a platform agent holds is withheld from every other agent here,
-    // before permissions are consulted: no grant, not even `*`, offers it.
-    // A plugin's tools are withheld the same way from a scope that does not
-    // enable the plugin.
-    let base_dispatcher = state.active_tool_dispatcher();
-    let registry = Arc::new(
-        base_dispatcher
-            .registry()
-            .for_agent(&agent_config.agent_id)
-            .withholding(&state.plugins.withheld_tool_names(topic_id)),
-    );
+    let SessionToolSurface { registry, device } = match tool_surface {
+        Some(surface) => surface,
+        None => {
+            session_tool_surface(
+                state,
+                config,
+                &agent_config.agent_id,
+                session_metadata,
+                topic_id,
+                session_id,
+                turn_id,
+            )
+            .await
+        }
+    };
     let dispatcher = ToolDispatcher::new(
         Arc::clone(&registry),
         permissions.clone(),
@@ -1567,7 +1616,6 @@ pub(crate) async fn build_gateway_dispatcher(
                 as Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>
         });
 
-    let device = crate::device::resolve_device(state, session_metadata).await;
     let advertisement_filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);
     let dispatcher = match advertisement_filter {
         Some(filter) => dispatcher.with_advertisement_filter(filter),
@@ -1775,23 +1823,19 @@ pub(crate) fn call_hook_for(
 /// Codex protocol only an outright `Allowed` answer offers it. Where the
 /// dispatcher already exists and the agent runtime will run it, ask it
 /// (`ToolDispatcher::offered_tools`) instead.
-pub(crate) async fn turn_offered_tools(
+pub(crate) fn turn_offered_tools(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     agent_config: &AgentConfig,
-    session_metadata: Option<&serde_json::Value>,
+    registry: &swage_tool::registry::ToolRegistry,
+    device: Option<&crate::device::RegisteredDevice>,
     remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
 
-    let registry = state
-        .active_tool_dispatcher()
-        .registry()
-        .for_agent(&agent_config.agent_id);
     let permissions = build_permission_config(config, &state.config, remembered_answers);
     let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
-    let device = crate::device::resolve_device(state, session_metadata).await;
-    let filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);
+    let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry
         .list()
         .into_iter()
@@ -2049,6 +2093,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
@@ -2239,6 +2284,7 @@ mod tests {
             let build = build_gateway_dispatcher(
                 &state,
                 GatewayDispatcherRequest {
+                    tool_surface: None,
                     config: &config,
                     agent_config: &agent_config,
                     session_metadata: None,
@@ -2556,6 +2602,7 @@ mod tests {
         let result = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
