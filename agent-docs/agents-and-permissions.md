@@ -395,8 +395,9 @@ preventing a shared bundle label from smuggling a wider definition):
 
 ### Audit record
 
-`effective_tool_permissions_record` produces a JSON object with all bundle
-labels expanded to concrete tool names:
+`effective_tool_permissions_record` returns this object. Bundle labels are
+expanded in `allow` and `require_approval`. Each `deny` entry remains literal
+and matches only an exact tool name.
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }

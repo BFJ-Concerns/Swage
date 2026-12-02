@@ -209,6 +209,8 @@ checked against the floor.
 run's `composition` capability is enabled. Child runs have composition
 disabled, so nesting stops after one level. Each child receives a copy of
 the parent's budget settings and spends against its own ledger.
+If the parent sees the child parked on a timer, hold or event wait, its
+call rejects with `WorkflowCompositionError`.
 
 ### Utilities
 
@@ -414,12 +416,16 @@ resume, not four.
 
 ## Run events and the wake gate
 
-Detached worker children post events to the run's durable pending queue via
-`postEvent(kind, payload)`. Event kinds are namespaced: two or more non-empty segments of ASCII
-letters, digits, `_` and `-`, joined by `.`, `:` or `/` (`worker.report`,
-`decision.needed`); a bare word such as `completion` is refused. Events are
-journalled (exactly-once under replay) and assigned a monotonic sequence
-number.
+A workflow script appends to its run's pending queue with
+`postEvent(kind, payload)`. An agent worker with the `run_event_post` tool
+sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
+`payload`.
+
+Event kinds are namespaced. Use two or more non-empty segments of ASCII
+letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
+`worker.report` or `decision.needed`). A bare word such as `completion`
+is refused. Calls to the script's `postEvent()` are journalled for replay,
+and the queue assigns events increasing sequence numbers.
 
 ### Wake-gate evaluation
 

@@ -97,8 +97,12 @@ override, but `undefined` at the call site falls back to the default.
 ### `agent()` options
 
 Every option may be omitted; `defaults` in the script header merge
-beneath the call's own. Options must be JSON values, and an option of the
-wrong shape throws `InvalidAgentOptionError` before a worker spawns.
+beneath the call's own. Pass an options object. The engine checks the
+normalised request for JSON compatibility after coercion. For example,
+it converts a supplied `task` and the entries of `tools` and `skills`
+with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
+`tools` or `skills` value other than `null` or `undefined` throws
+`InvalidAgentOptionError` before dispatch.
 
 | Option | Shape | Default | Meaning |
 |---|---|---|---|
@@ -271,8 +275,11 @@ out and fails the run — it is never swallowed as a `null` worker slot.
 
 `ScriptCapabilities { delivery: bool, composition: bool, captured_sources: bool }`.
 Child runs have `composition: false` and receive separate copies of the
-parent's budget settings. `delivery` and `captured_sources` default to
-`false` and are controlled by their respective workflow grants.
+parent's budget settings. `workflow(name, args)` waits while the child
+is running and returns output on completion. A child observed in
+`parked` state causes the call to reject with `WorkflowCompositionError`.
+`delivery` and `captured_sources` default to `false` and are controlled by
+their respective workflow grants.
 
 ## Journal and replay
 
@@ -564,7 +571,8 @@ queue and resolves to the stored event `{ seq, kind, payload, source }`.
 `worker-report`, which is one segment, and an empty or malformed name. Events are journalled (exactly-once under
 replay) and assigned a monotonic `seq`. Each event record links to its
 journal entry via `journal_entry_id`. The same validation applies to an
-event posted from outside the run through the `run_event_post` tool.
+event posted from an agent worker through `run_event_post`. Pass
+`{action: "post", run_id, kind, payload}` with the target run UUID.
 
 ### Awaiting events
 

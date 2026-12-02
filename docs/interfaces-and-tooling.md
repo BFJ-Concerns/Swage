@@ -188,8 +188,8 @@ Around them, these sections appear when there is something to show:
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
 - **Tool settings** — the turn's tool permissions and workspace root.
-- **Turn graph** — the graph revision, what filled each step and anything
-  that fell back, and the hooks attached or skipped.
+- **Turn graph** — the revision, the context programme and succession
+  fillers and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
   count before and after, and each model call compaction made: its stage,
   model, token usage, stop or failure reason, and its request and reply.
@@ -311,9 +311,10 @@ session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
-id. A short material (up to 4 KiB, and 16 KiB across all of them) is quoted
-whole beneath its entry. The agent reads any material with `material_read`
-by that id, a part at a time when it is longer than the tool output limit
+id. The context quotes materials with a `text/` MIME type whole when
+they fit the 4 KiB per-material limit and the space left in the turn's
+16 KiB quote budget. Other materials remain listed by ID. The agent reads
+material by ID with `material_read`, in parts when it exceeds the tool output limit
 (`[tools] max_output_bytes`). Archived material, and material of another
 session or topic, is neither listed nor readable.
 
@@ -1551,12 +1552,13 @@ it carried and what it declared left out, and adds its warnings. A hook at
 rewritten call meets them as if the model had raised it — an approval
 asked for is of the rewritten call, and the rewrite is recorded as
 `tool_call_rewritten` against the call the model raised. A plugin's own
-calls through `swage.callTool` are not hooked. A turn takes the active
-revision once at its start, and its assembly report names that revision
-and what served each slot — the filler, or the kernel's own with why the
-filler did not; the succession step's summariser is named as having
-served only on a turn the step ran — and which hooks ran or were
-skipped. The turn's context inspector shows the same under "Turn graph".
+calls through `swage.callTool` are not hooked. Each turn captures the active
+revision when it starts. Under **Turn graph**, the context inspector shows
+that revision and the configured and serving implementations for context
+programme and succession, with any fallback reason. It shows whether
+succession was removed or did not run. The hook lists reflect availability
+at turn setup. A listed tool-call hook, for example, may have had no tool
+call to handle.
 
 ```toml
 [[provides.slots]]

@@ -167,7 +167,7 @@ The inspector panel displays:
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
 | Tool settings | Tool permissions or workspace root recorded | Permissions and workspace root |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
-| Turn graph | The report carries the turn graph | Revision, each step's filler and fallback, hooks attached and skipped, branches |
+| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
 | Declared omissions | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
@@ -335,9 +335,10 @@ session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
-id. A short material (up to 4 KiB, and 16 KiB across all of them) is quoted
-whole beneath its entry. The agent reads any material with `material_read`
-by that id, a part at a time when it is longer than the tool output limit
+id. The context quotes materials with a `text/` MIME type whole when
+they fit the 4 KiB per-material limit and the space left in the turn's
+16 KiB quote budget. Other materials remain listed by ID. The agent reads
+material by ID with `material_read`, in parts when it exceeds the tool output limit
 (`[tools] max_output_bytes`). Archived material, and material of another
 session or topic, is neither listed nor readable.
 
@@ -1073,6 +1074,11 @@ Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
 
 ## Turn graph
+
+In the context report, `TurnGraphAccount` records filler and fallback detail
+for `context_program` and `succession`. The `hooks.attached` and
+`hooks.skipped` lists describe resolution at turn setup. An attached hook
+can have no matching event to handle during that turn.
 
 The active revision specifies the fillers for fixed kernel slots. Declaration
 order leaves slot execution order unchanged. The `succession` slot can use a

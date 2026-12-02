@@ -391,9 +391,9 @@ Dispatch-bound intersection also handles approval requirements:
 ### Audit record
 
 After all bounds are applied, the gateway produces an
-`effective_tool_permissions_record` — a JSON object listing the effective
-allow, deny, and require_approval sets with all bundle labels expanded to
-concrete tool names. This record is attached to the delegated assembly report
+`effective_tool_permissions_record`. It expands bundle labels in `allow`
+and `require_approval`. The `deny` list keeps its literal entries, which
+match tool names exactly. The record is attached to the delegated assembly report
 and emitted as part of the `ContextAssembled` event for audit and inspection.
 It is not injected into the child's model context — enforcement is handled at
 the dispatch and permission seam (`check_permission`), not via prompt text.
