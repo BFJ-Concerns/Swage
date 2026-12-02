@@ -146,6 +146,9 @@ impl TranslatedProvider {
     }
 }
 
+/// How a stream's failure names this protocol.
+const ADAPTED_ENDPOINT: &str = "adapted endpoint";
+
 /// The record's account of a request: the shape every adapter's snapshot
 /// takes, with `body` the endpoint's own document.
 fn request_document(label: &str, model: &str, body: Value) -> Value {
@@ -233,9 +236,33 @@ fn reply_chunks(exchange: Exchange) -> Vec<StreamChunk> {
         finish_reason: Some(reply.finish_reason),
     }));
     if !output.completed {
-        chunks.push(output.anomaly("adapted endpoint"));
+        chunks.push(output.anomaly(ADAPTED_ENDPOINT));
     }
     chunks
+}
+
+/// Refuse a reply with no model output and no cause for having none, for a
+/// caller that does not stream, as a streamed round classifies it.
+fn reject_empty_reply(reply: &ProviderReply) -> Result<(), ProviderError> {
+    let mut output = ModelOutputWitness::default();
+    for piece in &reply.output {
+        let chunk = match piece {
+            ProviderOutput::Text { content } => StreamChunk::Delta {
+                content: content.clone(),
+            },
+            ProviderOutput::ToolCall(call) => StreamChunk::ToolUse {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: Value::Null,
+            },
+            ProviderOutput::Reasoning { .. } => continue,
+        };
+        output.observe(chunk);
+    }
+    output.observe(StreamChunk::Done {
+        finish_reason: Some(reply.finish_reason.clone()),
+    });
+    output.failure(ADAPTED_ENDPOINT).map_or(Ok(()), Err)
 }
 
 fn text_of(output: &[ProviderOutput]) -> String {
@@ -279,6 +306,7 @@ impl LlmProvider for TranslatedProvider {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         let Exchange { reply, .. } = self.complete_once(request).await?;
+        reject_empty_reply(&reply)?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.unwrap_or_default();
         Ok(CompletionResponse {
@@ -308,6 +336,7 @@ impl LlmProvider for TranslatedProvider {
                 tool_definitions: request.tool_definitions,
             })
             .await?;
+        reject_empty_reply(&reply)?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.clone().unwrap_or_default();
         let content = text_of(&reply.output);

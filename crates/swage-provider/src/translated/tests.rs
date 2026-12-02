@@ -379,3 +379,83 @@ async fn a_completion_without_streaming_keeps_absent_usage_absent() {
         "an endpoint that gave no counts is not a completion that spent nothing"
     );
 }
+
+fn empty_reply(finish_reason: &str) -> Value {
+    json!({ "reply": {
+        "output": [],
+        "finish_reason": finish_reason,
+        "provider_stop_reason": null,
+        "usage": { "input_tokens": 4, "output_tokens": 0 },
+    }})
+}
+
+#[tokio::test]
+async fn a_refusal_without_text_streams_as_a_refusal() {
+    let (base_url, server) = serve_once("200 OK", empty_reply("refusal"));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Refusal)
+        }),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_completion_without_streaming_keeps_a_refusal_without_text() {
+    let (base_url, server) = serve_once("200 OK", empty_reply("refusal"));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let response = provider.complete(request()).await.unwrap();
+    server.join().unwrap();
+
+    assert_eq!(response.finish_reason, FinishReason::Refusal);
+    assert_eq!(response.content, "");
+}
+
+/// A reply with no output that names no limit, filter or refusal is the
+/// anomaly a streamed round reports, for a caller that does not stream too.
+#[tokio::test]
+async fn a_completion_without_streaming_refuses_an_empty_reply_as_streaming_does() {
+    for tools in [false, true] {
+        let (base_url, server) = serve_once("200 OK", empty_reply("stop"));
+        let provider = TranslatedProvider::new(
+            ProviderConfig::keyless("engine-a", base_url),
+            CatalogueTranslator::serving(),
+        );
+
+        let error = if tools {
+            provider
+                .complete_with_tools(ToolCompletionRequest {
+                    messages: vec![ChatMessage::new(Role::User, "read a.txt")],
+                    model: None,
+                    max_tokens: None,
+                    temperature: None,
+                    stop_sequences: None,
+                    metadata: None,
+                    tool_definitions: vec![],
+                })
+                .await
+                .err()
+        } else {
+            provider.complete(request()).await.err()
+        };
+        server.join().unwrap();
+
+        assert!(
+            matches!(error, Some(ProviderError::ProviderAnomaly(_))),
+            "tools={tools}: {error:?}"
+        );
+    }
+}
