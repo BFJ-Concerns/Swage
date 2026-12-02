@@ -69,7 +69,7 @@ pub struct ApprovalSummary {
     pub offered: Vec<question::AnswerScope>,
     pub tool_name: Option<String>,
     /// That call's parsed arguments, shown with the question.
-    #[ts(type = "Record<string, unknown> | null")]
+    #[ts(optional, type = "unknown")]
     pub tool_arguments: Option<serde_json::Value>,
     pub prompt: String,
     pub timeout_at: Option<String>,
@@ -283,12 +283,12 @@ pub struct CreateAgentDefinitionRequest {
     pub description: String,
     pub instructions: String,
     pub model_id: Option<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub tool_permissions: Option<serde_json::Value>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub skills: Vec<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
@@ -303,12 +303,12 @@ pub struct UpdateAgentDefinitionRequest {
     pub description: String,
     pub instructions: String,
     pub model_id: Option<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub tool_permissions: Option<serde_json::Value>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub skills: Vec<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
@@ -323,10 +323,10 @@ pub struct AgentDefinitionResponse {
     pub description: String,
     pub instructions: String,
     pub model_id: Option<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub tool_permissions: Option<serde_json::Value>,
     pub skills: Vec<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
@@ -359,10 +359,10 @@ pub struct EffectiveAgentDefinitionResponse {
     pub description: String,
     pub instructions: String,
     pub model_id: Option<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub tool_permissions: Option<serde_json::Value>,
     pub skills: Vec<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,

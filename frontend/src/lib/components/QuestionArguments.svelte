@@ -5,13 +5,17 @@
 -->
 <script lang="ts">
   interface Props {
-    args: Record<string, unknown> | null | undefined;
+    // The call's arguments as recorded: any JSON, usually an object.
+    args: unknown;
   }
 
   let { args }: Props = $props();
 
+  // Nothing is shown for absent arguments or an empty object.
   const shown = $derived(
-    args && Object.keys(args).length > 0 ? JSON.stringify(args, null, 2) : null,
+    args == null || (typeof args === "object" && Object.keys(args).length === 0)
+      ? null
+      : JSON.stringify(args, null, 2),
   );
 </script>
 

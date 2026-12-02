@@ -15,6 +15,8 @@ use swage_protocol::{channel, client, device, hosting, plugin};
 
 #[path = "support/projection_output.rs"]
 mod projection_output;
+#[path = "support/typescript_against_schema.rs"]
+mod typescript_against_schema;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -260,6 +262,32 @@ fn typescript_bindings_are_regenerated() {
     assert_option_fields_project_as_optional_nullable(
         &repo_root().join("frontend/src/lib/protocol"),
     );
+
+    let disagreements = typescript_against_schema::disagreements(
+        &surface_schemas(),
+        &repo_root().join("frontend/src/lib/protocol"),
+    );
+    assert!(
+        disagreements.is_empty(),
+        "{} TypeScript member(s) reject a value the canonical schema accepts:\n{}",
+        disagreements.len(),
+        disagreements.join("\n")
+    );
+}
+
+/// The canonical schema of every published surface, as written to disk.
+fn surface_schemas() -> Vec<serde_json::Value> {
+    fn schema<T: schemars::JsonSchema>() -> serde_json::Value {
+        serde_json::to_value(schemars::schema_for!(T)).expect("schema serialises")
+    }
+    vec![
+        schema::<client::ClientSurface>(),
+        schema::<device::DeviceSurface>(),
+        schema::<channel::ChannelSurface>(),
+        schema::<hosting::HostingSurface>(),
+        schema::<plugin::PluginProcessSurface>(),
+        schema::<plugin::provider::PluginProviderSurface>(),
+    ]
 }
 
 /// A field the wire contract fills in for itself when the sender omits it.

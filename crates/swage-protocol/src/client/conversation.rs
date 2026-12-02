@@ -246,13 +246,13 @@ pub struct ConversationThreadDetail {
 #[ts(optional_fields = nullable)]
 pub struct ToolCallView {
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub execution: Option<ToolExecution>,
     pub call_id: String,
     pub tool: String,
     #[ts(type = "Record<string, unknown>")]
     pub arguments: Value,
-    #[ts(type = "string | Record<string, unknown> | null")]
+    #[ts(optional, type = "string | Record<string, unknown> | null")]
     pub result: Option<Value>,
     pub status: Option<String>,
     #[ts(optional, type = "number | null")]
@@ -260,7 +260,7 @@ pub struct ToolCallView {
     /// Whether later turns receive only a preview of this result. Absent when
     /// there is no completed, recognised model replay to account for.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub model_replay_truncated: Option<bool>,
     pub truncated: bool,
     #[ts(optional, type = "number | null")]
@@ -363,7 +363,7 @@ pub struct MessageView {
     /// Why the message's turn ended without a reply, as the person was told
     /// live; carried on the message that holds the turn's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub failure_message: Option<String>,
 }
 

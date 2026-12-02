@@ -182,7 +182,7 @@ pub struct DeleteSurfaceAnnotationResponse {
 pub struct SurfaceAnnotationView {
     /// Resolution time; the note remains in the record after leaving the working view.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub resolved_at: Option<DateTime<Utc>>,
     pub id: Uuid,
     pub module_id: Uuid,

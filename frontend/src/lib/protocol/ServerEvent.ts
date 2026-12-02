@@ -25,7 +25,7 @@ parent_call_id?: string | null,
  * One-line headline for the call, from the tool's declared display
  * hints. Omitted when the tool declares none.
  */
-summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution, call_id: string, tool: string, result: string | Record<string, unknown> | null,
+summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution | null, call_id: string, tool: string, result: string | Record<string, unknown> | null,
 /**
  * "success" or "error".
  */
@@ -43,7 +43,7 @@ module_id?: string | null, } | { "type": "library_updated", entry_id: string, } 
 /**
  * Output-limit cause when the reply is incomplete.
  */
-incomplete_reason?: string, input_tokens?: number | null, output_tokens?: number | null, cost_microcents?: number,
+incomplete_reason?: string | null, input_tokens?: number | null, output_tokens?: number | null, cost_microcents?: number | null,
 /**
  * Validated, parsed JSON output when an output schema was configured and
  * validation passed. Absent (serialised as omitted) when no schema is
@@ -73,7 +73,7 @@ errors: Array<SchemaValidationError>, } | { "type": "delegation_started", parent
 /**
  * Output-limit cause when the child response is incomplete.
  */
-incomplete_reason?: string, parent_turn_id: string, child_turn_id?: string | null, target_agent_id: string, success: boolean, } | { "type": "workflow_run_started", event: WorkflowRunStartedEvent, } | { "type": "workflow_entry_started", event: WorkflowEntryEvent, } | { "type": "workflow_entry_completed", event: WorkflowEntryEvent, } | { "type": "workflow_run_completed", event: WorkflowRunCompletedEvent, } | { "type": "error", code: string, message: string, } | { "type": "cancelled", } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
+incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: string | null, target_agent_id: string, success: boolean, } | { "type": "workflow_run_started", event: WorkflowRunStartedEvent, } | { "type": "workflow_entry_started", event: WorkflowEntryEvent, } | { "type": "workflow_entry_completed", event: WorkflowEntryEvent, } | { "type": "workflow_run_completed", event: WorkflowRunCompletedEvent, } | { "type": "error", code: string, message: string, } | { "type": "cancelled", } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
 /**
  * Token budget consumed by this skill's instructions in the context window.
  */
@@ -119,7 +119,7 @@ context?: Record<string, unknown>,
  * ISO 8601 timestamp at which the question's timer runs out; absent
  * where it has none and waits until answered.
  */
-timeout_at?: string,
+timeout_at?: string | null,
 /**
  * Policy applied on expiry: `"reject"` or `"interrupt"`.
  */

@@ -30,7 +30,7 @@ pub struct SubmitTurnRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub attachments: Vec<MessageAttachment>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
@@ -64,7 +64,7 @@ pub struct TurnPollResponse {
     pub turn_id: Uuid,
     pub state: String,
     pub assistant_response: Option<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub structured_output: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub input_tokens: Option<i64>,

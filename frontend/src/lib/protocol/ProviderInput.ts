@@ -14,4 +14,4 @@ model: string, messages: unknown[], tool_definitions: unknown[], max_tokens?: nu
  * The generation preset's free-form `metadata`, for the adapter to put
  * where its endpoint takes it; absent when the preset sets none.
  */
-metadata: unknown, };
+metadata?: unknown, };
