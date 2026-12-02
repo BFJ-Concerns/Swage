@@ -909,7 +909,8 @@ full test suite against. The last two always run, and their results are
 combined:
 
 1. **Tracked-local-state check** — catches runtime state directories that were
-   accidentally committed.
+   accidentally committed. It also checks for private estate terms when
+   `SWAGE_ESTATE_DENYLIST` points to a denylist.
 2. **Tracker-tag check** — rejects bracketed tracker tags in tracked text files,
    excluding paths covered by the repository’s ignore rules.
 3. **Format check** — Rust formatting and Justfile formatting.
@@ -934,6 +935,13 @@ combined:
 When both the test suite and the projection check fail, the gate reports both
 sets of errors in a single message. CI runs the same `just verify` recipe, so
 a green local run means CI will pass.
+
+Keep the estate denylist outside the tracked tree. Use one UTF-8 term per
+line. Surrounding whitespace and blank lines are ignored. The check matches
+literal terms in the paths and file contents in the Git index, folding ASCII
+case. When the variable is unset, the normal gate skips this check. To run it
+on its own and require the denylist, use `cargo run -p xtask --
+check-estate-leakage` with `SWAGE_ESTATE_DENYLIST` set.
 
 The gateway integration tests and the browser end-to-end runs create their
 disposable state under the system temporary directory. Set
