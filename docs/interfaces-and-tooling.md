@@ -1353,7 +1353,14 @@ action: no later call of it runs, and it is recorded `interrupted`. The
 action runs to its end even if the request that started it goes, such as
 the page being reloaded while its question waits, and its outcome is
 still recorded. An answer already remembered for
-the conversation, its topic or everywhere is taken without asking. The
+the conversation, its topic or everywhere is taken without asking; a
+remembered location is weighed as for a turn, so an answer for a
+directory never opens a protected place inside it, such as Swage's own
+data directory, which is asked about itself. A Python program's time
+limit counts the program's own running, not a call it waits on, so a
+question from the program waits under its own timer. Should whatever
+runs a call end before it does, the call is recorded as an error and a
+question it was waiting on expires. The
 handler's returned
 `message` is shown beside the reply; a failure is shown there instead.
 

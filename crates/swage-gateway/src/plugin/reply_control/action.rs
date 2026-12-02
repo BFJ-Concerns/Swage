@@ -73,7 +73,7 @@ impl ReplyAction {
     /// account, including a refusal before the tool ran.
     pub(crate) async fn call<F>(
         &self,
-        storage: &dyn Storage,
+        storage: &Arc<dyn Storage>,
         parent_call_id: Option<&str>,
         tool: &str,
         arguments: &Value,
@@ -119,7 +119,22 @@ impl ReplyAction {
             })
             .await;
         let outcome = match &intent {
-            Ok(_) => dispatch(call_id.clone()).await,
+            Ok(_) => {
+                // Dropped part-way — the execution running the call ended
+                // first — the call is still settled and accounted for.
+                let mut unfinished = UnfinishedCall {
+                    finished: false,
+                    action: self,
+                    storage,
+                    call_id: &call_id,
+                    parent_call_id,
+                    tool,
+                    arguments,
+                };
+                let outcome = dispatch(call_id.clone()).await;
+                unfinished.finished = true;
+                outcome
+            }
             Err(error) => Err(HostCallFailure {
                 name: "HostUnavailableError".into(),
                 message: format!("'{tool}' was not run: its call could not be recorded ({error})"),
@@ -143,25 +158,13 @@ impl ReplyAction {
         // cannot be written did not auditably happen, so the handler is told.
         if intent.is_ok()
             && let Err(settlement) = storage
-                .create_audit_event(NewAuditEvent {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: Some(self.place.session_id),
-                    entity_kind: "plugin".to_owned(),
-                    entity_id: self.plugin.clone(),
-                    event_kind: "plugin_reply_control_call_settled".to_owned(),
-                    summary: format!(
-                        "Plugin {}'s call to {tool} from a reply control ended: {status}",
-                        self.plugin
-                    ),
-                    metadata: json!({
-                        "invocation_id": self.reference.invocation_id,
-                        "call_id": call_id,
-                        "parent_call_id": parent_call_id,
-                        "tool": tool,
-                        "status": status,
-                        "result": result,
-                    }),
-                })
+                .create_audit_event(self.settlement(
+                    &call_id,
+                    parent_call_id,
+                    tool,
+                    status,
+                    &result,
+                ))
                 .await
         {
             error = Some(HostCallFailure {
@@ -188,6 +191,36 @@ impl ReplyAction {
         }
     }
 
+    /// The record that a call of the action ended, with its outcome.
+    fn settlement(
+        &self,
+        call_id: &str,
+        parent_call_id: Option<&str>,
+        tool: &str,
+        status: &str,
+        result: &Value,
+    ) -> NewAuditEvent {
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(self.place.session_id),
+            entity_kind: "plugin".to_owned(),
+            entity_id: self.plugin.clone(),
+            event_kind: "plugin_reply_control_call_settled".to_owned(),
+            summary: format!(
+                "Plugin {}'s call to {tool} from a reply control ended: {status}",
+                self.plugin
+            ),
+            metadata: json!({
+                "invocation_id": self.reference.invocation_id,
+                "call_id": call_id,
+                "parent_call_id": parent_call_id,
+                "tool": tool,
+                "status": status,
+                "result": result,
+            }),
+        }
+    }
+
     /// Why the action was interrupted, where it was.
     pub(crate) fn interruption(&self) -> Option<String> {
         self.interrupted
@@ -198,6 +231,112 @@ impl ReplyAction {
 
     pub(super) fn take_calls(&self) -> Vec<RecordedCall> {
         std::mem::take(&mut *self.calls.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// A call of the action whose intent is recorded and whose dispatch has
+/// not returned. Dropped so — the execution running it ended first — the
+/// call joins the action's account as an error and its settlement is
+/// written, so no started call is left without an outcome.
+struct UnfinishedCall<'a> {
+    /// Set once the dispatch returns; the call is then settled as usual.
+    finished: bool,
+    action: &'a ReplyAction,
+    storage: &'a Arc<dyn Storage>,
+    call_id: &'a str,
+    parent_call_id: Option<&'a str>,
+    tool: &'a str,
+    arguments: &'a Value,
+}
+
+impl Drop for UnfinishedCall<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let result = Value::String(format!(
+            "'{}' did not finish: what was running it ended first",
+            self.tool
+        ));
+        let settlement = self.action.settlement(
+            self.call_id,
+            self.parent_call_id,
+            self.tool,
+            "error",
+            &result,
+        );
+        self.action
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RecordedCall {
+                call_id: self.call_id.to_owned(),
+                parent_call_id: self.parent_call_id.map(str::to_owned),
+                tool: self.tool.to_owned(),
+                arguments: self.arguments.clone(),
+                status: "error",
+                result,
+            });
+        let storage = Arc::clone(self.storage);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = storage.create_audit_event(settlement).await {
+                    tracing::warn!(%error, "cannot record the end of an unfinished reply action call");
+                }
+            });
+        }
+    }
+}
+
+/// A question of the action still waiting for its answer. Dropped so — the
+/// execution that asked it ended first — the question is expired and its
+/// listeners told, so it is not left waiting with nothing to answer.
+struct WaitingQuestion {
+    /// Set once the question's row is settled by its answer or its timer.
+    settled: bool,
+    state: crate::state::AppState,
+    approval_id: Uuid,
+    session_id: Uuid,
+    timeout_policy: String,
+}
+
+impl Drop for WaitingQuestion {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (state, approval_id, session_id, timeout_policy) = (
+            self.state.clone(),
+            self.approval_id,
+            self.session_id,
+            std::mem::take(&mut self.timeout_policy),
+        );
+        runtime.spawn(async move {
+            if let Err(error) = state
+                .storage
+                .update_approval_state(
+                    approval_id,
+                    swage_storage::ApprovalState::Expired,
+                    Some("what asked the question ended before it was answered"),
+                )
+                .await
+            {
+                tracing::warn!(%approval_id, %error, "cannot expire an abandoned reply action question");
+            }
+            state
+                .send_to_session(
+                    session_id,
+                    &ServerEvent::ApprovalExpired {
+                        approval_id,
+                        timeout_policy,
+                    },
+                )
+                .await;
+            crate::service::announce_session_updated(&state.broadcast, session_id);
+        });
     }
 }
 
@@ -280,16 +419,33 @@ impl ReplyAction {
                     path,
                     access,
                     holds,
+                    within_private,
                     timeout_secs,
                     timeout_policy,
                     ..
                 }) if !locations_asked.contains(&path) => {
+                    locations_asked.push(path.clone());
+                    // What the person has already allowed is weighed by the
+                    // shared filesystem authority, which never opens a
+                    // protected place through an answer for the place
+                    // holding it.
+                    if let Some(root) = crate::question::remembered_location_root(
+                        state,
+                        self.place.session_id,
+                        std::path::Path::new(&path),
+                        access,
+                        within_private.as_deref().map(std::path::Path::new),
+                    )
+                    .await
+                    {
+                        context = context.with_allowed_path(root);
+                        continue;
+                    }
                     let mut prompt =
                         format!("Plugin {} asks to {access} location: {path}", self.plugin);
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }
-                    locations_asked.push(path.clone());
                     let subject = QuestionSubject::Location { path, access };
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
@@ -349,17 +505,23 @@ impl ReplyAction {
     /// answered, remembered and expired through the same rows and routes as
     /// a turn's, with the action as the owner, so pressing the control is
     /// never the answer. An answer the person has already remembered for
-    /// this conversation, its topic or everywhere is taken without asking.
+    /// this conversation, its topic or everywhere is taken without asking,
+    /// save for a location, whose remembered answers the caller has
+    /// already weighed.
     pub(crate) async fn ask(
         &self,
         state: &crate::state::AppState,
         question: ActionQuestion<'_>,
     ) -> Result<ActionAnswer, swage_core::StorageError> {
         let session_id = self.place.session_id;
-        if crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
-            .await
-            .cover(&question.subject)
-        {
+        // A location's remembered answers are the shared filesystem
+        // authority's to weigh (`dispatch_asking`): an answer for a place
+        // covers it here without knowing which protected places it holds.
+        let remembered = !matches!(question.subject, QuestionSubject::Location { .. })
+            && crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
+                .await
+                .cover(&question.subject);
+        if remembered {
             return Ok(ActionAnswer::Allowed);
         }
         let offered = question.subject.offered_scopes(&self.place);
@@ -387,6 +549,13 @@ impl ReplyAction {
                 timeout_policy: timeout_policy.clone(),
             })
             .await?;
+        let mut waiting = WaitingQuestion {
+            settled: false,
+            state: state.clone(),
+            approval_id: approval.id,
+            session_id,
+            timeout_policy: timeout_policy.to_string(),
+        };
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
         let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
             approval.id,
@@ -425,6 +594,7 @@ impl ReplyAction {
             // The decision route settled the row and kept any remembered
             // answer before handing the decision over.
             Some(decision) => {
+                waiting.settled = true;
                 let approved = decision.is_approved();
                 state
                     .send_to_session(
@@ -454,6 +624,7 @@ impl ReplyAction {
                         Some("approval timed out"),
                     )
                     .await?;
+                waiting.settled = true;
                 state
                     .send_to_session(
                         session_id,
@@ -500,7 +671,7 @@ impl swage_python::NestedToolHost for ActionPythonHost {
     ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
         self.action
             .call(
-                self.storage.as_ref(),
+                &self.storage,
                 Some(&self.parent_call_id),
                 tool_name,
                 &arguments,

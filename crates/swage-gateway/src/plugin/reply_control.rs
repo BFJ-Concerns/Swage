@@ -472,7 +472,7 @@ impl ReplyControlHost {
 impl PluginHost for ReplyControlHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
         self.action
-            .call(self.state.storage.as_ref(), None, name, &arguments, |id| {
+            .call(&self.state.storage, None, name, &arguments, |id| {
                 self.dispatch_tool(id, name, &arguments)
             })
             .await
