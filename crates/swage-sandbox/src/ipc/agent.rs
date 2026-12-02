@@ -20,7 +20,8 @@ use crate::ipc::transport::IpcTransport;
 /// exposed to the caller.
 pub struct LlmIpcResponse {
     pub content: String,
-    pub token_usage: TokenUsage,
+    /// Absent when the provider reported no counts.
+    pub token_usage: Option<TokenUsage>,
     pub finish_reason: FinishReason,
     /// Tool calls requested by the model; absent for non-tool-use completions.
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -358,11 +359,11 @@ mod tests {
                         .send(&IpcMessage::LlmResponse {
                             request_id,
                             content: "The answer is 42.".into(),
-                            token_usage: TokenUsage {
+                            token_usage: Some(TokenUsage {
                                 prompt_tokens: 10,
                                 completion_tokens: 5,
                                 total_tokens: 15,
-                            },
+                            }),
                             finish_reason: FinishReason::Stop,
                             tool_calls: None,
                         })
@@ -387,7 +388,7 @@ mod tests {
         host_handle.await.unwrap();
 
         assert_eq!(response.content, "The answer is 42.");
-        assert_eq!(response.token_usage.total_tokens, 15);
+        assert_eq!(response.token_usage.as_ref().unwrap().total_tokens, 15);
         assert_eq!(response.finish_reason, FinishReason::Stop);
         assert!(response.tool_calls.is_none());
     }
@@ -435,11 +436,11 @@ mod tests {
                     .send(&IpcMessage::LlmResponse {
                         request_id,
                         content: "ok".into(),
-                        token_usage: TokenUsage {
+                        token_usage: Some(TokenUsage {
                             prompt_tokens: 1,
                             completion_tokens: 1,
                             total_tokens: 2,
-                        },
+                        }),
                         finish_reason: FinishReason::Stop,
                         tool_calls: None,
                     })

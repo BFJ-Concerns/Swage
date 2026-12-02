@@ -12,7 +12,7 @@ use swage_core::{ChatMessage, FinishReason, ToolCall};
 // ---------------------------------------------------------------------------
 
 /// Token usage reported by the LLM provider for a completion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
@@ -94,7 +94,10 @@ pub enum IpcMessage {
     LlmResponse {
         request_id: String,
         content: String,
-        token_usage: TokenUsage,
+        /// Absent when the provider reported no counts: an unreported spend
+        /// is not a measured zero.
+        #[serde(default)]
+        token_usage: Option<TokenUsage>,
         finish_reason: FinishReason,
         /// Tool calls the model wants to invoke, if any.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,7 +174,8 @@ pub struct LlmResponse {
     /// Correlation ID from the originating `LlmRequest`.
     pub request_id: String,
     pub content: String,
-    pub token_usage: TokenUsage,
+    /// Absent when the provider reported no counts.
+    pub token_usage: Option<TokenUsage>,
     pub finish_reason: FinishReason,
     /// Tool calls requested by the model, if any.
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -367,11 +371,11 @@ mod tests {
         let msg = IpcMessage::LlmResponse {
             request_id: "llm-1".into(),
             content: "The answer is 42.".into(),
-            token_usage: TokenUsage {
+            token_usage: Some(TokenUsage {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
-            },
+            }),
             finish_reason: swage_core::FinishReason::Stop,
             tool_calls: None,
         };
@@ -389,7 +393,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(content, "The answer is 42.");
-                assert_eq!(token_usage.total_tokens, 15);
+                assert_eq!(token_usage.unwrap().total_tokens, 15);
             }
             other => panic!("expected LlmResponse, got {other:?}"),
         }

@@ -84,13 +84,15 @@ impl HostLlmHandler {
         Ok(LlmResponse {
             request_id: request.request_id,
             content: response.content,
-            token_usage: TokenUsage {
+            // Counts the provider did not report stay absent, so the sandbox
+            // caller does not read them as a completion that spent nothing.
+            token_usage: response.usage_reported.then(|| TokenUsage {
                 prompt_tokens: response.input_tokens,
                 completion_tokens: response.output_tokens,
                 // total = prompt + completion; providers don't always report
                 // this separately, so we compute it.
                 total_tokens: response.input_tokens + response.output_tokens,
-            },
+            }),
             finish_reason: response.finish_reason,
             // Basic completion path produces no tool calls.
             tool_calls: None,
@@ -141,9 +143,9 @@ mod tests {
 
         assert_eq!(response.request_id, "test-req");
         assert_eq!(response.content, "42");
-        assert_eq!(response.token_usage.prompt_tokens, 8);
-        assert_eq!(response.token_usage.completion_tokens, 3);
-        assert_eq!(response.token_usage.total_tokens, 11);
+        assert_eq!(response.token_usage.as_ref().unwrap().prompt_tokens, 8);
+        assert_eq!(response.token_usage.as_ref().unwrap().completion_tokens, 3);
+        assert_eq!(response.token_usage.as_ref().unwrap().total_tokens, 11);
         assert!(matches!(response.finish_reason, FinishReason::Stop));
     }
 
@@ -166,10 +168,32 @@ mod tests {
         let handler = HostLlmHandler::new(provider);
         let response = handler.handle_request(minimal_request()).await.unwrap();
 
-        assert_eq!(response.token_usage.prompt_tokens, 100);
-        assert_eq!(response.token_usage.completion_tokens, 50);
-        assert_eq!(response.token_usage.total_tokens, 150);
+        assert_eq!(response.token_usage.as_ref().unwrap().prompt_tokens, 100);
+        assert_eq!(response.token_usage.as_ref().unwrap().completion_tokens, 50);
+        assert_eq!(response.token_usage.as_ref().unwrap().total_tokens, 150);
         assert!(matches!(response.finish_reason, FinishReason::Length));
+    }
+
+    // --- handle_request: unreported usage stays unreported ---
+
+    #[tokio::test]
+    async fn handle_request_keeps_unreported_usage_absent() {
+        let provider = |_req: swage_core::CompletionRequest| async {
+            Ok::<_, SandboxError>(CompletionResponse {
+                content: "answer".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                usage_reported: false,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+            })
+        };
+
+        let handler = HostLlmHandler::new(provider);
+        let response = handler.handle_request(minimal_request()).await.unwrap();
+
+        assert_eq!(response.token_usage, None);
     }
 
     // --- handle_request: request_id is echoed in the response ---

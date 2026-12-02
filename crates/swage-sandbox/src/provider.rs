@@ -61,11 +61,13 @@ impl IpcCompletionProvider {
             )
             .await?;
 
+        let usage_reported = response.token_usage.is_some();
+        let usage = response.token_usage.unwrap_or_default();
         Ok(CompletionResponse {
             content: response.content,
-            input_tokens: response.token_usage.prompt_tokens,
-            output_tokens: response.token_usage.completion_tokens,
-            usage_reported: true,
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+            usage_reported,
             finish_reason: response.finish_reason,
             provider_stop_reason: None,
             cost: None, // cost information is not forwarded over IPC
@@ -102,11 +104,13 @@ impl IpcCompletionProvider {
             )
             .await?;
 
+        let usage_reported = response.token_usage.is_some();
+        let usage = response.token_usage.unwrap_or_default();
         Ok(ToolCompletionResponse {
             content: response.content,
-            input_tokens: response.token_usage.prompt_tokens,
-            output_tokens: response.token_usage.completion_tokens,
-            usage_reported: true,
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+            usage_reported,
             finish_reason: response.finish_reason,
             cost: None,
             // tool_calls is None when the model responded with text only.
@@ -154,11 +158,11 @@ mod tests {
                         .send(&IpcMessage::LlmResponse {
                             request_id,
                             content: "Hello, world!".into(),
-                            token_usage: TokenUsage {
+                            token_usage: Some(TokenUsage {
                                 prompt_tokens: 8,
                                 completion_tokens: 3,
                                 total_tokens: 11,
-                            },
+                            }),
                             finish_reason: FinishReason::Stop,
                             tool_calls: None,
                         })
@@ -189,6 +193,69 @@ mod tests {
         assert_eq!(response.input_tokens, 8);
         assert_eq!(response.output_tokens, 3);
         assert_eq!(response.finish_reason, FinishReason::Stop);
+    }
+
+    /// The host sends no counts when its provider reported none; both
+    /// completion forms keep that apart from a measured zero.
+    #[tokio::test]
+    async fn absent_host_usage_reads_as_unreported() {
+        for tools in [false, true] {
+            let (agent_conn, mut host_transport) = make_pair();
+            let provider = IpcCompletionProvider::new(agent_conn);
+
+            let host_handle = tokio::spawn(async move {
+                let IpcMessage::LlmRequest { request_id, .. } =
+                    host_transport.receive().await.unwrap()
+                else {
+                    panic!("expected LlmRequest");
+                };
+                host_transport
+                    .send(&IpcMessage::LlmResponse {
+                        request_id,
+                        content: "answer".into(),
+                        token_usage: None,
+                        finish_reason: FinishReason::Stop,
+                        tool_calls: None,
+                    })
+                    .await
+                    .unwrap();
+            });
+
+            let messages = vec![ChatMessage::new(Role::User, "Hi")];
+            let usage_reported = if tools {
+                provider
+                    .complete_with_tools(ToolCompletionRequest {
+                        messages,
+                        model: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .usage_reported
+            } else {
+                provider
+                    .complete(CompletionRequest {
+                        effort: None,
+                        messages,
+                        model: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .usage_reported
+            };
+            host_handle.await.unwrap();
+
+            assert!(!usage_reported, "tools={tools}");
+        }
     }
 
     #[tokio::test]
@@ -231,11 +298,11 @@ mod tests {
                     .send(&IpcMessage::LlmResponse {
                         request_id,
                         content: "done".into(),
-                        token_usage: TokenUsage {
+                        token_usage: Some(TokenUsage {
                             prompt_tokens: 1,
                             completion_tokens: 1,
                             total_tokens: 2,
-                        },
+                        }),
                         finish_reason: FinishReason::Stop,
                         tool_calls: None,
                     })
@@ -292,11 +359,11 @@ mod tests {
                     .send(&IpcMessage::LlmResponse {
                         request_id,
                         content: "clean".into(),
-                        token_usage: TokenUsage {
+                        token_usage: Some(TokenUsage {
                             prompt_tokens: 1,
                             completion_tokens: 1,
                             total_tokens: 2,
-                        },
+                        }),
                         finish_reason: FinishReason::Stop,
                         tool_calls: None,
                     })
@@ -358,11 +425,11 @@ mod tests {
                     .send(&IpcMessage::LlmResponse {
                         request_id,
                         content: String::new(),
-                        token_usage: TokenUsage {
+                        token_usage: Some(TokenUsage {
                             prompt_tokens: 5,
                             completion_tokens: 2,
                             total_tokens: 7,
-                        },
+                        }),
                         finish_reason: FinishReason::ToolUse,
                         tool_calls: Some(vec![ToolCall {
                             call_id: "call_1".into(),
@@ -411,11 +478,11 @@ mod tests {
                     .send(&IpcMessage::LlmResponse {
                         request_id,
                         content: "Hi!".into(),
-                        token_usage: TokenUsage {
+                        token_usage: Some(TokenUsage {
                             prompt_tokens: 2,
                             completion_tokens: 2,
                             total_tokens: 4,
-                        },
+                        }),
                         finish_reason: FinishReason::Stop,
                         tool_calls: None, // model responded with text, no tool calls
                     })

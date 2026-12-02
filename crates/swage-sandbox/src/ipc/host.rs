@@ -452,11 +452,11 @@ mod tests {
         host.send_llm_response(LlmResponse {
             request_id: req.request_id.clone(),
             content: "Answer here.".into(),
-            token_usage: TokenUsage {
+            token_usage: Some(TokenUsage {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
-            },
+            }),
             finish_reason: FinishReason::Stop,
             tool_calls: None,
         })
