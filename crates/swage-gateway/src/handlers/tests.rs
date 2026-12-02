@@ -14,7 +14,9 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
     use swage_client::http::GatewayClient;
     use swage_core::{FinishReason, StreamChunk, TokenUsage};
     use swage_storage::model::{NewApprovalRequest, NewTurn, TurnState};
-    use swage_storage::store::{ApprovalStore, SessionStore, ThreadStore, TurnStore};
+    use swage_storage::store::{
+        ApprovalStore, ContextSnapshotStore, SessionStore, ThreadStore, TurnStore,
+    };
 
     let provider = Arc::new(MockProvider::new(vec![
         StreamChunk::Delta {
@@ -120,6 +122,21 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         poll.assistant_response.as_deref(),
         Some("Hello from the async route")
     );
+
+    // The agent writes the terminal turn state before the gateway necessarily
+    // finishes projecting its context snapshot.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while storage
+            .get_snapshot(turn_id)
+            .await
+            .expect("read projected context snapshot")
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("gateway projects the turn context");
 
     let context = http
         .get(format!("{base_url}/api/turns/{turn_id}/context"))
