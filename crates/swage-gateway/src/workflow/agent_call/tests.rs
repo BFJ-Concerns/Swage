@@ -420,7 +420,7 @@ async fn fresh_topic_workflow_call_grants_a_role_through_its_call_scoped_tools()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
-    let swage_home = crate::test_support::SwageHomeGuard::new();
+    let swage_home = tempfile::tempdir().expect("temporary gateway root");
     std::fs::create_dir_all(swage_home.path().join("assemblies"))
         .expect("create assemblies directory");
     std::fs::create_dir_all(swage_home.path().join("elements")).expect("create elements directory");
@@ -579,18 +579,34 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
                 .to_owned(),
         );
         report.as_object_mut().unwrap().remove("tool_scope");
-        if let Some(orientation) = report["elements"].as_array_mut().and_then(|elements| {
-            elements
-                .iter_mut()
-                .find(|element| element["name"] == "orientation")
-        }) {
-            let orientation = orientation.as_object_mut().unwrap();
-            orientation.remove("token_count");
-            let root = tool_roots.last().expect("effective tool root");
-            if let Some(Value::String(text)) = orientation.get_mut("full_text") {
-                *text = text.replace(root.as_str(), "<call tool root>");
-            }
-        }
+        let session = storage
+            .get_session(result.session_id.expect("session id"))
+            .await
+            .expect("read call session")
+            .expect("call session");
+        let started = format!(
+            "Session started: {}",
+            session.created_at.format("%Y-%m-%d %H:%M UTC")
+        );
+        let orientation = report["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|element| element["name"] == "orientation")
+            .expect("orientation element");
+        let orientation = orientation.as_object_mut().unwrap();
+        orientation.remove("token_count");
+        let root = tool_roots.last().expect("effective tool root");
+        let text = orientation["full_text"].as_str().expect("orientation text");
+        assert!(text.lines().any(|line| line == started), "{text}");
+        orientation.insert(
+            "full_text".into(),
+            Value::String(text.replace(root.as_str(), "<call tool root>").replacen(
+                &started,
+                "Session started: <call session start>",
+                1,
+            )),
+        );
         // Each call reads the clock when it is composed, so the two calls'
         // times may differ by a second.
         if let Some(current_time) = report["elements"].as_array_mut().and_then(|elements| {
