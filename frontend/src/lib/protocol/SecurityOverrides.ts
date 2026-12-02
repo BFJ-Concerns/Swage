@@ -8,8 +8,8 @@ import type { SandboxNetwork } from "./SandboxNetwork";
  * scope leaves the setting to the scope beneath it (a topic to the install,
  * the install to the shipped default).
  */
-export type SecurityOverrides = { sandbox_enabled?: boolean, sandbox_network?: SandboxNetwork, require_approval?: Array<RequireApprovalEntry>,
+export type SecurityOverrides = { sandbox_enabled?: boolean | null, sandbox_network?: SandboxNetwork | null, require_approval?: Array<RequireApprovalEntry> | null,
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode, };
+access_gate?: AccessGateMode | null, };

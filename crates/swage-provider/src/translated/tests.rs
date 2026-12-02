@@ -338,21 +338,28 @@ async fn a_completion_without_streaming_reads_text_tool_calls_and_usage() {
         CatalogueTranslator::serving(),
     );
 
+    let reported = Mutex::new(Vec::new());
     let response = provider
-        .complete_with_tools(ToolCompletionRequest {
-            messages: vec![ChatMessage::new(Role::User, "read a.txt")],
-            model: Some("engine-b".into()),
-            max_tokens: None,
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: vec![],
-        })
+        .complete_with_tools_reporting(
+            ToolCompletionRequest {
+                model: Some("engine-b".into()),
+                ..tool_request()
+            },
+            &|chunk| reported.lock().unwrap().push(chunk),
+        )
         .await
         .unwrap();
     let (_, sent) = server.join().unwrap();
 
     assert_eq!(sent["engine"], "engine-b");
+    let (recorded, usage) = sent_and_usage(reported);
+    let recorded = recorded.expect("the body sent is reported");
+    assert_eq!(recorded["body"], sent, "the reported body is the one sent");
+    assert_eq!(
+        usage.map(|u| (u.input_tokens, u.output_tokens)),
+        Some((12, 5))
+    );
+    assert_eq!(recorded["stream"], false);
     assert_eq!(response.content, "Checking.");
     assert_eq!(response.tool_calls[0].call_id, "t-1");
     assert_eq!(response.finish_reason, FinishReason::ToolUse);
@@ -370,12 +377,154 @@ async fn a_completion_without_streaming_keeps_absent_usage_absent() {
         CatalogueTranslator::serving(),
     );
 
-    let response = provider.complete(request()).await.unwrap();
-    server.join().unwrap();
+    let reported = Mutex::new(Vec::new());
+    let response = provider
+        .complete_reporting(request(), &|chunk| reported.lock().unwrap().push(chunk))
+        .await
+        .unwrap();
+    let (_, sent) = server.join().unwrap();
 
+    let (recorded, usage) = sent_and_usage(reported);
+    assert_eq!(recorded.unwrap()["body"], sent);
+    assert_eq!(
+        usage, None,
+        "no usage is reported that the endpoint did not give"
+    );
     assert_eq!(response.content, "Checking.");
     assert!(
         !response.usage_reported,
         "an endpoint that gave no counts is not a completion that spent nothing"
     );
+}
+
+fn empty_reply(finish_reason: &str) -> Value {
+    json!({ "reply": {
+        "output": [],
+        "finish_reason": finish_reason,
+        "provider_stop_reason": null,
+        "usage": { "input_tokens": 4, "output_tokens": 0 },
+    }})
+}
+
+#[tokio::test]
+async fn a_refusal_without_text_streams_as_a_refusal() {
+    let (base_url, server) = serve_once("200 OK", empty_reply("refusal"));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            finish_reason: Some(FinishReason::Refusal)
+        }),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_completion_without_streaming_keeps_a_refusal_without_text() {
+    let (base_url, server) = serve_once("200 OK", empty_reply("refusal"));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let response = provider.complete(request()).await.unwrap();
+    server.join().unwrap();
+
+    assert_eq!(response.finish_reason, FinishReason::Refusal);
+    assert_eq!(response.content, "");
+}
+
+/// A reply with no output that names no limit, filter or refusal is the
+/// anomaly a streamed round reports, for a caller that does not stream too.
+#[tokio::test]
+async fn a_completion_without_streaming_refuses_an_empty_reply_as_streaming_does() {
+    for tools in [false, true] {
+        let (base_url, server) = serve_once("200 OK", empty_reply("stop"));
+        let provider = TranslatedProvider::new(
+            ProviderConfig::keyless("engine-a", base_url),
+            CatalogueTranslator::serving(),
+        );
+
+        let reported = Mutex::new(Vec::new());
+        let report = |chunk| reported.lock().unwrap().push(chunk);
+        let error = if tools {
+            provider
+                .complete_with_tools_reporting(tool_request(), &report)
+                .await
+                .err()
+        } else {
+            provider.complete_reporting(request(), &report).await.err()
+        };
+        let (_, sent) = server.join().unwrap();
+
+        assert!(
+            matches!(error, Some(ProviderError::ProviderAnomaly(_))),
+            "tools={tools}: {error:?}"
+        );
+        let (recorded, usage) = sent_and_usage(reported);
+        assert_eq!(
+            recorded.map(|request| request["body"].clone()),
+            Some(sent),
+            "tools={tools}: the refused call still reports the body it sent"
+        );
+        assert_eq!(
+            usage.map(|u| (u.input_tokens, u.output_tokens)),
+            Some((4, 0)),
+            "tools={tools}: the refused call still reports the usage it was given"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_completion_without_streaming_reports_the_body_an_endpoint_rejected() {
+    let (base_url, server) = serve_once("401 Unauthorized", json!({ "error": "no" }));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let reported = Mutex::new(Vec::new());
+    let error = provider
+        .complete_reporting(request(), &|chunk| reported.lock().unwrap().push(chunk))
+        .await
+        .unwrap_err();
+    let (_, sent) = server.join().unwrap();
+
+    assert!(matches!(error, ProviderError::Auth { .. }), "{error:?}");
+    let (recorded, usage) = sent_and_usage(reported);
+    assert_eq!(recorded.map(|request| request["body"].clone()), Some(sent));
+    assert_eq!(usage, None);
+}
+
+fn tool_request() -> ToolCompletionRequest {
+    ToolCompletionRequest {
+        messages: vec![ChatMessage::new(Role::User, "read a.txt")],
+        model: None,
+        max_tokens: None,
+        temperature: None,
+        stop_sequences: None,
+        metadata: None,
+        tool_definitions: vec![],
+    }
+}
+
+/// The request document and the usage a non-streamed call reported.
+fn sent_and_usage(reported: Mutex<Vec<StreamChunk>>) -> (Option<Value>, Option<TokenUsage>) {
+    let mut sent = None;
+    let mut usage = None;
+    for chunk in reported.into_inner().unwrap() {
+        match chunk {
+            StreamChunk::ProviderRequestSent { request } => sent = Some(request),
+            StreamChunk::Usage(reported) => usage = Some(reported),
+            other => panic!("a non-streamed call reports only its body and usage: {other:?}"),
+        }
+    }
+    (sent, usage)
 }

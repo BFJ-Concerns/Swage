@@ -3,4 +3,4 @@
 /**
  * A channel conversation linked to a topic and agent.
  */
-export type ChannelLinkResponse = { integration: string, account: string, conversation: string, topic_id: string, agent_id: string, session_id?: string | null, home_target: unknown, linked_at: string, updated_at: string, };
+export type ChannelLinkResponse = { integration: string, account: string, conversation: string, topic_id: string, agent_id: string, session_id?: string | null, home_target?: unknown, linked_at: string, updated_at: string, };

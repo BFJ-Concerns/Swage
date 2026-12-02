@@ -315,7 +315,9 @@ describe("TopicSettingsPage", () => {
     vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue(reading);
     vi.mocked(settingsApi.saveTopicSecuritySettings).mockImplementation(async (_id, overrides) => {
       reading.overrides = JSON.parse(JSON.stringify(overrides));
-      reading.effective = { ...reading.effective, ...reading.overrides };
+      // An override left unset (absent or null) leaves the effective value.
+      const set = Object.fromEntries(Object.entries(reading.overrides).filter(([, value]) => value != null));
+      reading.effective = { ...reading.effective, ...set };
       return JSON.parse(JSON.stringify(reading));
     });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "security" } });

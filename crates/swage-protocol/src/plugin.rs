@@ -124,7 +124,7 @@ pub struct PluginHostCallError {
 pub struct PluginHostReply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub value: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<PluginHostCallError>,

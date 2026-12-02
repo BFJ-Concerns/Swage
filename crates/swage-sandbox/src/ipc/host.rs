@@ -143,21 +143,7 @@ impl HostConnection {
             .await?;
 
         match msg {
-            IpcMessage::LlmRequest {
-                request_id,
-                messages,
-                model,
-                max_tokens,
-                temperature,
-                tool_definitions,
-            } => Ok(LlmRequest {
-                request_id,
-                messages,
-                model,
-                max_tokens,
-                temperature,
-                tool_definitions,
-            }),
+            IpcMessage::LlmRequest(request) => Ok(request),
             IpcMessage::ErrorMessage { description, .. } => Err(SandboxError::IpcError {
                 message: description,
             }),
@@ -173,13 +159,7 @@ impl HostConnection {
     /// corresponding `LlmRequest` for the agent to correlate them.
     pub async fn send_llm_response(&mut self, response: LlmResponse) -> Result<(), SandboxError> {
         self.transport
-            .send(&IpcMessage::LlmResponse {
-                request_id: response.request_id,
-                content: response.content,
-                token_usage: response.token_usage,
-                finish_reason: response.finish_reason,
-                tool_calls: response.tool_calls,
-            })
+            .send(&IpcMessage::LlmResponse(response))
             .await
     }
 
@@ -273,7 +253,7 @@ mod tests {
 
     use super::HostConnection;
     use crate::config::SandboxConfig;
-    use crate::ipc::message::{ErrorCategory, IpcMessage, LlmRequest, LlmResponse, TokenUsage};
+    use crate::ipc::message::{ErrorCategory, IpcMessage, LlmRequest, LlmResponse};
     use crate::ipc::transport::IpcTransport;
 
     fn default_config() -> SandboxConfig {
@@ -432,14 +412,17 @@ mod tests {
 
         // Agent sends an LlmRequest.
         agent_transport
-            .send(&IpcMessage::LlmRequest {
+            .send(&IpcMessage::LlmRequest(LlmRequest {
                 request_id: "llm-42".into(),
                 messages: vec![],
                 model: Some("claude-3".into()),
+                effort: None,
                 max_tokens: Some(256),
                 temperature: None,
-                tool_definitions: None,
-            })
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            }))
             .await
             .unwrap();
 
@@ -451,28 +434,22 @@ mod tests {
         // Host sends a response, preserving the request_id.
         host.send_llm_response(LlmResponse {
             request_id: req.request_id.clone(),
+            model: Some("claude-3".into()),
             content: "Answer here.".into(),
-            token_usage: TokenUsage {
-                prompt_tokens: 10,
-                completion_tokens: 5,
-                total_tokens: 15,
-            },
+            tool_calls: vec![],
             finish_reason: FinishReason::Stop,
-            tool_calls: None,
+            provider_stop_reason: None,
+            usage: None,
+            cost: None,
         })
         .await
         .unwrap();
 
         // Agent receives the response.
-        let response_msg = agent_transport.receive().await.unwrap();
-        match response_msg {
-            IpcMessage::LlmResponse {
-                request_id,
-                content,
-                ..
-            } => {
-                assert_eq!(request_id, "llm-42");
-                assert_eq!(content, "Answer here.");
+        match agent_transport.receive().await.unwrap() {
+            IpcMessage::LlmResponse(response) => {
+                assert_eq!(response.request_id, "llm-42");
+                assert_eq!(response.content, "Answer here.");
             }
             other => panic!("expected LlmResponse, got {other:?}"),
         }

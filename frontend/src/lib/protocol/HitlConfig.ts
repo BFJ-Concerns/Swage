@@ -11,4 +11,4 @@ timeout?: number | null, timeout_policy: ApprovalTimeoutPolicy,
 /**
  * One kind of question's timer, in place of the one above.
  */
-tool_call?: QuestionTimerConfig, location?: QuestionTimerConfig, site?: QuestionTimerConfig, unsandboxed?: QuestionTimerConfig, };
+tool_call?: QuestionTimerConfig | null, location?: QuestionTimerConfig | null, site?: QuestionTimerConfig | null, unsandboxed?: QuestionTimerConfig | null, };

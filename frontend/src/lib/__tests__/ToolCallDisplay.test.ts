@@ -557,6 +557,32 @@ describe("non-scalar argument headlines", () => {
   });
 });
 
+describe("arguments and results that are not objects", () => {
+  it.each([
+    [[1, 2], "[2 items]"],
+    ["plain text", '"plain text"'],
+    [7, "7"],
+  ])("summarises arguments %j without reading them as an object", (args, expected) => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: { toolCall: makeCompletedCall({ tool: "unknown", arguments: args }), isLive: false },
+    });
+    expect(document.querySelector(".args-summary")!.textContent).toBe(expected);
+  });
+
+  it.each([
+    [42, "42"],
+    [[1, 2], JSON.stringify([1, 2], null, 2)],
+    [true, "true"],
+  ])("shows a %j result", (result, expected) => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: { toolCall: makeCompletedCall({ result }), isLive: false },
+    });
+    expect(document.querySelector(".tool-result .result-content")!.textContent).toBe(expected);
+  });
+});
+
 describe("JSON embedded in result text", () => {
   it("renders the captured nested browser JSON without snapshot quote escaping", () => {
     // Captured from the running browser tool; origin and trace id anonymised.

@@ -8,7 +8,7 @@ export type SurfaceAnnotationView = {
 /**
  * Resolution time; the note remains in the record after leaving the working view.
  */
-resolved_at?: string, id: string, module_id: string, body: string, tags: Array<string>,
+resolved_at?: string | null, id: string, module_id: string, body: string, tags: Array<string>,
 /**
  * Who left the note: an agent id, or "user" for the web surface.
  */
