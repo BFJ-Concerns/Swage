@@ -42,8 +42,10 @@ use swage_protocol::client::plugin::{
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
 use swage_storage::store::Storage;
+use swage_tool::registry::PLUGIN_SETTINGS;
 use uuid::Uuid;
 
+use crate::config_change::ConfigChangeCaller;
 use crate::state::AppState;
 #[cfg(test)]
 use crate::tool::Tool;
@@ -827,6 +829,7 @@ impl PluginService {
         name: &str,
         section: &str,
         values: PluginSettingsSectionValues,
+        caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         // One save at a time, so the revision checked is the one recorded.
         let _saving = self.install_lock.lock().await;
@@ -866,15 +869,16 @@ impl PluginService {
                 .insert(section.to_owned(), values.values.clone());
             plugin.publish_settings();
         }
+        let (source, session_id) = caller.audit_fields();
         let summary = format!("Saved {} settings of plugin {name}", declared.label);
         crate::config_change::record_config_change_in(
             self.storage.as_ref(),
             crate::config_change::ConfigChange {
-                entity_kind: "plugin_settings",
+                entity_kind: PLUGIN_SETTINGS,
                 entity_id: &format!("{name}/{section}"),
                 action: "save_plugin_settings",
-                source: "operator_http",
-                session_id: None,
+                source,
+                session_id,
                 summary: &summary,
                 prior_state: Some(settings_state(
                     values.revision,
@@ -1232,6 +1236,7 @@ mod tests {
                     revision: 1,
                     values: values(Value::Integer(3), Value::Boolean(true)),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect_err("a value of the wrong type is refused");
@@ -1244,6 +1249,7 @@ mod tests {
                     revision: 1,
                     values: BTreeMap::from([("loud".to_owned(), Value::Boolean(true))]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect_err("a section is saved whole");
@@ -1257,6 +1263,7 @@ mod tests {
                         revision: 2,
                         values: values(Value::Text("b.md".into()), Value::Boolean(true))
                     },
+                    ConfigChangeCaller::OPERATOR_HTTP,
                 )
                 .await,
             Err(PluginServiceError::Stale(_))
@@ -1266,6 +1273,8 @@ mod tests {
             Err(PluginServiceError::Refused(_))
         ));
 
+        let session = session_in_a_topic(&storage).await;
+        let context = swage_tool::context::MockToolContext::new("gateway", session.to_string());
         service
             .save_settings_section(
                 "tuned",
@@ -1274,9 +1283,18 @@ mod tests {
                     revision: 1,
                     values: values(Value::Text("b.md".into()), Value::Boolean(true)),
                 },
+                ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, &context).unwrap(),
             )
             .await
             .expect("saves");
+        let events = storage.list_audit_events_by_session(session).await.unwrap();
+        let [change] = events.as_slice() else {
+            panic!("expected one settings change in the calling session");
+        };
+        assert_eq!(change.event_kind, "configuration_change");
+        assert_eq!(change.entity_kind, PLUGIN_SETTINGS);
+        assert_eq!(change.entity_id, "tuned/main");
+        assert_eq!(change.metadata["source"], PLUGIN_SETTINGS);
 
         // Revision 2 turns `loud` into a number and adds a field: the saved
         // path stands, the rest read their new defaults — after a reload too.

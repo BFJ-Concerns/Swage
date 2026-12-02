@@ -703,6 +703,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::config_change::ConfigChangeCaller;
     use crate::tool::ToolDispatcher;
     use swage_protocol::client::conversation::MessageOrigin;
     use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
@@ -1144,6 +1145,7 @@ mod tests {
                         PluginSettingValue::Text(destination.to_owned()),
                     )]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .unwrap();
@@ -1208,6 +1210,7 @@ mod tests {
                         PluginSettingValue::Text("kept.md".to_owned()),
                     )]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect("saves");

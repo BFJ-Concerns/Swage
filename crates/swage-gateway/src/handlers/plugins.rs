@@ -14,6 +14,7 @@ use swage_protocol::client::plugin::{
 use uuid::Uuid;
 
 use crate::{
+    config_change::ConfigChangeCaller,
     error::{ApiError, Json, Path},
     state::AppState,
 };
@@ -87,7 +88,7 @@ pub async fn save_plugin_settings_section(
 ) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
     state
         .plugins
-        .save_settings_section(&name, &section, values)
+        .save_settings_section(&name, &section, values, ConfigChangeCaller::OPERATOR_HTTP)
         .await
         .map(Json)
         .map_err(plugin_service_error)
