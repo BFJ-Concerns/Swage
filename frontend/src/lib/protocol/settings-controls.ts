@@ -594,6 +594,245 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "allow": {
+        "description": "Tool names, bundle names, or `*` for every tool.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "browser": {
+        "additionalProperties": false,
+        "description": "The gateway-hosted browser.",
+        "properties": {
+          "allow_hosts": {
+            "description": "Hosts the browser may reach beyond the defaults.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "binary_path": {
+            "description": "The browser executable. Unset, the gateway looks for one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_snapshot_bytes": {
+            "description": "Most bytes of a page snapshot returned to the model.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_idle_secs": {
+            "description": "Seconds an idle page is kept open.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process_idle_secs": {
+            "description": "Seconds an idle browser process is kept running.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "screenshots": {
+            "description": "Which actions keep a screenshot.",
+            "enum": [
+              "off",
+              "actions",
+              "all"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "page_idle_secs",
+          "process_idle_secs",
+          "max_snapshot_bytes",
+          "screenshots",
+          "allow_hosts"
+        ],
+        "type": "object"
+      },
+      "bundles": {
+        "additionalProperties": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "description": "Bundle name to the tool names it stands for.",
+        "type": "object"
+      },
+      "deny": {
+        "description": "Tool names or patterns withheld even when allowed.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "max_identical_failures": {
+        "description": "Identical failing calls permitted within one unattended turn.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "max_output_bytes": {
+        "description": "Bytes of a tool's result kept before the rest is cut.",
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "python_execute": {
+        "additionalProperties": false,
+        "description": "Python execution, shared by python-backed features.",
+        "properties": {
+          "enabled": {
+            "description": "Whether Python execution is offered at all.",
+            "type": "boolean"
+          },
+          "idle_ttl_secs": {
+            "description": "Seconds an idle worker is kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_workers": {
+            "description": "Most workers at once. Unset, the machine's parallelism up to eight.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "require_sandbox": {
+            "description": "Whether execution refuses to run outside the sandbox.",
+            "type": "boolean"
+          },
+          "runtime_path": {
+            "description": "An interpreter to use in place of the one the policy finds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime_policy": {
+            "description": "Where the interpreter is found.",
+            "enum": [
+              "bundled_then_system"
+            ],
+            "type": "string"
+          },
+          "startup_timeout_secs": {
+            "description": "Seconds a worker may take to start.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timeout_secs": {
+            "description": "Seconds one execution may run.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warm_target": {
+            "description": "Workers kept started and waiting.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "timeout_secs",
+          "startup_timeout_secs",
+          "idle_ttl_secs",
+          "warm_target",
+          "max_workers",
+          "runtime_policy",
+          "require_sandbox"
+        ],
+        "type": "object"
+      },
+      "require_approval": {
+        "default": [],
+        "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
+        "items": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "timeout": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "timeout_policy": {
+                  "enum": [
+                    "reject",
+                    "interrupt",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tool"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "type": "array",
+        "x-settings-save-route": "scoped_security"
+      },
+      "search": {
+        "additionalProperties": false,
+        "description": "The web search backend. Unset, web search is off.",
+        "properties": {
+          "base_url": {
+            "description": "The backend's endpoint, such as http://localhost:8080.",
+            "type": "string"
+          },
+          "provider_type": {
+            "description": "Which search backend answers (\"searxng\").",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_type",
+          "base_url"
+        ],
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "shell_timeout_secs": {
+        "description": "Seconds a shell command may run before it is stopped.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "tools"
+  },
+  {
+    "fields": {
       "speech_model": {
         "default": null,
         "description": "Model id sent with text-to-speech requests, such as tts-1.",

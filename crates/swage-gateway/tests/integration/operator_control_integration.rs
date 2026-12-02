@@ -166,7 +166,7 @@ async fn conversational_agent_definition_create_and_update_record_audited_rows()
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
-    config.tools.permissions.allow = vec!["*".into()];
+    config.runtime.tools.permissions.allow = vec!["*".into()];
     let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),
@@ -184,8 +184,7 @@ async fn conversational_agent_definition_create_and_update_record_audited_rows()
         "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
         "default_model": "sonnet",
         "models": {"sonnet": {"provider_id": "local", "model_id": "claude-sonnet-5-5",
-            "aliases": [], "capabilities": {"reasoning_replay": false, "effort": null}}},
-        "tool_permissions": {"allow": ["*"], "deny": [], "bundles": {}}
+            "aliases": [], "capabilities": {"reasoning_replay": false, "effort": null}}}
     });
     let (status, saved) = live_http_json(
         gateway.address,

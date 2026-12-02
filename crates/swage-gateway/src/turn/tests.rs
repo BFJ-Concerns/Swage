@@ -9824,8 +9824,8 @@ async fn make_state_offering_memory_read(
         },
     ]);
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.allow = allow.iter().map(|tool| tool.to_string()).collect();
-    config.tools.permissions.deny = deny.iter().map(|tool| tool.to_string()).collect();
+    config.runtime.tools.permissions.allow = allow.iter().map(|tool| tool.to_string()).collect();
+    config.runtime.tools.permissions.deny = deny.iter().map(|tool| tool.to_string()).collect();
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
@@ -10074,8 +10074,8 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         make_state_offering_memory_read(&["*"], &[], None, None).await;
     let agent_config = swage_agent::AgentConfig::new("gateway");
     let mut gated = swage_config::ResolvedConfig::default();
-    gated.tools.permissions.allow = vec!["*".into()];
-    gated.tools.permissions.require_approval =
+    gated.runtime.tools.permissions.allow = vec!["*".into()];
+    gated.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             MEMORY_READ_TOOL.into(),
         )];
@@ -10088,7 +10088,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     );
 
     let mut codex = codex_turn_config();
-    codex.tools.permissions = gated.tools.permissions.clone();
+    codex.runtime.tools.permissions = gated.runtime.tools.permissions.clone();
     assert!(
         !turn_offered_tools(&state, &codex, &agent_config, None, &no_answers)
             .await
@@ -10131,7 +10131,7 @@ async fn make_state_with_capturing_approval_gated_echo(
 ) {
     let (state, session_id, captured) = make_state_with_capturing_tools(rounds).await;
     let mut runtime_config = state.active_config();
-    runtime_config.tools.permissions.require_approval =
+    runtime_config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -12208,7 +12208,7 @@ async fn approval_resumption_keeps_structured_tool_messages() {
     let (state, session_id, captured) =
         make_state_with_capturing_tools(vec![round_1, round_2]).await;
     let mut runtime_config = state.active_config();
-    runtime_config.tools.permissions.require_approval =
+    runtime_config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -15008,7 +15008,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     ]);
     let worktree_root = fixture.path().join("worker-worktrees");
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "delegated_marker_write".into(),
         )];
@@ -16886,7 +16886,7 @@ async fn process_turn_uses_hot_swapped_runtime_tool_policy_for_next_turn() {
     );
 
     let mut runtime_config = swage_config::ResolvedConfig::default();
-    runtime_config.tools.permissions.deny = vec!["file_read".to_string()];
+    runtime_config.runtime.tools.permissions.deny = vec!["file_read".to_string()];
     state.replace_runtime(
         runtime_config,
         Arc::new(provider) as Arc<dyn LlmProvider>,
@@ -17979,7 +17979,7 @@ fn build_permission_config_for_test(config: &swage_config::ResolvedConfig) -> Pe
 fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
     let matching_topic_id = Uuid::new_v4();
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "file_write".into(),
         )];
@@ -18014,7 +18014,7 @@ fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
 fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
     let granting_session_id = Uuid::new_v4();
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "file_write".into(),
         )];
@@ -18048,7 +18048,7 @@ fn allowing_a_location_leaves_every_tool_gate_in_place() {
         topic_id: None,
     };
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "shell".into(),
         )];
@@ -18347,7 +18347,7 @@ fn sandbox_config_carries_the_session_shell_timeout_and_waits_for_its_reply() {
     );
     for seconds in [1, 75] {
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.shell_timeout_secs = seconds;
+        config.runtime.tools.shell_timeout_secs = seconds;
         let roots = PolicyRoots {
             home: std::env::temp_dir().join("swage-no-home"),
             data_root: std::env::temp_dir().join("swage-no-data-root"),
@@ -19560,7 +19560,7 @@ async fn general_scratch_authorises_worker_placement() {
 #[test]
 fn permission_config_does_not_duplicate_already_denied_tools() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.deny = vec!["file_write".into()];
+    config.runtime.tools.permissions.deny = vec!["file_write".into()];
 
     let policy = build_permission_config_for_test(&config);
 
@@ -23090,7 +23090,7 @@ async fn operation_outcome_turn(
     Vec<CompletionRequest>,
 ) {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     Box::pin(operation_outcome_turn_with_config(
         calls,
         config,
@@ -23827,7 +23827,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
     )
     .await;
     let mut config = state.active_config();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -24325,7 +24325,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     .await;
     let mut config = state.active_config();
     config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -24520,7 +24520,7 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
         )
         .await;
         let mut config = state.active_config();
-        config.tools.max_identical_failures = u32::try_from(limit).unwrap();
+        config.runtime.tools.max_identical_failures = u32::try_from(limit).unwrap();
         std::fs::write(
             _home.path().join("config.toml"),
             toml::to_string(&swage_config::PartialConfig::from(config)).unwrap(),
@@ -24900,7 +24900,7 @@ async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, U
     let mut config = state.active_config();
     config.runtime.hitl.timeout = Some(1);
     config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -25084,7 +25084,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
     let (storage, turn, events, requests) = operation_outcome_turn_with_config(
         vec![
@@ -25658,8 +25658,8 @@ async fn exercise_delegation_bound(
     let expected_limit = limit.unwrap_or(4);
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
-    config.tools.permissions.allow = vec!["delegate".into()];
-    config.tools.permissions.require_approval = vec![];
+    config.runtime.tools.permissions.allow = vec!["delegate".into()];
+    config.runtime.tools.permissions.require_approval = vec![];
     if let Some(limit) = limit {
         config.runtime.sessions = serde_json::from_value(
             serde_json::json!({"archive_after_days": 7, "max_delegation_depth": limit}),
@@ -26007,8 +26007,8 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
     let _home = SwageHomeGuard::isolate();
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
-    config.tools.permissions.allow = vec!["delegate".into()];
-    config.tools.permissions.require_approval = vec![];
+    config.runtime.tools.permissions.allow = vec!["delegate".into()];
+    config.runtime.tools.permissions.require_approval = vec![];
     config.experimentation.enabled = true;
     config.experimentation.locations.insert(
         crate::experimentation::LOCATION_TASK_PROMPT.into(),
@@ -27154,7 +27154,7 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
         },
     ]);
     let mut config = state.active_config();
-    config.tools.permissions.allow = if offered {
+    config.runtime.tools.permissions.allow = if offered {
         vec!["*".into()]
     } else {
         vec!["echo".into()]

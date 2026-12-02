@@ -12,8 +12,7 @@ import type { PricingConfig } from "./PricingConfig";
 import type { ProviderSettings } from "./ProviderSettings";
 import type { SandboxConfig } from "./SandboxConfig";
 import type { SessionsConfig } from "./SessionsConfig";
-import type { ToolPermissionConfig } from "./ToolPermissionConfig";
-import type { ToolRuntimeSettings } from "./ToolRuntimeSettings";
+import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type SettingsResponse = { providers: { [key in string]: ProviderSettings }, default_provider: string, models: { [key in string]: ModelSettings }, default_model: string, generation_presets: { [key in string]: GenerationPresetConfig }, tool_runtime: ToolRuntimeSettings, tool_permissions: ToolPermissionConfig, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, sessions: SessionsConfig, };
+export type SettingsResponse = { providers: { [key in string]: ProviderSettings }, default_provider: string, models: { [key in string]: ModelSettings }, default_model: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };

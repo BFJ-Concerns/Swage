@@ -408,6 +408,65 @@
         ],
         "type": "object"
       },
+      "BrowserScreenshotPolicy": {
+        "description": "Which browser actions keep a screenshot.",
+        "enum": [
+          "off",
+          "actions",
+          "all"
+        ],
+        "type": "string"
+      },
+      "BrowserToolConfig": {
+        "additionalProperties": false,
+        "description": "The gateway-hosted browser.",
+        "properties": {
+          "allow_hosts": {
+            "description": "Hosts the browser may reach beyond the defaults.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "binary_path": {
+            "description": "The browser executable. Unset, the gateway looks for one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_snapshot_bytes": {
+            "description": "Most bytes of a page snapshot returned to the model.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_idle_secs": {
+            "description": "Seconds an idle page is kept open.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process_idle_secs": {
+            "description": "Seconds an idle browser process is kept running.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "screenshots": {
+            "$ref": "#/components/schemas/BrowserScreenshotPolicy",
+            "description": "Which actions keep a screenshot."
+          }
+        },
+        "required": [
+          "page_idle_secs",
+          "process_idle_secs",
+          "max_snapshot_bytes",
+          "screenshots",
+          "allow_hosts"
+        ],
+        "type": "object"
+      },
       "ChannelLinkCodeListResponse": {
         "description": "The readable, unredeemed codes, represented on the wire as an array.",
         "items": {
@@ -4329,43 +4388,53 @@
       },
       "PythonExecuteToolConfig": {
         "additionalProperties": false,
+        "description": "Child-process Python execution, shared by python-backed features.",
         "properties": {
           "enabled": {
+            "description": "Whether Python execution is offered at all.",
             "type": "boolean"
           },
           "idle_ttl_secs": {
+            "description": "Seconds an idle worker is kept.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "max_workers": {
+            "description": "Most workers at once. Unset, the machine's parallelism up to eight.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
           },
           "require_sandbox": {
+            "description": "Whether execution refuses to run outside the sandbox.",
             "type": "boolean"
           },
           "runtime_path": {
+            "description": "An interpreter to use in place of the one the policy finds.",
             "type": [
               "string",
               "null"
             ]
           },
           "runtime_policy": {
-            "$ref": "#/components/schemas/PythonRuntimePolicy"
+            "$ref": "#/components/schemas/PythonRuntimePolicy",
+            "description": "Where the interpreter is found."
           },
           "startup_timeout_secs": {
+            "description": "Seconds a worker may take to start.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "timeout_secs": {
+            "description": "Seconds one execution may run.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "warm_target": {
+            "description": "Workers kept started and waiting.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -4384,6 +4453,7 @@
         "type": "object"
       },
       "PythonRuntimePolicy": {
+        "description": "Where Python-backed features find their interpreter.",
         "enum": [
           "bundled_then_system"
         ],
@@ -5354,21 +5424,10 @@
             ],
             "default": null
           },
-          "tool_permissions": {
+          "tools": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ToolGrantSettings"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "tool_runtime": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ToolRuntimeSettings"
+                "$ref": "#/components/schemas/ToolConfigUpdate"
               },
               {
                 "type": "null"
@@ -5821,11 +5880,14 @@
       },
       "SearchProviderConfig": {
         "additionalProperties": false,
+        "description": "The web search backend. Unset, web search is off.",
         "properties": {
           "base_url": {
+            "description": "The backend's endpoint, such as http://localhost:8080.",
             "type": "string"
           },
           "provider_type": {
+            "description": "Which search backend answers (\"searxng\").",
             "type": "string"
           }
         },
@@ -7320,11 +7382,8 @@
           "sessions": {
             "$ref": "#/components/schemas/SessionsConfig"
           },
-          "tool_permissions": {
-            "$ref": "#/components/schemas/ToolPermissionConfig"
-          },
-          "tool_runtime": {
-            "$ref": "#/components/schemas/ToolRuntimeSettings"
+          "tools": {
+            "$ref": "#/components/schemas/ToolConfig"
           },
           "voice": {
             "$ref": "#/components/schemas/VoiceConfig"
@@ -7336,8 +7395,6 @@
           "models",
           "default_model",
           "generation_presets",
-          "tool_runtime",
-          "tool_permissions",
           "sandbox",
           "judge",
           "memory",
@@ -7348,6 +7405,7 @@
           "pricing",
           "hitl",
           "communication",
+          "tools",
           "sessions",
           "restart_required",
           "can_restart"
@@ -8177,6 +8235,173 @@
         ],
         "type": "string"
       },
+      "ToolConfig": {
+        "additionalProperties": false,
+        "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+        "properties": {
+          "allow": {
+            "description": "Tool names, bundle names, or `*` for every tool.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "browser": {
+            "$ref": "#/components/schemas/BrowserToolConfig",
+            "description": "The gateway-hosted browser."
+          },
+          "bundles": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": "Bundle name to the tool names it stands for.",
+            "type": "object"
+          },
+          "deny": {
+            "description": "Tool names or patterns withheld even when allowed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_identical_failures": {
+            "description": "Identical failing calls permitted within one unattended turn.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_output_bytes": {
+            "description": "Bytes of a tool's result kept before the rest is cut.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "python_execute": {
+            "$ref": "#/components/schemas/PythonExecuteToolConfig",
+            "description": "Python execution, shared by python-backed features."
+          },
+          "require_approval": {
+            "default": [],
+            "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
+            "items": {
+              "$ref": "#/components/schemas/RequireApprovalEntry"
+            },
+            "type": "array",
+            "x-settings-save-route": "scoped_security"
+          },
+          "search": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchProviderConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The web search backend. Unset, web search is off."
+          },
+          "shell_timeout_secs": {
+            "description": "Seconds a shell command may run before it is stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_identical_failures",
+          "shell_timeout_secs",
+          "python_execute",
+          "max_output_bytes",
+          "browser",
+          "allow",
+          "deny",
+          "bundles"
+        ],
+        "type": "object",
+        "x-settings-panel": "automation",
+        "x-settings-save-route": "general"
+      },
+      "ToolConfigUpdate": {
+        "additionalProperties": false,
+        "description": "Fields of `tools` accepted by general Settings.",
+        "properties": {
+          "allow": {
+            "description": "Tool names, bundle names, or `*` for every tool.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "browser": {
+            "$ref": "#/components/schemas/BrowserToolConfig",
+            "description": "The gateway-hosted browser."
+          },
+          "bundles": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": "Bundle name to the tool names it stands for.",
+            "type": "object"
+          },
+          "deny": {
+            "description": "Tool names or patterns withheld even when allowed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_identical_failures": {
+            "description": "Identical failing calls permitted within one unattended turn.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_output_bytes": {
+            "description": "Bytes of a tool's result kept before the rest is cut.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "python_execute": {
+            "$ref": "#/components/schemas/PythonExecuteToolConfig",
+            "description": "Python execution, shared by python-backed features."
+          },
+          "search": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchProviderConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The web search backend. Unset, web search is off."
+          },
+          "shell_timeout_secs": {
+            "description": "Seconds a shell command may run before it is stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_identical_failures",
+          "shell_timeout_secs",
+          "python_execute",
+          "max_output_bytes",
+          "browser",
+          "allow",
+          "deny",
+          "bundles"
+        ],
+        "type": "object"
+      },
       "ToolExecution": {
         "properties": {
           "completion": {
@@ -8205,39 +8430,6 @@
         ],
         "type": "string"
       },
-      "ToolGrantSettings": {
-        "additionalProperties": false,
-        "description": "Tool grants editable through general settings. Approval requirements are\nsaved through the scoped security settings, and a save carrying them here\nis refused.",
-        "properties": {
-          "allow": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "bundles": {
-            "additionalProperties": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "type": "object"
-          },
-          "deny": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "allow",
-          "deny",
-          "bundles"
-        ],
-        "type": "object"
-      },
       "ToolOutcome": {
         "description": "What the dispatcher established about a call, independently of its payload.",
         "enum": [
@@ -8248,78 +8440,6 @@
           "cancelled"
         ],
         "type": "string"
-      },
-      "ToolPermissionConfig": {
-        "additionalProperties": false,
-        "properties": {
-          "allow": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "bundles": {
-            "additionalProperties": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "type": "object"
-          },
-          "deny": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "require_approval": {
-            "items": {
-              "$ref": "#/components/schemas/RequireApprovalEntry"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "allow",
-          "deny",
-          "bundles",
-          "require_approval"
-        ],
-        "type": "object"
-      },
-      "ToolRuntimeSettings": {
-        "properties": {
-          "max_output_bytes": {
-            "format": "uint",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "python_execute": {
-            "$ref": "#/components/schemas/PythonExecuteToolConfig"
-          },
-          "search": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SearchProviderConfig"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "shell_timeout_secs": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "shell_timeout_secs",
-          "python_execute",
-          "max_output_bytes"
-        ],
-        "type": "object"
       },
       "TopicDefaultSurfaceRequest": {
         "description": "Designate a library entry as one of a topic's defaults — the surfaces\nevery new session in the topic opens with.",

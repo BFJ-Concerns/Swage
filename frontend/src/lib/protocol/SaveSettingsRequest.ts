@@ -11,8 +11,7 @@ import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { PricingConfig } from "./PricingConfig";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
 import type { SessionsConfig } from "./SessionsConfig";
-import type { ToolGrantSettings } from "./ToolGrantSettings";
-import type { ToolRuntimeSettings } from "./ToolRuntimeSettings";
+import type { ToolConfigUpdate } from "./ToolConfigUpdate";
 import type { VoiceConfig } from "./VoiceConfig";
 
 /**
@@ -21,4 +20,4 @@ import type { VoiceConfig } from "./VoiceConfig";
  * gateway's to report; a save carrying any field not declared here is
  * refused rather than applied in part.
  */
-export type SaveSettingsRequest = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, models: { [key in string]: ModelSettings }, generation_presets?: { [key in string]: GenerationPresetConfig }, tool_runtime?: ToolRuntimeSettings | null, tool_permissions?: ToolGrantSettings | null, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, sessions?: SessionsConfig | null, };
+export type SaveSettingsRequest = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, models: { [key in string]: ModelSettings }, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, sessions?: SessionsConfig | null, };

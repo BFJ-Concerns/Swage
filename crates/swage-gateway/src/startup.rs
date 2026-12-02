@@ -848,10 +848,10 @@ pub fn workspace_tools(
     };
     use std::time::Duration;
 
-    let max_output = config.tools.max_output_bytes;
+    let max_output = config.runtime.tools.max_output_bytes;
     vec![
         Arc::new(ShellTool {
-            timeout: Duration::from_secs(config.tools.shell_timeout_secs),
+            timeout: Duration::from_secs(config.runtime.tools.shell_timeout_secs),
             max_output_bytes: max_output,
             environment: shell_environment,
         }),
@@ -880,7 +880,7 @@ pub(crate) fn build_tool_dispatcher(
 ) -> crate::tool::ToolDispatcher {
     let browser_host = browser_host.get_or_init(|| {
         crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
-            &config.tools.browser,
+            &config.runtime.tools.browser,
             config_root,
         ))
     });
@@ -911,13 +911,13 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         url_fetch::UrlFetchTool, web_search::WebSearchTool,
     };
 
-    let max_output = config.tools.max_output_bytes;
+    let max_output = config.runtime.tools.max_output_bytes;
 
     let mut base_tools: Vec<Arc<dyn Tool>> =
         workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool {
-            provider_config: config.tools.search.clone(),
+            provider_config: config.runtime.tools.search.clone(),
         }),
         Arc::new(UrlFetchTool::default()),
         Arc::new(ToolResultReadTool {
@@ -996,12 +996,12 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 
     let mut all_tools = non_python_tools;
 
-    if !config.tools.python_execute.enabled {
+    if !config.runtime.tools.python_execute.enabled {
         warn!(
             "tools.python_execute.enabled is false; python_execute was not registered; enable it unless this was intentional"
         );
     } else {
-        match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()) {
+        match swage_python::PythonWorkerRuntime::new(config.runtime.tools.python_execute.clone()) {
             Ok(runtime) if runtime.python_execute_available() => {
                 let runtime = Arc::new(runtime);
                 match swage_python::WorkerPool::new(Arc::clone(&runtime)) {
@@ -3241,8 +3241,9 @@ mod tests {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.python_execute.enabled = false;
-        config.tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
+        config.runtime.tools.python_execute.enabled = false;
+        config.runtime.tools.python_execute.runtime_path =
+            Some("/definitely/missing/python".to_string());
 
         let dispatcher = build_tool_dispatcher(
             &config,

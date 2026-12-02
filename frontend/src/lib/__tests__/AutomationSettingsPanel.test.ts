@@ -14,7 +14,7 @@ afterEach(() => {
 
 it("names every Automation input and visibly labels approval-default, context and permission fields", () => {
   const settings = emptySettings();
-  settings.tool_runtime.search = { provider_type: "searxng", base_url: "https://search.example.org" };
+  settings.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };
   component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
   flushSync();
   for (const input of document.querySelectorAll("input, textarea, select")) {

@@ -384,7 +384,7 @@ mod tests {
     fn serialised_failure_bound_loads_and_accepts_an_agent_override() {
         let tmp = TempDir::new().unwrap();
         let mut original = ResolvedConfig::default();
-        original.tools.max_identical_failures = 7;
+        original.runtime.tools.max_identical_failures = 7;
         let config_path = tmp.path().join("config.toml");
         fs::write(
             &config_path,
@@ -394,7 +394,7 @@ mod tests {
         assert!(validate_files(&[&config_path]).is_empty());
         let inherited = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
             .expect("serialised tool settings load");
-        assert_eq!(inherited.tools.max_identical_failures, 7);
+        assert_eq!(inherited.runtime.tools.max_identical_failures, 7);
 
         let agent_dir = ScopeLocation::General.agent_dir(tmp.path(), "bot");
         fs::create_dir_all(&agent_dir).unwrap();
@@ -405,7 +405,7 @@ mod tests {
         .unwrap();
         let overridden = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
             .expect("agent tool settings load");
-        assert_eq!(overridden.tools.max_identical_failures, 1);
+        assert_eq!(overridden.runtime.tools.max_identical_failures, 1);
     }
 
     #[test]
@@ -619,7 +619,7 @@ api_key = "x"
         let mut running = ResolvedConfig::default();
         running.server.port = 4242;
         running.instructions = "RUNNING_INSTRUCTIONS".to_string();
-        running.tools.shell_timeout_secs = 321;
+        running.runtime.tools.shell_timeout_secs = 321;
 
         let session = overlay_scope_layers(
             running.clone(),
@@ -637,7 +637,7 @@ api_key = "x"
             "the topic layer applies"
         );
         assert_eq!(
-            session.tools.shell_timeout_secs, 321,
+            session.runtime.tools.shell_timeout_secs, 321,
             "a running field no layer names survives"
         );
         let topic_marker = session
@@ -678,7 +678,7 @@ api_key = "x"
         let mut running = ResolvedConfig::default();
         running.server.port = 4242;
         running.instructions = "RUNNING_INSTRUCTIONS".to_string();
-        running.tools.shell_timeout_secs = 321;
+        running.runtime.tools.shell_timeout_secs = 321;
         running.runtime.communication.message_ttl_secs = 55;
         running.runtime.sessions.archive_after_days = 30;
         running.sandbox.allow_degraded_execution = true;

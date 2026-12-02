@@ -199,9 +199,11 @@
       .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, current.generation_presets[binding], last) && !held(binding));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
-    const search = current.tool_runtime.search;
-    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
-    else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found.search_provider = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
+    // A refused search table is sent as it was last saved; only a refused
+    // provider is shown beside its field, as the hint covers the blank case.
+    const search = current.tools.search;
+    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found["tools.search"] = "Search changes wait until both required fields are filled.";
+    else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found["tools.search"] = found["tools.search.provider_type"] = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
     return found;
   }
 
@@ -255,15 +257,12 @@
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
-    const { require_approval: _securityOwned, ...grants } = current.tool_permissions;
     return JSON.parse(JSON.stringify({
       default_provider: current.default_provider,
       providers,
       default_model: current.default_model,
       models: modelsForSave(current, last, presets),
       generation_presets: presets,
-      tool_runtime: { ...current.tool_runtime, search: refused.search || refused.search_provider ? last.tool_runtime.search : current.tool_runtime.search },
-      tool_permissions: grants,
       ...runtimeSettingsForSave(current, last, refused),
     } satisfies SettingsPayload)) as SettingsPayload;
   }
@@ -336,9 +335,9 @@
     const fresh = await fetchSettings();
     if (settings && saved) {
       settings.sandbox = fresh.sandbox;
-      settings.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
+      settings.tools.require_approval = fresh.tools.require_approval;
       saved.sandbox = fresh.sandbox;
-      saved.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
+      saved.tools.require_approval = fresh.tools.require_approval;
     }
     await onSettingsSaved?.();
   }

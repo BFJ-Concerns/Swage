@@ -15,7 +15,6 @@ use crate::state::AppState;
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderSettings,
     RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
-    ToolRuntimeSettings,
 };
 
 fn try_wire_from_config<W: DeserializeOwned, C: Serialize>(value: C) -> Result<W, ApiError> {
@@ -63,17 +62,6 @@ async fn write_config_atomically(path: &std::path::Path, body: &str) -> Result<(
 fn settings_audit_snapshot(settings: &SettingsResponse) -> Result<serde_json::Value, ApiError> {
     serde_json::to_value(settings)
         .map_err(|error| ApiError::validation(format!("failed to snapshot settings: {error}")))
-}
-
-pub(crate) fn tool_runtime_from_config(
-    config: &swage_config::ToolConfig,
-) -> Result<ToolRuntimeSettings, ApiError> {
-    Ok(ToolRuntimeSettings {
-        shell_timeout_secs: config.shell_timeout_secs,
-        python_execute: try_wire_from_config(config.python_execute.clone())?,
-        max_output_bytes: config.max_output_bytes,
-        search: try_wire_from_config(config.search.clone())?,
-    })
 }
 
 pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiError> {
@@ -142,8 +130,6 @@ fn settings_from_config(
         models,
         default_model: config.models.default.clone(),
         generation_presets: config.generation.presets.clone(),
-        tool_runtime: tool_runtime_from_config(&config.tools)?,
-        tool_permissions: try_wire_from_config(config.tools.permissions.clone())?,
         sandbox: config.sandbox.clone(),
         runtime: config.runtime,
         restart_required,
@@ -215,8 +201,6 @@ pub async fn save_settings(
         default_model,
         models: requested_models,
         generation_presets,
-        tool_runtime,
-        tool_permissions,
         runtime,
     } = request;
 
@@ -287,13 +271,6 @@ pub async fn save_settings(
         })
     };
     runtime.write_to(&mut partial.runtime);
-    apply_runtime_settings_to_partial(
-        &mut partial,
-        RuntimeSectionUpdates {
-            tool_runtime: tool_runtime.clone(),
-            tool_permissions: tool_permissions.clone(),
-        },
-    )?;
     let body = toml::to_string_pretty(&partial)
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
     let validated = swage_config::validation::parse_and_validate(&body, &path)
@@ -359,14 +336,6 @@ pub async fn save_settings(
         })
         .collect::<Result<_, _>>()?;
     runtime_config.generation.presets = generation_presets;
-    if let Some(tool_runtime) = tool_runtime {
-        apply_tool_runtime_settings(&mut runtime_config.tools, tool_runtime)?;
-    }
-    if let Some(grants) = tool_permissions {
-        runtime_config.tools.permissions.allow = grants.allow;
-        runtime_config.tools.permissions.deny = grants.deny;
-        runtime_config.tools.permissions.bundles = grants.bundles.into_iter().collect();
-    }
     runtime.apply(&mut runtime_config.runtime);
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
@@ -625,7 +594,6 @@ fn settings_response_from_saved_config(
     default_model: String,
     models: HashMap<String, ModelSettings>,
     generation_presets: HashMap<String, swage_config::GenerationPresetConfig>,
-    tool_permissions: swage_config::ToolPermissionConfig,
     sandbox: swage_config::SandboxConfig,
 ) -> SettingsResponse {
     let active_config = state.active_config();
@@ -658,9 +626,6 @@ fn settings_response_from_saved_config(
         models: models.into_iter().collect(),
         default_model,
         generation_presets: wire_from_config(generation_presets),
-        tool_runtime: tool_runtime_from_config(&active_config.tools)
-            .expect("test runtime settings convert"),
-        tool_permissions: wire_from_config(tool_permissions),
         sandbox: wire_from_config(sandbox),
         runtime: active_config.runtime,
         restart_required: true,
@@ -792,11 +757,19 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
             )));
         }
     }
-    if let Some(tool_permissions) = &request.tool_permissions {
-        validate_tool_permissions(tool_permissions)?;
-    }
-    if let Some(tool_runtime) = &request.tool_runtime {
-        validate_tool_runtime_settings(tool_runtime)?;
+    // The declaration refuses a blank Python runtime path; whether a named
+    // one exists is a fact of the gateway's own machine, checked here.
+    if let Some(runtime_path) = request
+        .runtime
+        .tools
+        .as_ref()
+        .and_then(|tools| tools.python_execute.runtime_path.as_deref())
+        && !runtime_path.trim().is_empty()
+        && !PathBuf::from(runtime_path).exists()
+    {
+        return Err(ApiError::validation(format!(
+            "tools.python_execute.runtime_path: the Python runtime {runtime_path} does not exist"
+        )));
     }
     if let Some(context) = &request.runtime.context {
         let catalogue = swage_config::ModelCatalogConfig {
@@ -837,138 +810,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     let problems = request.runtime.problems();
     if !problems.is_empty() {
         return Err(ApiError::validation(problems.join("; ")));
-    }
-    Ok(())
-}
-
-/// Sections with individual conversions between the general save and the file layer.
-/// Collected sections use `RuntimeSettingsUpdate::write_to`.
-#[derive(Debug, Clone, Default)]
-struct RuntimeSectionUpdates {
-    tool_runtime: Option<ToolRuntimeSettings>,
-    tool_permissions: Option<swage_protocol::client::settings::ToolGrantSettings>,
-}
-
-fn apply_runtime_settings_to_partial(
-    partial: &mut swage_config::PartialConfig,
-    updates: RuntimeSectionUpdates,
-) -> Result<(), ApiError> {
-    let RuntimeSectionUpdates {
-        tool_runtime,
-        tool_permissions,
-    } = updates;
-    if let Some(tool_runtime) = tool_runtime {
-        let tools = partial.tools.get_or_insert_with(Default::default);
-        tools.shell_timeout_secs = Some(tool_runtime.shell_timeout_secs);
-        tools.python_execute = Some(swage_config::merge::PartialPythonExecuteToolConfig {
-            enabled: Some(tool_runtime.python_execute.enabled),
-            timeout_secs: Some(tool_runtime.python_execute.timeout_secs),
-            startup_timeout_secs: Some(tool_runtime.python_execute.startup_timeout_secs),
-            idle_ttl_secs: Some(tool_runtime.python_execute.idle_ttl_secs),
-            warm_target: Some(tool_runtime.python_execute.warm_target),
-            max_workers: Some(tool_runtime.python_execute.max_workers),
-            runtime_policy: Some(config_from_wire(
-                tool_runtime.python_execute.runtime_policy,
-            )?),
-            runtime_path: Some(tool_runtime.python_execute.runtime_path),
-            require_sandbox: Some(tool_runtime.python_execute.require_sandbox),
-        });
-        tools.max_output_bytes = Some(tool_runtime.max_output_bytes);
-        tools.search = Some(config_from_wire(tool_runtime.search)?);
-    }
-    if let Some(tool_permissions) = tool_permissions {
-        let tools = partial.tools.get_or_insert_with(Default::default);
-        tools.allow = Some(tool_permissions.allow);
-        tools.deny = Some(tool_permissions.deny);
-        tools.bundles = Some(tool_permissions.bundles.into_iter().collect());
-    }
-    Ok(())
-}
-
-fn apply_tool_runtime_settings(
-    config: &mut swage_config::ToolConfig,
-    runtime: ToolRuntimeSettings,
-) -> Result<(), ApiError> {
-    config.shell_timeout_secs = runtime.shell_timeout_secs;
-    config.python_execute = config_from_wire(runtime.python_execute)?;
-    config.max_output_bytes = runtime.max_output_bytes;
-    config.search = config_from_wire(runtime.search)?;
-    Ok(())
-}
-
-fn validate_tool_runtime_settings(runtime: &ToolRuntimeSettings) -> Result<(), ApiError> {
-    if runtime.shell_timeout_secs == 0 {
-        return Err(ApiError::validation(
-            "tool shell timeout must be positive".to_string(),
-        ));
-    }
-    if runtime.max_output_bytes == 0 {
-        return Err(ApiError::validation(
-            "tool max output bytes must be positive".to_string(),
-        ));
-    }
-    if let Some(search) = &runtime.search
-        && (search.provider_type.trim().is_empty() || search.base_url.trim().is_empty())
-    {
-        return Err(ApiError::validation(
-            "tool search provider type and base URL must not be empty".to_string(),
-        ));
-    }
-
-    if let Some(search) = &runtime.search
-        && let Err(message) =
-            swage_config::validation::validate_search_provider_type(&search.provider_type)
-    {
-        return Err(ApiError::validation(message));
-    }
-
-    let python = &runtime.python_execute;
-    if python.timeout_secs == 0
-        || python.startup_timeout_secs == 0
-        || python.idle_ttl_secs == 0
-        || python.warm_target == 0
-        || python.max_workers == 0
-    {
-        return Err(ApiError::validation(
-            "python_execute timeouts, warm target, and max workers must be positive".to_string(),
-        ));
-    }
-    if let Some(runtime_path) = python.runtime_path.as_deref() {
-        if runtime_path.trim().is_empty() {
-            return Err(ApiError::validation(
-                "python_execute runtime path must not be empty".to_string(),
-            ));
-        }
-        if !PathBuf::from(runtime_path).exists() {
-            return Err(ApiError::validation(format!(
-                "python_execute runtime path does not exist: {runtime_path}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_tool_permissions(
-    permissions: &swage_protocol::client::settings::ToolGrantSettings,
-) -> Result<(), ApiError> {
-    validate_named_list("tool allow rules", &permissions.allow)?;
-    validate_named_list("tool deny rules", &permissions.deny)?;
-    for (bundle, tools) in &permissions.bundles {
-        if bundle.trim().is_empty() {
-            return Err(ApiError::validation(
-                "tool bundle names must not be empty".to_string(),
-            ));
-        }
-        validate_named_list("tool bundle entries", tools)?;
-    }
-    Ok(())
-}
-
-fn validate_named_list(label: &str, values: &[String]) -> Result<(), ApiError> {
-    if values.iter().any(|value| value.trim().is_empty()) {
-        return Err(ApiError::validation(format!(
-            "{label} must not contain empty entries"
-        )));
     }
     Ok(())
 }
@@ -2050,83 +1891,37 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn tool_bundle_wire_order_is_sorted_across_config_round_trips() {
-        use swage_protocol::client::settings::ToolPermissionConfig;
-
-        let mut config = swage_config::ToolPermissionConfig {
-            bundles: HashMap::from([
-                ("surfaces-write".into(), vec!["surface_write".into()]),
-                ("knowledge-curation".into(), vec!["knowledge_curate".into()]),
-                ("browsing".into(), vec!["url_fetch".into()]),
-            ]),
-            ..Default::default()
-        };
-        for _ in 0..32 {
-            let wire: ToolPermissionConfig =
-                try_wire_from_config(config).expect("config converts to wire");
-            assert_eq!(
-                serde_json::to_string(&wire.bundles).expect("bundle JSON"),
-                r#"{"browsing":["url_fetch"],"knowledge-curation":["knowledge_curate"],"surfaces-write":["surface_write"]}"#,
-                "bundle keys must remain sorted after each settings conversion"
-            );
-            config = config_from_wire(wire).expect("wire converts to config");
-            config.allow.push("unrelated-tool".into());
-        }
+    /// A general save of `[tools]` as a client sends it: every general field,
+    /// without the approval list.
+    fn tools_update(tools: swage_config::ToolConfig) -> serde_json::Value {
+        let mut value = serde_json::to_value(tools).unwrap();
+        value.as_object_mut().unwrap().remove("require_approval");
+        value
     }
 
-    fn assert_bidirectional_settings_bridge<C, W>(value: serde_json::Value)
-    where
-        C: DeserializeOwned + Serialize,
-        W: DeserializeOwned + Serialize,
-    {
-        let config: C = serde_json::from_value(value.clone()).expect("fully populated config");
-        let wire: W = try_wire_from_config(config).expect("config converts to wire");
-        assert_eq!(serde_json::to_value(&wire).unwrap(), value);
-        let config: C = config_from_wire(wire).expect("wire converts to config");
-        assert_eq!(serde_json::to_value(config).unwrap(), value);
+    fn tools_save(
+        tools: swage_config::ToolConfig,
+    ) -> swage_protocol::client::settings::ToolConfigUpdate {
+        serde_json::from_value(tools_update(tools)).unwrap()
     }
 
     #[test]
     fn search_provider_type_is_validated_at_save() {
-        let mut runtime = ToolRuntimeSettings {
-            shell_timeout_secs: 30,
-            python_execute: wire_from_config(swage_config::PythonExecuteToolConfig::default()),
-            max_output_bytes: 100_000,
-            search: Some(
-                serde_json::from_value(json!({
-                    "provider_type": "brave", "base_url": "http://search.invalid"
-                }))
-                .unwrap(),
-            ),
+        let mut tools = tools_update(swage_config::ToolConfig::default());
+        tools["search"] = json!({"provider_type": "brave", "base_url": "http://search.invalid"});
+        let request = |tools: &serde_json::Value| -> SaveSettingsRequest {
+            serde_json::from_value(json!({
+                "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+                "tools": tools,
+            }))
+            .unwrap()
         };
-        let error = validate_tool_runtime_settings(&runtime).expect_err("unsupported provider");
+        let error = validate_settings_request(&request(&tools)).expect_err("unsupported provider");
+        assert!(error.message().contains("tools.search.provider_type"));
         assert!(error.message().contains("brave"));
         assert!(error.message().contains("searxng"));
-        runtime.search.as_mut().unwrap().provider_type = "searxng".into();
-        validate_tool_runtime_settings(&runtime).expect("SearxNG is supported");
-    }
-
-    #[test]
-    fn duplicated_settings_shapes_round_trip_bidirectionally() {
-        use swage_protocol::client::settings as wire;
-
-        assert_bidirectional_settings_bridge::<
-            swage_config::PythonExecuteToolConfig,
-            wire::PythonExecuteToolConfig,
-        >(
-            json!({"enabled": true, "timeout_secs": 31, "startup_timeout_secs": 11, "idle_ttl_secs": 61, "warm_target": 2, "max_workers": 3, "runtime_policy": "bundled_then_system", "runtime_path": "/opt/python", "require_sandbox": true}),
-        );
-        assert_bidirectional_settings_bridge::<
-            swage_config::SearchProviderConfig,
-            wire::SearchProviderConfig,
-        >(json!({"provider_type": "searxng", "base_url": "https://search.invalid"}));
-        assert_bidirectional_settings_bridge::<
-            swage_config::ToolPermissionConfig,
-            wire::ToolPermissionConfig,
-        >(
-            json!({"allow": ["file_read"], "deny": ["shell"], "bundles": {"inspect": ["file_read"]}, "require_approval": [{"tool": "python_execute", "timeout": 120, "timeout_policy": "interrupt"}]}),
-        );
+        tools["search"]["provider_type"] = json!("searxng");
+        validate_settings_request(&request(&tools)).expect("SearxNG is supported");
     }
 
     #[test]
@@ -2261,7 +2056,6 @@ mod tests {
             String::new(),
             HashMap::new(),
             HashMap::new(),
-            wire_from_config(swage_config::ToolPermissionConfig::default()),
             wire_from_config(swage_config::SandboxConfig::default()),
         );
 
@@ -2360,18 +2154,21 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            tool_runtime: None,
-            tool_permissions: Some(swage_protocol::client::settings::ToolGrantSettings {
-                allow: vec!["file_read".to_string()],
-                deny: vec!["shell".to_string()],
-                bundles: Default::default(),
-            }),
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 context: Some(swage_protocol::client::settings::ContextConfig {
                     timeout: 7,
                     budget: Some(2048),
                     ..Default::default()
                 }),
+                tools: Some(tools_save(swage_config::ToolConfig {
+                    permissions: swage_config::ToolPermissionConfig {
+                        allow: vec!["file_read".to_string()],
+                        deny: vec!["shell".to_string()],
+                        bundles: Default::default(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
                 ..Default::default()
             },
         };
@@ -2389,7 +2186,10 @@ mod tests {
                 .reasoning_replay
         );
         assert_eq!(state.active_config().runtime.context.timeout, 7);
-        assert_eq!(state.active_config().tools.permissions.deny, vec!["shell"]);
+        assert_eq!(
+            state.active_config().runtime.tools.permissions.deny,
+            vec!["shell"]
+        );
         assert!(!state.restart_required());
         let events = state.storage.list_audit_events().await.unwrap();
         let changes: Vec<_> = events
@@ -2413,7 +2213,7 @@ mod tests {
         );
         assert_eq!(changes[0].metadata["new_state"]["context"]["timeout"], 7);
         assert_eq!(
-            changes[0].metadata["new_state"]["tool_permissions"]["deny"][0],
+            changes[0].metadata["new_state"]["tools"]["deny"][0],
             "shell"
         );
         assert!(changes[0].metadata["prior_state"]["providers"].is_object());
@@ -2578,8 +2378,6 @@ mod tests {
             .into_iter()
             .collect(),
             generation_presets: HashMap::new(),
-            tool_runtime: None,
-            tool_permissions: None,
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 voice,
                 ..Default::default()
@@ -2859,8 +2657,6 @@ mod tests {
             default_model: String::new(),
             models: HashMap::new(),
             generation_presets: HashMap::new(),
-            tool_runtime: None,
-            tool_permissions: None,
             runtime: Default::default(),
         };
         save_settings(&state, request)
@@ -2908,7 +2704,7 @@ mod tests {
 
         let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.search = Some(swage_config::SearchProviderConfig {
+        config.runtime.tools.search = Some(swage_config::SearchProviderConfig {
             provider_type: "searxng".to_string(),
             base_url: "http://127.0.0.1:8080".to_string(),
         });
@@ -2922,9 +2718,14 @@ mod tests {
             None,
             swage_home.path().to_path_buf(),
         );
-        let mut python_execute: swage_protocol::client::settings::PythonExecuteToolConfig =
-            wire_from_config(swage_config::PythonExecuteToolConfig::default());
-        python_execute.enabled = false;
+        let mut tools = swage_config::ToolConfig::default();
+        tools.python_execute.enabled = false;
+        tools.shell_timeout_secs = 2;
+        tools.max_output_bytes = 12_345;
+        tools.search = Some(swage_config::SearchProviderConfig {
+            provider_type: "searxng".to_string(),
+            base_url: search_url.clone(),
+        });
         let request = SaveSettingsRequest {
             default_provider: "local".to_string(),
             providers: [(
@@ -2962,17 +2763,10 @@ mod tests {
             .into_iter()
             .collect(),
             generation_presets: HashMap::new(),
-            tool_runtime: Some(ToolRuntimeSettings {
-                shell_timeout_secs: 2,
-                python_execute,
-                max_output_bytes: 12_345,
-                search: Some(swage_protocol::client::settings::SearchProviderConfig {
-                    provider_type: "searxng".to_string(),
-                    base_url: search_url.clone(),
-                }),
-            }),
-            tool_permissions: None,
-            runtime: Default::default(),
+            runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
+                tools: Some(tools_save(tools)),
+                ..Default::default()
+            },
         };
 
         let response = save_settings(&state, request.clone())
@@ -2980,9 +2774,9 @@ mod tests {
             .expect("settings should save and hot-rebuild tools");
 
         assert!(!response.restart_required);
-        assert_eq!(response.tool_runtime.shell_timeout_secs, 2);
-        assert_eq!(state.active_config().tools.shell_timeout_secs, 2);
-        assert_eq!(state.active_config().tools.max_output_bytes, 12_345);
+        assert_eq!(response.runtime.tools.shell_timeout_secs, 2);
+        assert_eq!(state.active_config().runtime.tools.shell_timeout_secs, 2);
+        assert_eq!(state.active_config().runtime.tools.max_output_bytes, 12_345);
         assert!(!state.restart_required());
         let dispatcher = state.active_tool_dispatcher();
         let search = dispatcher
@@ -3015,20 +2809,20 @@ mod tests {
             .find(|event| event.event_kind == "configuration_change")
             .expect("settings configuration change");
         assert_eq!(
-            change.metadata["prior_state"]["tool_runtime"]["search"]["base_url"],
+            change.metadata["prior_state"]["tools"]["search"]["base_url"],
             "http://127.0.0.1:8080"
         );
         assert_eq!(
-            change.metadata["new_state"]["tool_runtime"]["search"]["base_url"],
+            change.metadata["new_state"]["tools"]["search"]["base_url"],
             search_url
         );
 
         let mut disabled = request;
-        disabled.tool_runtime.as_mut().unwrap().search = None;
+        disabled.runtime.tools.as_mut().unwrap().search = None;
         let response = save_settings(&state, disabled)
             .await
             .expect("disable search");
-        assert!(response.tool_runtime.search.is_none());
+        assert!(response.runtime.tools.search.is_none());
         assert!(!response.restart_required);
         let reloaded = swage_config::load_resolved_config_from(
             swage_home.path(),
@@ -3036,7 +2830,7 @@ mod tests {
             "default",
         )
         .expect("disabled search reloads");
-        assert!(reloaded.tools.search.is_none());
+        assert!(reloaded.runtime.tools.search.is_none());
         let dispatcher = state.active_tool_dispatcher();
         let search = dispatcher.registry().get("web_search").unwrap();
         let error = search
@@ -3125,8 +2919,6 @@ mod tests {
             .into_iter()
             .collect(),
             generation_presets: HashMap::new(),
-            tool_runtime: None,
-            tool_permissions: None,
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 observability: Some(observability),
                 communication: Some(communication.clone()),
@@ -3165,26 +2957,23 @@ mod tests {
             default_model: String::new(),
             models: HashMap::new(),
             generation_presets: HashMap::new(),
-            tool_runtime: None,
-            tool_permissions: Some(swage_protocol::client::settings::ToolGrantSettings {
-                allow: vec!["*".into()],
-                deny: vec!["".into()],
-                bundles: Default::default(),
-            }),
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 context: Some(Default::default()),
+                tools: Some(tools_save(swage_config::ToolConfig {
+                    permissions: swage_config::ToolPermissionConfig {
+                        deny: vec!["".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
                 ..Default::default()
             },
         };
 
         let error = validate_settings_request(&request).expect_err("empty deny rule is invalid");
-        assert!(error.message().contains("tool deny rules"));
+        assert!(error.message().contains("tools.deny: tool deny rules"));
 
-        request.tool_permissions = Some(swage_protocol::client::settings::ToolGrantSettings {
-            allow: vec!["*".into()],
-            deny: Vec::new(),
-            bundles: Default::default(),
-        });
+        request.runtime.tools = Some(tools_save(swage_config::ToolConfig::default()));
         request.runtime.hitl = Some(swage_protocol::client::settings::HitlConfig {
             timeout: Some(0),
             ..Default::default()
@@ -3206,27 +2995,38 @@ mod tests {
         );
 
         request.runtime.context = Some(wire_from_config(swage_config::ContextConfig::default()));
-        request.tool_runtime = Some(ToolRuntimeSettings {
+        let mut tools = swage_config::ToolConfig {
             shell_timeout_secs: 0,
-            python_execute: wire_from_config(swage_config::PythonExecuteToolConfig::default()),
-            max_output_bytes: 100_000,
-            search: None,
-        });
+            ..Default::default()
+        };
+        request.runtime.tools = Some(tools_save(tools.clone()));
         let error = validate_settings_request(&request).expect_err("zero shell timeout is invalid");
-        assert!(error.message().contains("shell timeout"));
+        assert!(
+            error
+                .message()
+                .contains("tools.shell_timeout_secs: shell_timeout_secs must be at least 1")
+        );
 
-        let mut python_execute: swage_protocol::client::settings::PythonExecuteToolConfig =
-            wire_from_config(swage_config::PythonExecuteToolConfig::default());
-        python_execute.runtime_path = Some("/definitely/missing/python".to_string());
-        request.tool_runtime = Some(ToolRuntimeSettings {
-            shell_timeout_secs: 30,
-            python_execute,
-            max_output_bytes: 100_000,
-            search: None,
-        });
+        tools.shell_timeout_secs = 30;
+        tools.python_execute.warm_target = 0;
+        request.runtime.tools = Some(tools_save(tools.clone()));
+        let error = validate_settings_request(&request).expect_err("zero warm target is invalid");
+        assert!(
+            error
+                .message()
+                .contains("tools.python_execute.warm_target: warm_target must be at least 1")
+        );
+
+        tools.python_execute.warm_target = 1;
+        tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
+        request.runtime.tools = Some(tools_save(tools));
         let error =
             validate_settings_request(&request).expect_err("missing python runtime is invalid");
-        assert!(error.message().contains("runtime path does not exist"));
+        assert!(
+            error
+                .message()
+                .contains("/definitely/missing/python does not exist")
+        );
     }
 
     #[test]
@@ -3260,8 +3060,6 @@ mod tests {
             generation_presets: [("hollow".to_string(), empty.clone())]
                 .into_iter()
                 .collect(),
-            tool_runtime: None,
-            tool_permissions: None,
             runtime: Default::default(),
         };
         validate_settings_request(&request).expect("an empty preset the loader takes saves back");
@@ -3304,30 +3102,23 @@ mod tests {
     #[test]
     fn runtime_settings_are_written_to_partial_config() {
         let mut partial = swage_config::PartialConfig::default();
-        let mut bundles = HashMap::new();
-        bundles.insert("dangerous".to_string(), vec!["shell".to_string()]);
-        let permissions = swage_protocol::client::settings::ToolGrantSettings {
-            allow: vec!["file_read".into()],
-            deny: vec!["shell".into()],
-            bundles: bundles.into_iter().collect(),
-        };
+        let mut tools = swage_config::ToolConfig::default();
+        tools.permissions.allow = vec!["file_read".into()];
+        tools.permissions.deny = vec!["shell".into()];
+        tools
+            .permissions
+            .bundles
+            .insert("dangerous".to_string(), vec!["shell".to_string()]);
 
-        let runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
+        let mut runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
             serde_json::from_value(json!({
                 "memory": {"curator_idle_minutes": 25},
                 "context": {"assembly": "compact", "timeout": 10, "budget": 8192},
                 "hitl": {"timeout": 600, "timeout_policy": "interrupt"}
             }))
             .unwrap();
+        runtime.tools = Some(tools_save(tools));
         runtime.write_to(&mut partial.runtime);
-        apply_runtime_settings_to_partial(
-            &mut partial,
-            RuntimeSectionUpdates {
-                tool_permissions: Some(permissions),
-                ..RuntimeSectionUpdates::default()
-            },
-        )
-        .expect("runtime settings convert");
 
         let body = toml::to_string(&partial).expect("partial config should serialise");
         assert!(

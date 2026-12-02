@@ -9,10 +9,6 @@ use toml::{Table, Value};
 
 pub use swage_protocol::client::settings::MAX_ARCHIVE_AFTER_DAYS;
 
-/// The most identical failing calls `tools.max_identical_failures` may
-/// permit within one unattended turn.
-pub const MAX_IDENTICAL_FAILURES: i64 = 100;
-
 // ---------------------------------------------------------------------------
 // Declared sections
 // ---------------------------------------------------------------------------
@@ -152,32 +148,12 @@ const KNOWN_SECTIONS: &[&str] = &[
     "models",
     "sandbox",
     "logging",
-    "tools",
     "generation",
     "experimentation",
     "output",
     "scheduling",
     "channels",
 ];
-
-const SUPPORTED_SEARCH_PROVIDERS: &[&str] = &["searxng"];
-
-/// Refuse search backends the web search tool cannot implement.
-pub fn validate_search_provider_type(provider_type: &str) -> Result<(), String> {
-    if SUPPORTED_SEARCH_PROVIDERS.contains(&provider_type) {
-        Ok(())
-    } else {
-        Err(unsupported_search_provider_message(provider_type))
-    }
-}
-
-/// Describe a refused search backend independently of configuration admission.
-pub fn unsupported_search_provider_message(provider_type: &str) -> String {
-    format!(
-        "unsupported search provider '{provider_type}'; expected one of: {}",
-        SUPPORTED_SEARCH_PROVIDERS.join(", ")
-    )
-}
 
 /// Top-level scalar keys (i.e. fields that live above any [section] header).
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
@@ -197,20 +173,6 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "environment_passthrough",
         ],
         "logging" => &["level"],
-        // Scalar tool settings plus flattened permission fields (allow, deny,
-        // bundles, require_approval) which live at the [tools] level in TOML.
-        "tools" => &[
-            "max_identical_failures",
-            "shell_timeout_secs",
-            "python_execute",
-            "max_output_bytes",
-            "search",
-            "browser",
-            "allow",
-            "deny",
-            "bundles",
-            "require_approval",
-        ],
         "generation" => &["presets"],
         // `locations` is a dynamic table of location-id → controls; nested
         // fields are validated by `validate_experimentation_locations_table`.
@@ -291,21 +253,10 @@ fn check_field_type(
             ("array", matches!(value, Value::Array(_)))
         }
         ("logging", "level") => ("string", matches!(value, Value::String(_))),
-        ("tools", "max_identical_failures") => ("integer", matches!(value, Value::Integer(_))),
-        ("tools", "shell_timeout_secs") => ("integer", matches!(value, Value::Integer(_))),
-        ("tools", "python_execute") => ("table", matches!(value, Value::Table(_))),
-        ("tools", "max_output_bytes") => ("integer", matches!(value, Value::Integer(_))),
-        ("tools", "search") => ("table", matches!(value, Value::Table(_))),
-        ("tools", "browser") => ("table", matches!(value, Value::Table(_))),
         // generation.presets is a dynamic map of preset name → preset config.
         ("generation", "presets") => ("table", matches!(value, Value::Table(_))),
         ("experimentation", "enabled") => ("boolean", matches!(value, Value::Boolean(_))),
         ("experimentation", "locations") => ("table", matches!(value, Value::Table(_))),
-        // [tools] permission fields — flat under [tools] in TOML
-        ("tools", "allow") => ("array", matches!(value, Value::Array(_))),
-        ("tools", "deny") => ("array", matches!(value, Value::Array(_))),
-        ("tools", "bundles") => ("table", matches!(value, Value::Table(_))),
-        ("tools", "require_approval") => ("array", matches!(value, Value::Array(_))),
         // [output] — schema validation settings
         ("output", "schema") => ("table", matches!(value, Value::Table(_))),
         ("output", "max_retries") => ("integer", matches!(value, Value::Integer(_))),
@@ -408,17 +359,6 @@ fn check_field_semantics(
                 }
             }
         }
-        ("tools", "search") => {
-            if let Some(Value::String(provider_type)) = value.get("provider_type")
-                && let Err(message) = validate_search_provider_type(provider_type)
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(format!("{field_path}.provider_type")),
-                    ConfigProblemKind::SemanticError { message },
-                ));
-            }
-        }
         ("models", "default_model_id") => {
             if let Value::String(model_id) = value
                 && model_id.trim().is_empty()
@@ -428,21 +368,6 @@ fn check_field_semantics(
                     Some(field_path.to_string()),
                     ConfigProblemKind::SemanticError {
                         message: "models.default_model_id must not be empty".to_string(),
-                    },
-                ));
-            }
-        }
-        ("tools", "max_identical_failures") => {
-            if let Value::Integer(n) = value
-                && !(1..=MAX_IDENTICAL_FAILURES).contains(n)
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "tools.max_identical_failures must be between 1 and {MAX_IDENTICAL_FAILURES}, got {n}"
-                        ),
                     },
                 ));
             }
@@ -495,11 +420,6 @@ fn check_field_semantics(
                 problems.extend(validate_experimentation_locations_table(
                     table, file_path, field_path,
                 ));
-            }
-        }
-        ("tools", "python_execute") => {
-            if let Value::Table(table) = value {
-                problems.extend(validate_python_execute_table(table, file_path, field_path));
             }
         }
         ("channels", "telegram") => {
@@ -646,107 +566,6 @@ fn validate_experimentation_locations_table(
                 )),
                 _ => {}
             }
-        }
-    }
-
-    problems
-}
-
-fn validate_python_execute_table(
-    table: &toml::map::Map<String, Value>,
-    file_path: &Path,
-    field_path: &str,
-) -> Vec<ConfigProblem> {
-    const KNOWN_FIELDS: &[&str] = &[
-        "enabled",
-        "timeout_secs",
-        "startup_timeout_secs",
-        "idle_ttl_secs",
-        "warm_target",
-        "max_workers",
-        "runtime_policy",
-        "runtime_path",
-        "require_sandbox",
-    ];
-
-    let mut problems = Vec::new();
-
-    for (name, value) in table {
-        let nested_path = format!("{field_path}.{name}");
-        if !KNOWN_FIELDS.contains(&name.as_str()) {
-            problems.push(make_problem(
-                file_path,
-                Some(nested_path),
-                ConfigProblemKind::UnknownField {
-                    section: "tools.python_execute".to_string(),
-                    name: name.clone(),
-                },
-            ));
-            continue;
-        }
-
-        let type_ok = match name.as_str() {
-            "enabled" | "require_sandbox" => matches!(value, Value::Boolean(_)),
-            "timeout_secs" | "startup_timeout_secs" | "idle_ttl_secs" => {
-                matches!(value, Value::Integer(_))
-            }
-            "warm_target" | "max_workers" => matches!(value, Value::Integer(_)),
-            "runtime_policy" | "runtime_path" => matches!(value, Value::String(_)),
-            _ => true,
-        };
-
-        if !type_ok {
-            let expected = match name.as_str() {
-                "enabled" | "require_sandbox" => "boolean",
-                "runtime_policy" | "runtime_path" => "string",
-                _ => "integer",
-            };
-            problems.push(make_problem(
-                file_path,
-                Some(nested_path),
-                ConfigProblemKind::TypeError {
-                    expected: expected.to_string(),
-                    found: toml_type_name(value).to_string(),
-                },
-            ));
-            continue;
-        }
-
-        match (name.as_str(), value) {
-            ("timeout_secs" | "startup_timeout_secs" | "idle_ttl_secs", Value::Integer(raw))
-                if *raw < 1 =>
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(nested_path),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("{name} must be at least 1, got {raw}"),
-                    },
-                ));
-            }
-            ("warm_target" | "max_workers", Value::Integer(raw)) if *raw < 1 => {
-                problems.push(make_problem(
-                    file_path,
-                    Some(nested_path),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("{name} must be at least 1, got {raw}"),
-                    },
-                ));
-            }
-            ("runtime_policy", Value::String(policy))
-                if policy.to_lowercase() != "bundled_then_system" =>
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(nested_path),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "unknown runtime_policy '{policy}'; expected bundled_then_system"
-                        ),
-                    },
-                ));
-            }
-            _ => {}
         }
     }
 
@@ -1434,6 +1253,38 @@ model_id = "claude-sonnet-4-20250514"
     }
 
     #[test]
+    fn python_execute_counts_and_policy_are_validated_at_load() {
+        let problems = validate_toml_string(
+            "[tools.python_execute]\nwarm_target = 0\n",
+            &path("config.toml"),
+        );
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("tools.python_execute.warm_target")
+                    && matches!(&problem.kind, ConfigProblemKind::SemanticError { .. })
+            }),
+            "a zero warm target is refused: {problems:?}"
+        );
+        let problems = validate_toml_string(
+            "[tools.python_execute]\nruntime_policy = \"system_only\"\n",
+            &path("config.toml"),
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.to_string().contains("bundled_then_system")),
+            "an unknown policy names the accepted one: {problems:?}"
+        );
+        assert!(
+            validate_toml_string(
+                "[tools.python_execute]\nruntime_policy = \"bundled_then_system\"\nmax_workers = 2\n",
+                &path("config.toml"),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn search_provider_type_is_validated_at_load() {
         let unsupported =
             "[tools.search]\nprovider_type = \"brave\"\nbase_url = \"http://search.invalid\"";
@@ -1846,7 +1697,7 @@ allowed_fields = ["user"]
 
     #[test]
     fn tools_failure_bound_refuses_values_outside_its_range() {
-        for raw in ["0", "101", "-1"] {
+        for raw in ["0", "101"] {
             let problems = validate_toml_string(
                 &format!("[tools]\nmax_identical_failures = {raw}"),
                 &path("config.toml"),
@@ -1859,6 +1710,17 @@ allowed_fields = ["user"]
                 "{raw} is refused: {problems:?}"
             );
         }
+        // A value the field's type cannot hold is reported against the
+        // section, naming the field.
+        let problems =
+            validate_toml_string("[tools]\nmax_identical_failures = -1", &path("config.toml"));
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("tools")
+                    && problem.to_string().contains("max_identical_failures")
+            }),
+            "-1 is refused: {problems:?}"
+        );
         for raw in ["1", "100"] {
             let problems = validate_toml_string(
                 &format!("[tools]\nmax_identical_failures = {raw}"),

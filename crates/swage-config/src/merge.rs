@@ -2,12 +2,10 @@ use crate::model::AccessGateMode;
 #[cfg(test)]
 use crate::model::Protocol;
 use crate::model::{
-    BrowserScreenshotPolicy, BrowserToolConfig, ChannelsConfig, ExperimentLocationConfig,
-    ExperimentationConfig, GenerationConfig, GenerationPresetConfig, LogLevel, LoggingConfig,
-    ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, OutputConfig,
-    ProviderCatalogConfig, ProviderEndpointConfig, PythonExecuteToolConfig, PythonRuntimePolicy,
-    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SchedulingConfig, SearchProviderConfig,
-    ServerConfig, TelegramChannelConfig, ToolConfig, ToolPermissionConfig,
+    ChannelsConfig, ExperimentLocationConfig, ExperimentationConfig, GenerationConfig,
+    GenerationPresetConfig, LogLevel, LoggingConfig, ModelCapabilitiesConfig, ModelCatalogConfig,
+    ModelEndpointConfig, OutputConfig, ProviderCatalogConfig, ProviderEndpointConfig,
+    ResolvedConfig, SandboxConfig, SchedulingConfig, ServerConfig, TelegramChannelConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,57 +93,6 @@ pub struct PartialExperimentLocationConfig {
     pub forced_variant: Option<Option<String>>,
 }
 
-/// Partial mirror of `ToolConfig` + `ToolPermissionConfig`.
-///
-/// Scalar fields use overlay-or-base semantics. Permission fields (allow, deny)
-/// use replacement semantics: if an overlay specifies `allow`, it replaces the
-/// base `allow` entirely rather than appending. Bundles merge map-style (overlay
-/// entry wins per key, base entries absent from overlay survive).
-///
-/// `search` uses a double-option to distinguish "not set" (outer `None`) from
-/// "explicitly disabled" (`Some(None)`).
-///
-/// `require_approval` uses replacement semantics: an overlay that specifies the
-/// field replaces the base list entirely (same as allow/deny). This prevents
-/// partial overrides that would silently inherit unexpected approval gates.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialToolConfig {
-    pub max_identical_failures: Option<u32>,
-    pub shell_timeout_secs: Option<u64>,
-    pub python_execute: Option<PartialPythonExecuteToolConfig>,
-    pub max_output_bytes: Option<usize>,
-    pub search: Option<Option<SearchProviderConfig>>,
-    pub browser: Option<PartialBrowserToolConfig>,
-    pub allow: Option<Vec<String>>,
-    pub deny: Option<Vec<String>>,
-    pub bundles: Option<HashMap<String, Vec<String>>>,
-    pub require_approval: Option<Vec<RequireApprovalEntry>>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialBrowserToolConfig {
-    pub binary_path: Option<Option<String>>,
-    pub page_idle_secs: Option<u64>,
-    pub process_idle_secs: Option<u64>,
-    pub max_snapshot_bytes: Option<usize>,
-    pub screenshots: Option<BrowserScreenshotPolicy>,
-    pub allow_hosts: Option<Vec<String>>,
-}
-
-/// Partial mirror of `PythonExecuteToolConfig`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialPythonExecuteToolConfig {
-    pub enabled: Option<bool>,
-    pub timeout_secs: Option<u64>,
-    pub startup_timeout_secs: Option<u64>,
-    pub idle_ttl_secs: Option<u64>,
-    pub warm_target: Option<usize>,
-    pub max_workers: Option<usize>,
-    pub runtime_policy: Option<PythonRuntimePolicy>,
-    pub runtime_path: Option<Option<String>>,
-    pub require_sandbox: Option<bool>,
-}
-
 /// Partial mirror of `OutputConfig`. Each field is independently overridable.
 ///
 /// `schema` uses a double-option to distinguish "field not present" (outer
@@ -179,7 +126,6 @@ pub struct PartialConfig {
     pub sandbox: Option<PartialSandboxConfig>,
     pub logging: Option<PartialLoggingConfig>,
     pub experimentation: Option<PartialExperimentationConfig>,
-    pub tools: Option<PartialToolConfig>,
     pub output: Option<PartialOutputConfig>,
     pub scheduling: Option<PartialSchedulingConfig>,
     #[serde(flatten)]
@@ -210,7 +156,6 @@ impl From<ResolvedConfig> for PartialConfig {
             models,
             sandbox,
             logging,
-            tools,
             experimentation,
             output,
             declared_skills: _,
@@ -276,35 +221,6 @@ impl From<ResolvedConfig> for PartialConfig {
                             .collect(),
                     )
                 },
-            }),
-            tools: Some(PartialToolConfig {
-                max_identical_failures: Some(tools.max_identical_failures),
-                shell_timeout_secs: Some(tools.shell_timeout_secs),
-                python_execute: Some(PartialPythonExecuteToolConfig {
-                    enabled: Some(tools.python_execute.enabled),
-                    timeout_secs: Some(tools.python_execute.timeout_secs),
-                    startup_timeout_secs: Some(tools.python_execute.startup_timeout_secs),
-                    idle_ttl_secs: Some(tools.python_execute.idle_ttl_secs),
-                    warm_target: Some(tools.python_execute.warm_target),
-                    max_workers: Some(tools.python_execute.max_workers),
-                    runtime_policy: Some(tools.python_execute.runtime_policy),
-                    runtime_path: Some(tools.python_execute.runtime_path),
-                    require_sandbox: Some(tools.python_execute.require_sandbox),
-                }),
-                max_output_bytes: Some(tools.max_output_bytes),
-                search: Some(tools.search),
-                browser: Some(PartialBrowserToolConfig {
-                    binary_path: Some(tools.browser.binary_path),
-                    page_idle_secs: Some(tools.browser.page_idle_secs),
-                    process_idle_secs: Some(tools.browser.process_idle_secs),
-                    max_snapshot_bytes: Some(tools.browser.max_snapshot_bytes),
-                    screenshots: Some(tools.browser.screenshots),
-                    allow_hosts: Some(tools.browser.allow_hosts),
-                }),
-                allow: Some(tools.permissions.allow),
-                deny: Some(tools.permissions.deny),
-                bundles: Some(tools.permissions.bundles),
-                require_approval: Some(tools.permissions.require_approval),
             }),
             output: Some(PartialOutputConfig {
                 schema: Some(output.schema),
@@ -381,25 +297,6 @@ impl_merge_overlay!(PartialSandboxConfig {
     environment_passthrough,
 });
 impl_merge_overlay!(PartialLoggingConfig { level });
-impl_merge_overlay!(PartialPythonExecuteToolConfig {
-    enabled,
-    timeout_secs,
-    startup_timeout_secs,
-    idle_ttl_secs,
-    warm_target,
-    max_workers,
-    runtime_policy,
-    runtime_path,
-    require_sandbox,
-});
-impl_merge_overlay!(PartialBrowserToolConfig {
-    binary_path,
-    page_idle_secs,
-    process_idle_secs,
-    max_snapshot_bytes,
-    screenshots,
-    allow_hosts,
-});
 impl_merge_overlay!(PartialOutputConfig {
     schema,
     max_retries,
@@ -507,31 +404,6 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
                 locations,
             }
         }),
-        tools: merge_section(base.tools, overlay.tools, |b, o| {
-            // Scalar fields: overlay wins when present, otherwise base.
-            // Permission fields (allow, deny): overlay REPLACES base entirely.
-            // Bundles: map-style merge — overlay entry wins per key, base entries survive.
-            let bundles = match (b.bundles, o.bundles) {
-                (Some(mut base_b), Some(overlay_b)) => {
-                    base_b.extend(overlay_b);
-                    Some(base_b)
-                }
-                (base_b, overlay_b) => overlay_b.or(base_b),
-            };
-            PartialToolConfig {
-                max_identical_failures: o.max_identical_failures.or(b.max_identical_failures),
-                shell_timeout_secs: o.shell_timeout_secs.or(b.shell_timeout_secs),
-                python_execute: merge_overlay_section(b.python_execute, o.python_execute),
-                max_output_bytes: o.max_output_bytes.or(b.max_output_bytes),
-                search: o.search.or(b.search),
-                browser: merge_overlay_section(b.browser, o.browser),
-                allow: o.allow.or(b.allow),
-                deny: o.deny.or(b.deny),
-                bundles,
-                // Replacement semantics: overlay replaces base list entirely.
-                require_approval: o.require_approval.or(b.require_approval),
-            }
-        }),
         output: merge_overlay_section(base.output, overlay.output),
         scheduling: merge_overlay_section(base.scheduling, overlay.scheduling),
         runtime: base.runtime.overlay(overlay.runtime),
@@ -631,53 +503,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         },
         logging: LoggingConfig {
             level: lg.level.unwrap_or(dlg.level),
-        },
-        tools: {
-            let dt = ToolConfig::default();
-            let t = partial.tools.unwrap_or_default();
-            let dp = ToolPermissionConfig::default();
-            let dpy = PythonExecuteToolConfig::default();
-            let db = BrowserToolConfig::default();
-            let py = t.python_execute.unwrap_or_default();
-            let browser = t.browser.unwrap_or_default();
-            ToolConfig {
-                max_identical_failures: t
-                    .max_identical_failures
-                    .unwrap_or(dt.max_identical_failures),
-                shell_timeout_secs: t.shell_timeout_secs.unwrap_or(dt.shell_timeout_secs),
-                python_execute: PythonExecuteToolConfig {
-                    enabled: py.enabled.unwrap_or(dpy.enabled),
-                    timeout_secs: py.timeout_secs.unwrap_or(dpy.timeout_secs),
-                    startup_timeout_secs: py
-                        .startup_timeout_secs
-                        .unwrap_or(dpy.startup_timeout_secs),
-                    idle_ttl_secs: py.idle_ttl_secs.unwrap_or(dpy.idle_ttl_secs),
-                    warm_target: py.warm_target.unwrap_or(dpy.warm_target),
-                    max_workers: py.max_workers.unwrap_or(dpy.max_workers),
-                    runtime_policy: py.runtime_policy.unwrap_or(dpy.runtime_policy),
-                    runtime_path: py.runtime_path.unwrap_or(dpy.runtime_path),
-                    require_sandbox: py.require_sandbox.unwrap_or(dpy.require_sandbox),
-                },
-                max_output_bytes: t.max_output_bytes.unwrap_or(dt.max_output_bytes),
-                // Double-option: outer None → default (None), Some(x) → use x.
-                search: t.search.unwrap_or(dt.search),
-                browser: BrowserToolConfig {
-                    binary_path: browser.binary_path.unwrap_or(db.binary_path),
-                    page_idle_secs: browser.page_idle_secs.unwrap_or(db.page_idle_secs),
-                    process_idle_secs: browser.process_idle_secs.unwrap_or(db.process_idle_secs),
-                    max_snapshot_bytes: browser.max_snapshot_bytes.unwrap_or(db.max_snapshot_bytes),
-                    screenshots: browser.screenshots.unwrap_or(db.screenshots),
-                    allow_hosts: browser.allow_hosts.unwrap_or(db.allow_hosts),
-                },
-                permissions: ToolPermissionConfig {
-                    allow: t.allow.unwrap_or(dp.allow),
-                    deny: t.deny.unwrap_or(dp.deny),
-                    bundles: t.bundles.unwrap_or(dp.bundles),
-                    // Replacement semantics: if the partial config specifies
-                    // require_approval, it replaces the default entirely.
-                    require_approval: t.require_approval.unwrap_or(dp.require_approval),
-                },
-            }
         },
         generation: {
             let presets = partial
@@ -1206,36 +1031,35 @@ mod tests {
         );
     }
 
-    // --- PartialToolConfig / permission cascade tests ---
+    // --- [tools] permission cascade tests ---
 
     fn partial_with_tool_deny(deny: Vec<&str>) -> PartialConfig {
-        PartialConfig {
-            tools: Some(PartialToolConfig {
-                deny: Some(deny.into_iter().map(String::from).collect()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
+        partial(&format!("[tools]\ndeny = {deny:?}\n"))
     }
 
     fn partial_with_tool_allow(allow: Vec<&str>) -> PartialConfig {
-        PartialConfig {
-            tools: Some(PartialToolConfig {
-                allow: Some(allow.into_iter().map(String::from).collect()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
+        partial(&format!("[tools]\nallow = {allow:?}\n"))
     }
 
     #[test]
     fn tool_permission_default_resolves_to_allow_all() {
         let resolved = resolve(PartialConfig::default());
-        assert_eq!(resolved.tools.permissions.allow, vec!["*".to_string()]);
-        assert!(resolved.tools.permissions.deny.is_empty());
-        assert!(resolved.tools.permissions.bundles.contains_key("browsing"));
+        assert_eq!(
+            resolved.runtime.tools.permissions.allow,
+            vec!["*".to_string()]
+        );
+        assert!(resolved.runtime.tools.permissions.deny.is_empty());
         assert!(
             resolved
+                .runtime
+                .tools
+                .permissions
+                .bundles
+                .contains_key("browsing")
+        );
+        assert!(
+            resolved
+                .runtime
                 .tools
                 .permissions
                 .bundles
@@ -1253,11 +1077,14 @@ mod tests {
         let resolved = resolve(merged);
 
         assert_eq!(
-            resolved.tools.permissions.allow,
+            resolved.runtime.tools.permissions.allow,
             vec!["read_file".to_string()]
         );
         // Deny from global survives because agent didn't specify deny.
-        assert_eq!(resolved.tools.permissions.deny, vec!["shell".to_string()]);
+        assert_eq!(
+            resolved.runtime.tools.permissions.deny,
+            vec!["shell".to_string()]
+        );
     }
 
     #[test]
@@ -1270,91 +1097,75 @@ mod tests {
 
         // Agent's deny completely replaces global's deny.
         assert_eq!(
-            resolved.tools.permissions.deny,
+            resolved.runtime.tools.permissions.deny,
             vec!["web_search".to_string()]
         );
     }
 
     #[test]
     fn tool_permission_bundles_merge_map_style() {
-        let mut global_bundles = HashMap::new();
-        global_bundles.insert("read_only".to_string(), vec!["file_read".into()]);
-        global_bundles.insert("write".to_string(), vec!["file_write".into()]);
-
-        let mut agent_bundles = HashMap::new();
+        let global =
+            partial("[tools.bundles]\nread_only = [\"file_read\"]\nwrite = [\"file_write\"]\n");
         // Override the "read_only" bundle, leave "write" from global.
-        agent_bundles.insert(
-            "read_only".to_string(),
-            vec!["file_read".into(), "web_search".into()],
-        );
-
-        let global = PartialConfig {
-            tools: Some(PartialToolConfig {
-                bundles: Some(global_bundles),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let agent = PartialConfig {
-            tools: Some(PartialToolConfig {
-                bundles: Some(agent_bundles),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let agent = partial("[tools.bundles]\nread_only = [\"file_read\", \"web_search\"]\n");
 
         let merged = merge_chain(vec![global, agent]);
         let resolved = resolve(merged);
 
         // "read_only" overridden by agent.
         assert_eq!(
-            resolved.tools.permissions.bundles["read_only"],
+            resolved.runtime.tools.permissions.bundles["read_only"],
             vec!["file_read".to_string(), "web_search".to_string()],
         );
         // "write" survives from global.
         assert_eq!(
-            resolved.tools.permissions.bundles["write"],
+            resolved.runtime.tools.permissions.bundles["write"],
             vec!["file_write".to_string()],
         );
     }
 
     #[test]
     fn tool_config_scalar_fields_merge_overlay_wins() {
-        let global = PartialConfig {
-            tools: Some(PartialToolConfig {
-                shell_timeout_secs: Some(60),
-                max_output_bytes: Some(200_000),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let agent = PartialConfig {
-            tools: Some(PartialToolConfig {
-                shell_timeout_secs: Some(120),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let global = partial("[tools]\nshell_timeout_secs = 60\nmax_output_bytes = 200000\n");
+        let agent = partial("[tools]\nshell_timeout_secs = 120\n");
 
         let merged = merge_chain(vec![global, agent]);
         let resolved = resolve(merged);
 
         assert_eq!(
-            resolved.tools.shell_timeout_secs, 120,
+            resolved.runtime.tools.shell_timeout_secs, 120,
             "agent overrides global"
         );
         assert_eq!(
-            resolved.tools.max_output_bytes, 200_000,
+            resolved.runtime.tools.max_output_bytes, 200_000,
             "global survives when agent absent"
         );
     }
 
     #[test]
+    fn tool_tables_overlay_field_by_field() {
+        let global = partial(
+            "[tools.python_execute]\nenabled = false\ntimeout_secs = 45\n\
+             [tools.browser]\npage_idle_secs = 10\n",
+        );
+        let topic = partial("[tools.python_execute]\ntimeout_secs = 90\n");
+        let resolved = resolve(merge_chain(vec![global, topic]));
+        let tools = &resolved.runtime.tools;
+        assert!(
+            !tools.python_execute.enabled,
+            "the global table's field survives"
+        );
+        assert_eq!(tools.python_execute.timeout_secs, 90);
+        assert_eq!(tools.browser.page_idle_secs, 10);
+        assert_eq!(tools.browser.process_idle_secs, 600);
+    }
+
+    #[test]
     fn tool_config_absent_resolves_to_defaults() {
         let resolved = resolve(PartialConfig::default());
-        assert_eq!(resolved.tools.shell_timeout_secs, 30);
-        assert_eq!(resolved.tools.max_output_bytes, 100_000);
-        assert_eq!(resolved.tools.search, None);
+        assert_eq!(resolved.runtime.tools.shell_timeout_secs, 30);
+        assert_eq!(resolved.runtime.tools.max_output_bytes, 100_000);
+        assert_eq!(resolved.runtime.tools.search, None);
     }
 
     // --- PartialOutputConfig / cascade merge tests ---
@@ -1532,26 +1343,17 @@ mod tests {
 
     #[test]
     fn require_approval_overlay_replaces_base() {
-        use crate::model::RequireApprovalEntry;
-        let base = PartialConfig {
-            tools: Some(PartialToolConfig {
-                require_approval: Some(vec![RequireApprovalEntry::Simple("write_file".into())]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let overlay = PartialConfig {
-            tools: Some(PartialToolConfig {
-                require_approval: Some(vec![
-                    RequireApprovalEntry::Simple("shell_exec".into()),
-                    RequireApprovalEntry::Simple("execute_command".into()),
-                ]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let base = partial("[tools]\nrequire_approval = [\"write_file\"]\n");
+        let overlay =
+            partial("[tools]\nrequire_approval = [\"shell_exec\", \"execute_command\"]\n");
         let merged = merge_partial(base, overlay);
-        let ra = merged.tools.unwrap().require_approval.unwrap();
+        let ra = merged
+            .runtime
+            .tools
+            .unwrap()
+            .permissions
+            .require_approval
+            .unwrap();
         // Overlay replaces base entirely — only overlay entries present.
         assert_eq!(ra.len(), 2);
         assert_eq!(ra[0].tool_name(), "shell_exec");
@@ -1560,26 +1362,13 @@ mod tests {
 
     #[test]
     fn require_approval_base_survives_when_overlay_absent() {
-        use crate::model::RequireApprovalEntry;
-        let base = PartialConfig {
-            tools: Some(PartialToolConfig {
-                require_approval: Some(vec![RequireApprovalEntry::Simple("write_file".into())]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let base = partial("[tools]\nrequire_approval = [\"write_file\"]\n");
         // Overlay has tools section but no require_approval field.
-        let overlay = PartialConfig {
-            tools: Some(PartialToolConfig {
-                shell_timeout_secs: Some(60),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let overlay = partial("[tools]\nshell_timeout_secs = 60\n");
         let merged = merge_partial(base, overlay);
-        let tools = merged.tools.unwrap();
+        let tools = merged.runtime.tools.unwrap();
         assert_eq!(tools.shell_timeout_secs, Some(60), "overlay scalar wins");
-        let ra = tools.require_approval.unwrap();
+        let ra = tools.permissions.require_approval.unwrap();
         assert_eq!(
             ra[0].tool_name(),
             "write_file",
@@ -1607,18 +1396,11 @@ mod tests {
 
     #[test]
     fn require_approval_resolved_from_partial() {
-        use crate::model::RequireApprovalEntry;
-        let partial = PartialConfig {
-            tools: Some(PartialToolConfig {
-                require_approval: Some(vec![RequireApprovalEntry::Simple("shell_exec".into())]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let partial = partial("[tools]\nrequire_approval = [\"shell_exec\"]\n");
         let resolved = resolve(partial);
-        assert_eq!(resolved.tools.permissions.require_approval.len(), 1);
+        assert_eq!(resolved.runtime.tools.permissions.require_approval.len(), 1);
         assert_eq!(
-            resolved.tools.permissions.require_approval[0].tool_name(),
+            resolved.runtime.tools.permissions.require_approval[0].tool_name(),
             "shell_exec"
         );
     }
@@ -1630,14 +1412,14 @@ mod tests {
         let mut original = ResolvedConfig::default();
         original.server.port = 8080;
         original.set_default_model_id("test-model".to_string());
-        original.tools.shell_timeout_secs = 120;
+        original.runtime.tools.shell_timeout_secs = 120;
 
         let partial = PartialConfig::from(original.clone());
         let restored = resolve(partial);
 
         assert_eq!(restored.server.port, 8080);
         assert_eq!(restored.default_model_id(), "test-model");
-        assert_eq!(restored.tools.shell_timeout_secs, 120);
+        assert_eq!(restored.runtime.tools.shell_timeout_secs, 120);
     }
 
     #[test]
@@ -1926,13 +1708,6 @@ mod tests {
     fn double_option_fields_can_explicitly_clear_inherited_values() {
         let merged = merge_partial(
             PartialConfig {
-                tools: Some(PartialToolConfig {
-                    search: Some(Some(SearchProviderConfig {
-                        provider_type: "searxng".to_string(),
-                        base_url: "http://search.invalid".to_string(),
-                    })),
-                    ..Default::default()
-                }),
                 channels: Some(PartialChannelsConfig {
                     telegram: Some(PartialTelegramChannelConfig {
                         bot_token_secret_ref: Some(Some("secret-ref".to_string())),
@@ -1943,10 +1718,6 @@ mod tests {
                 ..Default::default()
             },
             PartialConfig {
-                tools: Some(PartialToolConfig {
-                    search: Some(None),
-                    ..Default::default()
-                }),
                 channels: Some(PartialChannelsConfig {
                     telegram: Some(PartialTelegramChannelConfig {
                         bot_token_secret_ref: Some(None),
@@ -1958,8 +1729,6 @@ mod tests {
             },
         );
 
-        let tools = merged.tools.unwrap();
-        assert_eq!(tools.search, Some(None));
         let telegram = merged.channels.unwrap().telegram.unwrap();
         assert_eq!(telegram.bot_token_secret_ref, Some(None));
         assert_eq!(telegram.bot_token_env, Some(None));

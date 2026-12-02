@@ -376,8 +376,14 @@ fn collect_rust_sources(directory: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// The struct or enum a `struct Foo {` / `enum Foo {` line opens.
+/// The struct or enum a `struct Foo {` / `enum Foo {` line opens, or the
+/// section type a settings declaration's `section … as Foo / PartialFoo {`
+/// line names.
 fn declared_type(line: &str) -> Option<&str> {
+    if line.starts_with("section ") {
+        let (_, named) = line.split_once(" as ")?;
+        return named.split_whitespace().next();
+    }
     let rest = line.strip_prefix("pub ").unwrap_or(line);
     let rest = rest
         .strip_prefix("struct ")

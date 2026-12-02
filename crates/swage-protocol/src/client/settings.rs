@@ -272,51 +272,6 @@ impl GenerationPresetConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum PythonRuntimePolicy {
-    BundledThenSystem,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct PythonExecuteToolConfig {
-    pub enabled: bool,
-    #[ts(type = "number")]
-    pub timeout_secs: u64,
-    #[ts(type = "number")]
-    pub startup_timeout_secs: u64,
-    #[ts(type = "number")]
-    pub idle_ttl_secs: u64,
-    #[ts(type = "number")]
-    pub warm_target: usize,
-    #[ts(type = "number")]
-    pub max_workers: usize,
-    pub runtime_policy: PythonRuntimePolicy,
-    pub runtime_path: Option<String>,
-    pub require_sandbox: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct SearchProviderConfig {
-    pub provider_type: String,
-    pub base_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[ts(optional_fields = nullable)]
-pub struct ToolRuntimeSettings {
-    #[ts(type = "number")]
-    pub shell_timeout_secs: u64,
-    pub python_execute: PythonExecuteToolConfig,
-    #[ts(type = "number")]
-    pub max_output_bytes: usize,
-    pub search: Option<SearchProviderConfig>,
-}
-
 super::settings_section::settings_choice! {
     #[derive(Default)]
     pub enum ApprovalTimeoutPolicy {
@@ -352,15 +307,6 @@ impl RequireApprovalEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ToolPermissionConfig {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub bundles: BTreeMap<String, Vec<String>>,
-    pub require_approval: Vec<RequireApprovalEntry>,
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
@@ -447,8 +393,14 @@ pub use super::runtime_settings::{
     PartialContextConfig, PartialContextTransferConfig, PartialContextTransferTargetConfig,
     PartialHitlConfig, PartialJudgeConfig, PartialMemoryConfig, PartialModelPricing,
     PartialObservabilityConfig, PartialPricingConfig, PartialQuestionTimerConfig,
-    PartialSessionsConfig, PartialVoiceConfig, PricingConfig, QuestionTimerConfig, RuntimeSettings,
-    RuntimeSettingsUpdate, SessionsConfig, VoiceConfig,
+    PartialSessionsConfig, PartialToolConfig, PartialVoiceConfig, PricingConfig,
+    QuestionTimerConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig, ToolConfig,
+    ToolConfigUpdate, VoiceConfig,
+};
+pub use super::runtime_settings::{
+    BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PythonExecuteToolConfig,
+    PythonRuntimePolicy, SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig,
+    ToolPermissionUpdate, default_high_risk_tool_approvals, unsupported_search_provider_message,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -459,25 +411,11 @@ pub struct SettingsResponse {
     pub models: BTreeMap<String, ModelSettings>,
     pub default_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
-    pub tool_runtime: ToolRuntimeSettings,
-    pub tool_permissions: ToolPermissionConfig,
     pub sandbox: SandboxConfig,
     #[serde(flatten)]
     pub runtime: RuntimeSettings,
     pub restart_required: bool,
     pub can_restart: bool,
-}
-
-/// Tool grants editable through general settings. Approval requirements are
-/// saved through the scoped security settings, and a save carrying them here
-/// is refused.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ToolGrantSettings {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub bundles: BTreeMap<String, Vec<String>>,
 }
 
 /// A general settings save. The sandbox and approval requirements are saved
@@ -495,12 +433,6 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub tool_runtime: Option<ToolRuntimeSettings>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub tool_permissions: Option<ToolGrantSettings>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
 }

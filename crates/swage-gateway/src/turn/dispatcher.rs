@@ -657,15 +657,10 @@ pub(crate) fn build_sandbox_config(
     config: &swage_config::ResolvedConfig,
 ) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
     let working_directory = sandbox_path(&agent_config.working_directory);
-    let runtime = crate::settings::tool_runtime_from_config(&config.tools).map_err(|error| {
-        swage_core::SandboxError::SpawnFailed {
-            message: format!("failed to configure sandbox tools: {error}"),
-        }
-    })?;
     let host_network = config.sandbox.network == swage_config::SandboxNetwork::Open;
     let mut builder = swage_sandbox::SandboxConfig::builder()
         .working_directory(&working_directory)
-        .tool_runtime(runtime)
+        .tool_runtime(config.runtime.tools.clone())
         .host_network(host_network);
     let mut granted: Vec<PathBuf> = Vec::new();
     let masked = masked_paths(roots);
@@ -1540,9 +1535,9 @@ pub(crate) async fn build_gateway_dispatcher(
     // degraded. A turn whose sandbox the person switched off runs Python on
     // the host as it runs the shell; so does a degraded turn where Python
     // need not be sandboxed.
-    let python_sandbox = (config.tools.python_execute.enabled
+    let python_sandbox = (config.runtime.tools.python_execute.enabled
         && isolation != ExecutionIsolation::SandboxDisabled
-        && (config.tools.python_execute.require_sandbox
+        && (config.runtime.tools.python_execute.require_sandbox
             || turn_sandbox.backend() == SandboxBackend::Bubblewrap))
         .then(|| Arc::clone(&turn_sandbox));
     // A process started on the session's behalf — a plugin's brokered
@@ -1915,7 +1910,7 @@ mod tests {
         .await;
         let tool: Arc<dyn Tool> = if python {
             let runtime = Arc::new(
-                swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone())
+                swage_python::PythonWorkerRuntime::new(config.runtime.tools.python_execute.clone())
                     .unwrap(),
             );
             let pool = swage_python::WorkerPool::new(runtime.clone()).unwrap();
@@ -1990,8 +1985,8 @@ mod tests {
             for python_enabled in [true, false] {
                 let mut config = swage_config::ResolvedConfig::default();
                 config.sandbox.enabled = false;
-                config.tools.python_execute.require_sandbox = false;
-                config.tools.python_execute.enabled = python_enabled;
+                config.runtime.tools.python_execute.require_sandbox = false;
+                config.runtime.tools.python_execute.enabled = python_enabled;
                 config.dangerously_skip_permissions = true;
                 environment_case_dispatcher(config, false).await;
             }
@@ -2011,10 +2006,10 @@ mod tests {
             // does, with the shipped `require_sandbox` left as it is.
             let mut config = swage_config::ResolvedConfig::default();
             config.sandbox.enabled = false;
-            assert!(config.tools.python_execute.require_sandbox);
-            config.tools.python_execute.enabled = true;
-            config.tools.python_execute.warm_target = 0;
-            config.tools.python_execute.runtime_path =
+            assert!(config.runtime.tools.python_execute.require_sandbox);
+            config.runtime.tools.python_execute.enabled = true;
+            config.runtime.tools.python_execute.warm_target = 0;
+            config.runtime.tools.python_execute.runtime_path =
                 Some(std::env::var("SWAGE_TEST_PYTHON").unwrap());
             config.dangerously_skip_permissions = true;
             environment_case_dispatcher(config, true).await;
@@ -2102,14 +2097,14 @@ mod tests {
             config.sandbox.allow_degraded_execution = true;
             config.sandbox.network = swage_config::SandboxNetwork::Proxy;
             config.sandbox.egress_hosts = vec!["127.0.0.1".into()];
-            config.tools.python_execute.enabled = true;
-            config.tools.python_execute.require_sandbox = require_sandbox;
-            config.tools.python_execute.warm_target = 0;
-            config.tools.python_execute.runtime_path =
+            config.runtime.tools.python_execute.enabled = true;
+            config.runtime.tools.python_execute.require_sandbox = require_sandbox;
+            config.runtime.tools.python_execute.warm_target = 0;
+            config.runtime.tools.python_execute.runtime_path =
                 Some(std::env::var("SWAGE_TEST_PYTHON").unwrap());
             config.dangerously_skip_permissions = true;
             let runtime = Arc::new(
-                swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()).unwrap(),
+                swage_python::PythonWorkerRuntime::new(config.runtime.tools.python_execute.clone()).unwrap(),
             );
             let pool = swage_python::WorkerPool::new(runtime.clone()).unwrap();
             let tool: Arc<dyn Tool> = Arc::new(crate::tool::python_execute::PythonExecuteTool::new(

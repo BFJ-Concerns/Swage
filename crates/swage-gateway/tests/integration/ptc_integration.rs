@@ -135,13 +135,13 @@ async fn start_ptc_test_server_with_permissions(
     // the workspace permission gate are covered separately, so keep
     // python_execute ungated and grant the topic full workspace permissions
     // in this harness.
-    config.tools.permissions.require_approval = ask
+    config.runtime.tools.permissions.require_approval = ask
         .into_iter()
         .map(|tool_name| swage_config::model::RequireApprovalEntry::Simple(tool_name.to_owned()))
         .collect();
     config.sandbox.enabled = false;
-    config.tools.python_execute.require_sandbox = false;
-    config.tools.permissions.deny = deny;
+    config.runtime.tools.python_execute.require_sandbox = false;
+    config.runtime.tools.permissions.deny = deny;
 
     let default_topic = storage
         .general_scope()

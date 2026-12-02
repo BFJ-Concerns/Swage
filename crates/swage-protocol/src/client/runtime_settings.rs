@@ -12,7 +12,15 @@
 #[cfg(test)]
 mod example;
 mod save;
+mod tool_settings;
 use save::{GeneralSettingsSave, declare_section};
+pub use tool_settings::{
+    BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PartialBrowserToolConfig,
+    PartialPythonExecuteToolConfig, PartialSearchProviderConfig, PartialToolPermissionConfig,
+    PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy,
+    SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
+    default_high_risk_tool_approvals, unsupported_search_provider_message,
+};
 
 use super::settings::{
     ApprovalTimeoutPolicy, CompactionThresholdConfig, ContextTransferField, ContextTransferMode,
@@ -552,6 +560,58 @@ runtime_settings! {
         },
     }
 
+    /// How tools run and which of them an agent may call. The permission
+    /// rules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top
+    /// of this table and form `permissions` in Rust; `require_approval` is
+    /// saved through the Security settings. The tables `python_execute`,
+    /// `search` and `browser` overlay field by field. Settings edits
+    /// `search`, `allow`, `deny` and `bundles` with editors of their own, as
+    /// tables and rule lists the shared renderer has no control for; the
+    /// other fields have no Settings control, and a general save carries them
+    /// unchanged.
+    section tools in "automation" as ToolConfig / PartialToolConfig {
+        /// Identical failing calls permitted within one unattended turn.
+        max_identical_failures: u32 = 3,
+        /// Seconds a shell command may run before it is stopped.
+        #[ts(type = "number")]
+        shell_timeout_secs: u64 = 30,
+        /// Python execution, shared by python-backed features.
+        python_execute: PythonExecuteToolConfig = PythonExecuteToolConfig::default(),
+        /// Bytes of a tool's result kept before the rest is cut.
+        #[ts(type = "number")]
+        max_output_bytes: usize = 100_000,
+        /// The web search backend. Unset, web search is off.
+        search: Option<SearchProviderConfig> = None,
+        /// The gateway-hosted browser.
+        browser: BrowserToolConfig = BrowserToolConfig::default(),
+    }
+    flatten { permissions: ToolPermissionConfig => ToolPermissionUpdate }
+    problems(section) {
+        let mut problems = Vec::new();
+        if !(1..=MAX_IDENTICAL_FAILURES).contains(&section.max_identical_failures) {
+            problems.push(SettingsProblem {
+                field: "max_identical_failures".into(),
+                message: format!(
+                    "max_identical_failures must be between 1 and {MAX_IDENTICAL_FAILURES}, got {}",
+                    section.max_identical_failures
+                ),
+            });
+        }
+        for (field, value) in [
+            ("shell_timeout_secs", section.shell_timeout_secs),
+            ("max_output_bytes", section.max_output_bytes as u64),
+        ] {
+            if value == 0 {
+                problems.push(SettingsProblem {
+                    field: field.into(),
+                    message: format!("{field} must be at least 1, got 0"),
+                });
+            }
+        }
+        problems
+    }
+    update ToolConfigUpdate / PartialToolConfigUpdate
+
     /// Session list housekeeping and delegation bounds.
     section sessions in "automation" as SessionsConfig / PartialSessionsConfig {
         /// Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.
@@ -590,5 +650,41 @@ mod tests {
         assert_eq!(request.runtime.memory.unwrap().curator_idle_minutes, 15);
         body["sandbox"] = json!({});
         assert!(serde_json::from_value::<SaveSettingsRequest>(body).is_err());
+    }
+
+    #[test]
+    fn a_general_tools_save_keeps_the_approval_list_the_file_holds() {
+        use super::{PartialRuntimeSettings, RuntimeSettings, ToolConfig};
+
+        let mut tools = serde_json::to_value(ToolConfig::default()).unwrap();
+        tools.as_object_mut().unwrap().remove("require_approval");
+        tools["deny"] = json!(["shell"]);
+        tools["bundles"] = json!({"mine": ["file_read"]});
+        let save = |tools: &serde_json::Value| {
+            serde_json::from_value::<SaveSettingsRequest>(json!({
+                "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+                "tools": tools,
+            }))
+        };
+        let request = save(&tools).unwrap();
+        let mut with_approvals = tools.clone();
+        with_approvals["require_approval"] = json!([]);
+        assert!(
+            save(&with_approvals).is_err(),
+            "approvals belong to Security"
+        );
+
+        let mut file: PartialRuntimeSettings =
+            serde_json::from_value(json!({"tools": {"require_approval": ["file_write"]}})).unwrap();
+        request.runtime.write_to(&mut file);
+        let mut running = RuntimeSettings::default();
+        running.tools.permissions.require_approval.clear();
+        request.runtime.apply(&mut running);
+        let written = serde_json::to_value(&file).unwrap();
+        assert_eq!(written["tools"]["require_approval"], json!(["file_write"]));
+        assert_eq!(written["tools"]["deny"], json!(["shell"]));
+        assert!(running.tools.permissions.require_approval.is_empty());
+        assert_eq!(running.tools.permissions.deny, ["shell"]);
+        assert_eq!(running.tools.permissions.bundles["mine"], ["file_read"]);
     }
 }

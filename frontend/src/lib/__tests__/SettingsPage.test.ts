@@ -149,8 +149,7 @@ describe("SettingsPage", () => {
       models: payload.models,
       default_model: payload.default_model,
       generation_presets: payload.generation_presets,
-      tool_runtime: payload.tool_runtime ?? emptySettings().tool_runtime,
-      tool_permissions: { ...emptySettings().tool_permissions, ...payload.tool_permissions },
+      tools: { ...emptySettings().tools, ...payload.tools },
       hitl: payload.hitl ?? emptySettings().hitl,
       sandbox: emptySettings().sandbox,
       context: payload.context ?? emptySettings().context,
@@ -710,8 +709,8 @@ describe("SettingsPage", () => {
     expect(body).not.toHaveProperty("sandbox");
     expect(body).not.toHaveProperty("restart_required");
     expect(body).not.toHaveProperty("can_restart");
-    expect(body.tool_permissions).not.toHaveProperty("require_approval");
-    expect(body.tool_permissions?.bundles).toEqual({ inspect: ["file_read"] });
+    expect(body.tools).not.toHaveProperty("require_approval");
+    expect(body.tools?.bundles).toEqual({ inspect: ["file_read"] });
   });
 
   it("leaves an unsaved edit elsewhere on the page as it was when Security saves", async () => {
@@ -907,8 +906,8 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     await flushUi();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
-    expect(sent.tool_permissions?.deny).toEqual(["shell"]);
-    expect(sent.tool_permissions?.bundles).toEqual(emptySettings().tool_permissions.bundles);
+    expect(sent.tools?.deny).toEqual(["shell"]);
+    expect(sent.tools?.bundles).toEqual(emptySettings().tools.bundles);
     expect(editor.value).toBe("{");
   });
 
@@ -981,7 +980,7 @@ describe("SettingsPage", () => {
     url.value = "http://127.0.0.1:35123";
     url.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
     expect(document.querySelector('[role="alert"]')).toBeNull();
@@ -1001,7 +1000,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings, "an incomplete search draft must not block other settings").toHaveBeenCalled();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].sessions?.archive_after_days).toBe(8);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toBeNull();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toBeNull();
     expect(document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.checked).toBe(true);
     expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value).toBe("");
     expect(document.querySelector('[role="alert"]')).toBeNull();
@@ -1011,7 +1010,7 @@ describe("SettingsPage", () => {
     url.value = "http://127.0.0.1:35123";
     url.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
 
@@ -1024,7 +1023,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings).toHaveBeenCalled();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].sessions?.archive_after_days).toBe(9);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
     expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value).toBe("");
@@ -1057,13 +1056,13 @@ describe("SettingsPage", () => {
     type.value = "searxng";
     type.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
     vi.mocked(settingsApi.saveSettings).mockClear();
     document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.click();
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toBeNull();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toBeNull();
   });
 
   it("discovers models for a newly-added provider without saving first", async () => {
@@ -1702,7 +1701,7 @@ describe("SettingsPage", () => {
     reopened.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
     await flushUi();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tool_permissions?.bundles).toEqual({ reading: ["file_read"] });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: ["file_read"] });
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 

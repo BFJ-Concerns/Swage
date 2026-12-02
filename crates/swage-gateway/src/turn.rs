@@ -1594,8 +1594,8 @@ mod output_scratch_regressions {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.sandbox.allow_degraded_execution = true;
-        config.tools.max_output_bytes = 4;
-        config.tools.permissions.require_approval.clear();
+        config.runtime.tools.max_output_bytes = 4;
+        config.runtime.tools.permissions.require_approval.clear();
         let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
             &config,
             storage.clone(),
