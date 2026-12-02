@@ -590,8 +590,10 @@ degradation is recorded in the audit trail regardless of how it was
 authorised.
 
 `python_execute` is registered wherever `tools.python_execute.enabled` is
-true. It runs under the turn's own sandbox policy when the turn runs under
-bubblewrap, and on the host wherever the turn's commands do. Where no Python
+true. Its worker takes the boundary the turn's commands run under
+(`WorkerBoundary`): inside bubblewrap under the turn's policy, under the same
+policy's Landlock rules through the governor in the permitted fallback, and
+plainly on the host only where the turn's sandbox is switched off. Where no Python
 runtime resolves or the worker pool cannot start, the registered tool
 refuses each call with the reason (`PythonExecuteTool::unavailable`).
 

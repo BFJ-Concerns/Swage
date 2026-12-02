@@ -609,10 +609,12 @@ without the question, for both attended and unattended turns. Each turn that
 runs without the sandbox it was meant to have is recorded in the audit
 trail, however it was allowed.
 
-`python_execute` is offered on every machine. Wherever a turn's commands run
-without the sandbox, Python runs on the host as they do; where Python itself
-cannot run, as when no Python runtime is found, the tool refuses each call
-with the reason.
+`python_execute` is offered on every machine, and a program runs where the
+turn's commands do. A turn running without the sandbox on a machine that
+cannot sandbox still holds Python to what the turn may write, as it holds the
+shell; only with the sandbox turned off does Python run on the host
+unconfined. Where Python itself cannot run, as when no Python runtime is
+found, the tool refuses each call with the reason.
 
 On a machine that can sandbox, a turn whose sandbox still fails to start is
 handled the same way: an attended turn asks, an unattended one fails.
