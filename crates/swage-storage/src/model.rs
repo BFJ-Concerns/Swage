@@ -1990,6 +1990,16 @@ impl FromStr for ApprovalState {
     }
 }
 
+/// What a transaction found when it took a pending session question for
+/// observation or decision. Only the writer of `ExpiredNow` announces expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionQuestionResult<T> {
+    InTime(T),
+    ExpiredNow,
+    /// Already settled, absent, or owned by someone else.
+    Closed,
+}
+
 /// A persisted question to the person — one row in the `approval_requests`
 /// table.
 ///

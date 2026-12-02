@@ -5992,6 +5992,31 @@ impl SkillActivationStore for MockStorage {
 
 #[async_trait]
 impl ApprovalStore for MockStorage {
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_storage::model::SessionQuestionResult;
+
+        let mut db = self.db.lock().await;
+        let Some(question) = db.approvals.get_mut(&id).filter(|question| {
+            question.owner == QuestionOwner::Session(session_id)
+                && question.state == ApprovalState::Pending
+        }) else {
+            return Ok(SessionQuestionResult::Closed);
+        };
+        let now = chrono::Utc::now();
+        if question.timeout_at.is_some_and(|deadline| deadline <= now) {
+            question.state = ApprovalState::Expired;
+            question.decided_at = Some(now);
+            question.decision_reason = Some("question timed out".into());
+            return Ok(SessionQuestionResult::ExpiredNow);
+        }
+        Ok(SessionQuestionResult::InTime(()))
+    }
+
     async fn create_approval(
         &self,
         approval: NewApprovalRequest,

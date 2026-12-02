@@ -37,7 +37,7 @@ fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     })
 }
 
-fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
+pub(super) fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .map_err(|e| {
@@ -295,6 +295,17 @@ impl ApprovalStore for SqliteStorage {
                 row_to_approval,
             )
             .optional()
+        })
+        .await
+    }
+
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        self.with_conn(|conn| {
+            super::session_question::while_pending(conn, session_id, id, |_| Ok(()))
         })
         .await
     }

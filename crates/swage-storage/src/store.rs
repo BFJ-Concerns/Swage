@@ -1049,6 +1049,15 @@ pub trait ApprovalStore: Send + Sync {
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
 
+    /// Reconcile a session-owned question with its stored deadline for a
+    /// pending view or a timer wake. An answer checks again inside the
+    /// transaction that applies it.
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
+
     /// List all pending approval requests for a specific agent.
     ///
     /// Used by the agent runtime to check which of its own turns are
@@ -3106,6 +3115,14 @@ mod tests {
 
     #[async_trait]
     impl ApprovalStore for StubStorage {
+        async fn refresh_session_question(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            Ok(crate::model::SessionQuestionResult::Closed)
+        }
+
         async fn create_approval(
             &self,
             _: NewApprovalRequest,
