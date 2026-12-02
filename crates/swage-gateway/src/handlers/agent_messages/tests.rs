@@ -817,16 +817,19 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
     };
     let threads = storage.list_by_session(session.id).await.unwrap();
     let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
-    let [turn] = turns.as_slice() else {
+    let [child_turn] = turns.as_slice() else {
         panic!("{turns:?}")
     };
-    let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
-    let [call] = calls.as_slice() else {
+    let calls = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap();
+    let [tool_call] = calls.as_slice() else {
         panic!("{calls:?}")
     };
-    assert_eq!(call.status.as_deref(), Some("success"));
+    assert_eq!(tool_call.status.as_deref(), Some("success"));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(call.result.as_ref().unwrap()).unwrap()["marker"],
+        serde_json::from_str::<serde_json::Value>(tool_call.result.as_ref().unwrap()).unwrap()["marker"],
         "B",
     );
     let events = storage
@@ -840,7 +843,10 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
     assert_eq!(draws.len(), 1);
     assert_eq!(draws[0].metadata["variant"], "marker-b");
     assert_eq!(draws[0].metadata["reason"], "forced");
-    assert_eq!(draws[0].metadata["turn_id"], serde_json::json!(turn.id));
+    assert_eq!(
+        draws[0].metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {
