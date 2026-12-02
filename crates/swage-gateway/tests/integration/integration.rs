@@ -626,6 +626,138 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
     assert_eq!(branch_history.messages[0].content, input.content);
 }
 
+async fn register_fixture_credential(addr: SocketAddr, dir: &std::path::Path, value: &str) {
+    let path = dir.join(value);
+    std::fs::write(&path, value).unwrap();
+    let (status, credential) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/secrets",
+        Some(json!({
+            "name": format!("Fixture credential {value}"),
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": path,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{credential}");
+}
+
+/// The frame must decode through the Rust wire contract and carry the same
+/// completion tag the browser uses, even when its spelling is registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_matching_event_type_preserves_websocket_completion() {
+    use swage_protocol::client::websocket::ServerEvent;
+
+    let provider = MockProvider::new(vec![
+        StreamChunk::Delta {
+            content: "literal turn_".into(),
+        },
+        StreamChunk::Delta {
+            content: "complete came back".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ]);
+    let (_, addr, _) = start_test_server(provider).await;
+    let credentials = scratch_tempdir();
+    register_fixture_credential(addr, credentials.path(), "turn_complete").await;
+    let client = swage_client::http::GatewayClient::new(&format!("http://{addr}"));
+    let conversation = client.create_conversation().await.unwrap();
+    let (mut writer, mut reader) = connect_ws(addr, &conversation.id.to_string()).await;
+    ws_send(
+        &mut writer,
+        json!({"type": "send_message", "content": "Run the fixture"}),
+    )
+    .await;
+
+    let (turn_id, streamed) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut streamed = String::new();
+        loop {
+            let frame = ws_recv(&mut reader).await;
+            let event: ServerEvent = serde_json::from_value(frame.clone())
+                .unwrap_or_else(|error| panic!("undecodable event {frame}: {error}"));
+            match event {
+                ServerEvent::Token { content } => streamed.push_str(&content),
+                ServerEvent::TurnComplete { turn_id, .. } => break (turn_id, streamed),
+                ServerEvent::Error { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the completion event should arrive");
+    assert_eq!(streamed, "literal [REDACTED_SECRET] came back");
+    assert_eq!(client.poll_turn(turn_id).await.unwrap().state, "completed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
+    use swage_protocol::client::turn::TurnListResponse;
+
+    let provider = MockProvider::new(vec![
+        StreamChunk::Delta {
+            content: "literal completed".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ]);
+    let (_, addr, _) = start_test_server(provider).await;
+    let credentials = scratch_tempdir();
+    for value in ["pending", "completed"] {
+        register_fixture_credential(addr, credentials.path(), value).await;
+    }
+    let base = format!("http://{addr}");
+    let client = swage_client::http::GatewayClient::new(&base);
+    let conversation = client.create_conversation().await.unwrap();
+    let submission = client
+        .submit_turn(conversation.id, None, "Run the fixture", None)
+        .await
+        .unwrap();
+    let turn_id = submission.turn_id.unwrap();
+
+    let poll = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let poll = client.poll_turn(turn_id).await.unwrap();
+            if poll.assistant_response.is_some() {
+                break poll;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reply should be recorded");
+    assert_eq!(
+        poll.assistant_response.as_deref(),
+        Some("literal [REDACTED_SECRET]")
+    );
+
+    let listed: TurnListResponse = reqwest::get(format!(
+        "{base}/api/conversations/{}/turns?state=completed",
+        conversation.id,
+    ))
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(listed.turns.len(), 1);
+    assert_eq!(listed.turns[0].turn_id, turn_id);
+    assert_eq!(
+        (poll.state.as_str(), listed.turns[0].state.as_str()),
+        ("completed", "completed")
+    );
+    assert_eq!(listed.turns[0].assistant_response, poll.assistant_response);
+    assert_eq!(submission.status, "pending");
+}
+
 /// Full conversation lifecycle through HTTP and WebSocket.
 ///
 /// Journey: Conversational Assistance

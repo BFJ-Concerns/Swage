@@ -2,8 +2,8 @@
 //! clients with: every JSON answer under `/api/` and every frame of a
 //! conversation's socket.
 //!
-//! An answer is masked as a record is, with one difference: a field named as
-//! a key (`secret_masking::is_key_field`) keeps its value when the store
+//! Typed answers mask their content before serialisation. For other answers,
+//! a field named as a key (`secret_masking::is_key_field`) keeps its value when the store
 //! holds that value in one of its own key columns, so a topic named with a
 //! registered word still answers with the slug its links use. A field of the
 //! same name holding anything else — what a tool printed, what a model or a
@@ -19,11 +19,16 @@ use swage_protocol::client::{
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
         ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessageView,
-        RecentSessionsResponse, RecentSessionsSource,
+        QueuedMessageView, RecentSessionsResponse, RecentSessionsSource,
     },
-    websocket::ServerEvent,
+    turn::{SubmitTurnResponse, TurnIsolationView, TurnListResponse, TurnPollResponse},
 };
 use swage_storage::store::SecretStore;
+
+mod server_event;
+mod workflow;
+
+pub(crate) use server_event::server_event_text;
 
 /// Marks a response whose content was masked before serialisation.
 #[derive(Clone)]
@@ -49,8 +54,7 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
     mask_record_text(&mut response.agent_display_name, secrets);
     mask_messages(&mut response.messages, secrets);
     for message in &mut response.queued {
-        mask_record_text(&mut message.content, secrets);
-        swage_storage::mask_message_attachments(&mut message.attachments, secrets);
+        mask_queued_message(message, secrets);
     }
 }
 
@@ -80,26 +84,64 @@ pub(crate) fn mask_conversation_branches(
 }
 
 fn mask_messages(messages: &mut [MessageView], secrets: &[String]) {
-    // Tool arguments and outputs are supplied content, including any
-    // identifier-shaped fields they happen to contain.
-    let stored_keys = Default::default();
     for message in messages {
-        mask_record_text(&mut message.content, secrets);
-        if let Some(failure) = &mut message.failure_message {
-            mask_record_text(failure, secrets);
-        }
-        swage_storage::mask_message_attachments(&mut message.attachments, secrets);
-        for call in &mut message.tool_calls {
-            mask_record_text(&mut call.tool, secrets);
-            if let Some(summary) = &mut call.summary {
-                mask_record_text(summary, secrets);
-            }
-            mask_answer(&mut call.arguments, secrets, &stored_keys);
-            if let Some(result) = &mut call.result {
-                mask_answer(result, secrets, &stored_keys);
-            }
-        }
+        mask_message(message, secrets);
     }
+}
+
+fn mask_message(message: &mut MessageView, secrets: &[String]) {
+    mask_record_text(&mut message.content, secrets);
+    mask_optional_text(&mut message.failure_message, secrets);
+    swage_storage::mask_message_attachments(&mut message.attachments, secrets);
+    for call in &mut message.tool_calls {
+        mask_record_text(&mut call.tool, secrets);
+        mask_optional_text(&mut call.summary, secrets);
+        mask_payload(&mut call.arguments, secrets);
+        mask_optional_payload(&mut call.result, secrets);
+    }
+}
+
+fn mask_queued_message(message: &mut QueuedMessageView, secrets: &[String]) {
+    mask_record_text(&mut message.content, secrets);
+    swage_storage::mask_message_attachments(&mut message.attachments, secrets);
+}
+
+pub(crate) fn mask_turn_submission(response: &mut SubmitTurnResponse, secrets: &[String]) {
+    if let Some(message) = &mut response.queued {
+        mask_queued_message(message, secrets);
+    }
+}
+
+pub(crate) fn mask_turn_poll(response: &mut TurnPollResponse, secrets: &[String]) {
+    mask_optional_text(&mut response.failure_message, secrets);
+    mask_optional_text(&mut response.assistant_response, secrets);
+    mask_optional_payload(&mut response.structured_output, secrets);
+    if let Some(TurnIsolationView::Degraded { reason }) = &mut response.execution_isolation {
+        mask_record_text(reason, secrets);
+    }
+}
+
+pub(crate) fn mask_turn_list(response: &mut TurnListResponse, secrets: &[String]) {
+    for turn in &mut response.turns {
+        mask_turn_poll(turn, secrets);
+    }
+}
+
+fn mask_optional_text(text: &mut Option<String>, secrets: &[String]) {
+    if let Some(text) = text {
+        mask_record_text(text, secrets);
+    }
+}
+
+fn mask_optional_payload(payload: &mut Option<serde_json::Value>, secrets: &[String]) {
+    if let Some(payload) = payload {
+        mask_payload(payload, secrets);
+    }
+}
+
+fn mask_payload(payload: &mut serde_json::Value, secrets: &[String]) {
+    // Supplied content has no store-owned keys.
+    mask_answer(payload, secrets, &Default::default());
 }
 
 pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, secrets: &[String]) {
@@ -138,19 +180,6 @@ pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secret
     }
 }
 
-pub(crate) async fn server_event_text(
-    store: &dyn SecretStore,
-    mut event: ServerEvent,
-) -> Result<String, serde_json::Error> {
-    if let ServerEvent::ContextAssembled { report, .. } = &mut event {
-        swage_storage::mask_context_report(report, &store.registered_secret_values().current());
-        return serde_json::to_string(&event);
-    }
-    let mut text = serde_json::to_string(&event)?;
-    mask_answer_text(store, &mut text).await;
-    Ok(text)
-}
-
 /// Mask every registered value in `text`, an answer the gateway is about to
 /// send. Returns whether anything was replaced.
 pub async fn mask_answer_text(store: &dyn SecretStore, text: &mut String) -> bool {
@@ -165,23 +194,27 @@ pub async fn mask_answer_text(store: &dyn SecretStore, text: &mut String) -> boo
     else {
         return mask_record_text(text, &values);
     };
-    let candidates = answer_key_candidates(&answer, &values);
-    let keys = if candidates.is_empty() {
-        Default::default()
-    } else {
-        // Without the store's answer no field is taken for a key, so the
-        // answer is masked whole rather than sent holding a value.
-        store
-            .stored_keys_among(candidates)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "answer keys could not be checked against the store");
-                Default::default()
-            })
-    };
+    let keys = confirmed_keys(store, answer_key_candidates(&answer, &values)).await;
     let changed = mask_answer(&mut answer, &values, &keys);
     if changed {
         *text = answer.to_string();
     }
     changed
+}
+
+async fn confirmed_keys(
+    store: &dyn SecretStore,
+    candidates: Vec<String>,
+) -> std::collections::HashSet<String> {
+    if candidates.is_empty() {
+        return Default::default();
+    }
+    // A matching reference must be confirmed before it can be sent intact.
+    store
+        .stored_keys_among(candidates)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "answer keys could not be checked against the store");
+            Default::default()
+        })
 }

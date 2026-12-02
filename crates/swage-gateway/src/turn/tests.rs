@@ -24692,12 +24692,12 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         crate::error::Path(reply.turn_id.unwrap()),
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        serde_json::to_value(poll).unwrap()["failure_message"],
-        reason
-    );
+    .unwrap();
+    let body = axum::body::to_bytes(poll.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll["failure_message"], reason);
 }
 
 #[tokio::test]
@@ -25066,12 +25066,12 @@ async fn settlement_integrity_failure_keeps_the_live_cause_on_readback() {
         crate::error::Path(turn.id),
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        serde_json::to_value(poll).unwrap()["failure_message"],
-        *reason
-    );
+    .unwrap();
+    let body = axum::body::to_bytes(poll.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll["failure_message"], *reason);
     let history = crate::service::ConversationService::new(
         Arc::clone(&state.storage),
         Arc::clone(&state.topic_store),
