@@ -5992,7 +5992,7 @@ impl ApprovalStore for MockStorage {
     ) -> Result<ApprovalRequest, StorageError> {
         let approval_req = ApprovalRequest {
             id: Uuid::new_v4(),
-            turn_id: approval.turn_id,
+            owner: approval.owner,
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,
@@ -6107,7 +6107,11 @@ impl ApprovalStore for MockStorage {
         let expired_ids: Vec<_> = db
             .approvals
             .iter()
-            .filter(|(_, a)| !db.turns.contains_key(&a.turn_id))
+            .filter(|(_, a)| {
+                a.owner
+                    .turn_id()
+                    .is_some_and(|turn_id| !db.turns.contains_key(&turn_id))
+            })
             .map(|(id, _)| *id)
             .collect();
         let count = expired_ids.len() as u64;
@@ -24019,7 +24023,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
     let path = root.path().join("outside").to_string_lossy().into_owned();
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: QuestionSubject::Location {
                 path,
@@ -24150,7 +24154,7 @@ async fn waiting_question(
     assert_eq!(place.topic_id, None, "the fixture's session has no topic");
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             offered: subject.offered_scopes(&place),
             subject,
@@ -24720,7 +24724,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
             .unwrap();
         let approval = storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "echo".into(),

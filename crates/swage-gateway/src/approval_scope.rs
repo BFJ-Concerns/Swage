@@ -18,11 +18,20 @@ pub(crate) async fn claim_approval_waiter(
             approval.state
         )));
     }
-    let turn = state
-        .storage
-        .get_turn(approval.turn_id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    // A turn's gate is live only while the turn waits on it; a reply
+    // action's has no turn, and its waiter alone says it is waiting.
+    let turn = match approval.owner.turn_id() {
+        Some(turn_id) => state
+            .storage
+            .get_turn(turn_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+        None => None,
+    };
+    let owner_waiting = approval.owner.turn_id().is_none()
+        || turn
+            .as_ref()
+            .is_some_and(|turn| turn.state == TurnState::AwaitingApproval);
     let abandoned_waiter = {
         let mut channels = state
             .approval_channels
@@ -43,9 +52,7 @@ pub(crate) async fn claim_approval_waiter(
             .timeout_at
             .is_none_or(|deadline| deadline > chrono::Utc::now())
             && has_waiter
-            && turn
-                .as_ref()
-                .is_some_and(|turn| turn.state == TurnState::AwaitingApproval)
+            && owner_waiting
         {
             return Ok(slot
                 .and_then(|slot| slot.sender.take())

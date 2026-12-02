@@ -61,7 +61,9 @@ pub struct PresenceSnapshotResponse {
 #[ts(optional_fields = nullable)]
 pub struct ApprovalSummary {
     pub id: Uuid,
-    pub turn_id: Uuid,
+    /// What is waiting for the answer.
+    #[serde(flatten)]
+    pub owner: question::QuestionOwner,
     pub agent_id: String,
     /// What the person is asked to allow.
     pub subject: question::QuestionSubject,

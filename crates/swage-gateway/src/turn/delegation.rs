@@ -789,9 +789,9 @@ fn announce_approval_session(state: &AppState, approval_id: Uuid) {
     tokio::spawn(async move {
         let session_id = async {
             let approval = state.storage.get_approval(approval_id).await.ok()??;
-            let turn = state.storage.get_turn(approval.turn_id).await.ok()??;
-            let thread = state.storage.get(turn.thread_id).await.ok()??;
-            Some(thread.session_id)
+            crate::question::owner_session_id(state.storage.as_ref(), &approval.owner)
+                .await
+                .ok()?
         }
         .await;
         match session_id {
@@ -2051,7 +2051,7 @@ mod settlement_tests {
         let approval = state
             .storage
             .create_approval(swage_storage::NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
                 offered: vec![swage_protocol::client::question::AnswerScope::Session],

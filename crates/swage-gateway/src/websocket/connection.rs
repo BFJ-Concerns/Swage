@@ -157,7 +157,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
             for approval in pending {
                 let event = ServerEvent::ApprovalRequired {
                     approval_id: approval.id,
-                    owner: swage_protocol::client::question::QuestionOwner::Turn(approval.turn_id),
+                    owner: approval.owner,
                     agent_id: approval.agent_id.clone(),
                     subject: approval.subject.clone(),
                     offered: approval.offered.clone(),

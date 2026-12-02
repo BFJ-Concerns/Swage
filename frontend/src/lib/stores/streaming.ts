@@ -20,7 +20,9 @@ import type { ConversationStore } from "./conversations";
 // without an extra fetch.
 export interface PendingApproval {
   approval_id: string;
-  turn_id: string;
+  /** The turn waiting for the answer; null where a control acting on a
+   *  finished reply asked, and no turn waits. */
+  turn_id: string | null;
   agent_id: string;
   /** What the person is asked to allow. */
   subject: QuestionSubject;
@@ -624,7 +626,7 @@ export function createStreamingStore(
           // cross-conversation approval queues are not modelled here.
           stream.pendingApprovalStore.set({
             approval_id: event.approval_id,
-            turn_id: event.turn_id,
+            turn_id: "turn_id" in event ? event.turn_id : null,
             agent_id: event.agent_id,
             subject: event.subject,
             offered: event.offered,
@@ -727,7 +729,7 @@ export function createStreamingStore(
 
       const lastMessage = recoveredMessages.at(-1);
       const approval = get(stream.pendingApprovalStore);
-      const isApprovalTurn = approval && lastMessage?.turn_id === approval.turn_id;
+      const isApprovalTurn = approval?.turn_id && lastMessage?.turn_id === approval.turn_id;
       const isQueuedTurn = stream.queuedTurnId && lastMessage?.turn_id === stream.queuedTurnId;
       const request = stream.pendingRequest;
       const isQueued = request && queued?.some((input) => input.client_id === request.message.client_id);

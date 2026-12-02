@@ -188,7 +188,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .expect("create approval turn");
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: approval_turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(approval_turn.id),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),

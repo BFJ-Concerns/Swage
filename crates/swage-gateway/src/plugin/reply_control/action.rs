@@ -1,14 +1,19 @@
 //! The record shared by a reply action and the tools it invokes.
 
-use std::{future::Future, sync::Mutex};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
 
 use serde_json::{Value, json};
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
     conversation::ToolOutcome,
-    question::{QuestionPlace, ReplyActionRef},
+    question::{QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
 };
-use swage_storage::{NewAuditEvent, Storage};
+use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
+
+use crate::websocket::ServerEvent;
 use swage_tool::output::ToolOutput;
 use uuid::Uuid;
 
@@ -81,14 +86,14 @@ impl ReplyAction {
                 }),
             })
             .await;
-        let outcome = match intent {
+        let outcome = match &intent {
             Ok(_) => dispatch(call_id.clone()).await,
             Err(error) => Err(HostCallFailure {
                 name: "HostUnavailableError".into(),
                 message: format!("'{tool}' was not run: its call could not be recorded ({error})"),
             }),
         };
-        let (result, error) = match outcome {
+        let (result, mut error) = match outcome {
             Ok(output) => {
                 let error =
                     (output.execution.outcome != ToolOutcome::Succeeded).then(|| HostCallFailure {
@@ -99,6 +104,41 @@ impl ReplyAction {
             }
             Err(error) => (Value::String(error.message.clone()), Some(error)),
         };
+        let status = if error.is_some() { "error" } else { "success" };
+        // The settlement is the second half of the call's record: a call that
+        // ran is on the record with its outcome even where the action is cut
+        // short before its own account is written. A call whose outcome
+        // cannot be written did not auditably happen, so the handler is told.
+        if intent.is_ok()
+            && let Err(settlement) = storage
+                .create_audit_event(NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: Some(self.place.session_id),
+                    entity_kind: "plugin".to_owned(),
+                    entity_id: self.plugin.clone(),
+                    event_kind: "plugin_reply_control_call_settled".to_owned(),
+                    summary: format!(
+                        "Plugin {}'s call to {tool} from a reply control ended: {status}",
+                        self.plugin
+                    ),
+                    metadata: json!({
+                        "invocation_id": self.reference.invocation_id,
+                        "call_id": call_id,
+                        "parent_call_id": parent_call_id,
+                        "tool": tool,
+                        "status": status,
+                        "result": result,
+                    }),
+                })
+                .await
+        {
+            error = Some(HostCallFailure {
+                name: "HostUnavailableError".into(),
+                message: format!(
+                    "'{tool}' ran but its outcome could not be recorded ({settlement})"
+                ),
+            });
+        }
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -118,5 +158,200 @@ impl ReplyAction {
 
     pub(super) fn take_calls(&self) -> Vec<RecordedCall> {
         std::mem::take(&mut *self.calls.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// A question a reply action puts to the person before a call runs.
+pub(crate) struct ActionQuestion<'a> {
+    pub agent_id: &'a str,
+    pub subject: QuestionSubject,
+    pub tool_name: Option<String>,
+    pub tool_arguments: Option<Value>,
+    pub prompt: String,
+    /// How long the question waits, and what its running out means; `None`
+    /// where it waits until answered.
+    pub timer: Option<swage_core::QuestionTimer>,
+}
+
+/// What the person answered a reply action's question.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ActionAnswer {
+    Allowed,
+    /// Refused, or not answered in time; the reason is the handler's.
+    Refused(String),
+}
+
+impl ReplyAction {
+    /// Put a question to the person in the reply's conversation and wait for
+    /// the answer. The question is the action's own: it is stored, offered,
+    /// answered, remembered and expired through the same rows and routes as
+    /// a turn's, with the action as the owner, so pressing the control is
+    /// never the answer. An answer the person has already remembered for
+    /// this conversation, its topic or everywhere is taken without asking.
+    pub(crate) async fn ask(
+        &self,
+        state: &crate::state::AppState,
+        question: ActionQuestion<'_>,
+    ) -> Result<ActionAnswer, swage_core::StorageError> {
+        let session_id = self.place.session_id;
+        if crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
+            .await
+            .cover(&question.subject)
+        {
+            return Ok(ActionAnswer::Allowed);
+        }
+        let offered = question.subject.offered_scopes(&self.place);
+        let timeout_at = question.timer.as_ref().and_then(|timer| {
+            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
+        });
+        let timeout_policy = question
+            .timer
+            .as_ref()
+            .map(|timer| timer.policy.clone())
+            .unwrap_or_default();
+        let approval = state
+            .storage
+            .create_approval(NewApprovalRequest {
+                owner: QuestionOwner::ReplyAction(self.reference),
+                agent_id: question.agent_id.to_owned(),
+                subject: question.subject.clone(),
+                offered: offered.clone(),
+                tool_name: question.tool_name.clone(),
+                tool_arguments: question.tool_arguments.clone(),
+                hook_name: None,
+                prompt: question.prompt.clone(),
+                context: Some(json!({ "plugin": self.plugin })),
+                timeout_at,
+                timeout_policy: timeout_policy.clone(),
+            })
+            .await?;
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
+            approval.id,
+            decision_tx,
+        );
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::ApprovalRequired {
+                    approval_id: approval.id,
+                    owner: approval.owner,
+                    agent_id: approval.agent_id.clone(),
+                    subject: question.subject,
+                    offered,
+                    tool_name: question.tool_name,
+                    tool_arguments: question.tool_arguments,
+                    prompt: question.prompt,
+                    context: approval.context.clone(),
+                    timeout_at: timeout_at.map(|at| at.to_rfc3339()),
+                    timeout_policy: timeout_policy.to_string(),
+                },
+            )
+            .await;
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+
+        let decision = tokio::select! {
+            decision = decision_rx => decision.ok(),
+            () = async {
+                match &question.timer {
+                    Some(timer) => tokio::time::sleep(timer.after).await,
+                    None => std::future::pending().await,
+                }
+            } => None,
+        };
+        let answer = match decision {
+            // The decision route settled the row and kept any remembered
+            // answer before handing the decision over.
+            Some(decision) => {
+                let approved = decision.is_approved();
+                state
+                    .send_to_session(
+                        session_id,
+                        &ServerEvent::ApprovalConfirmed {
+                            approval_id: approval.id,
+                            decision: if approved { "approved" } else { "rejected" }.to_owned(),
+                            reason: decision.reason.clone(),
+                        },
+                    )
+                    .await;
+                if approved {
+                    ActionAnswer::Allowed
+                } else {
+                    ActionAnswer::Refused(match decision.reason {
+                        Some(reason) => format!("the person declined: {reason}"),
+                        None => "the person declined".to_owned(),
+                    })
+                }
+            }
+            None => {
+                state
+                    .storage
+                    .update_approval_state(
+                        approval.id,
+                        swage_storage::ApprovalState::Expired,
+                        Some("approval timed out"),
+                    )
+                    .await?;
+                state
+                    .send_to_session(
+                        session_id,
+                        &ServerEvent::ApprovalExpired {
+                            approval_id: approval.id,
+                            timeout_policy: timeout_policy.to_string(),
+                        },
+                    )
+                    .await;
+                ActionAnswer::Refused("the question was not answered in time".to_owned())
+            }
+        };
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+        Ok(answer)
+    }
+}
+
+/// The host a Python program run from a reply action calls tools through:
+/// each child call joins the action's account under the `python_execute`
+/// call that ran it, through the session's nested dispatcher, which carries
+/// the answer already given to that call.
+pub(crate) struct ActionPythonHost {
+    pub action: Arc<ReplyAction>,
+    pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
+    pub context: crate::tool_executor::GatewayToolContext,
+    pub parent_call_id: String,
+    pub storage: Arc<dyn Storage>,
+}
+
+#[async_trait::async_trait]
+impl swage_python::NestedToolHost for ActionPythonHost {
+    async fn dispatch_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
+        self.action
+            .call(
+                self.storage.as_ref(),
+                Some(&self.parent_call_id),
+                tool_name,
+                &arguments,
+                |call_id| async {
+                    crate::tool::nested_tool_runtime::dispatch_on_behalf(
+                        &self.dispatcher,
+                        tool_name,
+                        arguments.clone(),
+                        &self.context.clone().with_call_id(call_id),
+                    )
+                    .await
+                    .map_err(|error| HostCallFailure {
+                        name: "ToolError".into(),
+                        message: error.to_string(),
+                    })
+                },
+            )
+            .await
+            .map_err(|failure| swage_python::worker_protocol::WorkerToolError {
+                message: failure.message,
+                result: None,
+            })
     }
 }

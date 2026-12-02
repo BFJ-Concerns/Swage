@@ -1272,7 +1272,7 @@ Settings draws a text box, a checkbox or a whole-number box to match.
 `GET /api/plugins/{name}/settings/{section}` reads a section as the serving
 revision sees it, and `PUT` to the same path replaces it whole. The gateway
 refuses a save made against a revision that no longer serves (409), and one
-whose keys or value types do not match the declaration (400), naming the
+whose keys or value types do not match the declaration (422), naming the
 field. Each accepted save is a `configuration_change` audit event for
 `plugin_settings` `{name}/{section}`. Its prior and new states give the
 revision and section label, and each field's label and value, the prior state
@@ -1324,24 +1324,38 @@ sending the revision it displayed and the optional text. The gateway finds
 the stored assistant reply in that conversation, and checks that the plugin
 is enabled in the conversation's topic and still serving that revision. A
 revision that no longer serves is refused with 409. The gateway then calls
-the handler with the reply's `content`, the `text` and every section's
-`settings`.
+the handler with the reply's `content` and the `text`; the plugin's
+settings arrive in its context, as for every handler.
 
 A `swage.callTool` from the handler runs on the reply's session with the
 session's registry, grants, deny list, sandbox and file-location checks,
 the same gates a turn's calls meet, the session agent's stored
-definition included. Pressing the control grants no tool approval. A gated call, such as
-`file_write` under the default settings, is refused unless the person has
-already allowed that tool for the conversation or its topic. A path outside
-what the session may reach is refused the same way. The handler's returned `message` is shown
-beside the reply; a failure is shown there instead. Each invocation is
-recorded in the session's audit trail before anything can take effect: a
-`plugin_reply_control_started` event, then a `plugin_reply_control_call`
-event for each tool call before it runs. A call whose record cannot be
-written does not run. When the handler finishes, a
-`plugin_reply_control_invoked` event carries the revision, control, message,
-text, every tool call with its arguments and outcome, and the handler's
-message or error.
+definition included. No turn runs for the action, and the action owns
+what it does: a `tool_result_read` reads a stored result only of the
+reply's own thread, and a `python_execute` program's calls run as calls of
+the action under the program's call. Pressing the control answers no
+question. A call that needs the person's approval, such as `file_write`
+under the default settings, is asked in the reply's conversation as the
+action's own question: an `approval_required` event names the action
+(`reply_action`, with its `invocation_id` and `message_id`) where a turn's
+names `turn_id`, and the person answers it through the same decision
+routes, with the same remembered scopes. The call runs once allowed; a
+decline or an unanswered timer fails it. An answer already remembered for
+the conversation, its topic or everywhere is taken without asking. A path
+outside what the session may reach is refused. The handler's returned
+`message` is shown beside the reply; a failure is shown there instead.
+
+Each invocation is recorded in the session's audit trail before anything
+can take effect: a `plugin_reply_control_started` event, then a
+`plugin_reply_control_call` event for each tool call before it runs and a
+`plugin_reply_control_call_settled` event with its outcome after; a call
+from a Python program carries the program's call as its `parent_call_id`.
+A call whose start cannot be written does not run, and one whose outcome
+cannot be written fails. A question the action asks is recorded as any
+question is, with the reply it belongs to. When the handler finishes, a
+`plugin_reply_control_invoked` event carries the revision, control, message
+and its thread, text, every tool call with its arguments and outcome, and
+the handler's message or error.
 
 ### The turn graph
 

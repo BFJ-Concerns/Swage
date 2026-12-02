@@ -1126,7 +1126,7 @@ async fn approval_decision_already_decided_sends_error() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
@@ -1188,7 +1188,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "write_file".to_string(),
@@ -1242,7 +1242,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "deploy".to_string(),

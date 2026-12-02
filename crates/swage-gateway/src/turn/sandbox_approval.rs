@@ -81,7 +81,7 @@ pub(super) async fn request_sandbox_degradation_approval(
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             agent_id: agent_id.to_owned(),
             subject: subject.clone(),
             offered: offered.clone(),

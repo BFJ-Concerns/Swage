@@ -387,7 +387,12 @@ CREATE TABLE active_skills (
 
 CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
-    turn_id         TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    -- What is waiting for the answer: a model turn, or one invocation of a
+    -- plugin's control on a stored reply (QuestionOwner, client/question.rs).
+    -- Exactly one owner is set; the question goes with it.
+    turn_id         TEXT REFERENCES turns(id) ON DELETE CASCADE,
+    reply_message_id    TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    reply_invocation_id TEXT,
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
@@ -404,10 +409,14 @@ CREATE TABLE approval_requests (
     timeout_policy  TEXT NOT NULL,
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
-    decided_at      TEXT
+    decided_at      TEXT,
+    CHECK ((turn_id IS NULL) <> (reply_message_id IS NULL)),
+    CHECK ((reply_message_id IS NULL) = (reply_invocation_id IS NULL))
 );
 
 CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
+
+CREATE INDEX idx_approval_requests_reply_message_id ON approval_requests(reply_message_id);
 
 CREATE INDEX idx_approval_requests_agent_id ON approval_requests(agent_id);
 
@@ -504,11 +513,19 @@ CREATE TRIGGER trg_approval_asked_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            (
-                SELECT th.session_id
-                FROM turns t
-                INNER JOIN threads th ON th.id = t.thread_id
-                WHERE t.id = NEW.turn_id
+            COALESCE(
+                (
+                    SELECT th.session_id
+                    FROM turns t
+                    INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE t.id = NEW.turn_id
+                ),
+                (
+                    SELECT th.session_id
+                    FROM messages m
+                    INNER JOIN threads th ON th.id = m.thread_id
+                    WHERE m.id = NEW.reply_message_id
+                )
             ),
             'approval',
             NEW.id,
@@ -516,6 +533,8 @@ CREATE TRIGGER trg_approval_asked_audit
             'question asked: ' || json_extract(NEW.subject, '$.kind'),
             json_object(
                 'turn_id', NEW.turn_id,
+                'reply_message_id', NEW.reply_message_id,
+                'reply_invocation_id', NEW.reply_invocation_id,
                 'agent_id', NEW.agent_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
@@ -539,11 +558,19 @@ CREATE TRIGGER trg_approval_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            (
-                SELECT th.session_id
-                FROM turns t
-                INNER JOIN threads th ON th.id = t.thread_id
-                WHERE t.id = NEW.turn_id
+            COALESCE(
+                (
+                    SELECT th.session_id
+                    FROM turns t
+                    INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE t.id = NEW.turn_id
+                ),
+                (
+                    SELECT th.session_id
+                    FROM messages m
+                    INNER JOIN threads th ON th.id = m.thread_id
+                    WHERE m.id = NEW.reply_message_id
+                )
             ),
             'approval',
             NEW.id,
@@ -553,6 +580,8 @@ CREATE TRIGGER trg_approval_state_audit
                 'from_state', OLD.state,
                 'to_state', NEW.state,
                 'turn_id', NEW.turn_id,
+                'reply_message_id', NEW.reply_message_id,
+                'reply_invocation_id', NEW.reply_invocation_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
@@ -575,6 +604,13 @@ CREATE TRIGGER trg_remembered_answer_audit
                     FROM approval_requests a
                     INNER JOIN turns t ON t.id = a.turn_id
                     INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE a.id = NEW.approval_id
+                ),
+                (
+                    SELECT th.session_id
+                    FROM approval_requests a
+                    INNER JOIN messages m ON m.id = a.reply_message_id
+                    INNER JOIN threads th ON th.id = m.thread_id
                     WHERE a.id = NEW.approval_id
                 )
             ),
