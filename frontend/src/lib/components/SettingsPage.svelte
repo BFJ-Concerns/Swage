@@ -94,9 +94,11 @@
   // Preset metadata text that does not parse as JSON, by preset: held, like
   // the bundles draft, so the save state counts it.
   let metadataDrafts = $state<Record<string, string>>({});
+  // Provider base URL text the page refuses, by provider, held the same way.
+  let baseUrlDrafts = $state<Record<string, string>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0);
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     if (!editsPending && !isPersisting) return;
@@ -619,6 +621,7 @@
           focusProvider={provider}
           {isPersisting}
           bind:error
+          bind:baseUrlDrafts
         />
       {:else if tab === "generation"}
         <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />

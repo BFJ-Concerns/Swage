@@ -1479,6 +1479,25 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
   });
 
+  it("counts a refused provider base URL as not saved", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+    const url = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    url.value = "not-a-url";
+    url.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(url.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("must start with http");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+    url.value = "http://127.0.0.1:9000/v1";
+    url.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(Object.values(payload.providers)[0].base_url).toBe("http://127.0.0.1:9000/v1");
+  });
 
   it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });

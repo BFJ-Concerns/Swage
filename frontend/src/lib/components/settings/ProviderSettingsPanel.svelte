@@ -16,6 +16,8 @@
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
+    // Base URL text each provider's field refuses, held by the page.
+    baseUrlDrafts?: Record<string, string>;
   }
 
   let {
@@ -24,6 +26,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
+    baseUrlDrafts = $bindable({}),
   }: Props = $props();
   let selectedProvider = $state("");
   let modelQuery = $state("");
@@ -321,7 +324,8 @@
   }
 
   function removeProvider(id: string): void {
-
+    const { [id]: _dropped, ...drafts } = baseUrlDrafts;
+    baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
       if (settings.models[modelId].provider_id === id) removeModel(modelId);
     }
@@ -390,7 +394,7 @@
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
     {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
-    defaultModel={settings.default_model} saved={savedProviderIds.has(id)} signInState={signInByProvider[id]}
+    defaultModel={settings.default_model} saved={savedProviderIds.has(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
     {deviceCode} selected={selectedProvider === id} query={modelQuery} {discoveredModels} {addedModelIds} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
     onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels} ondiscoveradd={addDiscoveredModel}

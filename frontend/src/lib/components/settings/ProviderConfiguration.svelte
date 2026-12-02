@@ -1,6 +1,5 @@
 <script lang="ts">
   import { SETTINGS_LABELS } from "../../settings-labels";
-  import { untrack } from "svelte";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { DiscoveredModel, ModelSettings, ProviderSettings } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
@@ -13,7 +12,7 @@
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
     adapters: readonly ProviderAdapterChoice[];
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
-    models: [string, ModelSettings][]; defaultModel: string; saved: boolean;
+    models: [string, ModelSettings][]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     selected: boolean; query: string; discoveredModels: DiscoveredModel[]; addedModelIds: Set<string>; isPersisting: boolean;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
@@ -22,28 +21,22 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
-  let baseUrlDraft = $state("");
-  let lastBaseUrl: string | undefined;
-  const baseUrlError = $derived(baseUrlDraft.trim() ? providerBaseUrlError(baseUrlDraft) : null);
-
-  $effect(() => {
-    const value = provider.base_url ?? "";
-    untrack(() => {
-      if (value !== lastBaseUrl) {
-        baseUrlDraft = value;
-        lastBaseUrl = value;
-      }
-    });
-  });
+  // A base URL the page refuses is held as a draft (by the page, so the save
+  // state counts it); the provider keeps its last accepted URL until then.
+  const baseUrlText = $derived(baseUrlDraft ?? provider.base_url ?? "");
+  const baseUrlError = $derived(baseUrlText.trim() ? providerBaseUrlError(baseUrlText) : null);
 
   function editBaseUrl(event: Event): void {
-    baseUrlDraft = (event.currentTarget as HTMLInputElement).value;
-    const value = baseUrlDraft.trim();
-    if (value && providerBaseUrlError(value)) return;
-    lastBaseUrl = value;
+    const text = (event.currentTarget as HTMLInputElement).value;
+    const value = text.trim();
+    if (value && providerBaseUrlError(value)) {
+      baseUrlDraft = text;
+      return;
+    }
+    baseUrlDraft = undefined;
     provider.base_url = value || null;
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
@@ -86,7 +79,7 @@
         </div></div>
       {/if}
       {#if provider.protocol !== "codex"}
-        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${SETTINGS_LABELS["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlDraft} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
+        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${SETTINGS_LABELS["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlText} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
         <div class="field"><div class="key">Governed credential<small>Choose an existing governed provider credential.</small></div><div class="val">
           <select class="text" aria-label={`Governed credential for ${displayName}`} value={provider.api_key_secret_ref ?? ""} onchange={selectSecret}>
             <option value="">No governed credential selected</option>
