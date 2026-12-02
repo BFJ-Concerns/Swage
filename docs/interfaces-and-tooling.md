@@ -162,37 +162,48 @@ the complete picture.
 
 ## Turn context inspector
 
-Assistant messages that carry a turn ID show a small "context" link in the web
-UI. Older turns and turns that failed before assembly have no turn ID, so no
-link appears for them. Clicking the link opens an inspector panel that shows
-the assembly report for that turn — a
-breakdown of every context element the system included, each element's token cost, whether any compaction was applied, and any warnings or errors the
-assembly raised.
+Assistant messages that carry a turn ID show a small "context" link in the
+web UI. Clicking it opens an inspector panel that shows the assembly report
+for that turn: every context element the system included, each element's
+token cost, the request that was sent, and anything the assembly compacted,
+omitted or warned about. A turn that never reached context assembly has no
+report, and the panel says so.
 
-The inspector fetches its data from `GET /api/turns/{id}/context`. The gateway
-stores each turn's assembly report as a JSON snapshot in the database when the turn runs, so the report reflects what the agent actually saw, not a
-reconstruction.
+The inspector fetches its data from `GET /api/turns/{id}/context`. The
+gateway stores each turn's assembly report as a JSON snapshot in the
+database when the turn runs, so the report reflects what the agent actually
+saw, not a reconstruction.
 
-The panel has five sections (the last three appear only when there is something
-to show):
+The panel opens with a summary line — the assembly's name, the request's
+total tokens and how long assembly took — and a table of elements, each with
+its source, an estimated token count and, where recorded, its full text.
+Around them, these sections appear when there is something to show:
 
-- **Summary** — assembly name, total token count, element count, and how long
-  assembly took.
-- **Elements** — a table listing each context element by name, its source, and
-  its token count.
-- **Compaction** — when the assembly compacted any element to fit the budget:
-  which element, the strategy used, and the token count before and after.
-- **Fallbacks** — errors that occurred during assembly, including which fallback
-  assembly was used.
+- **Effective request** — the selected model and provider, the attempt that
+  served the turn and its endpoint, the effort requested and the level and
+  control sent (with any note on a clamp), and the configured and remaining
+  token budget.
+- **Provider requests** — each round's request as sent, with where it went
+  and how it differed from what was asked.
+- **Provider attempts** — each attempt, with its error, endpoint and request.
+- **Tool settings** — the turn's tool permissions and workspace root.
+- **Turn graph** — the graph revision, what filled each step and anything
+  that fell back, and the hooks attached or skipped.
+- **Compaction** — each compacted element, the strategy used, the token
+  count before and after, and each model call compaction made: its stage,
+  model, token usage, stop or failure reason, and its request and reply.
+- **Declared omissions** — elements the assembly left out, each with its
+  reason.
+- **Fallbacks** — errors during assembly, and which fallback assembly was
+  used.
 - **Warnings** — anything else the assembly flagged.
 
 When a compaction record carries strategy `succession-degradation`
-(wall-triggered succession), the full diagnosis details — which walls were
-answered, each model call's stage and usage, the synthesis text, and the turn
-a reused diagnosis was written for — are held in the turn's recorded context
-report, which `GET /api/turns/{id}/context` returns, but are not shown in the
-inspector panel. The report retains compaction decisions from the first
-assembly and the successor in pass order, even when their names match.
+(wall-triggered succession), which walls were answered and the turn a
+reused diagnosis was written for are held in the report that
+`GET /api/turns/{id}/context` returns but are not shown in the panel. The
+report retains compaction decisions from the first assembly and the
+successor in pass order, even when their names match.
 
 The "context" link appears as soon as a streamed message finishes — the
 streaming store exposes the turn ID when the turn completes, so there is
@@ -291,6 +302,7 @@ matches your endpoint:
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
+| Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
 creation form, then choose **Connect** to open the provider fields.
@@ -799,7 +811,8 @@ cancelled.
 A turn passes through several states as it runs. The two worth knowing
 about at the end are:
 
-- **Incomplete** — the reply was cut short by the output token limit. The
+- **Incomplete** — the reply was cut short by the output token limit, or
+  stopped by the provider's content filter. The
   partial text the model produced is kept on the assistant message, and a
   separate platform message records the cause — what the conversation shows
   as the incomplete marker after a reload.
@@ -807,8 +820,11 @@ about at the end are:
   and any tool calls it made, visible in the conversation after a reload.
   The web UI offers **Retry** on a failed turn.
 
-An interrupted or cancelled turn also keeps its tool calls and any
-explanation text, attached to the request it answered.
+A turn you stop is **Cancelled**; one ended by a gateway restart or
+shutdown, or by a question timer under the `interrupt` policy, is
+**Interrupted**; one the provider refused is **Refused**. An interrupted or
+cancelled turn also keeps its tool calls and any explanation text, attached
+to the request it answered.
 
 Failed shell commands and workflow runs show as failed on their tool
 rows, both live and after reload.
@@ -862,6 +878,7 @@ names exactly one HTTP status:
 | Code | Status | Meaning |
 |---|---|---|
 | `malformed_body` | 400 | The request body was not valid JSON |
+| `unauthorised` | 401 | A request from another machine did not carry the gateway's token |
 | `forbidden` | 403 | The caller may not perform this operation |
 | `not_found` | 404 | The addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
@@ -871,8 +888,10 @@ names exactly one HTTP status:
 | `validation_error` | 422 | The body parsed but a field failed validation |
 | `sign_in_unsupported` | 422 | The provider offers no sign-in of the requested kind |
 | `internal_error` | 500 | An unexpected gateway failure |
+| `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |
+| `delivery_failed` | 502 | The gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | The provider runtime could not be reached |
 
 This contract is exhaustive: every gateway error variant maps to a code, so a
@@ -1038,13 +1057,12 @@ for the configuration keys.
 
 The gateway ships a set of built-in tools that agents call during turns. Most
 tools execute directly in the gateway process, bypassing the bubblewrap sandbox
-(`requires_device_execution: true` in the `Tool` trait). Two exceptions —
-`shell` and `memory` — are sandbox-eligible and run through the sandbox when
-one is available.
+(`requires_device_execution: true` in the `Tool` trait). The exception is
+`shell`, which runs through the sandbox when one is available;
+`python_execute` runs its programs under the turn's sandbox itself.
 
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `file_list`,
-`file_search`, `shell`, and `python_execute`. Of these, `shell` is one of the
-two sandbox-eligible tools.
+`file_search`, `shell`, and `python_execute`.
 
 `python_execute` runs each program in a fresh interpreter with Python's standard
 built-ins and standard-library imports. It starts in the session's working
@@ -1062,8 +1080,9 @@ call keeps the turn's grants and sandbox.
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
 
-**Workflow** — `workflow_run` (start a workflow), `workflow_list` (list saved
-scripts), `workflow_save` (save a script), `workflow_run_status` (list the
+**Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
+workflows the session can start by name), `workflow_hold` (list and answer
+the decision holds runs wait on), `workflow_save` (save a script), `workflow_run_status` (list the
 topic's runs that have not ended with the events each is waiting on, or read
 one run in any state), and `workflow_run_account` (read a run's terminal
 account — see
@@ -1087,13 +1106,14 @@ are cleared. See [Creating and editing
 definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
-**Session and memory** — `session_values`, `agent_memory`, `tool_result_read`,
-and `memory`. The `memory` tool reads and writes the
-shared memory files of the session's scope — the topic's memory when a
-topic is selected, the general memory otherwise. It is one of the two
-sandbox-eligible tools.
+**Session and memory** — `session_values`, `tool_result_read`,
+`material_read` and `memory_read`. `memory_read` reads a memory entry by
+its reference, from the general memory or the session's topic. Only the
+platform's memory curator holds `memory_write`; other agents change memory
+by asking the curator (see [Settings memory view](#settings-memory-view)).
 
-**Delegation** — `delegate` dispatches a child turn to a named agent definition.
+**Delegation** — `delegate` dispatches a child turn to a named agent: one
+with a stored definition, or one configured only by its files.
 
 **External** — `url_fetch` and `web_search`.
 
@@ -1119,9 +1139,10 @@ the limit each. Three browser action tools — `browser_click`,
 the browser screenshot policy is not Off; `browser_type` never captures.
 `browser_snapshot` writes a full
 accessibility snapshot as text only when the rendered snapshot is truncated;
-otherwise the result is inline with no artefact file. `url_fetch` writes
-`raw-body.html` only when the HTML body exceeds its capture limit; a body
-that fits is reported inline and the artefact file is removed.
+otherwise the result is inline with no artefact file. `url_fetch` keeps
+every body it fetches whole, whatever its size — `raw-body.html` for HTML,
+`raw-body.txt` for other text — and reports the file even when the body
+fits inline.
 
 The tool result reports the full path to an artefact in managed scratch.
 `file_read` can open text
@@ -1142,7 +1163,8 @@ A plugin is a package — a directory holding a `plugin.toml` manifest and the
 script it names — installed from Settings → Plugins by its path on the
 gateway's host, or through `POST /api/plugins`. The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
-session's tools), the secrets it holds and, optionally, the function it is a
+session's tools; `model`, to ask for a model completion with
+`swage.complete`; `context`, to compose a turn's context), the secrets it holds and, optionally, the function it is a
 variant of. Each install is a new revision under the data root's `plugins/`
 directory; the revision serving now, every earlier one, and the install and
 enablement events are in the audit trail.
@@ -1260,6 +1282,52 @@ swage.provide.tool("echo", async (params, context) => {
 });
 ```
 
+#### Model provider adapters
+
+A plugin can speak for a model endpoint whose request shape none of the
+built-in provider kinds covers: one that takes one JSON document for each
+round and answers with one JSON document. The manifest declares the
+adapter and two routes, relative to the endpoint's base URL: where the
+model listing is read (`GET`) and where each request is posted. The script
+supplies three translations with `swage.provide.provider(name, { models,
+request, reply })`:
+
+| Function | Receives | Returns |
+|---|---|---|
+| `models` | The listing route's JSON document | The models Settings offers: each an `id`, a `name` and optionally a `context_window` |
+| `request` | The round's request: `model`, `messages`, `tool_definitions`, `max_tokens`, `temperature`, `stop_sequences`, `effort`, `metadata` | The body to post to the completion route |
+| `reply` | The endpoint's JSON answer | `output` (ordered `text`, `reasoning` and `tool_call` items), `finish_reason`, optionally `provider_stop_reason` and `usage` |
+
+The exact shapes are the `plugin-provider` schema under
+`crates/swage-protocol/schema/`; `crates/swage-plugin/examples/catalogue-provider/`
+is a complete adapter for an invented endpoint. Everything else is the
+gateway's, as for a built-in provider: the address, the credential (sent as
+`Authorization: Bearer` where the provider entry has one), sending the
+request, cancelling it when the turn stops, and recording the body sent.
+An adapter's translations run in the plugin's isolate one at a time, so a
+plugin cannot use its own adapter for a completion it asks for itself.
+
+```toml
+name = "catalogue-provider"
+version = "1"
+description = "Models served by a JSON catalogue and generation endpoint."
+script = "plugin.js"
+
+[[provides.providers]]
+name = "catalogue"
+models_path = "catalogue"
+completion_path = "generate"
+```
+
+Once such a plugin is installed, **Settings → Providers → Add provider**
+offers **Plugin adapter**: choose the adapter, enter a provider name and the
+endpoint's base URL, then add a key and models as for any other provider.
+In `config.toml` the entry is `protocol = "plugin"` with `adapter =
+"<plugin>/<provider>"` and a `base_url`, both required. The adapter is
+looked up at every round, so an upgrade or a change of enablement applies
+from the next one. A round whose session is in a topic where the plugin is
+not enabled fails with an error naming the plugin, and nothing is sent.
+
 #### Reply controls and settings sections
 
 A reply control names an isolate handler and gives the button its label.
@@ -1375,12 +1443,15 @@ can take effect: a `plugin_reply_control_started` event, then a
 `plugin_reply_control_call` event for each tool call before it runs and a
 `plugin_reply_control_call_settled` event with its outcome after; a call
 from a Python program carries the program's call as its `parent_call_id`.
-A call whose start cannot be written does not run, and one whose outcome
-cannot be written fails. A question the action asks is recorded as any
+A call whose start cannot be written does not run. A call whose outcome
+cannot be written has still run, but the handler is told it failed. A question the action asks is recorded as any
 question is, with the reply it belongs to. When the handler finishes, a
 `plugin_reply_control_invoked` event carries the revision, control, message
 and its thread, text, every tool call with its arguments and outcome, and
-the handler's message or error.
+the handler's message or error, and its outcome: `succeeded`, `failed` or
+`interrupted`. If that last event cannot be written, what the action did
+stands without it, and the request that ran the control reports the
+failure.
 
 ### The turn graph
 

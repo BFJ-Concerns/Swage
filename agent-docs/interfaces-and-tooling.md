@@ -35,11 +35,21 @@ its hello frame) are ungated; assets outside `/api/` are never gated.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes the sandbox toggle, the approval list and, for the install
-only, the access gate; each save writes one `configuration_change` audit
-event naming the checks left relaxed. Every writer of a configuration file
-— general settings, security settings, permanent approvals — holds
-`AppState::config_updates` for its read-modify-write.
+and writes `sandbox_enabled`, `sandbox_network`, `require_approval` and,
+for the install only, `access_gate` (a topic request carrying it is
+refused). A response carries `effective`, the scope's own `overrides`, and
+`relaxed`: each check below the shipped default with the scope that
+relaxed it. A save that changes the scope's overrides writes one
+`configuration_change` audit event (`entity_kind` `security_settings`,
+`action` `save_security_settings`) whose `prior_state` and `new_state` are
+the readings before and after, and whose summary names how each check
+moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
+restored`, `restored`, or, for the approval list, `tightened`. A save that
+changes nothing records nothing. An edit made by hand is recorded by the
+first turn that runs under it, as described under *Sandbox configuration*
+in [agents-and-permissions](agents-and-permissions.md). The general
+settings save, the security save and that per-turn comparison hold
+`AppState::config_updates` for their read-modify-write.
 
 ## Requests from another site's page
 
@@ -113,7 +123,8 @@ The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.
 
 Two event families record what the gateway paid for and ran. A `tool_call`
-event is written by storage triggers (migration `067_tool_call_audit`) when a
+event is written by storage triggers (`trg_tool_calls_*_audit` in
+`swage-storage/src/sqlite/schema.sql`) when a
 `tool_calls` row's status is set, carrying the tool, status, arguments, result
 and duration, attributed to the turn's session. A `completion` event is
 written by `RecordingProvider` (`crates/swage-gateway/src/completion_record.rs`),
@@ -146,9 +157,15 @@ The inspector panel displays:
 
 | Section | Shown when | Content |
 |---|---|---|
-| Summary | Always | Assembly name, total tokens, element count, duration |
-| Elements | Always | Table: element name, source (with optional preview), token count |
-| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed |
+| Summary | Always | Assembly name, request total tokens, element count, duration |
+| Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
+| Provider requests | Full requests are recorded | Each round's request, destination and divergences |
+| Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
+| Tool settings | Tool permissions or workspace root recorded | Permissions and workspace root |
+| Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
+| Turn graph | The report carries the turn graph | Revision, each step's filler and fallback, hooks attached and skipped, branches |
+| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
+| Declared omissions | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -156,7 +173,9 @@ A `succession-degradation` compaction record's diagnosis details — the walls
 answered, each model call (stage, model, usage, report), the synthesis text,
 and the turn a reused diagnosis was originally written for — are held in the
 turn's recorded context report, returned by `GET /api/turns/{id}/context`,
-but are not rendered by the inspector panel. The report retains compaction
+and the panel's Compaction section shows each recorded model call; the
+walls answered and the reused-diagnosis turn are not rendered. The
+report retains compaction
 decisions from the first assembly and the successor in pass order, even when
 their names match.
 
@@ -168,9 +187,8 @@ imports the generated `AssemblyReport.ts` projection.
 The report's `provider_visible` object also records the resolved effort
 for the turn (see [Agents and permissions — Effort](agents-and-permissions.md#effort)):
 what was requested, what the adapter sent, and any clamp or substitution.
-This data is stored in the report JSON but is not yet rendered by the
-web UI's inspector panel; it is available through the
-`GET /api/turns/{id}/context` endpoint.
+The inspector panel shows it — requested effort, the level sent, any clamp
+and note — and `GET /api/turns/{id}/context` returns it.
 
 ## Turn identity in streamed messages
 
@@ -529,8 +547,8 @@ governed system.
 
 Surfaces are a session's work surfaces, assembled from ordered module
 instances. Each surface belongs to one session (`session_id` on
-`SurfaceResponse`; `sessions.session_id` in storage, cascading with the
-session) and carries its own module list, annotations, and provenance.
+`SurfaceResponse`; `surfaces.session_id` in storage, referencing
+`sessions(id)` and cascading with the session) and carries its own module list, annotations, and provenance.
 `GET/POST /api/sessions/{session_id}/surfaces` list and create a session's
 surfaces.
 
@@ -624,7 +642,7 @@ target kinds:
 
 | Kind | Fields | Destination |
 |---|---|---|
-| `channel` | `integration`, `account`, `conversation` | An external channel (Telegram, dev DM/thread) |
+| `channel` | `integration`, `account`, `conversation` | An external channel (Telegram). The development `dev_dm`/`dev_thread` integrations send nothing and record `not_sent` |
 | `local_storage` | — | The gateway's local store, as a log record |
 | `surface` | `surface_id` | A surface owned by the continuing session (schedules) or by a session in the run's topic (workflows) |
 | `webhook` | `url` | An HTTP endpoint |
@@ -644,7 +662,7 @@ produce this record:
 | Outcome | Run state | Reason recorded |
 |---|---|---|
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
-| Overlap skip | `skipped` (`skip_reason: overlap`) | "schedule run overlapped an in-flight run" |
+| Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
@@ -793,7 +811,7 @@ The device dials `GET /api/devices/connect` (WebSocket). The handshake:
 2. The gateway validates the credential and answers `Welcome` (with
    `heartbeat_interval_secs`) or `Rejected` (with a message) and closes.
 
-After the welcome the connection carries two frame types in each direction:
+After the welcome the connection carries these frames:
 
 | Direction | Frame | Purpose |
 |---|---|---|
@@ -865,6 +883,7 @@ returns a bare `404` with no body (the frontend fallback in
 | Code | Status | Meaning |
 |---|---|---|
 | `malformed_body` | 400 | Body was not valid JSON or could not be read |
+| `unauthorised` | 401 | Request reached a gateway bound beyond loopback without its token |
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
@@ -874,8 +893,10 @@ returns a bare `404` with no body (the frontend fallback in
 | `validation_error` | 422 | Body parsed but failed validation |
 | `sign_in_unsupported` | 422 | Provider offers no sign-in flow of the requested kind |
 | `internal_error` | 500 | Unexpected gateway failure |
+| `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
+| `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |
 
 The HTTP status is a projection of the code (`ErrorCode::status`), never an
@@ -1023,9 +1044,11 @@ turn passes through:
 | `Pending` | Queued but not yet started |
 | `Processing` | In flight |
 | `Completed` | Finished successfully |
-| `Incomplete` | The reply was cut short by the output token limit |
+| `Refused` | The provider refused the request |
+| `Incomplete` | The reply was cut short by the output token limit or a provider content filter |
 | `Failed` | An error ended the turn |
-| `Interrupted` | Cancelled by the user or a restart |
+| `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy |
+| `Cancelled` | Stopped by the user |
 | `AwaitingApproval` | Paused for a human approval decision |
 | `Delegating` | Dispatching a child turn |
 
@@ -1111,8 +1134,9 @@ flag (`swage-tool::Tool` trait) determines whether it executes in the
 gateway process or can run through the bubblewrap sandbox: `true` means
 the tool must execute in the gateway process (bypassing the sandbox);
 `false` (the trait default) means it is eligible for sandboxed execution.
-All built-in tools set `true` except `shell` and `memory`, which are the
-two sandbox-eligible tools.
+All built-in tools set `true` except `shell`, the one sandbox-eligible tool.
+`python_execute` sets `true` and runs its program under the turn's sandbox
+itself.
 
 ### Filesystem
 
@@ -1154,9 +1178,11 @@ two sandbox-eligible tools.
 |---|---|
 | `workflow_run` | `workflow_run.rs` |
 | `workflow_list` | `workflow_list.rs` |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves unclamped (`served_effort_capability`). |
+| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from
+`turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | `workflow_save.rs` |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
+| `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
 | `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
@@ -1187,8 +1213,8 @@ two sandbox-eligible tools.
 | Tool | Source |
 |---|---|
 | `session_values` | `session_variable.rs` |
-| `agent_memory` | `agent_memory.rs` |
-| `memory` | `memory.rs` — sandbox-eligible; reads and writes the shared memory files of the session's scope — the topic's memory when a topic is selected, the general memory otherwise |
+| `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
+| `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | `tool_result_read.rs` |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
@@ -1196,7 +1222,7 @@ two sandbox-eligible tools.
 
 | Tool | Source |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent definition. |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent: one with a stored definition, or one configured only by files, whose file configuration it runs under (`turn/delegation.rs`). |
 
 ### External
 
@@ -1226,9 +1252,9 @@ a non-truncated stream is reported inline and the artefact file is removed.
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
 never captures. `browser_snapshot` writes a full accessibility snapshot as
 text only when the rendered snapshot is truncated; otherwise the result is
-inline with no artefact. `url_fetch` writes `raw-body.html` only when the
-HTML body exceeds its capture limit; a body that fits is reported inline and
-the artefact file is removed.
+inline with no artefact. `url_fetch` keeps every successfully fetched body
+whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
+other text — and reports the artefact even when the body fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open text
 artefacts directly; it refuses binary content, so screenshots are not
@@ -1245,7 +1271,7 @@ Paired-device execution still stores artefacts in its working directory at
 Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `crates/swage-gateway/src/plugin/`, the install records, enablement and the
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
-manifest and a script; the manifest declares the tools it provides, the host
+manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
 Installing (`POST /api/plugins`, Settings → Plugins) copies the package under
 `<data root>/plugins/<name>/<revision>/`, records the revision, loads the
@@ -1257,3 +1283,94 @@ turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher
 registers as built in) is refused at install, the refusal naming the tool.
+
+### Plugin manifest and host API
+
+`plugin.toml` (`swage_plugin::PluginManifest`, unknown fields refused):
+`name` (`[a-z0-9-]+`), `version`, `description`, exactly one of `script` or
+`[process]`, `grants`, `secrets`, `variant_of`, `[limits]` and
+`[provides]`. `[limits]`: `heap_mib` (default 64, at least 4) and
+`continuous_execution_secs` (default 5); an isolate crossing one is
+terminated, recorded as `plugin_terminated`, and restarts on its next call.
+`[process]`: `command` (relative to the package), `args`, `idle_secs`
+(default 300); a process plugin provides tools only.
+
+Host grants (`HostGrant`) and the functions they add to `swage`; a function
+whose grant is absent is not defined:
+
+| Grant | Function |
+|---|---|
+| `tools` | `swage.callTool(name, arguments)` |
+| `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
+| `context` | `swage.context(request)` |
+
+Always present: `swage.log(message)` and the registration functions. Every
+declared item needs its handler, or loading fails naming it:
+
+| Manifest `[[provides.*]]` | Script registration |
+|---|---|
+| `tools` (`name`, `description`, `parameters`) | `swage.provide.tool(name, handler)` |
+| `providers` (`name`, `models_path`, `completion_path`) | `swage.provide.provider(name, { models, request, reply })` |
+| `slots` (`name`) | `swage.provide.slot(name, handler)` |
+| `hooks` (`point`, `mode`: `observe`, `rewrite` or `veto`) | `swage.provide.hook(point, handler)` |
+| `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
+| `settings_sections` (`name`, `label`, `fields.<key>` with `label` and `default`) | none |
+
+`variant_of = "slot.<slot>"` requires the plugin to provide that slot, and
+makes it a candidate drawn at experimentation location `slot.<slot>`.
+
+### Plugin model provider adapters
+
+A provider entry with `protocol = "plugin"` names its adapter as
+`adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
+either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+offers the `Plugin adapter` kind only while an installed plugin declares a
+provider. `swage_provider::TranslatedProvider` owns transport: it posts the
+body `request` returns to `<base_url>/<completion_path>` with
+`Authorization: Bearer <key>` when the entry has a key, reads one JSON
+answer, and passes it to `reply`; model discovery GETs
+`<base_url>/<models_path>` and passes the document to `models`
+(`plugin::provider::discover_models`). Shapes: the `plugin-provider` schema
+(`swage_protocol::plugin::provider`: `ProviderInput`, `ProviderReply`,
+`ProviderOutput` `text`/`reasoning`/`tool_call`); `models` returns
+`DiscoveredModel` (`id`, `name`, `context_window`). Example:
+`crates/swage-plugin/examples/catalogue-provider/`.
+
+`PluginEndpointTranslator` resolves the adapter at every round, for the
+topic of the session the round serves (`provider_adapter`); a plugin not
+installed, serving and enabled there fails the round with `InvalidConfig`
+and sends nothing. A translation that throws is a `ProviderAnomaly`. A
+completion a plugin requests through `swage.complete` cannot be served by
+that plugin's own adapter and is refused.
+
+### Reply controls and plugin settings
+
+| Route | Body | Errors |
+|---|---|---|
+| `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
+| `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlResult` (`message`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+
+A setting's type follows its `default` (`PluginSettingValue`: text,
+boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
+`{name}/{section}`. Every isolate handler receives the resolved values as
+`context.settings[section][field]`.
+
+`plugin::reply_control::invoke` runs the handler on a spawned task, so a
+dropped request does not end it. The handler receives `{ content, text }`
+and the context. `swage.callTool` runs on the reply's session with its
+registry, grants, deny list, sandbox and location checks; a call needing
+approval or reaching an ungranted location asks in the conversation as the
+action's question (`approval_required` names `reply_action` with
+`invocation_id` and `message_id`), answered through the ordinary decision
+routes and remembered scopes. Audit events, all with the session:
+
+| Event | When | Write failure |
+|---|---|---|
+| `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
+| `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
+| `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted` and every call | the action's effects stand unrecorded; the request returns 500 |
+
+A question timer running out under `interrupt`, or the gateway stopping,
+ends the action as `interrupted`.
