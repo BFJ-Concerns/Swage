@@ -52,12 +52,38 @@ export async function fetchInstallSecuritySettings(): Promise<SecuritySettingsRe
   return generated.getInstallSecuritySettings();
 }
 
+// Install saves answered so far, and how many are on their way now.
+let installSavesAnswered = 0;
+let installSavesInFlight = 0;
+
+// A save's answer is the install's state once the save applied, so it takes
+// its place in the page's order when it arrives: newer than any reading
+// sent before then, which the gateway may have answered first. Where
+// another save was on its way at the same time, which of the two the
+// gateway applied last is unknown, so the install is read again once both
+// have answered and that reading is published after them.
 export async function saveInstallSecuritySettings(
   overrides: SaveSecuritySettingsRequest,
 ): Promise<SecuritySettingsResponse> {
-  const asked = securityRequestOrder();
-  const saved = await generated.saveInstallSecuritySettings(overrides);
-  savedInstallSecurity.set({ asked, value: saved });
+  const answeredBefore = installSavesAnswered;
+  installSavesInFlight += 1;
+  let saved: SecuritySettingsResponse;
+  try {
+    saved = await generated.saveInstallSecuritySettings(overrides);
+  } finally {
+    installSavesInFlight -= 1;
+  }
+  installSavesAnswered += 1;
+  savedInstallSecurity.set({ asked: securityRequestOrder(), value: saved });
+  const overlapped = installSavesInFlight > 0 || installSavesAnswered - answeredBefore > 1;
+  if (overlapped && installSavesInFlight === 0) {
+    const asked = securityRequestOrder();
+    try {
+      savedInstallSecurity.set({ asked, value: await generated.getInstallSecuritySettings() });
+    } catch {
+      // The saves themselves succeeded; a view's next reading settles it.
+    }
+  }
   return saved;
 }
 

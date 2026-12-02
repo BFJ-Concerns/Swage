@@ -37,7 +37,12 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
     Object.assign(reading.effective, reading.overrides);
     return copy();
   });
-  vi.mocked(api.saveInstallSecuritySettings).mockImplementation(save);
+  // An install save is published to the page, as the API layer does.
+  vi.mocked(api.saveInstallSecuritySettings).mockImplementation(async (overrides) => {
+    const value = await save(overrides);
+    savedElsewhere(value);
+    return value;
+  });
   vi.mocked(api.saveTopicSecuritySettings).mockImplementation(async (_id, overrides) => save(overrides));
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: topic ? "topic-1" : null } });
   await settle();
@@ -198,25 +203,6 @@ it("keeps a topic draft through the reading a save elsewhere starts", async () =
   await settle();
   expect(document.body.textContent).toContain("Sandbox: Off");
   expect(sandbox.value, "the edit made during the read survives it").toBe("on");
-});
-
-it("keeps a save made elsewhere that was shown before this panel's own save answered", async () => {
-  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(installReading(true));
-  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
-  await settle();
-  let answer!: (value: SecuritySettingsResponse) => void;
-  vi.mocked(api.saveInstallSecuritySettings).mockReturnValue(new Promise(resolve => { answer = resolve; }));
-  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for the install"]')!;
-  network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
-  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  await settle();
-  // The notice's save is sent after this panel's and answered first.
-  savedElsewhere(installReading(false));
-  await settle();
-  answer({ ...installReading(true), effective: { ...installReading(true).effective, sandbox_network: "none" } });
-  await settle();
-  expect(document.body.textContent).toContain("Sandbox: Off");
-  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
 });
 
 it("clears a failed reading once a later reading is shown", async () => {

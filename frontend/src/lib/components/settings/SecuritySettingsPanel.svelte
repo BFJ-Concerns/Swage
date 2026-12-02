@@ -92,13 +92,13 @@
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
     if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
-    const asked = securityRequestOrder();
     try {
       const value = await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides));
-      // The edits are saved: every control now shows the newest reading,
-      // which is this save's answer unless a newer one was shown meanwhile.
+      // The edits are saved: every control now shows the newest reading.
+      // An install save's answer is already shown through the page's store;
+      // a topic save's takes its place as it arrives.
       edited.clear();
-      show(asked, value);
+      if (topicId) show(securityRequestOrder(), value);
       showControls(security!);
       await onSaved?.();
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
