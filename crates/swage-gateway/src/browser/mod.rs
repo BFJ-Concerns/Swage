@@ -114,6 +114,8 @@ enum SiteAuthority {
     /// an undecided host is refused.
     Decided {
         hosts: HashSet<String>,
+        /// A pending hop can cache its answer while this decision set is current.
+        generation: Arc<()>,
         policy: TurnCallPolicy,
         asker: Option<tokio::sync::mpsc::UnboundedSender<SiteRequest>>,
     },
@@ -373,6 +375,7 @@ impl BrowserHost {
             session_id.to_string(),
             SiteAuthority::Decided {
                 hosts,
+                generation: Arc::new(()),
                 policy,
                 asker: Some(asker),
             },
@@ -387,13 +390,31 @@ impl BrowserHost {
     /// changes: until a call decides them again, its page opens only the
     /// configured hosts.
     pub fn forget_sites(&self, session_id: &str) {
-        if let Some(SiteAuthority::Decided { hosts, .. }) = self
+        if let Some(SiteAuthority::Decided {
+            hosts, generation, ..
+        }) = self
             .sites
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(session_id)
         {
             hosts.clear();
+            *generation = Arc::new(());
+        }
+    }
+
+    /// Reconsider a forgotten host in the affected sessions on their next hop.
+    pub(crate) fn forget_site(&self, host: &str, session_id: Option<&str>) {
+        let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        for (session, authority) in authorities.iter_mut() {
+            if session_id.is_none_or(|id| session == id)
+                && let SiteAuthority::Decided {
+                    hosts, generation, ..
+                } = authority
+            {
+                hosts.remove(host);
+                *generation = Arc::new(());
+            }
         }
     }
 
@@ -1031,7 +1052,10 @@ struct Hop {
 
 enum HopAuthority {
     Check,
-    Ask(tokio::sync::mpsc::UnboundedSender<SiteRequest>),
+    Ask {
+        asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
+        generation: Arc<()>,
+    },
     Refuse,
 }
 
@@ -1069,14 +1093,19 @@ impl Hop {
                 HopAuthority::Check
             }
             Some(SiteAuthority::Decided {
-                asker: Some(asker), ..
-            }) => HopAuthority::Ask(asker.clone()),
+                asker: Some(asker),
+                generation,
+                ..
+            }) => HopAuthority::Ask {
+                asker: asker.clone(),
+                generation: Arc::clone(generation),
+            },
             Some(SiteAuthority::Decided { asker: None, .. }) => HopAuthority::Refuse,
         };
         match authority {
             HopAuthority::Check => {}
             HopAuthority::Refuse => return stopped(None),
-            HopAuthority::Ask(asker) => {
+            HopAuthority::Ask { asker, generation } => {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 self.gate.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
                 let outcome = match asker.send(SiteRequest {
@@ -1093,11 +1122,16 @@ impl Hop {
                     Some(Ok(())) => {
                         gate.released += 1;
                         drop(gate);
-                        if let Some(SiteAuthority::Decided { hosts, .. }) = self
+                        if let Some(SiteAuthority::Decided {
+                            hosts,
+                            generation: current,
+                            ..
+                        }) = self
                             .authorities
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get_mut(&self.session_id)
+                            && Arc::ptr_eq(&generation, current)
                         {
                             hosts.insert(host.clone());
                         }
@@ -1875,6 +1909,151 @@ pub(crate) mod tests {
             drop(_hold);
             drop(decider);
             (went_on, answering.await.unwrap())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn forgetting_a_site_answer_removes_its_cached_decisions() {
+            use swage_protocol::client::question::{
+                QuestionSubject, RememberedAnswer, RememberedFor,
+            };
+            use swage_storage::{ApprovalStore, SessionStore, SqliteStorage, Storage, TopicStore};
+            use uuid::Uuid;
+
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let topic = storage.general_scope().await.unwrap();
+            let first = storage
+                .create_session(swage_storage::fixtures::new_session(topic.id))
+                .await
+                .unwrap()
+                .id;
+            let second = storage
+                .create_session(swage_storage::fixtures::new_session(topic.id))
+                .await
+                .unwrap()
+                .id;
+
+            let state = crate::state::AppState::new_with_config_root(
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                Arc::clone(&storage) as Arc<dyn TopicStore>,
+                Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                    as Arc<dyn swage_provider::LlmProvider>,
+                swage_config::ResolvedConfig::default(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                None,
+                root.path().to_path_buf(),
+            );
+            assert!(state.browser_host.set(Arc::clone(&browser)).is_ok());
+
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
+            let subject = QuestionSubject::Site {
+                host: reqwest::Url::parse(PAGE)
+                    .unwrap()
+                    .host_str()
+                    .unwrap()
+                    .to_owned(),
+            };
+            let forget = |id: Uuid| {
+                crate::question::forget_remembered_answer(
+                    axum::extract::State(state.clone()),
+                    axum::extract::Path(id),
+                )
+            };
+            let remember = |remembered_for| {
+                storage.remember_answer(
+                    RememberedAnswer {
+                        subject: subject.clone(),
+                        remembered_for,
+                    },
+                    None,
+                )
+            };
+            let scoped = remember(RememberedFor::Session { session_id: first })
+                .await
+                .unwrap();
+            remember(RememberedFor::Session { session_id: second })
+                .await
+                .unwrap();
+            for session_id in [first, second] {
+                assert_eq!(
+                    hop(&browser, &session_id.to_string(), workspace, Ok(())).await,
+                    (true, 1)
+                );
+            }
+            forget(scoped.id).await.unwrap();
+
+            let first_name = first.to_string();
+            let second_name = second.to_string();
+            let idle = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: first_name.clone(),
+                authorities: Arc::clone(&browser.sites),
+                configured: Vec::new(),
+            };
+            assert!(
+                idle.decide(PAGE).await.is_some(),
+                "the page cannot reuse the forgotten site between calls"
+            );
+            assert_eq!(
+                hop(&browser, &first_name, workspace, Err("refused".into())).await,
+                (false, 1)
+            );
+            assert_eq!(
+                hop(&browser, &second_name, workspace, Err("unused".into())).await,
+                (true, 0)
+            );
+
+            let global = remember(RememberedFor::Everywhere).await.unwrap();
+            assert_eq!(
+                hop(&browser, &first_name, workspace, Ok(())).await,
+                (true, 1)
+            );
+            forget(global.id).await.unwrap();
+
+            // Each page must check its remaining stored answers again. The
+            // independent session grant still covers the second page.
+            for (session_id, session, expected) in
+                [(first, first_name, false), (second, second_name, true)]
+            {
+                let answered =
+                    crate::question::SessionAnswers::load(&state, Some(session_id), None)
+                        .await
+                        .cover(&subject);
+                let outcome = answered
+                    .then_some(())
+                    .ok_or_else(|| "site needs an answer".into());
+                assert_eq!(
+                    hop(&browser, &session, workspace, outcome).await,
+                    (expected, 1)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_pending_site_decision_cannot_restore_a_forgotten_cache_entry() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel::<SiteRequest>();
+            let hold = browser.hold_sites("page", asker, false, workspace);
+            let decider = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: "page".into(),
+                authorities: Arc::clone(&browser.sites),
+                configured: Vec::new(),
+            };
+            let (result, ()) = tokio::join!(decider.decide(PAGE), async {
+                let allowed = requests.recv().await.unwrap();
+                browser.forget_site(&allowed.host, Some("page"));
+                allowed.answer(Ok(()));
+            });
+            assert!(result.is_none(), "the request was already being decided");
+            drop(hold);
+            assert_eq!(
+                hop(&browser, "page", workspace, Err("rechecked".into())).await,
+                (false, 1)
+            );
         }
 
         /// A site decided under one call policy is kept only while that

@@ -6254,11 +6254,13 @@ impl ApprovalStore for MockStorage {
         Ok(self.db.lock().await.remembered_answers.clone())
     }
 
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
         let mut db = self.db.lock().await;
-        let kept = db.remembered_answers.len();
-        db.remembered_answers.retain(|answer| answer.id != id);
-        Ok(db.remembered_answers.len() < kept)
+        let position = db
+            .remembered_answers
+            .iter()
+            .position(|answer| answer.id == id);
+        Ok(position.map(|index| db.remembered_answers.remove(index).answer))
     }
 }
 

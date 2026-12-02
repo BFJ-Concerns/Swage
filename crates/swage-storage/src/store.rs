@@ -1150,8 +1150,8 @@ pub trait ApprovalStore: Send + Sync {
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
 
     /// Stop remembering an answer, so that what it allowed is asked about
-    /// again. Returns whether an answer was kept under `id`.
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// again. Returns the deleted answer so callers can refresh its scope.
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError>;
 }
 
 /// Persistent mailbox for inter-agent messages.
@@ -3224,7 +3224,7 @@ mod tests {
         ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
             unimplemented!()
         }
-        async fn forget_answer(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn forget_answer(&self, _: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
             unimplemented!()
         }
     }

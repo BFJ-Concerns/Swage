@@ -499,7 +499,7 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
             let kept = transaction
@@ -511,7 +511,7 @@ impl ApprovalStore for SqliteStorage {
                 )
                 .optional()?;
             let Some(kept) = kept else {
-                return Ok(false);
+                return Ok(None);
             };
             transaction.execute(
                 "DELETE FROM remembered_answers WHERE id = ?1",
@@ -537,7 +537,7 @@ impl ApprovalStore for SqliteStorage {
                 },
             )?;
             transaction.commit()?;
-            Ok(true)
+            Ok(Some(kept.answer))
         })
         .await
     }
@@ -1052,8 +1052,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(storage.forget_answer(stored.id).await.unwrap());
-        assert!(!storage.forget_answer(stored.id).await.unwrap());
+        assert_eq!(
+            storage.forget_answer(stored.id).await.unwrap(),
+            Some(stored.answer)
+        );
+        assert_eq!(storage.forget_answer(stored.id).await.unwrap(), None);
 
         assert!(storage.remembered_answers(place).await.unwrap().is_empty());
         let events = storage.list_audit_events().await.unwrap();
@@ -1113,9 +1116,12 @@ mod tests {
             AnswerScope::Everywhere,
         ] {
             let answer = RememberedAnswer::given(read_of("/srv/notes"), scope, &place).unwrap();
-            let expected = serde_json::to_value(&answer.remembered_for).unwrap();
+            let expected = serde_json::to_value(answer.remembered_for).unwrap();
             let stored = storage.remember_answer(answer, None).await.unwrap();
-            assert!(storage.forget_answer(stored.id).await.unwrap());
+            assert_eq!(
+                storage.forget_answer(stored.id).await.unwrap(),
+                Some(stored.answer)
+            );
 
             let events = storage.list_audit_events().await.unwrap();
             for kind in ["answer_remembered", "answer_forgotten"] {

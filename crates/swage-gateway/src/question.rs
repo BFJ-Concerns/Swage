@@ -175,25 +175,35 @@ async fn remembered_answer_list(
     Ok(axum::Json(RememberedAnswerListResponse { answers }))
 }
 
-/// Forget a remembered answer: what it allowed is asked about again from
-/// the next turn on. The store audits it.
+/// Forget a remembered answer and refresh the authorities that use it.
 pub(crate) async fn forget_remembered_answer(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    if state
+    let answer = state
         .storage
         .forget_answer(id)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
-    {
-        // A forgotten location leaves the turns' sandboxes from their next
-        // call.
-        state.sandbox_grants.changed();
-        Ok(axum::http::StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found("remembered answer", id))
+        .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
+
+    match answer.subject {
+        QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
+        QuestionSubject::Site { host } => {
+            if let Some(browser) = state.browser_host.get() {
+                let session = match answer.remembered_for {
+                    RememberedFor::Session { session_id } => Some(session_id.to_string()),
+                    // Site questions offer session and install scopes.
+                    RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+                };
+                browser.forget_site(&host, session.as_deref());
+            }
+        }
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted => {}
     }
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// The remembered answers that apply to one session's questions, as read
