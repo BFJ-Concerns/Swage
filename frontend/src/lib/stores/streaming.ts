@@ -816,16 +816,17 @@ export function createStreamingStore(
           break;
 
         case "turn_started":
-          if (stream.pendingRequest?.message.client_id === event.client_id) {
-            if (stream.runningTurnId !== event.turn_id) {
-              clearLiveOutput(stream);
-              stream.turnStartedAtStore.set(new Date().toISOString());
-            }
-            stream.runningTurnId = event.turn_id;
-            // A newly created conversation may not have loaded its root ID.
-            // Its root projection continues to use null until that read.
-            if (stream.threadId !== null) stream.threadId = event.thread_id;
+          if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) break;
+          if (stream.runningTurnId !== event.turn_id) {
+            clearLiveOutput(stream);
+            stream.turnStartedAtStore.set(new Date().toISOString());
+            if (!stream.pendingRequest) stream.activeTurnGeneration += 1;
           }
+          stream.runningTurnId = event.turn_id;
+          // A local root send uses the root projection while its transcript
+          // loads. A replay has no local send and supplies its own thread.
+          if (!stream.pendingRequest || stream.threadId !== null) stream.threadId = event.thread_id;
+          setStreamActive(ownerId, stream, true);
           break;
 
         case "context_assembled":

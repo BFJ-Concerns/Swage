@@ -380,6 +380,25 @@ describe("startTurn", () => {
     );
   });
 
+  it("routes a replayed direct turn to its branch from a fresh store", () => {
+    const conv = createMockConversationStore();
+    const store = createStreamingStore({ conversationStore: conv });
+    const start: ServerEvent = {
+      type: "turn_started", turn_id: "branch-turn", thread_id: "branch-1", client_id: "earlier-send",
+    };
+
+    store.handleServerEvent(start);
+    expect(store.streamFor!("test-conversation").threadId).toBe("branch-1");
+    expect(store.isStreaming).toBe(true);
+    store.handleServerEvent({ type: "token", content: "Branch reply" });
+    store.handleServerEvent(start);
+    store.handleServerEvent({ type: "turn_complete", turn_id: "branch-turn" });
+
+    expect(conv.appendAssistantMessage).toHaveBeenCalledWith(expect.objectContaining({
+      turn_id: "branch-turn", thread_id: "branch-1", content: "Branch reply",
+    }), "test-conversation");
+  });
+
   it("keeps a newly created conversation's stream on its root while its transcript loads", () => {
     const conversation = createMockConversationStore();
     const connection = createMockConnectionStore();
