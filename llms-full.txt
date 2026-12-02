@@ -339,8 +339,12 @@ plugin and nested Python dispatchers:
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
   a POST with its body included, or fails. With no call running, an
-  undecided host is refused and reported with the next observation. Each
-  hop also meets the address checks. A remote device that runs the browser
+  undecided host is refused and reported with the next observation. A
+  decided host is kept for the page only while later calls run under the
+  same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
+  switch forgets them (`forget_sites`), so a changed preset or attendance
+  decides each site again; configured hosts and remembered answers still
+  open without asking. Each hop also meets the address checks. A remote device that runs the browser
   itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
@@ -450,7 +454,13 @@ preventing a shared bundle label from smuggling a wider definition):
 ### Audit record
 
 `effective_tool_permissions_record` produces a JSON object with all bundle
-labels expanded to concrete tool names:
+labels expanded to concrete tool names. Its `require_approval` is the
+dispatcher's own account (`ToolDispatcher::enforced_approvals`, shared with
+the security record's approval list): each registered tool whose call the
+turn's call policy reviews, with its timer, and each configured entry for a
+tool not registered where a call would be reviewed. A preset that asks
+nothing, skipped questions or an unattended turn leaves it empty; an
+unsandboxed workspace turn lists every acting tool:
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }

@@ -311,7 +311,10 @@ Switch a session from the **Preset** control in the conversation's session
 bar. A switch to unrestricted waits on a question, shown by the same card as
 every other question and to every client the conversation is open in, until
 you answer it; "don't ask again" is remembered like any other answer. Each
-switch, and each refusal, is recorded in the audit trail.
+switch, and each refusal, is recorded in the audit trail. After a switch, a
+browser page the session left open is held to the new preset: a site it
+opened under the old one is decided again, unless the browser's allowed
+sites or a remembered answer cover it.
 
 ### Skipping questions
 
@@ -405,7 +408,10 @@ Dispatch-bound intersection also handles approval requirements:
 After all bounds are applied, the gateway produces an
 `effective_tool_permissions_record` — a JSON object listing the effective
 allow, deny, and require_approval sets with all bundle labels expanded to
-concrete tool names. This record is attached to the delegated assembly report
+concrete tool names. The require_approval set is the tools whose calls the
+turn actually asks about under its session preset: none under unrestricted
+or with questions skipped, and every tool that can change something in a
+workspace session running without the sandbox. This record is attached to the delegated assembly report
 and emitted as part of the `ContextAssembled` event for audit and inspection.
 It is not injected into the child's model context — enforcement is handled at
 the dispatch and permission seam (`check_permission`), not via prompt text.
