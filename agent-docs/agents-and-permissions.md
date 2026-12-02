@@ -30,12 +30,13 @@ At each turn, the gateway overlays the session's topic and agent layers
 Agent) on the running configuration — the global layer as loaded at startup
 and replaced by Settings saves — then overlays the agent definition on top:
 
-1. Instructions are appended after operator instructions.
+1. Instructions are appended to the configuration's `instructions`
+   (`apply_agent_definition` in `turn/configuration.rs`).
 2. Tool permissions are intersected — allow sets are intersected, deny sets are
    unioned. A malformed overlay is logged and ignored (the config's own grants
    stand).
-3. Skills, output schema, and output retry limit are set directly from the
-   definition.
+3. `declared_skills` is replaced by the definition's skills; `output.schema`
+   and `output.max_retries` are replaced only when the definition sets them.
 
 ### Creating and editing definitions
 
@@ -212,10 +213,9 @@ The turn's assembly report records the resolution under
 }
 ```
 
-When the request was honoured as-is, `clamped_to` and `note` are absent.
-This data is stored in the assembly report JSON and available through
-`GET /api/turns/{id}/context`; the web UI's context inspector panel
-does not yet render it.
+When the request was honoured as-is, `clamped_to` and `note` are `null`.
+`GET /api/turns/{id}/context` returns it, and the inspector panel
+(`TurnContextInspector.svelte`) renders it under Effective request.
 
 ## Effective agent registry
 
@@ -266,8 +266,10 @@ Global guidance appears before workspace guidance, so workspace rules
 refine the operator's baseline rather than the reverse. Both layers append
 after the resolved instruction baseline (the merged `instructions/`
 content), extending it without replacing it. Agent-definition instructions
-then append after operator guidance, preserving the full chain:
-resolved instructions → operator guidance → agent-definition instructions.
+are appended to `config.instructions` before assembly, so they sit inside
+that baseline (`PromptsElement::from_resolved_instructions`): configuration
+instructions → agent-definition instructions → global `AGENTS.md` →
+workspace `AGENTS.md`.
 
 ### Error handling
 
@@ -478,10 +480,13 @@ recorded, fails the call.
 Git in the sandbox runs on the operator's own system and global
 configuration; command-scope configuration and repository selectors in
 the gateway's environment do not cross. Authentication goes through the
-operator's agent and helpers: `SSH_AUTH_SOCK` is bound in, and git's ssh
-reads only `~/.ssh/config` (`ssh -F`) unless the operator sets
-`core.sshCommand`, since the system's root-owned ssh configuration shows
-as owned by nobody inside the user namespace. Over HTTPS the sandboxed
+operator's agent and helpers: `SSH_AUTH_SOCK` is bound in, and ssh reads
+`/etc/ssh/ssh_config` and `~/.ssh/config` with every file they include
+(`turn::dispatcher::ssh_configuration`, at most 256 files; private keys
+excluded). An included file the gateway's user does not own would show as
+owned by nobody inside the user namespace, which OpenSSH refuses, so it is
+shown as a user-owned copy kept under `<data root>/sandbox/ssh-configuration`
+(masked), refreshed with each policy. Over HTTPS the sandboxed
 git's one credential helper asks the gateway (`git_credential.rs`), which
 runs `git credential fill` on the host with the operator's helpers, never
 prompting; a secret registered with the gateway is never an answer.
@@ -604,7 +609,11 @@ reasons first still answers.
 
 A gate that needs the person raises a question: the turn pauses and an
 `ApprovalRequest` row and an `approval_required` event carry it to the
-connected client. `swage-protocol/src/client/question.rs` is the one
+connected client. A question's owner (`QuestionOwner`) is a turn or a
+plugin reply action (`reply_action`, with `invocation_id` and
+`message_id`); a reply action's `tool_call` and `location` questions are
+raised by `plugin/reply_control/action.rs` and wait beside the
+conversation's turns without pausing them. `swage-protocol/src/client/question.rs` is the one
 definition of what a question is and what an answer to it is remembered as;
 the gates, the decision routes, turn configuration, the wire events and the
 approval card all read it and none keeps a table of its own.
@@ -614,7 +623,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
 | `tool_call { tool }` | A call of a granted tool that needs review (`require_approval`, or a hook's request) | `once`, `session`, `topic`, `everywhere` |
-| `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
+| `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 
@@ -683,8 +692,14 @@ card and the Operator view's pending decisions both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
 
-Adding a kind of question is one `QuestionSubject` variant with its arm in
-`kind`, `offered_scopes` and `covers`.
+Adding a kind of question touches: a `QuestionSubject` variant with its arms
+in `kind`, `offered_scopes` and `covers`, and a `QuestionKind` variant with
+its `as_str` arm (`swage-protocol/src/client/question.rs`); the per-kind
+timer field on `HitlConfig` in `swage-config/src/model.rs` (with
+`timer_for`), `swage-config/src/merge.rs` and
+`swage-protocol/src/client/settings.rs`; the accepted `hitl` keys in
+`swage-config/src/validation.rs`; and the question's wording in
+`frontend/src/lib/question-words.ts`.
 
 ### Timeout and rejection
 
@@ -705,7 +720,7 @@ Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 
 ```toml
-require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]
+require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
 The object form accepts `tool` (required), `timeout` (seconds), and
@@ -714,9 +729,18 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 **Timeout policies:**
 
 - `Reject` — treat timeout as rejection; the agent receives feedback and the
-  turn continues.
+  turn continues. For an `unsandboxed` question a rejection, timed out or
+  answered, settles the turn `Failed` (`SandboxDegradationApproval::Rejected`
+  in `turn/dispatcher_settlement.rs`). For a reply action's question it
+  fails that one call.
 - `Interrupt` — mark the turn as Interrupted; no further tool calls or
-  completions are issued.
+  completions are issued. For a reply action's question it ends the action
+  as `interrupted`.
+
+At startup `shutdown::recover_expired_approvals` marks every question still
+`Pending` `Expired` — timed out during downtime, or unanswered at restart —
+and sets its turn `Interrupted` under either policy; a reply action's
+question has no turn to settle.
 
 ## Context configuration
 
@@ -833,9 +857,15 @@ Restart the gateway after changing either key.
 Location ids are application-defined strings. The shipped locations are
 `context.assembly`, `context.working_norms`,
 `context.material_quoting` (how much reference material a turn quotes whole), `task.prompt`,
-`prompts.memory_curator`, and `prompts.succession_summary` (the instruction a
+`prompts.memory_curator`, `prompts.succession_summary` (the instruction a
 conversation summary is written under, selected when a session first needs a
-summary).
+summary), `prompts.request_judge` (the request judge's instruction),
+`turn.closing_account_request` (the request for a final account when the last
+round after tool rounds returns none; sets
+`AgentConfig::closing_account_request`) and `prompts.delivered_material_frame`
+(the frame around material another conversation wrote — a delegated agent's
+result, a platform notice — drawn once per session). Constants:
+`LOCATION_*` in `swage-gateway/src/experimentation.rs`.
 
 ### Alternatives
 

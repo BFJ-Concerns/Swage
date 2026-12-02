@@ -34,7 +34,8 @@ beneath their source (`entries[].automated` under a `conversation`,
 narrows the list to a topic; `?archived=` (boolean) lists the sessions the
 inactivity sweep has hidden (`[sessions] archive_after_days`, default 7;
 a turn on an archived session unarchives it). Every session records its
-origin (`direct`, `schedule_run`, `workflow_worker`, `delegation`).
+origin (`SessionOrigin`: `direct`, `schedule_run`, `workflow_worker`,
+`delegation`, `memory_curation`).
 Selecting an entry resumes it (`/conversations/{id}`, or
 `/conversations/{id}/surfaces/{surface_id}` with a surface open).
 
@@ -66,8 +67,9 @@ managed. Every topic is also listed in the settings section navigation.
 
 Open the topic's settings page and select its **Workspaces** tab.
 
-The workspace form takes a filesystem path to an existing repository
-directory. The gateway canonicalises whatever it receives, so a relative
+The workspace form takes a filesystem path that exists; the gateway checks
+only that it exists and canonicalises (`canonical_workspace_path`), not that
+it is a directory or a repository. The gateway canonicalises whatever it receives, so a relative
 path resolves against the gateway process's working directory — use an
 absolute path to avoid ambiguity. **Allow file changes** defaults on;
 **Trust this workspace** defaults off. Select the access and trust choices,
@@ -83,8 +85,11 @@ load its `AGENTS.md`.
 ## Trust the workspace
 
 Unless trusted during attachment, a newly attached workspace is untrusted.
-An untrusted workspace contributes nothing — no file access grants and no guidance. Its `AGENTS.md` is not
-read into agent context until the workspace is trusted.
+An untrusted workspace contributes no file access grants and no guidance:
+its `AGENTS.md` is not read into agent context until it is trusted. Its
+read-only restriction still applies (`FilesystemAuthority`): a read-only
+attachment refuses writes, including through a remembered location answer,
+and is mounted read-only inside any writable root.
 
 Select **Trust workspace** on an untrusted attachment. Its configured file
 permissions become active, and the workspace's `AGENTS.md` feeds the agent context for sessions in this
@@ -92,8 +97,8 @@ topic.
 
 See [Agents and permissions — Operator guidance](agents-and-permissions.md#operator-guidance-agentsmd)
 for how trusted workspace guidance layers into the instruction chain
-(global `AGENTS.md` → workspace `AGENTS.md` → agent-definition
-instructions).
+(configuration instructions → agent-definition instructions → global
+`AGENTS.md` → workspace `AGENTS.md`).
 
 ## Start a conversation with a chosen agent
 
@@ -118,4 +123,9 @@ for what the registry contains and how definitions shadow.
 
 **Revoke trust** marks the workspace untrusted — its file grants and
 guidance are removed from future turns without changing its configured access mode. **Detach** removes the attachment
-entirely.
+row (the directory is untouched); `active_workspace_attachment_id` references
+to it become `NULL`, and later turns use the topic's remaining default
+attachment or session scratch — no other attachment is promoted. Detaching or
+untrusting the workspace a running turn works in makes its next sandboxed
+command fail (`no current workspace grant for the turn's working
+directory`), since the turn keeps its working directory.

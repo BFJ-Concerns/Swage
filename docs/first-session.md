@@ -31,8 +31,9 @@ anything. The control stays at the top however long the list below grows.
 Beneath it is the recent-sessions list — every session across every topic
 and the general scope, newest message first. Each entry's preview shows the
 latest user or assistant message; tool and system messages never replace the
-preview. **All sessions** is the default view; the topic
-buttons narrow the list to one topic without changing anything else, and
+preview. **All sessions** is the default view; the topic filter (a
+drop-down with a search box) narrows the list to one topic without changing
+anything else, and
 **Archived** (the `archived` boolean query parameter on the sessions route)
 shows the sessions the inactivity sweep has hidden. Automated sessions (a
 schedule's runs, a workflow's workers, delegated children) sit beneath the
@@ -60,8 +61,9 @@ created without a topic resolves to the general scope.
 A session without a topic receives a built-in orientation at every turn,
 describing its environment: no topic is selected, general memory and the
 general knowledge base are in scope, and tool paths resolve at a scratch
-directory for the session. A session in a topic with an attached workspace
-sees its working directory instead. The scratch layout under the data root
+directory for the session. A session in a topic whose trusted workspace is
+active, or set as the topic's default, works in that workspace instead;
+otherwise it keeps its scratch directory. The scratch layout under the data root
 is `scratch/general/sessions/<session_id>` for topicless sessions and
 `scratch/topics/<topic>/sessions/<session_id>` for topic sessions.
 
@@ -91,12 +93,14 @@ The attachment appears in the list, showing the directory path and a trust
 indicator and configured read/write access. Unless you selected trust
 during attachment, the workspace is untrusted; its configured permissions
 activate only when it is trusted. An untrusted attachment grants no file
-access and does not load its `AGENTS.md`.
+access and does not load its `AGENTS.md`, but a read-only attachment stays
+read-only even while untrusted: nothing else, such as a remembered location
+answer, can write inside it.
 
 ## Trust the workspace
 
 Workspaces start untrusted unless you choose trust during attachment.
-An untrusted workspace contributes nothing — no file access grants and no guidance. Its
+An untrusted workspace contributes no file access grants and no guidance. Its
 `AGENTS.md` is not read into agent context until the workspace is trusted.
 
 Click **Trust workspace** on an untrusted attachment row. Its configured
@@ -114,7 +118,12 @@ what happens when multiple workspaces are attached.
 Trust is reversible. **Revoke trust** marks the workspace untrusted — its
 file grants and guidance drop out of future turns
 without removing the attachment itself. **Detach** removes the workspace from the
-topic entirely.
+topic entirely, without touching the directory. You can detach the
+workspace sessions are working in: their next turns work in the topic's
+remaining default workspace, or in their scratch directory if there is
+none, and no other attachment becomes the default on its own. A turn
+already running when its workspace is detached or untrusted has its next
+command refused.
 
 ## Start a conversation
 

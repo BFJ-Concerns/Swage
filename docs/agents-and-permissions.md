@@ -28,13 +28,14 @@ Agent) on the running configuration — the global layer as loaded at startup
 and replaced by Settings saves — then overlays the agent definition on top.
 The overlay:
 
-- **Instructions** are appended after operator instructions, preserving the
-  operator's ambient guidance while letting the definition extend it.
+- **Instructions** are appended after the configuration's own instructions
+  (the merged `instructions/` content), extending them.
 - **Tool permissions** are intersected with the config's grants. This can
   only narrow what the config allows, never widen it: the effective allow set
   is the intersection of both sides, and denies from either side stand.
-- **Skills**, **output schema**, and **output retry limit** are set directly
-  from the definition.
+- **Skills** are set directly from the definition. **Output schema** and
+  **output retry limit** replace the configuration's only when the
+  definition sets them; left empty, the configuration's stand.
 
 A malformed permission overlay is logged and ignored — the config's own
 grants stand rather than the session silently running with an unintended
@@ -208,10 +209,10 @@ self-hosted or proxied endpoint.
 Every turn that resolves effort records the outcome in the assembly report
 under `provider_visible.effort`: what was requested, what control the adapter
 sent, and — when the two differ — what the request was clamped to and why.
-This data is stored in the report JSON and available through the
-`GET /api/turns/{id}/context` endpoint; the web UI's
+The web UI's
 [turn context inspector](interfaces-and-tooling.md#turn-context-inspector)
-does not yet render it.
+shows it under **Effective request**, and `GET /api/turns/{id}/context`
+returns it.
 
 ## What agents are available
 
@@ -250,10 +251,11 @@ never read. There is no separate setting to disable global guidance.
 
 Global guidance appears before workspace guidance. Both layers append after
 the resolved instruction baseline (the merged `instructions/` content),
-extending it without replacing it. Agent-definition instructions then
-append after operator guidance, so the full chain is: resolved instructions
-→ global `AGENTS.md` → workspace `AGENTS.md` → agent-definition
-instructions.
+extending it without replacing it. Agent-definition instructions are part
+of that baseline: they are appended to the configuration's instructions
+before guidance is added, so the full chain is: configuration instructions
+→ agent-definition instructions → global `AGENTS.md` → workspace
+`AGENTS.md`.
 
 ### Error handling
 
@@ -455,7 +457,11 @@ inside a cache stays masked.
 A turn's sandbox follows its grants while the turn runs. A folder attached
 to the topic, detached from it, or whose trust is changed part-way through a
 turn is in place for that turn's next command, as it would be for a turn
-started then; each such change of a running turn's sandbox is in the audit
+started then. The folder the turn is working in is the exception: detach it,
+or revoke its trust, and the turn's next command is refused, since the turn
+keeps its working directory and that directory is no longer granted; the
+next turn works in the topic's remaining default folder, or in its scratch
+directory if there is none. Each such change of a running turn's sandbox is in the audit
 trail as a `sandbox_policy_changed` event, with the policy it changed to.
 
 The child receives only named settings from the gateway's environment
@@ -474,11 +480,12 @@ selectors (`GIT_DIR`, `GIT_WORK_TREE`) do not cross into the sandbox.
 
 Authentication goes through the operator's agent and credential helpers,
 never through key or token files inside the sandbox. Over SSH, the sandbox
-is given the operator's SSH agent (`SSH_AUTH_SOCK`), and git's ssh reads
-the operator's own `~/.ssh/config` alone (`ssh -F`) unless they set
-`core.sshCommand`: inside the sandbox's user namespace the system's
-root-owned ssh configuration shows as owned by nobody, which OpenSSH
-refuses. Over HTTPS, the
+is given the operator's SSH agent (`SSH_AUTH_SOCK`), and ssh reads the
+system's configuration and the operator's own `~/.ssh/config`, with the
+files they include. Inside the sandbox's user namespace a file owned by
+root or another user shows as owned by nobody, which OpenSSH refuses, so
+the sandbox shows each such included file as a copy owned by the operator.
+Over HTTPS, the
 sandboxed git's one credential helper asks the gateway through the turn's
 private socket, and the gateway runs `git credential fill` on the host, so
 the operator's own helpers answer with their own stores. A secret
@@ -649,7 +656,11 @@ for commands the agent runs in the sandbox as well as for its file tools,
 with two limits. A private place inside it (Swage's own data root, or a
 store of keys and credentials) is asked about on its own; allowing that
 place itself opens it. And it never writes through a folder attached
-read-only: commands and file tools alike can only read there. An agent you
+read-only: commands and file tools alike can only read there. A question
+about a single file outside the granted locations asks about the folder
+that holds it, so allowing it allows that whole folder; a private file the
+folder's answer would not open, such as `~/.netrc`, is asked about by its
+own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.
 
 The question shows the arguments of the call you are deciding about. The
@@ -662,8 +673,9 @@ every answer, and every remembered answer is in the audit trail.
 
 **Settings → Security** lists every answer the install remembers under
 **Allowed without asking**, with where each applies; a topic's own Security
-tab lists those given for that topic. **Forget** removes one, and from the
-next turn Swage asks again.
+tab lists those given for that topic. **Forget** removes one: Swage asks
+again from the next turn, and a forgotten location also leaves a running
+turn's sandbox from its next command.
 
 ### Timeout behaviour
 
@@ -672,7 +684,13 @@ the turn, however long you are away. To give questions a timer, set
 `hitl.timeout` in seconds, or set it under **Settings → Automation**. When a
 timer runs out its policy applies: **Reject**, the default, treats the
 question as refused, tells the agent, and lets the turn go on; **Interrupt**
-ends the turn — no further tool calls or completions are issued.
+ends the turn — no further tool calls or completions are issued. The
+question whether to run without the sandbox is the exception: refusing it,
+or letting its timer run out under **Reject**, fails the turn.
+
+A question does not survive a gateway restart. Every question still
+waiting when the gateway starts again expires, timer or not, and the turn
+that asked it is interrupted; send the request again.
 
 Each kind of question can have a timer of its own, in a table named for the
 kind — `tool_call`, `location`, `site` or `unsandboxed`. A field the table
@@ -691,7 +709,7 @@ A tool's own entry in `require_approval` can set a timer for its calls
 alone, with an object in place of a plain string:
 
 ```toml
-require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]
+require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
 The object form accepts `tool` (required), `timeout` (seconds), and
@@ -711,8 +729,10 @@ the places in your home that hold keys and credentials (`~/.ssh`,
 `~/.gnupg`, cloud and cluster credentials, token files) count as outside
 the granted locations even when an attached workspace contains them: the
 file tools ask before reading or writing there, and the question says what
-the place holds, just as a sandboxed command never sees them. Allowing the
-location opens it as any other location answer does.
+the place holds. A sandboxed command does not see them either: they are
+masked out of its view. An answer naming the private place itself opens it,
+to file tools and commands alike, as any other location answer does; an
+answer for a folder that contains it does not.
 
 A judge is a model named in settings, off by default:
 
@@ -851,8 +871,12 @@ The shipped locations are `context.assembly`, `context.working_norms`,
 `context.material_quoting` (how much reference material a turn quotes whole),
 `task.prompt`, `prompts.memory_curator`, `prompts.succession_summary` (the
 instruction a conversation summary is written under, selected when a
-session first needs a summary), and `prompts.request_judge` (the judge's
-instruction).
+session first needs a summary), `prompts.request_judge` (the judge's
+instruction), `turn.closing_account_request` (the request for a final
+account when the model's last round after tool rounds returns none) and
+`prompts.delivered_material_frame` (the frame around material another
+conversation wrote, such as a delegated agent's result, when it reaches the
+model).
 
 ### Alternatives
 
