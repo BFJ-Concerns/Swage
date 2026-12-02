@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
 use crate::ipc::in_flight::InFlightToolCall;
-use crate::ipc::message::{ErrorCategory, IpcMessage, LlmRequest as IpcLlmRequest};
+use crate::ipc::message::{ErrorCategory, IpcMessage};
 use crate::ipc::transport::IpcTransport;
 use crate::llm_handler::HostLlmHandler;
 use crate::process::{ChildProcessManager, cleanup_failed_startup_process};
@@ -290,34 +290,13 @@ impl Sandbox for FallbackSandbox {
                     });
                 }
 
-                IpcMessage::LlmRequest {
-                    request_id: llm_id,
-                    messages,
-                    model,
-                    max_tokens,
-                    temperature,
-                    tool_definitions,
-                } => {
+                IpcMessage::LlmRequest(llm_req) => {
                     // Agent needs an LLM completion mid-tool-call; proxy it.
-                    let llm_req = IpcLlmRequest {
-                        request_id: llm_id.clone(),
-                        messages,
-                        model,
-                        max_tokens,
-                        temperature,
-                        tool_definitions,
-                    };
-
+                    let llm_id = llm_req.request_id.clone();
                     match self.llm_handler.handle_request(llm_req).await {
                         Ok(llm_resp) => {
                             call.transport()
-                                .send(&IpcMessage::LlmResponse {
-                                    request_id: llm_resp.request_id,
-                                    content: llm_resp.content,
-                                    token_usage: llm_resp.token_usage,
-                                    finish_reason: llm_resp.finish_reason,
-                                    tool_calls: llm_resp.tool_calls,
-                                })
+                                .send(&IpcMessage::LlmResponse(llm_resp))
                                 .await?;
                         }
                         Err(e) => {
@@ -650,21 +629,26 @@ mod tests {
 
         // Agent: mid-execution, needs an LLM completion.
         agent
-            .send(&IpcMessage::LlmRequest {
-                request_id: "llm-1".into(),
-                messages: vec![],
-                model: None,
-                max_tokens: Some(100),
-                temperature: None,
-                tool_definitions: None,
-            })
+            .send(&IpcMessage::LlmRequest(
+                swage_protocol::sandbox::LlmRequest {
+                    request_id: "llm-1".into(),
+                    messages: vec![],
+                    model: None,
+                    effort: None,
+                    max_tokens: Some(100),
+                    temperature: None,
+                    stop_sequences: None,
+                    metadata: None,
+                    tool_definitions: vec![],
+                },
+            ))
             .await
             .unwrap();
 
         // Agent: receive the LlmResponse from the host.
         let llm_resp = agent.receive().await.unwrap();
         assert!(
-            matches!(llm_resp, IpcMessage::LlmResponse { .. }),
+            matches!(llm_resp, IpcMessage::LlmResponse(_)),
             "host must respond to LlmRequest; got {llm_resp:?}"
         );
 
@@ -700,20 +684,25 @@ mod tests {
         // Two sequential LLM requests before the result.
         for i in 0..2u32 {
             agent
-                .send(&IpcMessage::LlmRequest {
-                    request_id: format!("llm-{i}"),
-                    messages: vec![],
-                    model: None,
-                    max_tokens: None,
-                    temperature: None,
-                    tool_definitions: None,
-                })
+                .send(&IpcMessage::LlmRequest(
+                    swage_protocol::sandbox::LlmRequest {
+                        request_id: format!("llm-{i}"),
+                        messages: vec![],
+                        model: None,
+                        effort: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
+                    },
+                ))
                 .await
                 .unwrap();
 
             // Host must respond to each.
             let resp = agent.receive().await.unwrap();
-            assert!(matches!(resp, IpcMessage::LlmResponse { .. }));
+            assert!(matches!(resp, IpcMessage::LlmResponse(_)));
         }
 
         agent

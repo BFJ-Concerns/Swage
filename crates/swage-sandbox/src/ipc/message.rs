@@ -5,19 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use swage_core::{ChatMessage, FinishReason, ToolCall};
+pub use swage_protocol::sandbox::{LlmRequest, LlmResponse};
 
 // ---------------------------------------------------------------------------
 // Supporting types
 // ---------------------------------------------------------------------------
-
-/// Token usage reported by the LLM provider for a completion.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
 
 /// Category of IPC error for diagnostics and recovery routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,34 +67,13 @@ pub enum IpcMessage {
 
     // --- LLM proxying (agent → host → agent) --------------------------------
     /// Agent requests an LLM completion through the host (credentials stay
-    /// in the host process; the agent never sees API keys).
-    LlmRequest {
-        request_id: String,
-        messages: Vec<ChatMessage>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_tokens: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        temperature: Option<f64>,
-        /// JSON Schema tool definitions forwarded to the provider.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tool_definitions: Option<Vec<Value>>,
-    },
+    /// in the host process; the agent never sees API keys). The payload is
+    /// the sandbox surface's canonical request.
+    LlmRequest(LlmRequest),
 
-    /// Host returns the provider's completion to the agent.
-    LlmResponse {
-        request_id: String,
-        content: String,
-        /// Absent when the provider reported no counts: an unreported spend
-        /// is not a measured zero.
-        #[serde(default)]
-        token_usage: Option<TokenUsage>,
-        finish_reason: FinishReason,
-        /// Tool calls the model wants to invoke, if any.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tool_calls: Option<Vec<ToolCall>>,
-    },
+    /// Host returns the provider's completion to the agent, carrying the
+    /// agent's `request_id`.
+    LlmResponse(LlmResponse),
 
     // --- Lifecycle signals --------------------------------------------------
     /// Agent signals that it has initialised and is ready to receive requests.
@@ -147,40 +118,6 @@ pub struct ToolCallResult {
     pub error: Option<String>,
 }
 
-/// IPC-level LLM request.
-///
-/// Extracted from `IpcMessage::LlmRequest` by the host connection and
-/// consumed by `HostLlmHandler`. The `request_id` must be preserved and
-/// echoed back in the corresponding `LlmResponse` for correlation.
-#[derive(Debug, Clone)]
-pub struct LlmRequest {
-    /// Correlation ID — echoed back in the `LlmResponse`.
-    pub request_id: String,
-    pub messages: Vec<ChatMessage>,
-    #[allow(dead_code)]
-    pub model: Option<String>,
-    pub max_tokens: Option<u32>,
-    pub temperature: Option<f64>,
-    /// JSON Schema tool definitions forwarded to the provider.
-    pub tool_definitions: Option<Vec<Value>>,
-}
-
-/// IPC-level LLM response.
-///
-/// Constructed by `HostLlmHandler` and sent back to the agent by the host
-/// connection. The `request_id` must match the originating `LlmRequest`.
-#[derive(Debug, Clone)]
-pub struct LlmResponse {
-    /// Correlation ID from the originating `LlmRequest`.
-    pub request_id: String,
-    pub content: String,
-    /// Absent when the provider reported no counts.
-    pub token_usage: Option<TokenUsage>,
-    pub finish_reason: FinishReason,
-    /// Tool calls requested by the model, if any.
-    pub tool_calls: Option<Vec<ToolCall>>,
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -189,23 +126,7 @@ pub struct LlmResponse {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{ErrorCategory, IpcMessage, TokenUsage};
-
-    // --- TokenUsage roundtrip ---
-
-    #[test]
-    fn token_usage_roundtrip() {
-        let usage = TokenUsage {
-            prompt_tokens: 10,
-            completion_tokens: 5,
-            total_tokens: 15,
-        };
-        let json = serde_json::to_string(&usage).unwrap();
-        let decoded: TokenUsage = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.prompt_tokens, 10);
-        assert_eq!(decoded.completion_tokens, 5);
-        assert_eq!(decoded.total_tokens, 15);
-    }
+    use super::{ErrorCategory, IpcMessage, LlmRequest, LlmResponse};
 
     // --- ErrorCategory roundtrip ---
 
@@ -335,30 +256,29 @@ mod tests {
 
     #[test]
     fn llm_request_roundtrip() {
-        let msg = IpcMessage::LlmRequest {
+        let msg = IpcMessage::LlmRequest(LlmRequest {
             request_id: "llm-1".into(),
-            messages: vec![],
+            messages: vec![json!({"role": "user"})],
             model: Some("claude-3".into()),
+            effort: None,
             max_tokens: Some(512),
             temperature: Some(0.7),
-            tool_definitions: None,
-        };
+            stop_sequences: Some(vec!["END".into()]),
+            metadata: Some(json!({"user": "u-1"})),
+            tool_definitions: vec![json!({"name": "read_file"})],
+        });
         let serialised = serde_json::to_value(&msg).unwrap();
         assert_eq!(serialised["kind"], "llm_request");
         assert_eq!(serialised["model"], "claude-3");
-        assert_eq!(serialised["max_tokens"], 512);
+        assert_eq!(serialised["stop_sequences"], json!(["END"]));
 
         let roundtripped: IpcMessage = serde_json::from_value(serialised).unwrap();
         match roundtripped {
-            IpcMessage::LlmRequest {
-                request_id,
-                model,
-                max_tokens,
-                ..
-            } => {
-                assert_eq!(request_id, "llm-1");
-                assert_eq!(model.unwrap(), "claude-3");
-                assert_eq!(max_tokens.unwrap(), 512);
+            IpcMessage::LlmRequest(request) => {
+                assert_eq!(request.request_id, "llm-1");
+                assert_eq!(request.max_tokens, Some(512));
+                assert_eq!(request.metadata, Some(json!({"user": "u-1"})));
+                assert_eq!(request.tool_definitions, vec![json!({"name": "read_file"})]);
             }
             other => panic!("expected LlmRequest, got {other:?}"),
         }
@@ -368,32 +288,31 @@ mod tests {
 
     #[test]
     fn llm_response_roundtrip() {
-        let msg = IpcMessage::LlmResponse {
+        let msg = IpcMessage::LlmResponse(LlmResponse {
             request_id: "llm-1".into(),
+            model: Some("served-model".into()),
             content: "The answer is 42.".into(),
-            token_usage: Some(TokenUsage {
-                prompt_tokens: 10,
-                completion_tokens: 5,
-                total_tokens: 15,
-            }),
+            tool_calls: vec![],
             finish_reason: swage_core::FinishReason::Stop,
-            tool_calls: None,
-        };
+            provider_stop_reason: None,
+            usage: Some(swage_core::TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+            }),
+            cost: None,
+        });
         let serialised = serde_json::to_value(&msg).unwrap();
         assert_eq!(serialised["kind"], "llm_response");
-        assert_eq!(serialised["content"], "The answer is 42.");
-        assert_eq!(serialised["token_usage"]["total_tokens"], 15);
+        assert_eq!(serialised["model"], "served-model");
+        assert_eq!(serialised["usage"]["input_tokens"], 10);
         assert_eq!(serialised["finish_reason"], "stop");
 
         let roundtripped: IpcMessage = serde_json::from_value(serialised).unwrap();
         match roundtripped {
-            IpcMessage::LlmResponse {
-                content,
-                token_usage,
-                ..
-            } => {
-                assert_eq!(content, "The answer is 42.");
-                assert_eq!(token_usage.unwrap().total_tokens, 15);
+            IpcMessage::LlmResponse(response) => {
+                assert_eq!(response.content, "The answer is 42.");
+                assert_eq!(response.model.as_deref(), Some("served-model"));
+                assert_eq!(response.usage.unwrap().output_tokens, 5);
             }
             other => panic!("expected LlmResponse, got {other:?}"),
         }
