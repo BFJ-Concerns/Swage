@@ -230,3 +230,169 @@ async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_act
         );
     }
 }
+
+const PERSISTENT_MANIFEST: &str = r#"
+    name = "reply-persistent"
+    version = "1.0.0"
+    description = "Write, and carry on whatever the write did."
+    script = "plugin.js"
+    grants = ["tools"]
+
+    [[provides.reply_controls]]
+    name = "write_then_read"
+    label = "Write then read"
+"#;
+
+const PERSISTENT_SCRIPT: &str = r#"
+    swage.provide.replyControl("write_then_read", async ({ content }) => {
+      let wrote = "no";
+      try {
+        await swage.callTool("file_write", { path: "kept.md", content, justification: "Keep it." });
+        wrote = "yes";
+      } catch (error) {}
+      await swage.callTool("file_read", { path: "kept.md" }).catch(() => null);
+      return { message: `wrote: ${wrote}` };
+    });
+"#;
+
+async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::tests::Fixture {
+    fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-persistent",
+            manifest: PERSISTENT_MANIFEST,
+            script: PERSISTENT_SCRIPT,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await
+}
+
+/// A question that runs out under the interrupt policy ends the action as
+/// it would end a turn: a handler that catches the failed call runs nothing
+/// more, and the action is recorded interrupted, not succeeded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.hitl.timeout = Some(1);
+    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    let fixture = persistent_fixture(config).await;
+
+    let error = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "write_then_read", 1, None),
+    )
+    .await
+    .expect_err("the lapsed question interrupts the action");
+    assert!(
+        matches!(&error, ReplyControlError::Failed(message) if message.contains("interrupted")),
+        "{error}"
+    );
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    let read = invoked.metadata["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["tool"] == "file_read")
+        .expect("the refused read is in the account");
+    assert_eq!(read["status"], "error");
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_kind == "plugin_reply_control_call"
+                && event.metadata["tool"] == "file_read"),
+        "the read never started"
+    );
+}
+
+/// Under the reject policy only the asked call fails; the handler carries on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_question_under_the_reject_policy_fails_only_its_call() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.hitl.timeout = Some(1);
+    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
+    let fixture = persistent_fixture(config).await;
+
+    let result = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "write_then_read", 1, None),
+    )
+    .await
+    .expect("the handler carries on past the refused call");
+    assert_eq!(result.message, "wrote: no");
+}
+
+/// The action and its account outlive the request that started it: with
+/// the request gone while the question waits, an answer still lets the
+/// action finish, and its outcome is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
+    use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+    use swage_protocol::client::question::AnswerScope;
+    use swage_storage::ApprovalStore;
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let state = fixture.state.clone();
+    let call = ReplyControlCall {
+        session_id: fixture.session_id,
+        message_id: fixture.reply_id,
+        plugin: fixture.plugin,
+        control: "write_then_read",
+        request: InvokeReplyControlRequest {
+            revision: 1,
+            text: None,
+        },
+    };
+    let request = tokio::spawn(async move { invoke(&state, call).await });
+    let approval = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(approval) = fixture.storage.list_all_pending().await.unwrap().pop() {
+                return approval;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the question is asked");
+    request.abort();
+    let _ = request.await;
+
+    crate::approval_scope::decide_approval(
+        &fixture.state,
+        &approval,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Once,
+            reason: None,
+        },
+    )
+    .await
+    .expect("the action still waits for the answer");
+    let invoked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = fixture
+                .storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_kind == "plugin_reply_control_invoked")
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the outcome is recorded");
+    assert_eq!(invoked.metadata["outcome"], "succeeded");
+    assert_eq!(invoked.metadata["message"], "wrote: yes");
+    assert!(fixture.workspace.join("kept.md").exists());
+}

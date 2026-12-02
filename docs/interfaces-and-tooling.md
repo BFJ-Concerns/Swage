@@ -1343,7 +1343,12 @@ action's own question: an `approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's
 names `turn_id`, and the person answers it through the same decision
 routes, with the same remembered scopes. The call runs once allowed; a
-decline or an unanswered timer fails it. An answer already remembered for
+decline fails it, and so does a timer that runs out under the `reject`
+policy. Under the `interrupt` policy a timer that runs out ends the whole
+action: no later call of it runs, and it is recorded `interrupted`. The
+action runs to its end even if the request that started it goes, such as
+the page being reloaded while its question waits, and its outcome is
+still recorded. An answer already remembered for
 the conversation, its topic or everywhere is taken without asking. A path
 outside what the session may reach is refused. The handler's returned
 `message` is shown beside the reply; a failure is shown there instead.

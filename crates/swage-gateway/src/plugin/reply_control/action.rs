@@ -27,6 +27,10 @@ pub(crate) struct ReplyAction {
     pub place: QuestionPlace,
     plugin: String,
     calls: Mutex<Vec<RecordedCall>>,
+    /// Why the action was interrupted, once it is: a question it asked ran
+    /// out under the interrupt policy. No further call runs, and the action
+    /// ends interrupted whatever its handler returns.
+    interrupted: Mutex<Option<String>>,
 }
 
 #[derive(serde::Serialize)]
@@ -51,6 +55,7 @@ impl ReplyAction {
             place,
             plugin: plugin.to_owned(),
             calls: Mutex::default(),
+            interrupted: Mutex::default(),
         }
     }
 
@@ -69,6 +74,24 @@ impl ReplyAction {
         F: Future<Output = Result<ToolOutput, HostCallFailure>>,
     {
         let call_id = format!("{}:{}", self.reference.invocation_id, Uuid::new_v4());
+        if let Some(reason) = self.interruption() {
+            let message = format!("'{tool}' was not run: {reason}");
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(RecordedCall {
+                    call_id,
+                    parent_call_id: parent_call_id.map(str::to_owned),
+                    tool: tool.to_owned(),
+                    arguments: arguments.clone(),
+                    status: "error",
+                    result: Value::String(message.clone()),
+                });
+            return Err(HostCallFailure {
+                name: "InterruptedError".into(),
+                message,
+            });
+        }
         let intent = storage
             .create_audit_event(NewAuditEvent {
                 id: Uuid::new_v4().to_string(),
@@ -154,6 +177,14 @@ impl ReplyAction {
             Some(error) => Err(error),
             None => Ok(result),
         }
+    }
+
+    /// Why the action was interrupted, where it was.
+    pub(crate) fn interruption(&self) -> Option<String> {
+        self.interrupted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(super) fn take_calls(&self) -> Vec<RecordedCall> {
@@ -301,7 +332,14 @@ impl ReplyAction {
                         },
                     )
                     .await;
-                ActionAnswer::Refused("the question was not answered in time".to_owned())
+                let reason = "the question was not answered in time".to_owned();
+                // Under the interrupt policy a lapsed question ends the whole
+                // action, as it ends a turn; under reject only this call fails.
+                if timeout_policy == swage_core::ApprovalTimeoutPolicy::Interrupt {
+                    *self.interrupted.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("the action was interrupted: {reason}"));
+                }
+                ActionAnswer::Refused(reason)
             }
         };
         crate::service::announce_session_updated(&state.broadcast, session_id);

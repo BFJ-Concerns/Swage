@@ -184,79 +184,95 @@ pub async fn invoke(
         content: message.content.clone(),
         text: text.clone(),
     };
-    let outcome = target
-        .runtime
-        .invoke_reply_control(
-            &target.declaration,
-            &input,
-            &context,
-            Arc::clone(&host) as Arc<dyn PluginHost>,
-        )
-        .await;
-    host.release().await;
+    let plugin = call.plugin.to_owned();
+    let control = call.control.to_owned();
+    let state = state.clone();
+    let session_id = session.id;
+    // The action runs to its end and its account is written on a task of
+    // its own: a person who leaves the page while the action waits on their
+    // answer, or a dropped request, leaves the action and its record whole.
+    tokio::spawn(async move {
+        let outcome = target
+            .runtime
+            .invoke_reply_control(
+                &target.declaration,
+                &input,
+                &context,
+                Arc::clone(&host) as Arc<dyn PluginHost>,
+            )
+            .await;
+        host.release().await;
 
-    if let Err(PluginError::Terminated(termination)) = &outcome {
-        super::record_termination(
-            state.storage.as_ref(),
-            Some(session.id),
-            call.plugin,
-            &format!("reply control {}", call.control),
-            termination.reason(),
-            serde_json::json!({ "control": call.control, "invocation_id": invocation_id }),
-        )
-        .await;
-    }
-    let tool_calls = action.take_calls();
-    let (outcome_name, detail) = match &outcome {
-        Ok(result) => (
-            "succeeded",
-            serde_json::json!({ "message": result.message }),
-        ),
-        Err(error) => ("failed", serde_json::json!({ "error": error.to_string() })),
-    };
-    let mut metadata = serde_json::json!({
-        "invocation_id": invocation_id,
-        "revision": target.revision,
-        "control": call.control,
-        "message_id": action.reference.message_id,
-        "thread_id": action.thread_id,
-        "reply_turn_id": action.reply_turn_id,
-        "text": text,
-        "outcome": outcome_name,
-        "tool_calls": tool_calls,
-    });
-    if let (Value::Object(metadata), Value::Object(detail)) = (&mut metadata, detail) {
-        metadata.extend(detail);
-    }
-    let recorded = state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: invocation_id.to_string(),
-            session_id: Some(session.id),
-            entity_kind: "plugin".to_owned(),
-            entity_id: call.plugin.to_owned(),
-            event_kind: "plugin_reply_control_invoked".to_owned(),
-            summary: format!(
-                "Reply control {} of plugin {} {outcome_name} on a reply",
-                call.control, call.plugin
+        if let Err(PluginError::Terminated(termination)) = &outcome {
+            super::record_termination(
+                state.storage.as_ref(),
+                Some(session_id),
+                &plugin,
+                &format!("reply control {control}"),
+                termination.reason(),
+                serde_json::json!({ "control": control, "invocation_id": invocation_id }),
+            )
+            .await;
+        }
+        let tool_calls = action.take_calls();
+        let interruption = action.interruption();
+        let (outcome_name, detail) = match (&interruption, &outcome) {
+            (Some(reason), _) => ("interrupted", serde_json::json!({ "error": reason })),
+            (None, Ok(result)) => (
+                "succeeded",
+                serde_json::json!({ "message": result.message }),
             ),
-            metadata,
-        })
-        .await;
-    if let Err(error) = recorded {
-        return Err(ReplyControlError::Internal(format!(
-            "reply control '{}' {outcome_name} but recording it failed ({error}); \
-             what it did stands without a record",
-            call.control
-        )));
-    }
-    match outcome {
-        Ok(result) => Ok(result),
-        Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(format!(
-            "{termination}; the plugin starts afresh on its next call"
-        ))),
-        Err(error) => Err(ReplyControlError::Failed(error.to_string())),
-    }
+            (None, Err(error)) => ("failed", serde_json::json!({ "error": error.to_string() })),
+        };
+        let mut metadata = serde_json::json!({
+            "invocation_id": invocation_id,
+            "revision": target.revision,
+            "control": control,
+            "message_id": action.reference.message_id,
+            "thread_id": action.thread_id,
+            "reply_turn_id": action.reply_turn_id,
+            "text": text,
+            "outcome": outcome_name,
+            "tool_calls": tool_calls,
+        });
+        if let (Value::Object(metadata), Value::Object(detail)) = (&mut metadata, detail) {
+            metadata.extend(detail);
+        }
+        let recorded = state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: invocation_id.to_string(),
+                session_id: Some(session_id),
+                entity_kind: "plugin".to_owned(),
+                entity_id: plugin.clone(),
+                event_kind: "plugin_reply_control_invoked".to_owned(),
+                summary: format!(
+                    "Reply control {} of plugin {} {outcome_name} on a reply",
+                    control, plugin
+                ),
+                metadata,
+            })
+            .await;
+        if let Err(error) = recorded {
+            return Err(ReplyControlError::Internal(format!(
+                "reply control '{}' {outcome_name} but recording it failed ({error}); \
+                 what it did stands without a record",
+                control
+            )));
+        }
+        if let Some(reason) = interruption {
+            return Err(ReplyControlError::Failed(reason));
+        }
+        match outcome {
+            Ok(result) => Ok(result),
+            Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(format!(
+                "{termination}; the plugin starts afresh on its next call"
+            ))),
+            Err(error) => Err(ReplyControlError::Failed(error.to_string())),
+        }
+    })
+    .await
+    .map_err(|error| ReplyControlError::Internal(format!("the reply control stopped: {error}")))?
 }
 
 /// Where the reply's session works: its topic, the configuration a turn of
