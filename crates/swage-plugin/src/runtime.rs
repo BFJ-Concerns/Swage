@@ -95,6 +95,9 @@ pub enum PluginError {
     Script(String),
     #[error("the plugin engine failed: {0}")]
     Engine(String),
+    /// The caller stopped before the isolate took the invocation.
+    #[error("the plugin invocation stopped before its handler ran")]
+    CancelledBeforeStart,
     /// The runtime's thread is gone, so nothing can serve the call.
     #[error("the plugin runtime is no longer serving")]
     Stopped,
@@ -157,14 +160,22 @@ struct Invocation {
     params_json: String,
     context_json: String,
     serving: Option<Serving>,
+    stop: Option<CancellationToken>,
     reply: oneshot::Sender<Result<String, PluginError>>,
+}
+
+/// The caller keeps the invocation and its host until the isolate is
+/// ready. An abandoned or stopped waiter leaves only closed channels.
+struct QueuedInvocation {
+    ready: oneshot::Sender<()>,
+    invocation: oneshot::Receiver<Invocation>,
 }
 
 /// A plugin's isolate and the thread it lives on.
 pub struct PluginRuntime {
     settings: InvocationSettings,
     name: String,
-    invocations: mpsc::UnboundedSender<Invocation>,
+    invocations: mpsc::UnboundedSender<QueuedInvocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
     /// Cancelled when the last owner drops: an invocation waiting on a host
     /// that has not answered ends, the isolate goes with it, and the host
@@ -192,7 +203,7 @@ impl PluginRuntime {
     /// script that throws at load, or that provides no handler for a tool the
     /// manifest declares, fails the start and leaves no thread behind.
     pub async fn start(manifest: PluginManifest, script: String) -> Result<Arc<Self>, PluginError> {
-        let (invocations, mut queue) = mpsc::unbounded_channel::<Invocation>();
+        let (invocations, mut queue) = mpsc::unbounded_channel::<QueuedInvocation>();
         let (loaded_tx, loaded_rx) = oneshot::channel::<Result<(), PluginError>>();
         let state = Arc::new(Mutex::new(PluginRuntimeState::Serving));
         let thread_state = Arc::clone(&state);
@@ -226,7 +237,20 @@ impl PluginRuntime {
                                 return;
                             }
                         };
-                    while let Some(invocation) = queue.recv().await {
+                    while let Some(queued) = queue.recv().await {
+                        if queued.ready.send(()).is_err() {
+                            continue;
+                        }
+                        let Ok(invocation) = queued.invocation.await else {
+                            continue;
+                        };
+                        let stop = invocation.stop;
+                        if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                            let _ = invocation
+                                .reply
+                                .send(Err(PluginError::CancelledBeforeStart));
+                            continue;
+                        }
                         if program.is_none() {
                             match load_program(
                                 &manifest,
@@ -244,18 +268,6 @@ impl PluginRuntime {
                                 }
                             }
                         }
-                        let stop = invocation
-                            .serving
-                            .as_ref()
-                            .and_then(|serving| serving.host.invocation_stop());
-                        // An invocation stopped while it waited its turn never
-                        // starts, and costs the isolate nothing.
-                        if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                            let _ = invocation
-                                .reply
-                                .send(Err(PluginError::Terminated(Termination::Cancelled)));
-                            continue;
-                        }
                         let live = program.as_mut().expect("the isolate was just built");
                         live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
@@ -271,8 +283,15 @@ impl PluginRuntime {
                         if let Some(live) = program.as_mut() {
                             live.set_entry_cancellation(None);
                         }
-                        if let Err(PluginError::Terminated(termination)) = &result {
-                            set_state(&thread_state, PluginRuntimeState::Terminated(*termination));
+                        if let Err(error) = &result {
+                            if let PluginError::Terminated(termination) = error {
+                                set_state(
+                                    &thread_state,
+                                    PluginRuntimeState::Terminated(*termination),
+                                );
+                            }
+                            // An uncaught error may leave promise work pending.
+                            // Dropping the isolate drops that work with this host.
                             program = None;
                         }
                         let _ = invocation.reply.send(result);
@@ -354,22 +373,39 @@ impl PluginRuntime {
         session: Option<(&InvocationContext, Arc<dyn PluginHost>)>,
     ) -> Result<T, PluginError> {
         let (reply, response) = oneshot::channel();
+        let (ready, wait_for_isolate) = oneshot::channel();
+        let (handoff, invocation) = oneshot::channel();
+        let stop = session
+            .as_ref()
+            .and_then(|(_, host)| host.invocation_stop());
+        let request = Invocation {
+            kind,
+            name: name.to_owned(),
+            params_json: serde_json::to_string(input)
+                .map_err(|error| PluginError::Engine(error.to_string()))?,
+            context_json: self
+                .settings
+                .context_json(session.as_ref().map(|(context, _)| *context)),
+            serving: session.map(|(_, host)| Serving {
+                host,
+                caller: tokio::runtime::Handle::current(),
+            }),
+            stop: stop.clone(),
+            reply,
+        };
         self.invocations
-            .send(Invocation {
-                kind,
-                name: name.to_owned(),
-                params_json: serde_json::to_string(input)
-                    .map_err(|error| PluginError::Engine(error.to_string()))?,
-                context_json: self
-                    .settings
-                    .context_json(session.as_ref().map(|(context, _)| *context)),
-                serving: session.map(|(_, host)| Serving {
-                    host,
-                    caller: tokio::runtime::Handle::current(),
-                }),
-                reply,
-            })
+            .send(QueuedInvocation { ready, invocation })
             .map_err(|_| PluginError::Stopped)?;
+        let ready = match stop {
+            Some(stop) => tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(PluginError::CancelledBeforeStart),
+                ready = wait_for_isolate => ready,
+            },
+            None => wait_for_isolate.await,
+        };
+        ready.map_err(|_| PluginError::Stopped)?;
+        handoff.send(request).map_err(|_| PluginError::Stopped)?;
         let result = response.await.map_err(|_| PluginError::Stopped)??;
         serde_json::from_str(&result)
             .map_err(|error| PluginError::Engine(format!("invalid result from '{name}': {error}")))
@@ -1008,7 +1044,7 @@ mod tests {
                 models: (body, { settings }) => body.ids.map(id => ({
                     id, name: id + settings.catalogue.suffix, context_window: null,
                 })),
-                request: () => ({}),
+                request: (input, context) => ({ input, context }),
                 reply: () => ({}),
             });"#
                 .to_owned(),
@@ -1027,6 +1063,56 @@ mod tests {
             .await
             .expect("lists");
         assert_eq!(models[0].name, "m1-saved");
+        use swage_core::message::{ChatMessage, ContentPart, Role, ToolReplayPart};
+        let messages = vec![
+            ChatMessage::new_parts(
+                Role::User,
+                vec![ContentPart::ImageUrl {
+                    url: "https://example.org/image".into(),
+                }],
+            ),
+            ChatMessage::with_tool_replay(
+                Role::Assistant,
+                vec![
+                    ToolReplayPart::Reasoning {
+                        content: "inspect".into(),
+                        details: Some(json!({"opaque": "token"})),
+                    },
+                    ToolReplayPart::ToolCall {
+                        call_id: "call-1".into(),
+                        name: "inspect".into(),
+                        arguments: json!({"a": 1}),
+                    },
+                ],
+            ),
+            ChatMessage::with_tool_replay(
+                Role::User,
+                vec![ToolReplayPart::ToolResult {
+                    call_id: "call-1".into(),
+                    content: "readable".into(),
+                    is_error: false,
+                }],
+            ),
+        ];
+        let request = swage_core::CompletionRequest {
+            messages,
+            model: None,
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: Vec::new(),
+        };
+        let answer = runtime
+            .provider_request("probe", "m1", &request)
+            .await
+            .unwrap();
+        assert_eq!(answer["input"]["messages"], json!(request.messages));
+        assert_eq!(
+            answer["context"],
+            json!({"settings": {"catalogue": {"suffix": "-saved"}}})
+        );
     }
 
     #[tokio::test]
@@ -1242,10 +1328,7 @@ mod tests {
             )
             .await
             .expect_err("never started");
-        assert!(matches!(
-            error,
-            PluginError::Terminated(Termination::Cancelled)
-        ));
+        assert!(matches!(error, PluginError::CancelledBeforeStart));
 
         let served = runtime
             .invoke_tool(
@@ -1257,6 +1340,143 @@ mod tests {
             .await
             .expect("serves on a fresh isolate");
         assert_eq!(served, 1, "the stopped handler's isolate is gone");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_queued_invocation_does_not_wait_for_the_running_handler() {
+        use std::{future::Future, task::Poll};
+        struct HeldHost {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl PluginHost for HeldHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(json!("first"))
+            }
+            fn log(&self, _: &str) {}
+        }
+
+        let runtime = PluginRuntime::start(
+            manifest("\"tools\"", ""),
+            r#"
+            let invocations = 0;
+            swage.provide.tool("probe", async (params) => {
+                invocations += 1;
+                if (params.hold) return await swage.callTool("hold", {});
+                return invocations;
+            });"#
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        let held = Arc::new(HeldHost {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let first = tokio::spawn({
+            let runtime = runtime.clone();
+            let held = held.clone();
+            async move {
+                runtime
+                    .invoke_tool("probe", &json!({"hold": true}), &context(), held)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), held.started.notified())
+            .await
+            .unwrap();
+
+        let stop = CancellationToken::new();
+        let params = json!({});
+        let ctx = context();
+        let second = runtime.invoke_tool(
+            "probe",
+            &params,
+            &ctx,
+            Arc::new(StoppableHost(stop.clone())),
+        );
+        tokio::pin!(second);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await,
+            "the second entry is queued"
+        );
+        stop.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), second).await;
+        held.release.notify_one();
+        assert_eq!(first.await.unwrap().unwrap(), "first");
+        assert!(
+            matches!(stopped, Ok(Err(PluginError::CancelledBeforeStart))),
+            "the stopped entry must return before the host releases the first: {stopped:?}"
+        );
+        let third = runtime
+            .invoke_tool("probe", &params, &ctx, Arc::new(RecordingHost::default()))
+            .await
+            .unwrap();
+        assert_eq!(third, 2, "only the first and third handlers ran");
+    }
+
+    #[tokio::test]
+    async fn a_failed_handler_cannot_resume_its_completion_chain_with_the_next_host() {
+        #[derive(Default)]
+        struct CompletionHost {
+            release: tokio::sync::Notify,
+            calls: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PluginHost for CompletionHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                Ok(Value::Null)
+            }
+
+            async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
+                let call = request.as_str().unwrap().to_owned();
+                self.calls.lock().unwrap().push(call.clone());
+                if call == "held" {
+                    self.release.notified().await;
+                }
+                Ok(Value::Null)
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let runtime = PluginRuntime::start(
+            manifest("\"tools\", \"model\"", ""),
+            r#"
+            swage.provide.tool("probe", async ({ fail }) => {
+                if (fail) {
+                    swage.complete("held").then(() => swage.complete("stale"));
+                    await swage.callTool("ready", {});
+                    throw new Error("first failed");
+                }
+                await swage.complete("next");
+                return "finished";
+            });"#
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        let first = Arc::new(CompletionHost::default());
+        let error = runtime
+            .invoke_tool("probe", &json!({"fail": true}), &context(), first.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("first failed"));
+        assert_eq!(*first.calls.lock().unwrap(), ["held"]);
+
+        first.release.notify_one();
+        let second = Arc::new(CompletionHost::default());
+        let answer = runtime
+            .invoke_tool("probe", &json!({}), &context(), second.clone())
+            .await
+            .unwrap();
+        assert_eq!(answer, "finished");
+        assert_eq!(*second.calls.lock().unwrap(), ["next"]);
     }
 
     #[tokio::test]
