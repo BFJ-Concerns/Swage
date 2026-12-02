@@ -1182,6 +1182,172 @@ mod tests {
         );
     }
 
+    /// Blocks inbound content that says `BLOCK`.
+    struct BlockingGuard;
+
+    #[async_trait::async_trait]
+    impl swage_hook::Hook for BlockingGuard {
+        fn name(&self) -> &str {
+            "blocking-guard"
+        }
+        async fn execute(&self, event: &swage_hook::HookEvent) -> swage_hook::HookOutcome {
+            match event {
+                swage_hook::HookEvent::BeforeInbound { content } if content.contains("BLOCK") => {
+                    swage_hook::HookOutcome::Block("blocked".into())
+                }
+                _ => swage_hook::HookOutcome::Continue,
+            }
+        }
+    }
+
+    /// A chat whose queued message is refused at admission is not sent the
+    /// reply the rest of its batch got, and its inbox row names the refused
+    /// turn that presented it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_channel_message_is_not_sent_its_batchs_reply() {
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let mut state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::turn::tests::MockProvider::new(vec![
+                StreamChunk::Delta {
+                    content: "shared reply".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ])),
+            Default::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let mut hooks = swage_hook::HookRegistry::new();
+        hooks.register(swage_hook::HookRegistration::new(Arc::new(BlockingGuard)));
+        state.hook_registry = Some(Arc::new(hooks));
+        let linked = crate::onboarding::create_channel_link(
+            &state,
+            crate::onboarding::CreateChannelLinkRequest {
+                integration: "dev_dm".into(),
+                account: "account".into(),
+                conversation: "one".into(),
+                topic_id: None,
+                agent_id: None,
+                home_target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let session = linked.session_id.unwrap();
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session, None)
+            .await
+            .unwrap();
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(session, tokio_util::sync::CancellationToken::new());
+        let mut inbox = Vec::new();
+        for (conversation, content) in [("one", "hello"), ("two", "BLOCK this")] {
+            state
+                .storage
+                .upsert_channel_link(swage_storage::NewChannelLink {
+                    integration: "dev_dm".into(),
+                    account: "account".into(),
+                    conversation: conversation.into(),
+                    topic_id: linked.topic_id,
+                    agent_id: "gateway".into(),
+                    session_id: Some(session),
+                    home_target: None,
+                })
+                .await
+                .unwrap();
+            state
+                .storage
+                .ingest_channel_inbound(
+                    vec![swage_storage::NewChannelInboundMessage {
+                        integration: "dev_dm".into(),
+                        account: "account".into(),
+                        conversation: conversation.into(),
+                        external_id: conversation.into(),
+                        sender: "person".into(),
+                        content: content.into(),
+                    }],
+                    "dev_dm",
+                    "account",
+                    "1",
+                )
+                .await
+                .unwrap();
+            let rows = state
+                .storage
+                .list_pending_by_origin(PendingChannelOrigin {
+                    integration: "dev_dm".into(),
+                    account: "account".into(),
+                    conversation: conversation.into(),
+                })
+                .await
+                .unwrap();
+            inbox.extend(rows.iter().map(|row| row.id));
+            queue_channel_rows(&state, session, thread.id, rows)
+                .await
+                .unwrap();
+        }
+        state.active_turns.lock().await.remove(&session);
+        let ran = crate::turn_queue::drain_queue(&state, session)
+            .await
+            .unwrap()
+            .expect("the admitted message runs");
+
+        let delivered: Vec<DeliveryTarget> = state
+            .storage
+            .list_delivery_records()
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| serde_json::from_value(record.target.clone()).unwrap())
+            .collect();
+        assert_eq!(
+            delivered,
+            [DeliveryTarget::Channel {
+                integration: ExternalChannelIntegration::DevDm,
+                account: "account".into(),
+                conversation: "one".into()
+            }],
+            "only the admitted message's chat is sent the reply"
+        );
+        let presented = state
+            .storage
+            .list_channel_messages_by_turn(ran)
+            .await
+            .unwrap();
+        assert_eq!(
+            presented.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [inbox[0]]
+        );
+        let refused = state.storage.list_pending_channel_messages().await.unwrap();
+        assert!(refused.is_empty(), "the refused row stays presented");
+        let refused_turn = state
+            .storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|turn| turn.id != ran && turn.state == swage_storage::TurnState::Failed)
+            .expect("the refused message's turn");
+        assert_eq!(
+            state
+                .storage
+                .list_channel_messages_by_turn(refused_turn.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [inbox[1]],
+            "the refused row names the turn that presented it"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn shared_channel_targets_receive_one_delivery_per_drained_turn() {
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());

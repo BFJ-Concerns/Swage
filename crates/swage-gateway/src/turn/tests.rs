@@ -6696,6 +6696,21 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
             .collect())
     }
 
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        for row in db.channel_messages.iter_mut().filter(|row| {
+            message_ids.contains(&row.id)
+                && row.state == swage_storage::ChannelInboundMessageState::Presented
+        }) {
+            row.turn_id = Some(turn_id);
+        }
+        Ok(())
+    }
+
     async fn requeue_presented_for_inflight_turns(&self) -> Result<u64, StorageError> {
         Ok(0)
     }

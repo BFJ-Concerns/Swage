@@ -425,15 +425,30 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
         .await?
         .ok_or_else(|| GatewayError::ValidationError("drained turn no longer exists".into()))?;
     let mut delivery_error = None;
-    // Each schedule run settles against the turn its own brief ended on: a
-    // brief refused at admission took a failed turn of its own, while the
-    // rest of the batch ran as this one.
+    // Each input is settled against the turn it ended on: one refused at
+    // admission took a failed turn of its own, while the rest of the batch
+    // ran as this one. Its schedule run ends on that refusal, its inbox
+    // rows are attributed to it, and its destinations are not sent the
+    // batch's reply.
     let mut refused_turns = refused_turns_split_from(state, &settled).await?;
+    let mut answered_targets = Vec::new();
+    let mut answered_channel_messages = Vec::new();
     for (message, input) in drained.messages.iter().zip(&drained.inputs) {
+        let ended_on = turn_of_queued_message(state, &settled, message, &mut refused_turns).await?;
+        if ended_on.id == settled.id {
+            answered_targets.extend(input.delivery_targets.iter().cloned());
+            answered_channel_messages.extend(input.channel_message_ids.iter().copied());
+        } else if !input.channel_message_ids.is_empty()
+            && let Err(error) = state
+                .storage
+                .present_channel_messages_on(ended_on.id, &input.channel_message_ids)
+                .await
+        {
+            delivery_error.get_or_insert(error.into());
+        }
         let Some(run_id) = input.schedule_run_id else {
             continue;
         };
-        let ended_on = turn_of_queued_message(state, &settled, message, &mut refused_turns).await?;
         if ended_on.id != settled.id
             && let Err(error) = state
                 .storage
@@ -453,13 +468,29 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
         }
     }
     if settled.state == TurnState::Completed {
-        let mut targets = drained
-            .delivery_targets
+        let mut targets = answered_targets
             .into_iter()
             .map(serde_json::from_value)
             .collect::<Result<Vec<crate::channel_gateway::DeliveryTarget>, _>>()
             .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
-        for origin in drained.channel_origins {
+        let mut origins: Vec<swage_storage::PendingChannelOrigin> = Vec::new();
+        for row in state
+            .storage
+            .list_channel_messages_by_turn(settled.id)
+            .await?
+            .into_iter()
+            .filter(|row| answered_channel_messages.contains(&row.id))
+        {
+            let origin = swage_storage::PendingChannelOrigin {
+                integration: row.integration,
+                account: row.account,
+                conversation: row.conversation,
+            };
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        for origin in origins {
             targets.extend(crate::channel_gateway::queued_response_targets(state, origin).await?);
         }
         let mut unique = Vec::new();

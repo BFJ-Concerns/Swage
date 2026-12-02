@@ -1309,6 +1309,15 @@ pub trait ChannelQueueStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// Attribute presented inbox rows to `turn_id`: the failed turn a
+    /// queued channel message refused at admission took, which presented
+    /// it in place of the turn that drained it. Rows not presented are left
+    /// alone.
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError>;
 
     /// Return the presented rows of turns a restart cut off to the inbox,
     /// so they are drained again. A turn cut off while delegating is left
@@ -2184,6 +2193,13 @@ mod tests {
             &self,
             _: Uuid,
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
+            unimplemented!()
+        }
+        async fn present_channel_messages_on(
+            &self,
+            _: Uuid,
+            _: &[Uuid],
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
 

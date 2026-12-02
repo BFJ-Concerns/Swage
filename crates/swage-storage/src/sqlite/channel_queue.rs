@@ -255,6 +255,26 @@ impl ChannelQueueStore for SqliteStorage {
         .await
     }
 
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError> {
+        let message_ids = message_ids.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for message_id in &message_ids {
+                tx.execute(
+                    "UPDATE channel_inbound_messages SET turn_id = ?2
+                     WHERE id = ?1 AND state = 'presented'",
+                    params![message_id.to_string(), turn_id.to_string()],
+                )?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
     async fn requeue_presented_for_inflight_turns(&self) -> Result<u64, StorageError> {
         self.with_conn(|conn| {
             // A delegating turn is not in this set: recovery resumes it
