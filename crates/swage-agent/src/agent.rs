@@ -3217,21 +3217,20 @@ impl Agent {
             // private place the person has not answered for.
             let mut granted_ctx = ctx.clone();
             granted_ctx.allowed_paths.push(root);
-            let result = self
-                .dispatch_into_location(
+            return self
+                .dispatch_into_locations(
                     dispatcher,
                     call,
                     action,
                     execution,
                     event_tx,
                     cancel_token,
+                    approval_scope,
                     &granted_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
-                    ctx,
                 )
-                .await?;
-            return tool_dispatch_result(result);
+                .await;
         }
 
         if approval_scope.refuses_reach {
@@ -3278,7 +3277,6 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    ctx,
                     &approved_ctx,
                     prompt,
                     subject,
@@ -3308,24 +3306,24 @@ impl Agent {
                     .into();
                 return Ok(result);
             }
-            let result = self
-                .dispatch_into_location(
+            return self
+                .dispatch_into_locations(
                     dispatcher,
                     call,
                     action,
                     execution,
                     event_tx,
                     cancel_token,
+                    approval_scope,
                     &approved_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
-                    ctx,
                 )
-                .await?;
-            return tool_dispatch_result(result).map(|mut result| {
-                result.approval_note = Some(crate::judge::allowed_note(&reach, &judgement));
-                result
-            });
+                .await
+                .map(|mut result| {
+                    result.approval_note = Some(crate::judge::allowed_note(&reach, &judgement));
+                    result
+                });
         }
 
         self.ask_person_for_location(
@@ -3336,7 +3334,6 @@ impl Agent {
             event_tx,
             cancel_token,
             approval_scope,
-            ctx,
             &approved_ctx,
             prompt,
             subject,
@@ -3359,7 +3356,6 @@ impl Agent {
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        ctx: &AgentToolContext,
         approved_ctx: &AgentToolContext,
         prompt: String,
         subject: QuestionSubject,
@@ -3385,24 +3381,21 @@ impl Agent {
             )
             .await?
         {
-            ApprovalGateOutcome::Approved { scope } => {
-                let result = self
-                    .dispatch_into_location(
-                        dispatcher,
-                        call,
-                        action,
-                        execution,
-                        event_tx,
-                        cancel_token,
-                        approved_ctx,
-                        skip_tool_permission_gate,
-                        dispatch_started_at,
-                        ctx,
-                    )
-                    .await?;
-                tool_dispatch_result(result)
-                    .map(|result| crate::approval::with_user_approval_note(result, scope))
-            }
+            ApprovalGateOutcome::Approved { scope } => self
+                .dispatch_into_locations(
+                    dispatcher,
+                    call,
+                    action,
+                    execution,
+                    event_tx,
+                    cancel_token,
+                    approval_scope,
+                    approved_ctx,
+                    skip_tool_permission_gate,
+                    dispatch_started_at,
+                )
+                .await
+                .map(|result| crate::approval::with_user_approval_note(result, scope)),
             ApprovalGateOutcome::Rejected { feedback } => {
                 Ok((feedback, true, "rejected".to_string()).into())
             }
@@ -3411,6 +3404,77 @@ impl Agent {
             }
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
             ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
+        }
+    }
+
+    /// Run the call with the locations it has reached so far, and put each
+    /// further location it then asks for through the same gate: a call that
+    /// changes files in several places asks about each place in turn rather
+    /// than failing at the second. A location already in `reached_ctx` that
+    /// the call still asks for is not asked about again; its refusal stands.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_into_locations(
+        &self,
+        dispatcher: &ToolDispatcher,
+        call: &ToolCall,
+        action: &ToolCall,
+        execution: &TurnExecutionContext,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        approval_scope: &mut TurnApprovalScope,
+        reached_ctx: &AgentToolContext,
+        skip_tool_permission_gate: bool,
+        dispatch_started_at: std::time::Instant,
+    ) -> Result<ToolDispatchResult, AgentError> {
+        let result = self
+            .dispatch_into_location(
+                dispatcher,
+                call,
+                action,
+                execution,
+                event_tx,
+                cancel_token,
+                reached_ctx,
+                skip_tool_permission_gate,
+                dispatch_started_at,
+                reached_ctx,
+            )
+            .await?;
+        match result {
+            Err(swage_core::ToolError::RequiresLocationApproval {
+                path,
+                access,
+                holds,
+                within_private,
+                timeout_secs,
+                timeout_policy,
+                ..
+            }) if !reached_ctx
+                .allowed_paths
+                .iter()
+                .any(|reached| std::path::Path::new(&path).starts_with(reached)) =>
+            {
+                Box::pin(self.handle_location_approval_and_dispatch(
+                    dispatcher,
+                    call,
+                    action,
+                    execution,
+                    event_tx,
+                    cancel_token,
+                    approval_scope,
+                    reached_ctx,
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    skip_tool_permission_gate,
+                    dispatch_started_at,
+                ))
+                .await
+            }
+            result => tool_dispatch_result(result),
         }
     }
 
@@ -4824,6 +4888,116 @@ mod judge_seam_tests {
         assert_eq!(events[0].entity_kind, "turn");
         assert_eq!(events[0].entity_id, execution.turn_id.to_string());
         events[0].metadata.clone()
+    }
+
+    /// Changes a file in each of two places outside the workspace, asking
+    /// for whichever its context does not yet grant, as the file tools do.
+    struct TwoPlaceWrite;
+
+    const FIRST_PLACE: &str = "/srv/one";
+    const SECOND_PLACE: &str = "/srv/two";
+
+    #[async_trait]
+    impl Tool for TwoPlaceWrite {
+        fn name(&self) -> &str {
+            "two_place_write"
+        }
+        fn description(&self) -> &str {
+            "writes in two places (test double)"
+        }
+        fn parameters(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            for place in [FIRST_PLACE, SECOND_PLACE] {
+                if !ctx
+                    .allowed_paths()
+                    .iter()
+                    .any(|granted| std::path::Path::new(place).starts_with(granted))
+                {
+                    return Err(ToolError::RequiresLocationApproval {
+                        name: "two_place_write".into(),
+                        path: place.into(),
+                        access: LocationAccess::Write,
+                        holds: None,
+                        within_private: None,
+                        timeout_secs: None,
+                        timeout_policy: None,
+                    });
+                }
+            }
+            Ok(json!({ "written": [FIRST_PLACE, SECOND_PLACE] }))
+        }
+    }
+
+    async fn dispatch_two_place_write(
+        agent: &mut Agent,
+        execution: &TurnExecutionContext,
+        mut scope: TurnApprovalScope,
+    ) -> ToolDispatchResult {
+        agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![
+            Arc::new(TwoPlaceWrite) as Arc<dyn Tool>
+        ]));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .dispatch_tool_call(
+                &ToolCall {
+                    call_id: "call-1".into(),
+                    name: "two_place_write".into(),
+                    arguments: json!({ "justification": "the edit spans both" }),
+                },
+                execution,
+                &[],
+                &event_tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut scope,
+                None,
+            )
+            .await
+            .expect("dispatch settles")
+    }
+
+    /// A call that needs a second location once the first is allowed is
+    /// asked about the second in turn, and runs once both are allowed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_reaching_two_locations_is_decided_for_each() {
+        let judge = scripted(JudgeVerdict::Allowed, "both are the task's");
+        let (mut agent, execution, storage) =
+            unattended_fixture(Some(judge.clone() as SharedRequestJudge)).await;
+        let mut scope = TurnApprovalScope::default();
+        scope.mark_unattended();
+        let result = dispatch_two_place_write(&mut agent, &execution, scope).await;
+        assert!(!result.is_error, "{}", result.content);
+        let asked: Vec<String> = judge
+            .asked
+            .lock()
+            .expect("asked")
+            .iter()
+            .map(|request| format!("{:?}", request.reach))
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains(FIRST_PLACE) && asked[1].contains(SECOND_PLACE));
+        assert_eq!(recorded_judgements(&storage, &execution).await.len(), 2);
+
+        // A session that asks nothing reaches both, and records each.
+        let (mut agent, execution, storage) = unattended_fixture(None).await;
+        let scope = TurnApprovalScope::for_preset(
+            Vec::new(),
+            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            false,
+            false,
+        );
+        let result = dispatch_two_place_write(&mut agent, &execution, scope).await;
+        assert!(!result.is_error, "{}", result.content);
+        let reached = storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                session_id: Some(execution.session_id),
+                event_kind: Some("reach_allowed_unanswered".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit read");
+        assert_eq!(reached.len(), 2, "{reached:?}");
     }
 
     /// A call a hook rewrote into a gated tool, which once approved asks
