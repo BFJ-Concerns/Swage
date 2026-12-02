@@ -10,20 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use swage_protocol::client::settings::{Effort, EffortCapability};
-
-/// The control a provider adapter puts on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum EffortControl {
-    /// A named level the model accepts natively.
-    Level { level: Effort },
-    /// A numeric thinking budget, for a model whose control is a budget.
-    Budget { tokens: u32 },
-    /// Reasoning switched off through the model's own disable.
-    Disabled,
-    /// No control sent: the model declares none.
-    Omitted,
-}
+pub use swage_protocol::provider::EffortControl;
 
 /// The outcome of resolving an intent against a capability — what was
 /// asked, what is sent, and whether the two differ.

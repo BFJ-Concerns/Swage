@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use swage_protocol::provider::{FinishReason, TokenUsage};
+
 use crate::message::ChatMessage;
 use crate::tool::{ToolCall, ToolDefinition};
 
@@ -99,13 +101,6 @@ impl LlmRequestBuilder {
     }
 }
 
-/// Token usage statistics.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
-
 /// Content-free evidence describing one provider streaming response.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderResponseWitness {
@@ -170,6 +165,11 @@ pub enum StreamChunk {
     },
     /// The durable state of an actual provider stream attempt.
     ProviderAttempt(swage_protocol::client::context::ProviderAttemptRecord),
+    /// The provider-visible request the current attempt sent, from an
+    /// adapter that prepares its body as the attempt starts and so cannot
+    /// state it through `provider_request_snapshot`. The attempt's record
+    /// takes it as its request.
+    ProviderRequestSent { request: serde_json::Value },
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.
@@ -254,6 +254,9 @@ pub struct CompletionResponse {
     pub input_tokens: u32,
     /// Number of tokens in the generated output.
     pub output_tokens: u32,
+    /// Whether the provider reported token counts. When it did not, the two
+    /// counts above are zero placeholders, not zero spend.
+    pub usage_reported: bool,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// The provider's own explanation for stopping, including any reported
@@ -298,6 +301,9 @@ pub struct ToolCompletionResponse {
     pub input_tokens: u32,
     /// Number of tokens in the generated output.
     pub output_tokens: u32,
+    /// Whether the provider reported token counts. When it did not, the two
+    /// counts above are zero placeholders, not zero spend.
+    pub usage_reported: bool,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// Estimated cost in USD, if the provider reports it.
@@ -305,24 +311,6 @@ pub struct ToolCompletionResponse {
     pub cost: Option<f64>,
     /// Tool calls requested by the model.
     pub tool_calls: Vec<ToolCall>,
-}
-
-/// Reason the model stopped generating tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    /// Natural end of response.
-    Stop,
-    /// Hit the max_tokens limit.
-    Length,
-    /// Model chose to invoke a tool.
-    ToolUse,
-    /// The provider explicitly refused the request.
-    Refusal,
-    /// Content was filtered by safety systems.
-    ContentFilter,
-    /// Reason not recognised or not provided.
-    Unknown,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.
@@ -566,6 +554,7 @@ mod tests {
             content: "Hello back!".into(),
             input_tokens: 10,
             output_tokens: 5,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
@@ -587,6 +576,7 @@ mod tests {
             content: "answer".into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
@@ -637,6 +627,7 @@ mod tests {
             content: String::new(),
             input_tokens: 50,
             output_tokens: 20,
+            usage_reported: true,
             finish_reason: FinishReason::ToolUse,
             cost: None,
             tool_calls: vec![ToolCall {

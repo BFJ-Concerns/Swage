@@ -1415,6 +1415,7 @@ mod compaction_caller_tests {
                 content: "brief".into(),
                 input_tokens: 1,
                 output_tokens: 1,
+                usage_reported: true,
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
@@ -2728,6 +2729,14 @@ impl Agent {
                                 None
                             };
                             let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
+                        }
+                        // A retry layer folds this into its attempt; reached
+                        // here, it belongs to the attempt still open.
+                        Some(StreamChunk::ProviderRequestSent { request }) => {
+                            if let Some(record) = active_attempt.as_mut() {
+                                record.request = Some(request);
+                                let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
+                            }
                         }
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {

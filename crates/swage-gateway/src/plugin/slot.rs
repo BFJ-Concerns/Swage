@@ -107,13 +107,36 @@ async fn complete_on_provider(
     let answered_by = model
         .clone()
         .unwrap_or_else(|| provider.model_id().to_owned());
-    let response = provider
-        .complete(completion)
-        .await
-        .map_err(|error| HostCallFailure {
-            name: "ProviderError".into(),
-            message: error.to_string(),
-        })?;
+    // A call made for a session is that session's completion wherever the
+    // plugin was invoked from, so the provider serves it as the session's —
+    // a plugin adapter under the topic's enablement — and the completion is
+    // recorded against it.
+    let completion = super::provider::completion_for_plugin(plugin, provider.complete(completion));
+    let response = match (current_attribution(), session_id) {
+        (None, Some(session_id)) => {
+            COMPLETION_ATTRIBUTION
+                .scope(
+                    CompletionAttribution {
+                        session_id,
+                        turn_id: None,
+                    },
+                    completion,
+                )
+                .await
+        }
+        _ => completion.await,
+    }
+    .map_err(|error| HostCallFailure {
+        name: "ProviderError".into(),
+        message: error.to_string(),
+    })?;
+    // Counts the provider did not report stay absent rather than read as
+    // a completion that spent nothing.
+    let (input_tokens, output_tokens) = if response.usage_reported {
+        (Some(response.input_tokens), Some(response.output_tokens))
+    } else {
+        (None, None)
+    };
     if let Err(error) = state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -126,8 +149,8 @@ async fn complete_on_provider(
             metadata: json!({
                 "model": model,
                 "turn_id": current_attribution().and_then(|scope| scope.turn_id),
-                "input_tokens": response.input_tokens,
-                "output_tokens": response.output_tokens,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
             }),
         })
         .await
@@ -137,8 +160,8 @@ async fn complete_on_provider(
     let mut reply = json!({
         "content": response.content,
         "model": answered_by,
-        "input_tokens": response.input_tokens,
-        "output_tokens": response.output_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "cost": response.cost,
         "finish_reason": response.finish_reason,
     });

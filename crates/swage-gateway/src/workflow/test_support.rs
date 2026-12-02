@@ -247,6 +247,7 @@ impl swage_provider::LlmProvider for ScriptedGateProvider {
             content: content.into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

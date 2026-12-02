@@ -65,6 +65,7 @@ impl IpcCompletionProvider {
             content: response.content,
             input_tokens: response.token_usage.prompt_tokens,
             output_tokens: response.token_usage.completion_tokens,
+            usage_reported: true,
             finish_reason: response.finish_reason,
             provider_stop_reason: None,
             cost: None, // cost information is not forwarded over IPC
@@ -105,6 +106,7 @@ impl IpcCompletionProvider {
             content: response.content,
             input_tokens: response.token_usage.prompt_tokens,
             output_tokens: response.token_usage.completion_tokens,
+            usage_reported: true,
             finish_reason: response.finish_reason,
             cost: None,
             // tool_calls is None when the model responded with text only.

@@ -475,6 +475,7 @@ mod tests {
                 content: "mock response".into(),
                 input_tokens: 5,
                 output_tokens: 3,
+                usage_reported: true,
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
