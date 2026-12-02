@@ -100,21 +100,62 @@ impl ModelOutputWitness {
     pub(crate) fn anomaly(&self, protocol: &str) -> StreamChunk {
         stream_ended_early(protocol, self.saw_output)
     }
+
+    /// The failure a whole reply that never completed settles with, for a
+    /// caller that does not stream; `None` once it completed.
+    pub(crate) fn failure(&self, protocol: &str) -> Option<ProviderError> {
+        (!self.completed)
+            .then(|| ProviderError::ProviderAnomaly(ended_early_message(protocol, self.saw_output)))
+    }
+}
+
+/// Streaming providers report usage as running totals for the response,
+/// in any frame, including after the finish. A caller sums the usage it is
+/// sent, so each adapter forwards a report as it arrives, as the growth over
+/// what it has already sent: counts reach the caller before an interruption
+/// or a failure, and are never counted twice.
+#[derive(Default)]
+pub(crate) struct ReportedUsage {
+    sent: Option<swage_core::TokenUsage>,
+}
+
+impl ReportedUsage {
+    /// The part of `reported` not yet sent, or `None` when nothing grew
+    /// after the first report.
+    pub(crate) fn growth(
+        &mut self,
+        reported: swage_core::TokenUsage,
+    ) -> Option<swage_core::TokenUsage> {
+        let first = self.sent.is_none();
+        let sent = self.sent.get_or_insert_with(Default::default);
+        let growth = swage_core::TokenUsage {
+            input_tokens: reported.input_tokens.saturating_sub(sent.input_tokens),
+            output_tokens: reported.output_tokens.saturating_sub(sent.output_tokens),
+        };
+        sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
+        sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
+        (first || growth.input_tokens > 0 || growth.output_tokens > 0).then_some(growth)
+    }
 }
 
 /// The failure a stream settles with when it ends without its protocol's
 /// closing signal: a reply cut off where model output had arrived, else an
 /// endpoint that sent none.
 pub(crate) fn stream_ended_early(protocol: &str, saw_output: bool) -> StreamChunk {
-    let message = if saw_output {
+    StreamChunk::ProviderAnomaly {
+        message: ended_early_message(protocol, saw_output),
+    }
+}
+
+fn ended_early_message(protocol: &str, saw_output: bool) -> String {
+    if saw_output {
         format!("the {protocol} stream ended before the reply finished; the reply was cut off")
     } else {
         format!(
             "the endpoint returned no {protocol} model output; \
              check that its URL and protocol serve this model"
         )
-    };
-    StreamChunk::ProviderAnomaly { message }
+    }
 }
 
 /// Start a forwarding task when its returned stream is first polled.
