@@ -15,7 +15,7 @@ use swage_core::{
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
 use swage_protocol::client::turn::MessageAttachment;
 use swage_protocol::client::turn_graph::{
-    ContextProgramAccount, RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount,
+    RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount,
 };
 use swage_protocol::client::workflow::{WorkflowAttemptResolution, WorkflowProviderRoundOutcome};
 use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
@@ -76,7 +76,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 #[cfg(test)]
 use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
-use context_selection::{execute_context_assembly, select_context_assembly};
+use context_selection::{ContextProgram, execute_context_assembly, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
 #[cfg(test)]
@@ -740,97 +740,38 @@ pub(super) async fn process_turn_with_composition_and_focus(
     );
     let tokeniser = TiktokenTokeniser::new(config.default_model_id());
 
-    // Assemble context: a configured assembly name selects an operator's JS
-    // assembly from the config hierarchy; "default" (or empty) runs the
-    // built-in implementation. JS assemblies fail open to the default with
-    // the error recorded in the report.
-    // The context-program slot: the kernel's assembly, or the plugin the
-    // turn's revision filled it with, which composes the messages over the
-    // same elements and fails open to the kernel's — with the fallback, and
-    // what served, recorded in the report rather than a log line alone.
-    let context_program_filler = active_graph
-        .graph
-        .filler_for(swage_protocol::client::turn_graph::TurnSlot::ContextProgram);
-    let context_program_served = std::sync::Mutex::new(SlotService::builtin());
-    let context_program_plugin = match &context_program_filler {
-        swage_protocol::client::turn_graph::StepFiller::Plugin { name } => {
-            let draw = crate::plugin::slot::slot_variant(
-                state,
-                &config.experimentation,
-                swage_protocol::client::turn_graph::TurnSlot::ContextProgram,
-                name,
-                session_id,
-                Some(prepared_turn_id),
-                Some(topic_id),
-            )
-            .await;
-            match crate::plugin::slot::slot_for_plugin(
-                state,
-                &draw.name,
-                &slot_context,
-                Some(topic_id),
-            ) {
-                Ok(slot) => {
-                    context_program_served
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .fallback = draw.refusal;
-                    Some(slot)
-                }
-                Err(reason) => {
-                    *context_program_served
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        SlotService::fallback(after_reason(draw.refusal, reason));
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    let assemble = |elements: &[Box<dyn ContextElement>]| {
-        let kernel = || {
-            execute_context_assembly(
-                &assembly_name,
-                &config,
-                elements,
-                &tokeniser,
-                Some(swage_root),
-                &scope,
-                &session.agent_id,
-                &session_variables,
-            )
-        };
-        match &context_program_plugin {
-            Some(slot) => {
-                match slot.context_program(
-                    elements,
-                    &session_variables,
-                    &tokeniser,
+    let mut context_program = ContextProgram::select(
+        state,
+        &config,
+        &active_graph,
+        &slot_context,
+        topic_id,
+        CompletionAttribution {
+            session_id,
+            turn_id: Some(prepared_turn_id),
+        },
+    )
+    .await;
+    let mut assemble = |elements: &[Box<dyn ContextElement>]| {
+        context_program.assemble(
+            elements,
+            &session_variables,
+            &tokeniser,
+            &assembly_name,
+            &config.context,
+            || {
+                execute_context_assembly(
                     &assembly_name,
-                    &config.context,
-                    kernel,
-                ) {
-                    Ok(output) => {
-                        context_program_served
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .served = format!("plugin {}", slot.plugin);
-                        output
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "the context-program plugin failed; the kernel's assembly serves");
-                        let mut served = context_program_served
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let earlier = served.fallback.take();
-                        *served = SlotService::fallback(after_reason(earlier, error));
-                        kernel()
-                    }
-                }
-            }
-            None => kernel(),
-        }
+                    &config,
+                    elements,
+                    &tokeniser,
+                    Some(swage_root),
+                    &scope,
+                    &session.agent_id,
+                    &session_variables,
+                )
+            },
+        )
     };
     let output = assemble(&elements);
     // A revision without the succession step runs none: the first assembly
@@ -954,16 +895,9 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.
-    let context_program_served = context_program_served
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
     assembly_report.turn_graph = Some(TurnGraphAccount {
         revision: active_graph.revision,
-        context_program: ContextProgramAccount {
-            filler: context_program_filler,
-            served: context_program_served.served,
-            fallback: context_program_served.fallback,
-        },
+        context_program: context_program.account,
         succession: succession_record,
         hooks: turn_hooks,
         branches: active_graph
@@ -1320,29 +1254,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     }
 
     Ok(())
-}
-
-/// What served a slot on one turn: the filler that ran, or the kernel's
-/// own with why the named filler did not.
-struct SlotService {
-    served: String,
-    fallback: Option<String>,
-}
-
-impl SlotService {
-    fn builtin() -> Self {
-        Self {
-            served: "builtin".to_owned(),
-            fallback: None,
-        }
-    }
-
-    fn fallback(reason: String) -> Self {
-        Self {
-            served: "builtin".to_owned(),
-            fallback: Some(reason),
-        }
-    }
 }
 
 /// Cancel the active turn for a session.

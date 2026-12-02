@@ -1,5 +1,5 @@
 use super::{
-    AgentError, AppState, Arc, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
+    AgentError, AppState, Arc, CancellationToken, ContextProgram, DELEGATED_CHILDREN_METADATA_KEY,
     DelegationExecutor, DelegationHandler, DispatchContextComposition, GatewayDispatcherRequest,
     NewAgentMessage, ResolvedToolRoot, ToolDispatcher, Uuid,
     WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY, WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY,
@@ -24,6 +24,10 @@ use swage_agent::{
 };
 use swage_context::tokeniser::TiktokenTokeniser;
 use swage_core::DelegateCompletionMode;
+use swage_protocol::client::turn_graph::{
+    HookPoint, RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount, TurnSlot,
+};
+use swage_provider::attribution::CompletionAttribution;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
@@ -259,6 +263,12 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         turn_id: Uuid,
         delegated_history: Vec<swage_core::ChatMessage>,
     ) -> Result<DelegatedAssembly, AgentError> {
+        let active_graph = self.state.turn_graph.active();
+        let slot_context = crate::plugin::slot::slot_context(
+            Some(session.id),
+            &self.agent_id,
+            &self.tool_root.path,
+        );
         // This seam runs only after the executor has created a real child
         // turn. Selection records must never make its parent look active here.
         if let Some(value) = session
@@ -297,13 +307,30 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
+        let mut hook_account = TurnHookAccount::default();
         let dispatcher = match &self.delegated_tools {
-            Some(tools) => Some(
-                tools
-                    .bind(session, turn_id)
-                    .await
-                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
-            ),
+            Some(tools) => {
+                let hooks = crate::plugin::slot::hooks_for_turn(
+                    &self.state,
+                    &active_graph,
+                    HookPoint::ToolCall,
+                    &slot_context,
+                    Some(self.topic.id),
+                    &self.config.experimentation,
+                    Some(turn_id),
+                )
+                .await;
+                let call_hook =
+                    super::dispatcher::call_hook_for(&self.state, hooks.attached, Some(session.id));
+                hook_account.attached = hooks.serving;
+                hook_account.skipped = hooks.skipped;
+                Some(
+                    tools
+                        .bind(session, turn_id, call_hook)
+                        .await
+                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+                )
+            }
             None => None,
         };
         let offered_tools = dispatcher
@@ -401,17 +428,58 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             self.composition.elements.as_deref(),
         );
         let tokeniser = TiktokenTokeniser::new(self.config.default_model_id());
-        let output = execute_context_assembly(
-            &assembly_name,
+        let mut context_program = ContextProgram::select(
+            &self.state,
             &self.config,
+            &active_graph,
+            &slot_context,
+            self.topic.id,
+            CompletionAttribution {
+                session_id: session.id,
+                turn_id: Some(turn_id),
+            },
+        )
+        .await;
+        let output = context_program.assemble(
             &elements,
-            &tokeniser,
-            Some(&self.swage_root),
-            &self.topic.location(),
-            &self.agent_id,
             &session_variables,
+            &tokeniser,
+            &assembly_name,
+            &self.config.context,
+            || {
+                execute_context_assembly(
+                    &assembly_name,
+                    &self.config,
+                    &elements,
+                    &tokeniser,
+                    Some(&self.swage_root),
+                    &self.topic.location(),
+                    &self.agent_id,
+                    &session_variables,
+                )
+            },
         );
         let mut assembly_report = output.report;
+        // The child uses its agent's runtime compaction. Its graph account
+        // records the succession declaration without claiming a pass ran.
+        let succession = match active_graph.graph.live_step(TurnSlot::Succession) {
+            Some(step) => SuccessionAccount::Configured {
+                filler: step.filler.clone(),
+                summariser: "not selected".into(),
+                served: None,
+                fallback: None,
+            },
+            None => SuccessionAccount::Removed {
+                removed: RemovedStep,
+            },
+        };
+        assembly_report.turn_graph = Some(TurnGraphAccount {
+            revision: active_graph.revision,
+            context_program: context_program.account,
+            succession,
+            hooks: hook_account,
+            branches: Vec::new(),
+        });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
         assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
         assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
