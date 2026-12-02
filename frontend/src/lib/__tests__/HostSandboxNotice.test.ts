@@ -84,3 +84,11 @@ it("goes when the install's sandbox is turned off in Settings → Security, and 
   await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
 });
+
+it("reads a save made before it opened without rewriting its finding again and again", async () => {
+  savedInstallSecurity.set({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse);
+  show(missing);
+  await settle();
+  expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
+  expect(client.hostSandbox).toHaveBeenCalledTimes(1);
+});

@@ -42,18 +42,19 @@
     try { loaded(await (topicId ? fetchTopicSecuritySettings(topicId) : fetchInstallSecuritySettings())); }
     catch (err) { error = err instanceof Error ? err.message : "Failed to load security settings."; }
   }
-  onMount(reload);
   // The install's checks saved elsewhere on the page — the host sandbox
   // notice — change what this panel shows: the install's own reading, or a
   // topic's effective checks beneath it. A form with pending edits keeps
-  // them, as it does across its own save.
-  $effect(() =>
-    savedInstallSecurity.subscribe((saved) => {
+  // them, as it does across its own save. Subscribed on mount, not in an
+  // effect, so the state the callback reads never re-runs the subscription.
+  onMount(() => {
+    void reload();
+    return savedInstallSecurity.subscribe((saved) => {
       if (!saved || !security || edited.size) return;
       if (topicId) void reload();
       else loaded(saved);
-    }),
-  );
+    });
+  });
   async function save(): Promise<void> {
     busy = true; error = null; notice = "";
     const overrides: SaveSecuritySettingsRequest = {};

@@ -28,23 +28,20 @@
       : "Install bubblewrap and restart the gateway",
   );
 
-  // A save of the install's checks anywhere on the page — here or in
-  // Settings → Security — decides whether the install still asks for the
-  // sandbox.
-  $effect(() =>
-    savedInstallSecurity.subscribe((saved) => {
-      if (saved && finding) finding = { ...finding, sandbox_enabled: saved.effective.sandbox_enabled };
-    }),
-  );
-
-  onMount(async () => {
-    try {
-      finding = await hostSandbox();
-    } catch {
+  onMount(() => {
+    void hostSandbox().then(
+      (found) => (finding = found),
       // A gateway that cannot answer this says so elsewhere; the notice
       // only speaks to what it was told.
-      finding = null;
-    }
+      () => (finding = null),
+    );
+    // A save of the install's checks anywhere on the page — here or in
+    // Settings → Security — decides whether the install still asks for the
+    // sandbox. Subscribed on mount, not in an effect, so the finding the
+    // callback rewrites never re-runs the subscription.
+    return savedInstallSecurity.subscribe((saved) => {
+      if (saved && finding) finding = { ...finding, sandbox_enabled: saved.effective.sandbox_enabled };
+    });
   });
 
   async function runWithoutSandbox(): Promise<void> {

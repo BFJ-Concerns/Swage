@@ -111,3 +111,23 @@ it("follows the install's sandbox saved elsewhere on the page", async () => {
   expect(select().value).toBe("off");
   expect(document.body.textContent).toContain("Sandbox: Off");
 });
+
+it("reloads a topic's checks once for a save made elsewhere, and only then", async () => {
+  const reading = (): SecuritySettingsResponse => ({
+    available_tools: ["shell"],
+    scope: { kind: "topic", topic_id: "topic-1" },
+    effective: { sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    overrides: {},
+    relaxed: [],
+  });
+  // A save made before the panel opened is still held for the page.
+  savedInstallSecurity.set({ ...reading(), scope: { kind: "install" } });
+  vi.mocked(api.fetchTopicSecuritySettings).mockImplementation(async () => reading());
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
+  await settle();
+  expect(api.fetchTopicSecuritySettings).toHaveBeenCalledTimes(1);
+  savedInstallSecurity.set({ ...reading(), scope: { kind: "install" } });
+  await settle();
+  await settle();
+  expect(api.fetchTopicSecuritySettings).toHaveBeenCalledTimes(2);
+});
