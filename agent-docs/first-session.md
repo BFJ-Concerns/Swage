@@ -19,10 +19,13 @@ checks that the configured route can answer and run a tool.
 
 The web UI opens to the **New session** control at the top of the page; it
 takes a topic (or none) and an agent, then **Start** opens the composer in
-that scope. Nothing is created until the first message: the composer's send
-creates the conversation (`POST /api/topics/{topic_id}/sessions`, or
-`POST /api/conversations` for the general scope) and then sends. A start
-abandoned before the first message leaves no session behind. **+ New
+that scope. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
+or `POST /api/conversations` for the general scope) by whichever comes
+first: the first send, or attaching a text file or folder, whose material
+registers against a session (`MessageInput.svelte` `targetSession`). Images
+stay in the composer until the send. A start abandoned with no message and
+no text material leaves no session behind; one abandoned after attaching
+text material leaves that session, holding the material. **+ New
 topic** creates a topic (`POST /api/topics`) without starting a session.
 
 Beneath it is the recent-sessions list (`GET /api/sessions`): every
@@ -54,7 +57,11 @@ turn, describing its environment: no topic is selected, general memory and
 the general knowledge base are in scope, and tool paths resolve at a
 scratch directory for the session
 (`scratch/general/sessions/<session_id>` under the data root). A session
-in a topic whose workspace is attached sees its working directory instead;
+in a topic sees a workspace's working directory instead only when an
+attached workspace is trusted, grants read or write, and is the session's
+active workspace or, when none is active, the topic's default
+(`turn/workspace.rs`);
+otherwise it works in scratch, attached workspaces or not;
 the scratch layout for topic sessions is
 `scratch/topics/<topic>/sessions/<session_id>`.
 

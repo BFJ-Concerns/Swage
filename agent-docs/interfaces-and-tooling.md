@@ -142,9 +142,10 @@ a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
 
 ## Turn context inspector
 
-Each assistant message with a `turn_id` shows a "context" button
-(`MessageDisplay.svelte:273`). Clicking it sets the reactive `inspectedTurnId`
-and opens `TurnContextInspector.svelte`, which fetches
+Each assistant message with a `turn_id` shows a "context" button, rendered
+by `MessageDisplay.svelte` as `TurnContextInspectorTrigger.svelte`. Clicking
+it sets the trigger's `inspectedTurn` state (`{ triggerId, turnId }`) and
+opens `TurnContextInspector.svelte`, which fetches
 `GET /api/turns/{id}/context`, served by `handlers::turns::get_turn_context`.
 
 The endpoint reads a JSON snapshot from the `context_snapshots` table
@@ -193,15 +194,15 @@ and note — and `GET /api/turns/{id}/context` returns it.
 ## Turn identity in streamed messages
 
 The `turn_complete` WebSocket event carries the turn's `turn_id`
-(`client/websocket.rs:134`). The streaming store passes it to
-`conversationStore.appendAssistantMessage` at turn-complete
-(`streaming.ts:256`), which merges it into the persisted message object
-(`conversations.ts:90`). This lets the context-inspector button appear on a
-just-completed message without a surface reload — the `turn_id` guard at
-`MessageDisplay.svelte:273` matches live messages and API-loaded messages
+(`swage-protocol::client::websocket`). The streaming store
+(`streaming.ts`) passes it to `conversationStore.appendAssistantMessage` at
+turn-complete, and the conversation store (`conversations.ts`) merges it into
+the persisted message object. This lets the context-inspector button appear
+on a just-completed message without a surface reload — the `turn_id` guard
+in `MessageDisplay.svelte` matches live messages and API-loaded messages
 alike.
 
-The `RouterOptions.conversationStore` interface (`router.ts:47`) is a
+The `RouterOptions.conversationStore` interface (`router.ts`) is a
 four-member contract — `activeConversationId`, `checkConversationExists`,
 `clearActiveConversation`, `selectConversation` — decoupled from Svelte store
 internals.
@@ -258,23 +259,32 @@ carrying a URL (https or `data:` inline).
 
 ### Intake check
 
-`check_attachment_support` (`turn.rs:158`) runs before anything is persisted.
-For each attachment:
+`check_attachment_support` (`turn/turn_input.rs`) runs before anything is
+persisted, against capabilities derived from the turn's selected model: the
+request's model, else the session's, applied through
+`effective_session_config`, then `WorkflowCapabilities::for_protocol` on that
+configuration's provider protocol. It makes two passes:
 
-1. An `image_url` with an empty URL is rejected as a `ValidationError`.
-2. An `image_url` when the configured provider's `WorkflowCapabilities.vision()`
-   is `false` is rejected as a `ValidationError`.
-3. An `image_url` whose URL the provider cannot resolve — checked by
-   `WorkflowCapabilities::accepts_image_reference` — is rejected as a
-   `ValidationError` with a message advising a base64 `data:` URL instead.
+1. **Scheme policy.** Every `image_url` must use a scheme listed in the
+   `[attachments]` setting `accepted_schemes` (default `["https", "data"]`,
+   compared case-insensitively). A URL with no scheme or an unlisted one is
+   refused — `image reference scheme `<scheme>` is not accepted` — and the
+   refusal is recorded as an `image_reference_refused` audit event with the
+   scheme. This pass runs over all references before the provider is
+   consulted, so a refused scheme is the refusal given.
+2. **Provider capability.** An `image_url` when `vision()` is `false` is
+   refused; one whose URL form the provider cannot resolve
+   (`WorkflowCapabilities::accepts_image_reference`) is refused with a
+   message advising a base64 `data:` URL instead.
 
-Step 3 is the per-reference gate: vision support alone does not admit every
+Each refusal is a `ValidationError` (422). The provider pass is the
+per-reference gate: vision support alone does not admit every
 URL form. The check runs before the turn is persisted, so an unusable
 reference never reaches the database or the provider.
 
 ### Which protocols claim vision
 
-`WorkflowCapabilities::for_protocol` (`capabilities.rs:51`) sets the
+`WorkflowCapabilities::for_protocol` (`swage-gateway/src/capabilities.rs`) sets the
 `images` field per protocol. `vision()` returns `true` when `images` is
 `Some`. The `images` value also determines which URL forms the intake gate
 accepts:
@@ -289,9 +299,11 @@ accepts:
 | `Codex` | No | — | App Server integration; assembled text only |
 
 Vision is claimed only where the adapter's message conversion maps
-`ContentPart::ImageUrl` to the wire body. The capability is resolved once at
-startup from the default provider's protocol and stored in
-`AppState.workflow_capabilities`.
+`ContentPart::ImageUrl` to the wire body. Turn admission resolves the
+capability per turn from the selected model's provider (see *Intake check*).
+The copy resolved at startup from the default provider's protocol and held
+in `AppState.workflow_capabilities` serves the capabilities route and
+material-attachment classification (`attachment.rs`), not image admission.
 
 ### Storage
 
@@ -566,9 +578,10 @@ names, descriptions, tags, origin; no module content);
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on
 `SurfaceResponse`). Seeding carries the saved content only when the
-session's topic is the entry's origin (`LibrarySeeding::WithContent`); any
-other topic or the general scope receives the shape with empty modules
-(`ShapeOnly`). The audit event `surface_created` records which under
+session's scope is the entry's origin (`seeding_for`: `origin_topic_id ==
+session.topic_id`, `LibrarySeeding::WithContent`) — a topic's entry into
+that topic, or a general-scope entry into another general session; every
+other combination receives the shape with empty modules (`ShapeOnly`). The audit event `surface_created` records which under
 `seeded_from.seeding`. The `seeded_from_name` persists even after the
 library entry it was seeded from is deleted.
 
@@ -654,8 +667,7 @@ when set.
 ### No-delivery records
 
 When a schedule run produces no output delivery, the channel gateway
-records a no-delivery entry (`record_no_delivery`,
-`channel_gateway.rs:777`) with target `{"kind": "no_delivery"}`, status
+records a no-delivery entry (`channel_gateway::record_no_delivery`) with target `{"kind": "no_delivery"}`, status
 `"not_delivered"`, and the reason as the error field. Three outcomes
 produce this record:
 
@@ -668,7 +680,7 @@ produce this record:
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
 first two. A run that fails after delivery has already been attempted does
 not receive a no-delivery record — `delivery_attempted` on the failure
-controls this (`schedule.rs:1267`).
+controls this (`schedule.rs`).
 
 ## Devices
 
@@ -687,7 +699,9 @@ identity, the gateway secret its credential resolves against, and the
 workspace it operates in.
 
 **Pairing** is a seven-step alternative. Steps 1 and 2 happen on the
-gateway host; steps 3 and 5 are API calls from wherever is convenient;
+gateway host; steps 3 and 5 are API calls made from the gateway host, or,
+when the gateway is bound beyond loopback, from a client holding its access
+token (see [Access gate beyond loopback](#access-gate-beyond-loopback));
 steps 4, 6 and 7 happen on the device machine.
 
 1. **Create the token file on the gateway host.** Write a plain-text file
@@ -874,11 +888,15 @@ Every failed HTTP response from a client-surface route carries
 `{"code":"<snake_case>","message":"…"}` — the `ApiErrorBody` type
 (`swage-protocol::client::error`). An `/api/` path that matches no route
 returns a bare `404` with no body (the frontend fallback in
-`swage-gateway/src/assets.rs`).
+`swage-gateway/src/assets.rs`). Query strings are the other exception:
+handlers extract them with axum's own `Query` extractor, not the
+error-mapping `Json` and `Path` wrappers in `swage-gateway/src/error.rs`, so
+an unparseable query (`GET /api/sessions?archived=maybe`) is refused with
+axum's `400` and a plain-text body rather than an `ApiErrorBody`.
 
 ### ErrorCode enum
 
-`ErrorCode` (`error.rs:21`) names one HTTP status each:
+`ErrorCode` (`swage-protocol::client::error`) names one HTTP status each:
 
 | Code | Status | Meaning |
 |---|---|---|
@@ -959,7 +977,7 @@ Stages 8–9 run regardless; their results are combined.
 | 6 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
 | 7 | Clippy (`-D warnings`) | Yes |
 | 8 | Test suite (Rust, frontend, desktop smoke) | No |
-| 9 | Projection freshness (`check_projections_are_current`: `git diff --exit-code` over every tracked change, then no untracked files under `PROJECTION_DIRECTORIES`) | No |
+| 9 | Projection freshness (`check_projections_are_current`: `git diff --exit-code` — the working tree against the index, so staged changes pass — then no untracked files under `PROJECTION_DIRECTORIES`) | No |
 
 The Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
 variable. The Justfile defaults it to `nextest`, so `just verify` runs
@@ -1126,8 +1144,12 @@ for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
 use the configured model ids against the default provider's OpenAI-protocol
-audio endpoints. A request to an unavailable capability returns a 422
-validation error.
+audio endpoints. The transcription route checks the advertised capability
+first and returns 422 `validation_error` when transcription is unavailable.
+The speech route does not: it refuses only empty `text` (422) and otherwise
+sends the request, so a caller can check an unproven speech model or retry
+after a failure; a provider failure maps to 502 `provider_error`
+(`GatewayError::Provider`), and a success makes synthesis available.
 
 ## Gateway tools
 
@@ -1181,8 +1203,7 @@ itself.
 |---|---|
 | `workflow_run` | `workflow_run.rs` |
 | `workflow_list` | `workflow_list.rs` |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from
-`turn::runtime_launch::effort_capability_for_model`). |
+| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | `workflow_save.rs` |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
@@ -1303,7 +1324,7 @@ whose grant is absent is not defined:
 
 | Grant | Function |
 |---|---|
-| `tools` | `swage.callTool(name, arguments)` |
+| `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
 | `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
 

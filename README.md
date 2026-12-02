@@ -101,7 +101,7 @@ The fetch command downloads the V8 static library and verifies its checksum
 against `v8-archive.toml`. The repository's `just` build and verification
 recipes run this step automatically. Other targets would require an
 [experimental V8 source build](docs/interfaces-and-tooling.md#building-v8-from-source),
-which currently fails on x86-64 Linux with glibc.
+which has not been shown to work on any target.
 
 The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using

@@ -466,8 +466,9 @@ trail as a `sandbox_policy_changed` event, with the policy it changed to.
 
 The child receives only named settings from the gateway's environment
 (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
-`RUSTUP_*` settings and git's configuration-file selectors) and never a
-provider credential. Nothing inside the sandbox calls a model: the child runs
+`RUSTUP_*` settings and git's configuration-file selectors), plus any names
+the install lists in `environment_passthrough` (below), and no provider
+credential unless that list names one. Nothing inside the sandbox calls a model: the child runs
 the turn's tool calls, and the gateway makes every model request itself.
 
 ### Git on the operator's behalf
@@ -564,13 +565,15 @@ and npm locations; the git configuration selectors; your SSH agent, so
 `git push` over SSH works with the sandbox on or off; and, where it reaches
 the host's network, the proxy variables. Any other variable the gateway was
 started with, the secret store's key and provider keys included, stays with
-the gateway. The programs of yours the gateway runs on a sandboxed
+the gateway unless you name it in `environment_passthrough`. The programs of yours the gateway runs on a sandboxed
 command's behalf — your git credential helpers and signing program — also
 get your session bus, runtime directory and GnuPG home. The
 driven browser gets the same environment as a command. To give all of them
 another variable, name it in `environment_passthrough`, in the install's
 `config.toml`; the list is read once, when the gateway starts, and a
-topic's or an agent's `config.toml` that sets it fails to load.
+topic's or an agent's `config.toml` that sets it fails to load. Every name on
+the list is passed as it stands, with no exception for credentials: naming a
+provider key or the secret store's key there hands it to every command.
 
 ```toml
 [sandbox]
@@ -843,8 +846,9 @@ enabled = false
 ```
 
 When disabled, every location uses its default variant for sessions that
-have not already recorded a selection, and the decision is recorded as such. Experimentation is on by default. Restart the gateway
-after changing this setting.
+have not already recorded a selection, and the decision is recorded as such. Experimentation is on by default. Set in the install's
+`config.toml`, it needs a gateway restart; set in a topic's or an agent's
+`config.toml`, it applies from the next turn under that scope.
 
 ### Per-location controls
 
@@ -865,7 +869,9 @@ forced_variant = "family-fallback"
   an unrecognised name is refused. Remove the key to return to random
   selection.
 
-Restart the gateway after changing either key.
+In the install's `config.toml`, restart the gateway after changing either
+key; in a topic's or an agent's `config.toml` the change applies from the next
+turn under that scope (see *When changes take effect*).
 
 The shipped locations are `context.assembly`, `context.working_norms`,
 `context.material_quoting` (how much reference material a turn quotes whole),
@@ -985,8 +991,9 @@ checked within the six most recent finished turns:
 The first trigger takes precedence when both are present.
 
 When walls trigger succession, separate readers each examine part of the
-history to locate what went wrong, and a synthesis combines their reports into
-the notes the successor carries. While the walls remain in the recent window:
+history to locate what went wrong, and a synthesis combines their reports.
+The successor carries the ordinary summary of the older conversation, so what
+it established is kept, followed by that diagnosis. While the walls remain in the recent window:
 
 - A turn whose walls match the set the previous diagnosis answered carries
   that same diagnosis again, without repeating the model calls.

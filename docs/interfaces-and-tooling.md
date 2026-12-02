@@ -240,14 +240,18 @@ where each entry is a tagged content part. The only attachment kind today is
 `image_url` — an image addressed by a URL (either `https://` or a `data:`
 URL carrying the bytes inline).
 
-The gateway checks two things before anything is persisted: whether the
-configured provider supports vision at all, and whether it can resolve the
-specific URL form the client submitted. A provider that does not support
+The gateway checks three things before anything is persisted. First, every
+image's URL scheme must be one the install accepts: `accepted_schemes` under
+`[attachments]` in `config.toml`, `https` and `data` by default. A reference
+with any other scheme is refused with a message naming the accepted ones, and
+the refusal is recorded in the audit trail. Then it asks whether the
+provider of the model the turn will run on supports vision at all, and
+whether it can resolve the specific URL form the client submitted. A provider that does not support
 vision refuses the turn outright. A provider that supports vision but
 cannot resolve the reference — for example, a web URL sent to a Google
 provider that only accepts inline data or Google File API URIs — is also
-refused, with a message advising a base64 `data:` URL instead. Both checks
-return a 422 validation error before the turn reaches the database.
+refused, with a message advising a base64 `data:` URL instead. Each check
+returns a 422 validation error before the turn reaches the database.
 
 Which protocols accept images, and which URL forms they accept:
 
@@ -514,15 +518,20 @@ new delivery; an edit by hand keeps the one the module has.
 ### The shared library
 
 Either party can preserve a useful surface in the shared library, giving it a
-name, a description of what it does and when to use it, and tags. Saving
+name, a description of what it does and when to use it, and tags. In the web
+UI, open the surface in the surfaces pane, click **Save to library**, fill in
+the name, description and optional tags, and click **Save**. An agent saves
+through `surface_write` when asked to — "save this surface to the library as
+Standup" is enough, though it needs a description too. Saving
 copies the surface's modules as they stand and opens nothing anywhere; the
 surface itself is untouched. Any session — in any topic, or without one — can
 add a library entry as a new surface of its own, seeded from the entry's
 modules and recording the entry as its origin. The audit trail records a
 `surface_created` event with the library origin and seeding mode, and saving
 a surface to the library records its own `surface_saved_to_library` event. Content travels with an entry
-only within the topic it was saved from: added to a session in another topic
-or in the general scope, the shape comes over and each module starts empty
+only within the scope it was saved from — the same topic, or the general
+scope for an entry saved there: added to a session anywhere else, the shape
+comes over and each module starts empty
 for the destination's own data. The copies are the session's own from birth;
 later edits on either side do not cross, and deleting an entry leaves every
 surface added from it in place.
@@ -586,7 +595,9 @@ permissions, trust state, and default status are preserved.
 ## Delivery targets
 
 A run's output can be routed to one or more destinations. The four target
-kinds are: an external channel (Telegram, dev DM or thread), the gateway's
+kinds are: an external channel (Telegram; the development DM and thread
+channels accept a target but send nothing, recording each delivery as not
+sent), the gateway's
 local store (as a log record), a surface owned by a session in the run's
 topic, and a webhook URL. Setting `store_local_output` on the routing request adds a
 local-storage target alongside any explicit targets.
@@ -871,7 +882,10 @@ thread as a delegation notice.
 Every failed HTTP response from a client-surface route carries the same
 shape: a JSON object with `code` (a machine-readable identifier) and
 `message` (a human-readable explanation). A path under `/api/` that matches
-no route is the exception: it returns a bare `404 Not Found` with no body. The code is the contract a client branches on;
+no route is one exception: it returns a bare `404 Not Found` with no body.
+A query string the route cannot parse — `GET /api/sessions?archived=maybe`,
+say — is the other: it is refused with a `400 Bad Request` and a plain-text
+message, before the route's own error handling runs. The code is the contract a client branches on;
 the HTTP status is a mechanical projection of the code, never an independent
 decision.
 
@@ -952,8 +966,9 @@ combined:
    instead.
 9. **Projection freshness** — verifies the committed TypeScript bindings and
    JSON Schemas match what the tests just regenerated. It fails on any
-   uncommitted change to a tracked file, not only a projection, and on any
-   new, uncommitted file in the projection directories.
+   unstaged change to a tracked file, not only a projection, and on any
+   untracked file in the projection directories; a change already staged is
+   not seen.
 
 When both the test suite and the projection check fail, the gate reports both
 sets of errors in a single message. CI runs the same `just verify` recipe, so
@@ -987,10 +1002,9 @@ Other useful recipes:
 
 The experimental source build uses Cargo directly. After installing the
 [rusty_v8 build prerequisites](https://github.com/denoland/rusty_v8#building-from-source),
-run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. On x86-64 Linux
-with glibc, the locked V8 crate's source build stops because Ninja cannot
-find its ICU data file (`icudtl.dat`). Support for other targets remains
-unverified.
+run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. No source build
+has been verified to complete on any target, so expect to work through build
+failures of your own; the prebuilt archive is the supported path.
 
 ## Client-side route handling
 
@@ -1187,7 +1201,9 @@ registers a handler per tool with `swage.provide.tool(name, handler)`, and
 reaches the session only through the host API — `swage.callTool(name,
 arguments)` under the `tools` grant, which runs the named tool through the
 session's own dispatcher with the session's grants, approvals and record, and
-`swage.log(message)`. A handler's parameters are the model's arguments; its
+`swage.log(message)`. `callTool` reaches built-in tools only: naming a tool
+any plugin provides is refused, since plugins' tools are the model's to call,
+not another plugin's. The same holds in a reply control's handler. A handler's parameters are the model's arguments; its
 second argument carries the session, agent, call id and working directory,
 and the plugin's saved `settings`.
 A call ends when the isolate is idle, not when the handler's promise

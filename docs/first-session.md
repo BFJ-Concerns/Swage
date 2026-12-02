@@ -23,9 +23,12 @@ Opening the web UI presents the **New session** control at the top of the
 page. Choose a topic from its selector, or leave it at **No topic — general
 assistant**; choose the agent the session should run under (the operator's
 default is preselected); then click **Start**. The composer opens in that
-scope, and the first message creates the conversation there. Nothing is
-created until then, so a start you walk away from leaves no empty session
-behind. **+ New topic** beside the selector creates a topic without starting
+scope, and the first message creates the conversation there, unless you
+attach a text file or folder first: attaching one creates the conversation
+straight away, so the file has a session to belong to. Until either happens
+nothing is created, so a start you walk away from leaves no empty session
+behind; one you walk away from after attaching text keeps the session and
+its attachment. Images wait in the composer until you send. **+ New topic** beside the selector creates a topic without starting
 anything. The control stays at the top however long the list below grows.
 
 Beneath it is the recent-sessions list — every session across every topic

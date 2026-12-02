@@ -353,7 +353,8 @@ The file-config default (`ToolPermissionConfig::default()` in
 - Default bundles: `browsing`, `browser_actions`, `scheduling`,
   `session-authoring`, `definition-authoring`, `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
-  `knowledge-citation`, `knowledge-orientation-curation`
+  `knowledge-citation`, `knowledge-orientation-curation`, `materials-read`
+  (`material_read`)
 
 ### Effect of a restricted allow list
 
@@ -564,8 +565,10 @@ proxy variables (a sandboxed command is given the agent by its policy, and
 the proxy only on the host's network); for the operator's own programs, also their session bus, runtime
 directory and GnuPG home; and the names in the install's
 `sandbox.environment_passthrough`, read when the gateway starts. A topic's
-or an agent's `config.toml` that sets that list fails to load. The secret
-store's key and provider keys are never among them.
+or an agent's `config.toml` that sets that list fails to load. Nothing filters
+that list: a provider key or the secret store's key named in
+`environment_passthrough` reaches every such process, so they are absent
+only while the install leaves them off it.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -830,7 +833,9 @@ enabled = true   # default; set to false to disable all variant selection
 When `enabled` is `false`, every location returns its default variant to
 sessions that have not already recorded a selection, and records the
 decision as `disabled`. No new alternative is drawn or forced.
-Restart the gateway after changing this key.
+In the install's `config.toml` the key needs a gateway restart; a topic's or an
+agent's `config.toml` (the overlay's `PartialExperimentationConfig`) applies
+from the next turn under that scope.
 
 ### Per-location controls
 
@@ -852,7 +857,9 @@ forced_variant = "family-fallback"
   unrecognised name is refused. The decision records as `forced`. Omit or
   remove the key to return to random selection.
 
-Restart the gateway after changing either key.
+In the install's `config.toml` either key needs a gateway restart; a topic's or an
+agent's `config.toml` (the overlay's `PartialExperimentationConfig`) applies
+from the next turn under that scope.
 
 Location ids are application-defined strings. The shipped locations are
 `context.assembly`, `context.working_norms`,
@@ -979,7 +986,10 @@ diagnosis, regardless of the context's size. Two triggers are checked within the
 The first trigger is checked first; when both are present, the repeated-call
 signal is reported.
 
-The successor carries diagnosis notes in place of the summarised history. Each
+The successor replaces the older history with the ordinary conversation
+summary (written fresh each time under the selected
+`prompts.succession_summary` instructions, so work unrelated to the walls is
+kept) followed by the diagnosis synthesis (`turn/succession.rs`). Each
 turn runs on such a successor while the walls remain among its recent turns:
 
 - **Reuse:** a turn whose recent walls match the set its predecessor's
