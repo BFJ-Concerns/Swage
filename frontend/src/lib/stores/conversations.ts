@@ -88,7 +88,8 @@ export interface ConversationStore {
   ): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
-  refreshActiveConversation(): Promise<void>;
+  /** Re-read the selected thread, allowing the caller to reject an obsolete read. */
+  refreshActiveConversation(shouldInstall?: () => boolean): Promise<void>;
 
   // ---- Threads and branches ------------------------------------------------
   // A conversation starts on its root thread. Branching at an earlier message
@@ -116,7 +117,9 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
   );
 }
 
-export function createConversationStore(): ConversationStore {
+export function createConversationStore(): ConversationStore & {
+  adoptRecordedReply(conversationId: string, threadId: string | null, reply: MessageView): void;
+} {
   const drainedQueueIds = new Map<string, Set<string>>();
 
   // Back the custom API with real Svelte stores so async updates re-render
@@ -482,26 +485,47 @@ export function createConversationStore(): ConversationStore {
       }, conversationId, queuedSource);
     },
 
+    adoptRecordedReply(conversationId, threadId, reply) {
+      const active = get(activeConversationStore);
+      if (active?.id !== conversationId || get(activeThreadIdStore) !== threadId ||
+          reply.id === undefined || reply.turn_id == null) return;
+
+      const messages = [...active.messages];
+      const recordedIndex = messages.findIndex((message) => message.id === reply.id);
+      const liveIndex = messages.findIndex((message) =>
+        message.id === undefined && message.role === "assistant" && message.turn_id === reply.turn_id);
+      if (recordedIndex >= 0) {
+        messages[recordedIndex] = reply;
+        if (liveIndex >= 0) messages.splice(liveIndex, 1);
+      } else if (liveIndex >= 0) {
+        messages[liveIndex] = reply;
+      } else {
+        const repliedAt = Date.parse(reply.timestamp);
+        const laterMessage = messages.findIndex((message) => Date.parse(message.timestamp) > repliedAt);
+        messages.splice(laterMessage < 0 ? messages.length : laterMessage, 0, reply);
+      }
+      activeConversationStore.set({ ...active, messages });
+    },
+
     replaceActiveConversationIfCurrent(conversation) {
       replaceActiveConversationIfCurrent(conversation);
     },
 
-    async refreshActiveConversation() {
-      // Called after WebSocket reconnect to reconcile any state changes
-      // that happened while the connection was down. A branch in view is
-      // re-read as that thread, so the reconciliation lands on what the
-      // person is looking at.
+    async refreshActiveConversation(shouldInstall = () => true) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation) return;
       const activeThreadId = get(activeThreadIdStore);
-      if (activeThreadId !== null) {
+      const canInstall = () => get(activeConversationStore)?.id === activeConversation.id &&
+        get(activeThreadIdStore) === activeThreadId && shouldInstall();
+      if (activeThreadId === null) {
+        const detail = await api.getConversation(activeConversation.id);
+        if (canInstall()) replaceActiveConversationIfCurrent(detail);
+      } else {
         const thread = await api.getThread(activeThreadId);
-        if (get(activeConversationStore)?.id === activeConversation.id) {
-          activeConversationStore.set({ ...activeConversation, messages: thread.messages });
+        if (canInstall()) {
+          activeConversationStore.update((current) => current && { ...current, messages: thread.messages });
         }
-        return;
       }
-      replaceActiveConversationIfCurrent(await api.getConversation(activeConversation.id));
     },
 
     async selectThread(threadId) {

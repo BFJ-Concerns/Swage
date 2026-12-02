@@ -53,6 +53,8 @@ const summaries = [
 function detail(id: string) {
   return {
     id,
+    agent_id: "gateway",
+    agent_display_name: "Swage default",
     topic_id: topic.id,
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",
@@ -265,6 +267,96 @@ describe("ambient channel control path", () => {
     });
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
   }
+
+  function mockSessionSignal() {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (handler) => { listeners.push(handler); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    return () => listeners.forEach((listener) =>
+      listener({ type: "session_updated", session_id: "conv-1" }),
+    );
+  }
+
+  it.each([
+    { sequence: "a refresh starts before the send", refreshBeforeSend: true, settleBeforeRefresh: false },
+    { sequence: "a refresh starts after the send", refreshBeforeSend: false, settleBeforeRefresh: false },
+    { sequence: "an older refresh returns after the turn settles", refreshBeforeSend: true, settleBeforeRefresh: true },
+  ])("keeps the local request when $sequence", async ({ refreshBeforeSend, settleBeforeRefresh }) => {
+    const signal = mockSessionSignal();
+    component = await mountAppOnConversation();
+    const getDetail = vi.mocked(getConversation);
+    getDetail.mockClear();
+    const { promise, resolve } = Promise.withResolvers<ReturnType<typeof detail>>();
+    getDetail.mockReturnValue(promise);
+    const requestText = () => Array.from(
+      document.querySelectorAll('[aria-label="Your message"]'),
+      (row) => row.textContent,
+    ).join("\n");
+
+    try {
+      if (refreshBeforeSend) {
+        signal();
+        expect(getDetail).toHaveBeenCalledExactlyOnceWith("conv-1");
+      }
+      await sendDraft();
+      await tick();
+      expect(wsClient.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: "send_message", content: "First message",
+      }));
+      expect(requestText()).toContain("First message");
+      if (!refreshBeforeSend) signal();
+      if (settleBeforeRefresh) {
+        const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+        const receive = wsClient.onEvent.mock.lastCall![0];
+        setStatus("connected");
+        receive({ type: "token", content: "The turn finished" });
+        receive({ type: "turn_complete", turn_id: "turn-1" });
+        setStatus("reconnecting");
+        await tick();
+        expect(document.querySelector('[aria-label="Assistant message"]')?.textContent)
+          .toContain("The turn finished");
+      }
+
+      // The detail was read before the pending socket sent the request.
+      resolve(detail("conv-1"));
+      await promise;
+      await tick();
+
+      expect(requestText()).toContain("First message");
+      expect(getDetail).toHaveBeenCalledTimes(refreshBeforeSend ? 1 : 0);
+    } finally {
+      getDetail.mockImplementation(async (id) => detail(id));
+    }
+  });
+
+  it("refreshes a turn running in another tab until it settles", async () => {
+    const signal = mockSessionSignal();
+    component = await mountAppOnConversation();
+    const initial = detail("conv-1");
+    const running = {
+      ...initial,
+      messages: [{ ...initial.messages[0], content: "Sent from another tab", turn_state: "processing" as const }],
+    };
+    vi.mocked(getConversation)
+      .mockResolvedValueOnce(running)
+      .mockResolvedValueOnce({
+        ...running,
+        messages: [
+          { ...running.messages[0], turn_state: "completed" },
+          { role: "assistant", content: "Reply from the gateway", timestamp: "2026-08-29T10:00:02Z", turn_state: "completed" },
+        ],
+      });
+
+    signal();
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Your message"]')?.textContent)
+      .toContain("Sent from another tab"));
+    signal();
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Assistant message"]')?.textContent)
+      .toContain("Reply from the gateway"));
+  });
 
   it("creates a conversation in place, leaving the user on the work surface", async () => {
     component = await mountAppOnConversation();
