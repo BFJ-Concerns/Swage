@@ -10,6 +10,8 @@
 -->
 <script lang="ts">
   import type { StepFiller } from "../protocol/StepFiller";
+  import type { EffortControl } from "../protocol/EffortControl";
+  import type { RequireApprovalEntry } from "../protocol/RequireApprovalEntry";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
   import {
     fetchTurnContext,
@@ -89,14 +91,12 @@
     return value;
   }
 
-  function sentEffort(value: unknown): string {
-    const control = object(value);
+  function sentEffort(control: EffortControl): string {
     switch (control.kind) {
-      case "level": return String(control.level);
-      case "budget": return `${String(control.tokens)} thinking tokens`;
+      case "level": return control.level;
+      case "budget": return `${control.tokens} thinking tokens`;
       case "disabled": return "Disabled";
       case "omitted": return "No effort control sent";
-      default: return "Not recorded";
     }
   }
 
@@ -113,20 +113,18 @@
 
   // A tool-permission approval entry is a tool name, or the tool with its
   // timeout settings.
-  function approvalTool(entry: unknown): string {
-    return typeof entry === "string" ? entry : String(object(entry).tool ?? "");
+  function approvalTool(entry: RequireApprovalEntry): string {
+    return typeof entry === "string" ? entry : entry.tool;
   }
 
-  function names(value: unknown): string {
-    const entries = list(value).map(approvalTool).filter((name) => name !== "");
-    return entries.length > 0 ? entries.join(", ") : "None";
+  function names(entries: Array<RequireApprovalEntry>): string {
+    const tools = entries.map(approvalTool).filter((name) => name !== "");
+    return tools.length > 0 ? tools.join(", ") : "None";
   }
 
-  const visible = $derived(object(report?.provider_visible));
-  const toolPermissions = $derived(
-    report?.effective_tool_permissions == null ? null : object(report.effective_tool_permissions),
-  );
-  const toolRoot = $derived(object(report?.tool_scope).effective_root);
+  const visible = $derived(report?.provider_visible ?? null);
+  const toolPermissions = $derived(report?.effective_tool_permissions ?? null);
+  const toolRoot = $derived(report?.tool_scope?.effective_root);
   const attempts = $derived(report?.provider_attempts ?? []);
   // The turn's latest round, and the attempt that answered it: the model
   // that served it, which after failover is not the model selected. A
@@ -136,9 +134,9 @@
     attempts.findLast((attempt) => attempt.round === lastRound && attempt.outcome === "succeeded") ?? null,
   );
   const attemptsById = $derived(new Map(attempts.map(attempt => [attempt.id, attempt])));
-  const model = $derived(object(visible.effective_model));
-  const effort = $derived(object(visible.effort));
-  const requests = $derived(list(visible.requests).map(object));
+  const model = $derived(visible?.effective_model ?? null);
+  const effort = $derived(visible?.effort ?? null);
+  const requests = $derived(visible?.requests ?? []);
   // The final concrete attempt in each round is the request that served it
   // (or the last request tried when the whole round failed).
   const fullRequests = $derived(Array.from(new Map(requests.map(request => [request.round, request])).values()));
@@ -189,20 +187,22 @@
       do not sum to the request total.
     </p>
 
-    {#if Object.keys(model).length > 0 || Object.keys(effort).length > 0 || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
+    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
       <section aria-label="Effective request">
         <h3>Effective request</h3>
-        {#if model.model_id}<p>Selected model: {String(model.model_id)}</p>{/if}
-        {#if model.provider_id}<p>Selected provider: {String(model.provider_id)}</p>{/if}
+        {#if model?.model_id}<p>Selected model: {model.model_id}</p>{/if}
+        {#if model?.provider_id}<p>Selected provider: {model.provider_id}</p>{/if}
         {#if servingAttempt}
           <p>Served by: {servingAttempt.provider} · {servingAttempt.model_id} · route {servingAttempt.route_id}</p>
           {#if servingAttempt.destination?.url}<p>Endpoint: {servingAttempt.destination.url}</p>{/if}
         {:else if attempts.length > 0}
           <p>Served by: {running ? "no attempt has answered yet" : `no attempt answered round ${lastRound}`}</p>
         {/if}
-        {#if effort.requested}<p>Effort: {String(effort.requested)} → {String(effort.clamped_to ?? effort.requested)}{effort.clamped_to ? " (clamped)" : ""}</p>{/if}
-        {#if Object.keys(effort).length > 0}<p>Sent effort: {sentEffort(effort.control)}</p>{/if}
-        {#if effort.note}<p>{String(effort.note)}</p>{/if}
+        {#if effort}
+          <p>Effort: {effort.requested} → {effort.clamped_to ?? effort.requested}{effort.clamped_to ? " (clamped)" : ""}</p>
+          <p>Sent effort: {sentEffort(effort.control)}</p>
+          {#if effort.note}<p>{effort.note}</p>{/if}
+        {/if}
         {#if report.budget != null}<p>Configured budget: {report.budget} tokens</p>{/if}
         {#if report.budget_remaining != null}<p>Remaining: {report.budget_remaining} tokens</p>{/if}
       </section>
@@ -212,21 +212,21 @@
       <section aria-label="Provider requests">
         <h3>Provider requests</h3>
         {#each fullRequests as request}
-          {@const attempt = typeof request.attempt_id === "string" ? attemptsById.get(request.attempt_id) : undefined}
+          {@const attempt = request.attempt_id != null ? attemptsById.get(request.attempt_id) : undefined}
           {@const label = requestLabel(request.attempt_id != null, attempt?.outcome)}
           {@const destination = attempt?.destination?.url}
           {#if request.request != null}
             <details>
-              <summary>{label} · round {String(request.round)}</summary>
+              <summary>{label} · round {request.round}</summary>
               {#if destination}<p>Endpoint: {destination}</p>{/if}
               <pre>{JSON.stringify(blind(request.request), null, 2)}</pre>
             </details>
           {:else}
-            <p>{label} unavailable · round {String(request.round)}</p>
+            <p>{label} unavailable · round {request.round}</p>
           {/if}
           {#if list(object(request.request).divergences).length > 0}
             <section aria-label="Request divergences">
-              <h4>Request divergences · round {String(request.round)}</h4>
+              <h4>Request divergences · round {request.round}</h4>
               <pre>{JSON.stringify(blind(object(request.request).divergences), null, 2)}</pre>
             </section>
           {/if}
@@ -265,7 +265,7 @@
           <p>Denied: {names(toolPermissions.deny)}</p>
           <p>Need approval: {names(toolPermissions.require_approval)}</p>
         {/if}
-        {#if toolRoot}<p>Workspace root: {String(toolRoot)}</p>{/if}
+        {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
       </section>
     {/if}
 

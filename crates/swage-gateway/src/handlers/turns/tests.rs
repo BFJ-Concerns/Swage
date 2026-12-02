@@ -885,9 +885,9 @@ async fn get_turn_context_returns_200_with_report() {
     let turn_id = Uuid::new_v4();
     let report = swage_protocol::client::context::AssemblyReport {
         total_tokens: 1024,
-        tool_scope: Some(serde_json::json!({
-            "effective_root": "/var/lib/swage/scratch/topics/example/sessions/example",
-        })),
+        tool_scope: Some(swage_protocol::client::context::ToolScope {
+            effective_root: "/var/lib/swage/scratch/topics/example/sessions/example".into(),
+        }),
         ..Default::default()
     };
     let report_json = serde_json::to_string(&report).unwrap();
