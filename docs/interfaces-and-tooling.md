@@ -928,8 +928,9 @@ combined:
    (which retries flaky tests) plus a separate doctest stage; setting
    `SWAGE_TEST_RUNNER=cargo` runs `cargo test --workspace --no-fail-fast`
    instead.
-9. **Projection freshness** — a `git diff` that verifies the committed
-   TypeScript bindings and JSON Schemas match what the tests just regenerated.
+9. **Projection freshness** — checks the generated documentation indexes
+   against their source pages, then checks that the committed protocol
+   projections match what the tests regenerated.
 
 When both the test suite and the projection check fail, the gate reports both
 sets of errors in a single message. CI runs the same `just verify` recipe, so

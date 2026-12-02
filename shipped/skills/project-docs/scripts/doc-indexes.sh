@@ -220,7 +220,7 @@ emit() { # emit WORKFILE TARGET
   [ -f "$1" ] || return 0
   if [ $check -eq 1 ]; then
     if ! diff -u "$2" "$1" >/dev/null 2>&1; then
-      echo "stale: $2 does not match regeneration (run scripts/doc-indexes.sh)" >&2
+      echo "stale: $2 does not match regeneration (run $0)" >&2
       status=1
     fi
   else

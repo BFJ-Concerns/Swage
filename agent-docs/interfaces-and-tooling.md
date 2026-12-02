@@ -937,7 +937,7 @@ Stages 7–8 run regardless; their results are combined.
 | 5 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
 | 6 | Clippy (`-D warnings`) | Yes |
 | 7 | Test suite (Rust, frontend, desktop smoke) | No |
-| 8 | Projection freshness (`git diff --exit-code` on generated files) | No |
+| 8 | Projection freshness (documentation index check and protocol regeneration check) | No |
 
 The Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
 variable. The Justfile defaults it to `nextest`, so `just verify` runs
