@@ -45,26 +45,6 @@ pub(crate) async fn question_place(
     })
 }
 
-/// The session a question was raised in.
-pub(crate) async fn question_session_id(
-    state: &AppState,
-    approval: &ApprovalRequest,
-) -> Result<Uuid, ApiError> {
-    let turn = state
-        .storage
-        .get_turn(approval.turn_id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("turn", approval.turn_id))?;
-    let thread = state
-        .storage
-        .get(turn.thread_id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("thread", turn.thread_id))?;
-    Ok(thread.session_id)
-}
-
 /// Keep the person's allowing answer to `approval` for the scope they
 /// chose. `Once` keeps nothing. The answer is kept as the question's own
 /// subject, so it covers what was asked, with the access that was asked.
@@ -76,7 +56,9 @@ pub(crate) async fn remember_answer(
     if scope.is_once() {
         return Ok(());
     }
-    let session_id = question_session_id(state, approval).await?;
+    let session_id = approval
+        .session_id
+        .ok_or_else(|| ApiError::not_found("question owner", approval.id))?;
     let place = question_place(state, session_id).await?;
     let Some(answer) = RememberedAnswer::given(approval.subject.clone(), scope, &place) else {
         return Err(ApiError::validation(

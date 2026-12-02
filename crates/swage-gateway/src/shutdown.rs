@@ -397,18 +397,9 @@ pub struct ApprovalRecoveryCounts {
     pub orphaned_cleaned: u64,
 }
 
-/// Settle every question left open when the gateway stopped.
-///
-/// Called during startup — before the server begins accepting connections.
-/// A question is waited on by its turn's gate in the gateway process, so no
-/// question outlives a restart: each pending one is marked Expired, with a
-/// reason that says whether its timer had run out during the downtime or
-/// the gateway restarted before anyone answered it, and its turn is
-/// Interrupted. Left pending, it would be offered to a person whose answer
-/// nothing is waiting for.
-///
-/// Also calls `cleanup_orphaned_approvals` to handle approvals whose turns
-/// were deleted while the gateway was offline.
+/// Expire questions whose turn or reply action stopped with the gateway,
+/// interrupt any waiting turn and clean up questions whose parent was lost.
+/// A session question remains pending across a restart until its deadline.
 ///
 /// Errors during individual approval/turn updates are logged and skipped
 /// (fail-open) — a single storage problem should not prevent the rest of
@@ -418,6 +409,8 @@ pub async fn recover_expired_approvals(
     storage: &dyn Storage,
     message_ttl: std::time::Duration,
 ) -> Result<ApprovalRecoveryCounts, StorageError> {
+    use swage_protocol::client::question::QuestionOwner;
+
     let mut counts = ApprovalRecoveryCounts::default();
 
     let pending = storage.list_all_pending().await?;
@@ -425,6 +418,9 @@ pub async fn recover_expired_approvals(
 
     for approval in pending {
         let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
+        if matches!(approval.owner, QuestionOwner::Session(_)) && !timed_out {
+            continue;
+        }
         let reason = if timed_out {
             "approval timed out during gateway downtime"
         } else {
@@ -456,20 +452,21 @@ pub async fn recover_expired_approvals(
         // Both policies result in Interrupted at startup — no live agent
         // exists to consume a rejection, so Processing would orphan the turn
         // permanently (blocking the conversation with TurnInProgress).
-        let target_state = TurnState::Interrupted;
-
-        if let Err(e) = storage
-            .update_turn_state(approval.turn_id, target_state)
-            .await
+        if let QuestionOwner::Turn(turn_id) = approval.owner
+            && let Err(e) = storage
+                .update_turn_state(turn_id, TurnState::Interrupted)
+                .await
         {
             warn!(
                 approval_id = %approval.id,
-                turn_id = %approval.turn_id,
+                %turn_id,
                 policy = ?approval.timeout_policy,
                 error = %e,
-                "failed to set turn to Interrupted after approval timeout"
+                "failed to interrupt the turn whose question expired"
             );
-        } else if !timed_out {
+            continue;
+        }
+        if !timed_out {
             counts.unanswered_at_restart += 1;
         } else {
             match approval.timeout_policy {
@@ -2283,7 +2280,7 @@ mod tests {
 
         let approval = storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "write_file".to_string(),

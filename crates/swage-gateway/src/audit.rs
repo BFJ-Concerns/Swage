@@ -346,8 +346,11 @@ pub async fn operator_search(
 
     if matches_kind(kind_filter, "approval") {
         for approval in state.storage.list_approvals().await? {
-            let (session_id, topic_id) =
-                session_and_topic_for_turn(state, approval.turn_id).await?;
+            let session_id = approval.session_id;
+            let topic_id = match session_id {
+                Some(id) => state.storage.get_session(id).await?.map(|s| s.topic_id),
+                None => None,
+            };
             if !matches_optional_session(session_filter, session_id) {
                 continue;
             }
@@ -620,25 +623,6 @@ async fn turn_usage(
         turn.output_tokens.unwrap_or(0),
         turn.cost_microcents.unwrap_or(0),
     )))
-}
-
-async fn session_and_topic_for_turn(
-    state: &AppState,
-    turn_id: Uuid,
-) -> Result<(Option<Uuid>, Option<Uuid>), GatewayError> {
-    let Some(turn) = state.storage.get_turn(turn_id).await? else {
-        return Ok((None, None));
-    };
-    let Some(thread) = state.storage.get(turn.thread_id).await? else {
-        return Ok((None, None));
-    };
-    let session_id = Some(thread.session_id);
-    let topic_id = state
-        .storage
-        .get_session(thread.session_id)
-        .await?
-        .map(|session| session.topic_id);
-    Ok((session_id, topic_id))
 }
 
 fn matches_kind(filter: Option<&str>, kind: &str) -> bool {

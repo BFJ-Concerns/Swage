@@ -4798,6 +4798,24 @@
         ],
         "type": "object"
       },
+      "ReplyActionRef": {
+        "description": "One invocation of a control on a stored reply.",
+        "properties": {
+          "invocation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "invocation_id",
+          "message_id"
+        ],
+        "type": "object"
+      },
       "RequireApprovalEntry": {
         "anyOf": [
           {
@@ -6726,6 +6744,44 @@
           },
           {
             "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision`, before `timeout_at` where the\nquestion has a timer.",
+            "oneOf": [
+              {
+                "properties": {
+                  "turn_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "turn_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reply_action": {
+                    "$ref": "#/components/schemas/ReplyActionRef"
+                  }
+                },
+                "required": [
+                  "reply_action"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A durable session decision that can be answered without a live waiter.",
+                "properties": {
+                  "session_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "session_id"
+                ],
+                "type": "object"
+              }
+            ],
             "properties": {
               "agent_id": {
                 "description": "Agent that raised the gate.",
@@ -6775,11 +6831,6 @@
                   "null"
                 ]
               },
-              "turn_id": {
-                "description": "Turn that triggered the approval gate.",
-                "format": "uuid",
-                "type": "string"
-              },
               "type": {
                 "const": "approval_required",
                 "type": "string"
@@ -6788,7 +6839,6 @@
             "required": [
               "type",
               "approval_id",
-              "turn_id",
               "agent_id",
               "subject",
               "offered",
