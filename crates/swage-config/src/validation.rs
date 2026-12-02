@@ -750,6 +750,19 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+        if let Some(preset) = model.generation_preset.as_deref()
+            && !config.generation.presets.contains_key(preset)
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.generation_preset")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' names generation preset '{preset}', which does not exist; define it under [generation.presets] or leave the model unbound"
+                    ),
+                },
+            ));
+        }
         if model.capabilities.output_limit == Some(0) {
             problems.push(make_problem(
                 file_path,
@@ -2359,6 +2372,46 @@ message_ttl_secs = 86400
             fields,
             ["context.diagnosis_synthesis_model"],
             "an alias resolves; an unknown name does not: {problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_model_bound_to_a_missing_preset_is_refused() {
+        let mut config = ResolvedConfig::default();
+        config
+            .providers
+            .entries
+            .insert("p".into(), crate::ProviderEndpointConfig::default());
+        config.models.default = "bound".into();
+        for (id, preset) in [("bound", "fast"), ("dangling", "missing-preset")] {
+            config.models.entries.insert(
+                id.into(),
+                crate::ModelEndpointConfig {
+                    provider_id: "p".into(),
+                    model_id: id.into(),
+                    generation_preset: Some(preset.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.generation.presets.insert(
+            "fast".into(),
+            crate::GenerationPresetConfig {
+                max_tokens: Some(64),
+                temperature: None,
+                stop_sequences: Vec::new(),
+                metadata: None,
+            },
+        );
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let fields: Vec<_> = problems
+            .iter()
+            .filter_map(|problem| problem.field_path.as_deref())
+            .collect();
+        assert_eq!(
+            fields,
+            ["models.entries.dangling.generation_preset"],
+            "{problems:?}"
         );
     }
 

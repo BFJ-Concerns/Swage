@@ -280,8 +280,10 @@ pub async fn save_settings(
         &path,
     );
     if !problems.is_empty() {
+        let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
         return Err(ApiError::validation(format!(
-            "invalid settings: {problems:?}"
+            "invalid settings: {}",
+            problems.join("; ")
         )));
     }
     if let Some(parent) = path.parent() {
@@ -721,15 +723,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
         return Err(ApiError::validation(
             "generation presets must be named".to_string(),
         ));
-    }
-    for (id, model) in &request.models {
-        if let Some(preset) = model.generation_preset.as_deref()
-            && !request.generation_presets.contains_key(preset)
-        {
-            return Err(ApiError::validation(format!(
-                "models.{id}.generation_preset: preset {preset} does not exist"
-            )));
-        }
     }
     // The declaration refuses a blank Python runtime path; whether a named
     // one exists is a fact of the gateway's own machine, checked here.
@@ -2045,6 +2038,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_binding_a_model_to_a_missing_preset_is_refused_as_the_loader_refuses_it() {
+        let swage_home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as std::sync::Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            swage_home.path().to_path_buf(),
+        );
+        let request: SaveSettingsRequest = serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
+            "default_model": "local:fast",
+            "models": {"local:fast": {
+                "provider_id": "local", "model_id": "fast-wire", "aliases": [],
+                "context_window": null, "generation_preset": "missing-preset"
+            }},
+            "generation_presets": {},
+        }))
+        .unwrap();
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("the loader would refuse the binding, so the save does");
+        assert!(
+            error.message().contains(
+                "models.entries.local:fast.generation_preset: model 'local:fast' names generation preset 'missing-preset', which does not exist"
+            ),
+            "{}",
+            error.message()
+        );
+        assert!(!global_config_path(&state.config_root).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn save_settings_hot_applies_model_runtime_without_restart() {
         let swage_home = SwageHomeGuard::new();
 
@@ -3004,7 +3035,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_settings_takes_an_empty_preset_and_refuses_a_binding_to_a_missing_one() {
+    fn validate_settings_takes_empty_presets_and_null_metadata_but_not_unnamed_presets() {
         let model = |preset: &str| ModelSettings {
             provider_id: "local".to_string(),
             model_id: "fast-wire".to_string(),
@@ -3038,18 +3069,6 @@ mod tests {
         };
         validate_settings_request(&request).expect("an empty preset the loader takes saves back");
 
-        request
-            .models
-            .insert("fast".to_string(), model("hollow-copy"));
-        let error = validate_settings_request(&request)
-            .expect_err("a binding to a missing preset is refused");
-        assert!(
-            error
-                .message()
-                .contains("models.fast.generation_preset: preset hollow-copy does not exist")
-        );
-
-        request.models.insert("fast".to_string(), model("hollow"));
         request.generation_presets.insert(" ".to_string(), empty);
         let error = validate_settings_request(&request).expect_err("an unnamed preset is refused");
         assert!(error.message().contains("generation presets must be named"));

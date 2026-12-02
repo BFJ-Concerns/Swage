@@ -219,9 +219,10 @@
     return presets;
   }
 
-  // A model bound to a preset the save withholds keeps the binding it was
-  // last saved with until that preset saves, so a saved model never names a
-  // preset the gateway does not hold.
+  // A model bound to a preset the save withholds is sent with the binding it
+  // was last saved with, unchanged, until that preset saves. A binding is
+  // never cleared on the person's behalf: one naming no preset is the
+  // gateway's to refuse, as the configuration loader refuses it.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
     for (const [id, model] of Object.entries(current.models)) {
@@ -230,8 +231,7 @@
         models[id] = model;
         continue;
       }
-      const lastBinding = last.models[id]?.generation_preset;
-      models[id] = { ...model, generation_preset: lastBinding && presets[lastBinding] ? lastBinding : null };
+      models[id] = { ...model, generation_preset: last.models[id]?.generation_preset ?? null };
     }
     return models;
   }

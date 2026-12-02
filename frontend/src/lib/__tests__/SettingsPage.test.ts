@@ -1715,6 +1715,21 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 
+  it("never rewrites a model's loaded preset binding when another setting saves", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = {};
+    settings.models["proxy:MixedCase-Model"] = { provider_id: "proxy", model_id: "MixedCase-Model", aliases: [], generation_preset: "missing-preset" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
+    judge.value = "haiku";
+    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBe("missing-preset");
+  });
+
   it("says Changes not saved while Tool bundles holds text that does not parse, across pages", async () => {
     const tab = writable<"automation" | "generation">("automation");
     const currentTab = fromStore(tab);
