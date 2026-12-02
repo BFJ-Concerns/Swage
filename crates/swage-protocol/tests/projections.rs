@@ -403,6 +403,7 @@ fn write_settings_controls() {
             "section": section,
             "panel": definition["x-settings-panel"].as_str().expect("settings panel"),
             "fields": definition["properties"],
+            "saveRoute": definition["x-settings-save-route"].as_str().expect("settings save route"),
         }));
     }
     let mut controls = serde_json::Value::from(sections);

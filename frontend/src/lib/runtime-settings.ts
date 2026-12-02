@@ -15,13 +15,35 @@ interface FieldLabels {
   "x-settings-levels": readonly string[];
 }
 
-type Field = FieldLabels & (
-  | { type: "integer"; minimum: number; maximum?: number; default: number }
-  | { type: "string"; enum?: readonly string[]; default: string }
-  | { type: "array"; items: { type: "string"; pattern?: string }; minItems?: number; default: readonly string[] }
-);
+// JSON Schema includes "null" in a scalar's types when clearing its input unsets it.
+type ScalarType<T extends string> = T | readonly (T | "null")[];
+type IntegerField = FieldLabels & {
+  type: ScalarType<"integer">; minimum?: number; maximum?: number; default: number | null;
+};
+type TextField = FieldLabels & {
+  type: ScalarType<"string">; enum?: readonly (string | null)[]; default: string | null;
+};
+type ListField = FieldLabels & {
+  type: "array"; items: { type: "string"; pattern?: string }; minItems?: number; default: readonly string[];
+};
+type Field = IntegerField | TextField | ListField;
 
-export const runtimeControls = settingsControls.flatMap(({ section, panel, fields }) =>
+export function isIntegerField(field: Field): field is IntegerField {
+  return field.type === "integer" || (Array.isArray(field.type) && field.type.includes("integer"));
+}
+
+function canClear(field: Field): boolean {
+  return Array.isArray(field.type) && field.type.includes("null");
+}
+
+export function scalarInputValue(field: Field, input: HTMLInputElement | HTMLSelectElement) {
+  if (input.value === "" && !input.validity.badInput && canClear(field)) return null;
+  return input instanceof HTMLInputElement && input.type === "number" ? input.valueAsNumber : input.value;
+}
+
+const generalSections = settingsControls.filter(({ saveRoute }) => saveRoute === "general");
+
+export const runtimeControls = generalSections.flatMap(({ section, panel, fields }) =>
   Object.entries<Field>(fields).map(([name, schema]) => ({
     section, panel, name, schema, path: `${section}.${name}` as const,
   })),
@@ -35,14 +57,16 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
   for (const { section, name, schema, path } of runtimeControls) {
     const values: Record<string, unknown> = current[section];
     const value = values[name];
-    if (schema.type === "integer") {
+    if (value == null && canClear(schema)) continue;
+    if (isIntegerField(schema)) {
       const { minimum, maximum } = schema;
-      if (typeof value !== "number" || !Number.isInteger(value) || value < minimum || (maximum != null && value > maximum)) {
+      if (typeof value !== "number" || !Number.isInteger(value) ||
+          (minimum != null && value < minimum) || (maximum != null && value > maximum)) {
         const quantity = schema["x-quantity"] ?? schema.title;
         const unit = schema["x-unit"] ? ` of ${schema["x-unit"]}` : "";
-        refusals[path] = maximum == null
-          ? `${quantity} must be a whole number${unit} of at least ${minimum}.`
-          : `${quantity} must be a whole number${unit} from ${minimum} to ${maximum}.`;
+        const bounds = minimum != null && maximum != null ? ` from ${minimum} to ${maximum}`
+          : minimum != null ? ` of at least ${minimum}` : maximum != null ? ` of at most ${maximum}` : "";
+        refusals[path] = `${quantity} must be a whole number${unit}${bounds}.`;
       }
     } else if (schema.type === "array") {
       const entries = Array.isArray(value) ? value : [];
@@ -67,7 +91,7 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
 // declared sections, since the response also carries read-only information.
 export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSettings, refusals: RuntimeRefusals) {
   const update: Partial<RuntimeSettings> = {};
-  for (const { section, fields } of settingsControls) {
+  for (const { section, fields } of generalSections) {
     const saved: Record<string, unknown> = last[section];
     const accepted = { ...current[section] };
     for (const name of Object.keys(fields)) {
@@ -80,6 +104,6 @@ export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSe
 
 /** The accepted range a field's hint opens with, where it declares a unit. */
 export function rangeHint(schema: Field): string {
-  if (schema.type !== "integer" || schema.maximum == null || !schema["x-unit"]) return "";
+  if (!isIntegerField(schema) || schema.maximum == null || !schema["x-unit"]) return "";
   return `From ${schema.minimum} to ${schema.maximum} ${schema["x-unit"]}. `;
 }

@@ -25,6 +25,7 @@ export const settingsControls = [
       }
     },
     "panel": "automation",
+    "saveRoute": "general",
     "section": "attachments"
   },
   {
@@ -41,6 +42,7 @@ export const settingsControls = [
       }
     },
     "panel": "automation",
+    "saveRoute": "general",
     "section": "judge"
   },
   {
@@ -61,6 +63,7 @@ export const settingsControls = [
       }
     },
     "panel": "automation",
+    "saveRoute": "general",
     "section": "memory"
   },
   {
@@ -96,6 +99,7 @@ export const settingsControls = [
       }
     },
     "panel": "automation",
+    "saveRoute": "general",
     "section": "sessions"
   }
 ] as const;
