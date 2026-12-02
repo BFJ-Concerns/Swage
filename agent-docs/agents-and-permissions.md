@@ -352,7 +352,11 @@ plugin and nested Python dispatchers:
   question gate (`ToolContext::ask`). Unattended turns, and turns that skip
   questions, have no gate, so the call is refused where it would have
   asked.
-- The Codex harness runs its own sandbox read-only under a read-only session.
+- The Codex harness (`codex/mod.rs`) follows the preset within the grants:
+  read-only runs its sandbox read-only and declines every command and file
+  change it asks to make; workspace writes within the workspace where a
+  write-capable tool is granted without asking; unrestricted runs it
+  without its sandbox (`danger-full-access`) under the same condition.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 A switch to unrestricted without a remembered answer raises a question the
