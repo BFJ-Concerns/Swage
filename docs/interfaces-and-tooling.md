@@ -1154,7 +1154,8 @@ reaches the session only through the host API — `swage.callTool(name,
 arguments)` under the `tools` grant, which runs the named tool through the
 session's own dispatcher with the session's grants, approvals and record, and
 `swage.log(message)`. A handler's parameters are the model's arguments; its
-second argument carries the session, agent, call id and working directory.
+second argument carries the session, agent, call id and working directory,
+and the plugin's saved `settings`.
 A call ends when the isolate is idle, not when the handler's promise
 settles: work a handler starts and does not await still completes inside
 that call, and a failure in it is that call's failure. An isolate that
@@ -1279,8 +1280,10 @@ revision and section label, and each field's label and value, the prior state
 saying whether its values were saved or the defaults. A later revision keeps each saved value
 whose field it still declares with the same type, and reads its declared
 default for the rest. Each isolate handler receives these values in its
-second argument as `context.settings[section][field]`. A queued invocation
-keeps the values it received.
+second argument as `context.settings[section][field]`, a provider
+adapter's functions included, whose context carries the settings alone
+since they serve no session. A queued invocation keeps the values it
+received.
 
 This package appends the selected reply and an optional note to a file
 chosen in settings.
