@@ -240,6 +240,23 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].hitl?.timeout).toBeNull();
   });
 
+  it("says which kinds of question keep their own timer when the timer for every kind is cleared", async () => {
+    const settings = configuredProvider();
+    settings.hitl = { timeout: 30, timeout_policy: "reject", location: { timeout: 60 } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    expect(document.querySelector(".kind-timers")).toBeNull();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const note = document.querySelector(".kind-timers")?.textContent ?? "";
+    expect(note).toContain("a location outside the granted ones");
+    expect(note).not.toContain("a tool's call");
+  });
+
   function configuredProvider(source: "environment" | "stored" | "none" = "none"): SettingsResponse {
     const settings = emptySettings();
     settings.providers.proxy = { protocol: "openai", display_name: "Homelab proxy", base_url: "https://Proxy.Example/v1", api_key_secret_ref: source === "stored" ? "secret:existing" : null, api_key_env: source === "environment" ? "PROXY_KEY" : null, has_credential: source !== "none" };

@@ -204,11 +204,10 @@ pub struct PartialHitlConfig {
     pub timeout: Option<u64>,
     /// Override for the action taken when a question's timer runs out.
     pub timeout_policy: Option<ApprovalTimeoutPolicy>,
-    /// Overrides for one kind of question's timer, each replacing the
-    /// table below it whole.
+    /// Overrides for one kind of question's timer, each field overlaying
+    /// the same field of the table below it.
     pub tool_call: Option<crate::model::QuestionTimerConfig>,
     pub location: Option<crate::model::QuestionTimerConfig>,
-    pub site: Option<crate::model::QuestionTimerConfig>,
     pub unsandboxed: Option<crate::model::QuestionTimerConfig>,
 }
 
@@ -438,7 +437,6 @@ impl From<ResolvedConfig> for PartialConfig {
                 timeout_policy: Some(hitl.timeout_policy),
                 tool_call: hitl.tool_call,
                 location: hitl.location,
-                site: hitl.site,
                 unsandboxed: hitl.unsandboxed,
             }),
             communication: Some(PartialCommunicationConfig {
@@ -580,14 +578,24 @@ impl_merge_overlay!(PartialOutputConfig {
     schema,
     max_retries,
 });
-impl_merge_overlay!(PartialHitlConfig {
+impl_merge_overlay!(crate::model::QuestionTimerConfig {
     timeout,
     timeout_policy,
-    tool_call,
-    location,
-    site,
-    unsandboxed,
 });
+
+// A kind's timer overlays field by field, like the section around it, so a
+// layer that changes only a kind's policy keeps the timer it inherits.
+impl MergeOverlay for PartialHitlConfig {
+    fn merge_overlay(self, overlay: Self) -> Self {
+        Self {
+            timeout: overlay.timeout.or(self.timeout),
+            timeout_policy: overlay.timeout_policy.or(self.timeout_policy),
+            tool_call: merge_overlay_section(self.tool_call, overlay.tool_call),
+            location: merge_overlay_section(self.location, overlay.location),
+            unsandboxed: merge_overlay_section(self.unsandboxed, overlay.unsandboxed),
+        }
+    }
+}
 impl_merge_overlay!(PartialSchedulingConfig {
     run_history_max_age_days,
     run_history_max_per_schedule,
@@ -851,7 +859,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                 timeout_policy: h.timeout_policy.unwrap_or(dh.timeout_policy),
                 tool_call: h.tool_call.or(dh.tool_call),
                 location: h.location.or(dh.location),
-                site: h.site.or(dh.site),
                 unsandboxed: h.unsandboxed.or(dh.unsandboxed),
             }
         },
@@ -1080,6 +1087,8 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
 mod tests {
     use super::*;
     use crate::model::ContextTransferField;
+    use swage_core::QuestionTimer;
+    use swage_protocol::client::question::QuestionKind;
 
     fn partial_with_server_host(host: &str) -> PartialConfig {
         PartialConfig {
@@ -1888,6 +1897,22 @@ mod tests {
             resolved.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Interrupt,
             "agent policy wins"
+        );
+    }
+
+    #[test]
+    fn a_layer_changing_a_kinds_policy_keeps_its_inherited_timer() {
+        let install: PartialConfig =
+            toml::from_str("[hitl.location]\ntimeout = 60\ntimeout_policy = \"reject\"\n").unwrap();
+        let topic: PartialConfig =
+            toml::from_str("[hitl.location]\ntimeout_policy = \"interrupt\"\n").unwrap();
+        let resolved = resolve(merge_partial(install, topic));
+        assert_eq!(
+            resolved.hitl.timer_for(QuestionKind::Location),
+            Some(QuestionTimer {
+                after: std::time::Duration::from_secs(60),
+                policy: ApprovalTimeoutPolicy::Interrupt,
+            })
         );
     }
 

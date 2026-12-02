@@ -251,7 +251,6 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "timeout_policy",
             "tool_call",
             "location",
-            "site",
             "unsandboxed",
         ],
         // context_transfer is a dynamic sub-table — field-level validation
@@ -369,7 +368,7 @@ fn check_field_type(
         // [hitl] — human-in-the-loop settings
         ("hitl", "timeout") => ("integer", matches!(value, Value::Integer(_))),
         ("hitl", "timeout_policy") => ("string", matches!(value, Value::String(_))),
-        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
+        ("hitl", "tool_call" | "location" | "unsandboxed") => {
             ("table", matches!(value, Value::Table(_)))
         }
         // [communication] — inter-agent messaging settings
@@ -564,8 +563,9 @@ fn check_field_semantics(
         }
         ("hitl", "timeout_policy") => {
             if let Value::String(policy) = value {
+                // The spellings the loader reads, exactly: it does not fold case.
                 const VALID: &[&str] = &["reject", "interrupt"];
-                if !VALID.contains(&policy.to_lowercase().as_str()) {
+                if !VALID.contains(&policy.as_str()) {
                     problems.push(make_problem(
                         file_path,
                         Some(field_path.to_string()),
@@ -695,7 +695,7 @@ fn check_field_semantics(
                 ));
             }
         }
-        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
+        ("hitl", "tool_call" | "location" | "unsandboxed") => {
             if let Value::Table(table) = value {
                 problems.extend(validate_question_timer_table(table, file_path, field_path));
             }
@@ -2489,6 +2489,20 @@ allowed_fields = ["user"]
                 .any(|p| matches!(&p.kind, ConfigProblemKind::SemanticError { .. })),
             "'explode' is not a valid timeout policy"
         );
+    }
+
+    #[test]
+    fn hitl_timeout_policy_takes_only_the_spellings_the_loader_reads() {
+        for toml in [
+            "[hitl]\ntimeout_policy = \"Reject\"",
+            "[hitl.location]\ntimeout_policy = \"INTERRUPT\"",
+        ] {
+            assert!(
+                parse_and_validate(toml, &path("config.toml")).is_err(),
+                "{toml} must be refused, as the loader refuses it"
+            );
+        }
+        assert!(parse_and_validate("[hitl.site]\ntimeout = 5", &path("config.toml")).is_err());
     }
 
     #[test]

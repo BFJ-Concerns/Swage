@@ -2341,16 +2341,6 @@
             }
           ]
         },
-        "site": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/QuestionTimerConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "timeout": {
           "description": "Seconds a question waits before `timeout_policy` is applied; absent,\nit waits until answered.",
           "format": "uint64",

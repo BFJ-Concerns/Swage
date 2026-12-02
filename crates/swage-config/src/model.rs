@@ -634,10 +634,6 @@ pub struct HitlConfig {
     /// The timer for a question about a location outside the granted ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<QuestionTimerConfig>,
-    /// The timer for a question about a site the browser has not been
-    /// allowed on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site: Option<QuestionTimerConfig>,
     /// The timer for the question whether to run without the sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<QuestionTimerConfig>,
@@ -681,7 +677,9 @@ impl HitlConfig {
         match kind {
             QuestionKind::ToolCall => self.tool_call.as_ref(),
             QuestionKind::Location => self.location.as_ref(),
-            QuestionKind::Site => self.site.as_ref(),
+            // Nothing asks about a site yet, so a site question has no
+            // timer setting of its own and takes the one for every kind.
+            QuestionKind::Site => None,
             QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
         }
     }

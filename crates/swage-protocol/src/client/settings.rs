@@ -381,9 +381,6 @@ pub struct HitlConfig {
     pub location: Option<QuestionTimerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub site: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub unsandboxed: Option<QuestionTimerConfig>,
 }
 

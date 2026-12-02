@@ -818,14 +818,9 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     if let Some(hitl) = &request.hitl
         && std::iter::once(hitl.timeout)
             .chain(
-                [
-                    &hitl.tool_call,
-                    &hitl.location,
-                    &hitl.site,
-                    &hitl.unsandboxed,
-                ]
-                .into_iter()
-                .map(|timer| timer.as_ref().and_then(|timer| timer.timeout)),
+                [&hitl.tool_call, &hitl.location, &hitl.unsandboxed]
+                    .into_iter()
+                    .map(|timer| timer.as_ref().and_then(|timer| timer.timeout)),
             )
             .any(|timeout| timeout == Some(0))
     {
@@ -1015,7 +1010,6 @@ fn apply_runtime_settings_to_partial(
             timeout_policy: Some(hitl.timeout_policy),
             tool_call: hitl.tool_call,
             location: hitl.location,
-            site: hitl.site,
             unsandboxed: hitl.unsandboxed,
         });
     }
@@ -3419,7 +3413,6 @@ mod tests {
             timeout_policy: swage_protocol::client::settings::ApprovalTimeoutPolicy::Reject,
             tool_call: None,
             location: None,
-            site: None,
             unsandboxed: None,
         });
         let error = validate_settings_request(&request).expect_err("zero HITL timeout is invalid");
