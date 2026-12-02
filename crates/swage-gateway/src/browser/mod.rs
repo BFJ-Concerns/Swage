@@ -33,6 +33,7 @@ use swage_core::ToolError;
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
+use swage_tool::session_policy::TurnCallPolicy;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -108,10 +109,12 @@ enum SiteAuthority {
     /// No site policy applies: every destination the address checks pass
     /// opens.
     Open,
-    /// The hosts decided so far and, while a call runs, where to ask about
-    /// another. With no call running, an undecided host is refused.
+    /// The hosts decided so far, the call policy that decided them and,
+    /// while a call runs, where to ask about another. With no call running,
+    /// an undecided host is refused.
     Decided {
         hosts: HashSet<String>,
+        policy: TurnCallPolicy,
         asker: Option<tokio::sync::mpsc::UnboundedSender<SiteRequest>>,
     },
 }
@@ -346,29 +349,51 @@ impl BrowserHost {
 
     /// Decide each site `session_id`'s page goes on to by asking `asker`,
     /// until the returned hold is dropped. Each top-level request to a host
-    /// neither configured nor decided waits, unsent, for the answer. A
-    /// `fresh` hold forgets the hosts decided before it.
+    /// neither configured nor decided waits, unsent, for the answer. Hosts
+    /// decided before are kept only for a hold that is not `fresh` and runs
+    /// under the same call `policy` that decided them, so a changed preset
+    /// or attendance decides every site again.
     pub fn hold_sites(
         &self,
         session_id: &str,
         asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
         fresh: bool,
+        policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
         let hosts = match authorities.remove(session_id) {
-            Some(SiteAuthority::Decided { hosts, .. }) if !fresh => hosts,
+            Some(SiteAuthority::Decided {
+                hosts,
+                policy: decided_under,
+                ..
+            }) if !fresh && decided_under == policy => hosts,
             _ => HashSet::new(),
         };
         authorities.insert(
             session_id.to_string(),
             SiteAuthority::Decided {
                 hosts,
+                policy,
                 asker: Some(asker),
             },
         );
         SiteHold {
             authorities: Arc::clone(&self.sites),
             session_id: session_id.to_string(),
+        }
+    }
+
+    /// Forget the sites decided for `session_id`'s page, as when its preset
+    /// changes: until a call decides them again, its page opens only the
+    /// configured hosts.
+    pub fn forget_sites(&self, session_id: &str) {
+        if let Some(SiteAuthority::Decided { hosts, .. }) = self
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(session_id)
+        {
+            hosts.clear();
         }
     }
 
@@ -1778,8 +1803,117 @@ fn browser_error(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::chromium_command;
+
+    pub(crate) mod sites {
+        use std::sync::Arc;
+
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        use super::super::{BrowserConfig, BrowserHost, Hop, SiteGate, SiteRequest};
+
+        /// A public address literal, so the address checks pass without a
+        /// lookup.
+        pub(crate) const PAGE: &str = "http://93.184.216.34/next";
+
+        pub(crate) fn policy(
+            preset: PermissionPreset,
+            attendance: TurnAttendance,
+        ) -> TurnCallPolicy {
+            TurnCallPolicy {
+                session: SessionPolicy {
+                    preset,
+                    sandbox_enabled: true,
+                    skip_questions: false,
+                    allow_unanswered_unattended: false,
+                },
+                attendance,
+                sandboxed: true,
+            }
+        }
+
+        pub(crate) fn host(root: &std::path::Path) -> Arc<BrowserHost> {
+            BrowserHost::new(BrowserConfig {
+                binary_path: None,
+                profile_root: root.join("profiles"),
+                page_idle: std::time::Duration::from_secs(30),
+                process_idle: std::time::Duration::from_secs(30),
+                max_snapshot_bytes: 40_000,
+                screenshots: swage_config::BrowserScreenshotPolicy::Off,
+                allow_hosts: Vec::new(),
+            })
+        }
+
+        /// Decide one hop of `session`'s page while a call holds its sites
+        /// under `policy`, answering with `outcome`: whether it went on, and
+        /// how many questions it raised.
+        pub(crate) async fn hop(
+            browser: &BrowserHost,
+            session: &str,
+            policy: TurnCallPolicy,
+            outcome: Result<(), String>,
+        ) -> (bool, usize) {
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel::<SiteRequest>();
+            let _hold = browser.hold_sites(session, asker, false, policy);
+            let decider = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: session.into(),
+                authorities: Arc::clone(&browser.sites),
+                configured: Vec::new(),
+            };
+            let answering = tokio::spawn(async move {
+                let mut asked = 0;
+                while let Some(request) = requests.recv().await {
+                    asked += 1;
+                    request.answer(outcome.clone());
+                }
+                asked
+            });
+            let went_on = decider.decide(PAGE).await.is_none();
+            drop(_hold);
+            drop(decider);
+            (went_on, answering.await.unwrap())
+        }
+
+        /// A site decided under one call policy is kept only while that
+        /// policy holds: after a switch, the page's next hop there is decided
+        /// again, and between calls a switched session's page opens nothing
+        /// undecided.
+        #[tokio::test]
+        async fn a_site_decided_under_one_preset_is_decided_again_under_another() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let unrestricted = policy(PermissionPreset::Unrestricted, TurnAttendance::Attended);
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Unattended);
+
+            assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
+            assert_eq!(
+                hop(&browser, "page", unrestricted, Err("unused".into())).await,
+                (true, 0),
+                "the same policy keeps the sites it decided"
+            );
+            assert_eq!(
+                hop(&browser, "page", workspace, Err("refused".into())).await,
+                (false, 1),
+                "another policy decides the site again"
+            );
+
+            assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
+            browser.forget_sites("page");
+            let idle = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: "page".into(),
+                authorities: Arc::clone(&browser.sites),
+                configured: Vec::new(),
+            };
+            assert!(
+                idle.decide(PAGE).await.is_some(),
+                "with no call running, a forgotten site is refused"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn failed_browser_launch_explains_recovery() {

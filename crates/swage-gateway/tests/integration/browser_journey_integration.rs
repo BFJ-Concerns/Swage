@@ -165,6 +165,20 @@ impl Drop for CrossSiteFixture {
     }
 }
 
+/// The call policy of an attended turn in an unrestricted session.
+fn unrestricted() -> swage_tool::session_policy::TurnCallPolicy {
+    swage_tool::session_policy::TurnCallPolicy {
+        session: swage_tool::session_policy::SessionPolicy {
+            preset: swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        },
+        attendance: swage_tool::session_policy::TurnAttendance::Attended,
+        sandboxed: false,
+    }
+}
+
 /// The hosts and addresses a page asked about, in order.
 type AskedSites = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
@@ -206,7 +220,7 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
 
     // A refused redirect is never sent.
     let (asker, asked) = answer_sites(Err("refused here".into()));
-    let hold = host.hold_sites("cross-site", asker, true);
+    let hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let error = host
         .navigate("cross-site", &fixture.url("/away"))
         .await
@@ -223,7 +237,7 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     // allowed site still meets the address checks, which refuse a loopback
     // host that is not configured, so nothing lands here either.
     let (asker, asked) = answer_sites(Ok(()));
-    let _hold = host.hold_sites("cross-site", asker, true);
+    let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let form = host
         .navigate("cross-site", &fixture.url("/form"))
         .await
@@ -255,7 +269,7 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     config.allow_hosts.push("localhost".into());
     let host = BrowserHost::new(config);
     let (asker, _) = answer_sites(Ok(()));
-    let _hold = host.hold_sites("cross-site", asker, true);
+    let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let form = host
         .navigate("cross-site", &fixture.url("/form"))
         .await
@@ -1095,7 +1109,7 @@ async fn live_form_post_to_a_decided_site_keeps_its_body() {
     let temp = TempDir::new().expect("tempdir");
     let host = BrowserHost::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
     let (asker, asked) = answer_sites(Ok(()));
-    let _hold = host.hold_sites("live-post", asker, true);
+    let _hold = host.hold_sites("live-post", asker, true, unrestricted());
     let form = host
         .navigate("live-post", &format!("http://127.0.0.1:{port}/form"))
         .await

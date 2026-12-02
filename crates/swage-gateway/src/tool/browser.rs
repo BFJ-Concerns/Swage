@@ -177,7 +177,7 @@ async fn decide_site(
 /// site it reaches while the request waits unsent (`decide_site`), so that
 /// an allowed request — a form's POST included — goes on unchanged. A
 /// `fresh` action decides every site again; one on an open page keeps the
-/// sites already decided for it. Outside a turn's policy the page opens
+/// sites already decided for it under the same call policy. Outside a turn's policy the page opens
 /// every site the address checks pass.
 async fn with_site_decisions<T>(
     browser: &BrowserHost,
@@ -186,16 +186,16 @@ async fn with_site_decisions<T>(
     fresh: bool,
     action: impl std::future::Future<Output = Result<T, ToolError>>,
 ) -> Result<T, ToolError> {
-    let governed = ctx
+    let policy = ctx
         .as_any()
         .downcast_ref::<GatewayToolContext>()
-        .is_some_and(|gateway| gateway.call_policy().is_some());
-    if !governed {
+        .and_then(GatewayToolContext::call_policy);
+    let Some(policy) = policy else {
         browser.open_sites(ctx.session_id());
         return action.await;
-    }
+    };
     let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let _hold = browser.hold_sites(ctx.session_id(), asker, fresh);
+    let _hold = browser.hold_sites(ctx.session_id(), asker, fresh, policy);
     let mut action = std::pin::pin!(action);
     loop {
         tokio::select! {
