@@ -32,43 +32,26 @@ pub fn configuration_hierarchy(
     hierarchy
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Try to read and parse a config file. Returns `Some(partial)` on success,
-/// `None` if the file doesn't exist (silently skipped), and appends any
-/// validation problems to `problems`.
-fn try_load_file(
+/// Read one config file with its scope's validation. An absent file
+/// contributes no settings.
+pub fn load_config_layer(
     path: &Path,
     level: &HierarchyLevel,
-    problems: &mut Vec<ConfigProblem>,
-) -> Option<PartialConfig> {
-    if !path.exists() {
-        return None;
-    }
-
+) -> Result<Option<PartialConfig>, Vec<ConfigProblem>> {
     let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            problems.push(ConfigProblem {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(vec![ConfigProblem {
                 file_path: path.to_path_buf(),
                 field_path: None,
                 kind: ConfigProblemKind::DiscoveryError {
-                    message: format!("failed to read config file: {e}"),
+                    message: format!("failed to read config file: {error}"),
                 },
-            });
-            return None;
+            }]);
         }
     };
-
-    match validation::parse_and_validate_at_level(&content, path, level) {
-        Ok(partial) => Some(partial),
-        Err(errs) => {
-            problems.extend(errs);
-            None
-        }
-    }
+    validation::parse_and_validate_at_level(&content, path, level).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -189,12 +172,16 @@ fn resolve_layers(
     };
     for (level, directory) in layers {
         let path = directory.join("config.toml");
-        if let Some(partial) = try_load_file(&path, level, &mut problems) {
-            has_layer_config = true;
-            config_chain.push(partial);
-            if *level != HierarchyLevel::Global {
-                problems.extend(layer_problems(&config_chain, &path));
+        match load_config_layer(&path, level) {
+            Ok(Some(partial)) => {
+                has_layer_config = true;
+                config_chain.push(partial);
+                if *level != HierarchyLevel::Global {
+                    problems.extend(scoped_overlay_problems(&config_chain, &path));
+                }
             }
+            Ok(None) => {}
+            Err(errors) => problems.extend(errors),
         }
     }
 
@@ -242,8 +229,9 @@ fn resolve_layers(
 /// merged over the layers beneath it, named against that layer's file. A
 /// topic or agent file is sparse: a field it leaves out is inherited, so its
 /// values are judged only in the configuration they produce. A refusal the
-/// layers beneath already held belongs to them, not to this file.
-fn layer_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
+/// layers beneath already held belongs to them, not to this file. The chain
+/// includes the overlay under test as its last element.
+pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
     let runtime_problems = |layers: &[PartialConfig]| {
         layers
             .iter()
@@ -254,7 +242,10 @@ fn layer_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
             .resolve()
             .problems()
     };
-    let inherited = runtime_problems(&chain[..chain.len() - 1]);
+    let Some((_, ancestors)) = chain.split_last() else {
+        return Vec::new();
+    };
+    let inherited = runtime_problems(ancestors);
     runtime_problems(chain)
         .into_iter()
         .filter(|problem| !inherited.contains(problem))
