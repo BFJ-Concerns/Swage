@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buttonContaining } from "./fixtures/buttons";
 import { flushSync, mount, unmount } from "svelte";
 import { compile } from "svelte/compiler";
 import defaultModelSource from "../components/settings/ProviderDefaultModel.svelte?raw";
@@ -84,16 +85,6 @@ function buttonNamed(name: string): HTMLButtonElement {
     (candidate) => candidate.textContent?.trim() === name,
   );
   if (!button) throw new Error(`Button not found: ${name}\n${document.body.textContent ?? ""}`);
-  return button as HTMLButtonElement;
-}
-
-function buttonContaining(text: string): HTMLButtonElement {
-  const button = Array.from(document.querySelectorAll("button")).find((candidate) =>
-    candidate.textContent?.includes(text),
-  );
-  if (!button) {
-    throw new Error(`Button not found containing: ${text}\n${document.body.textContent ?? ""}`);
-  }
   return button as HTMLButtonElement;
 }
 

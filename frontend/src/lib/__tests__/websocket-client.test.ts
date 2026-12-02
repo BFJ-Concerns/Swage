@@ -23,103 +23,25 @@ import type { ServerEvent } from "../types";
 import { createWebSocketClient } from "../api/websocket";
 import * as conversationsApi from "../api/conversations";
 import { ApiError } from "../api/error";
+import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
-
-// ---------------------------------------------------------------------------
-// Mock WebSocket
-// ---------------------------------------------------------------------------
-
-// Plain objects stand in for CloseEvent/MessageEvent so the tests run in a
-// standard node environment without needing jsdom.
-
-class MockWebSocket {
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSING = 2;
-  static CLOSED = 3;
-
-  /** Ordered list of all instances created during a test — newest is last. */
-  static instances: MockWebSocket[] = [];
-
-  static reset() {
-    MockWebSocket.instances = [];
-  }
-
-  url: string;
-  readyState = MockWebSocket.CONNECTING;
-  sentMessages: string[] = [];
-
-  onopen: ((e: unknown) => void) | null = null;
-  onclose: ((e: unknown) => void) | null = null;
-  onerror: ((e: unknown) => void) | null = null;
-  onmessage: ((e: unknown) => void) | null = null;
-
-  constructor(url: string) {
-    this.url = url;
-    MockWebSocket.instances.push(this);
-  }
-
-  send(data: string): void {
-    this.sentMessages.push(data);
-  }
-
-  close(code = 1000, _reason = ""): void {
-    this.readyState = MockWebSocket.CLOSED;
-    this.onclose?.({ code, wasClean: code === 1000 });
-  }
-
-  // ---- Test simulation helpers ----
-
-  /** Simulate the server accepting the connection. */
-  simulateOpen(): void {
-    this.readyState = MockWebSocket.OPEN;
-    this.onopen?.({});
-  }
-
-  /** Simulate a valid server message. */
-  simulateMessage(data: unknown): void {
-    this.onmessage?.({ data: JSON.stringify(data) });
-  }
-
-  /** Simulate a raw (potentially malformed) message. */
-  simulateRawMessage(raw: string): void {
-    this.onmessage?.({ data: raw });
-  }
-
-  /** Simulate an unexpected connection drop after being open. */
-  simulateUnexpectedClose(code = 1006): void {
-    this.readyState = MockWebSocket.CLOSED;
-    this.onclose?.({ code, wasClean: false });
-  }
-
-  /** Simulate an error event (always followed by close in real WS). */
-  simulateError(): void {
-    this.onerror?.({});
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Setup / teardown
 // ---------------------------------------------------------------------------
 
 beforeEach(() => {
-  // Replace the global WebSocket with the mock before each test.
-  vi.stubGlobal("WebSocket", MockWebSocket);
-  MockWebSocket.reset();
+  installMockWebSocket();
   vi.spyOn(conversationsApi, "getConversation").mockRejectedValue(new TypeError("Network unavailable"));
   vi.useFakeTimers();
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-
-// Convenience: get the most recently created MockWebSocket instance.
-function latestWs(): MockWebSocket {
-  return MockWebSocket.instances[MockWebSocket.instances.length - 1];
-}
 
 // ---------------------------------------------------------------------------
 // connect()

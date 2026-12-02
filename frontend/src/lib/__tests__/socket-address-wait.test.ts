@@ -13,6 +13,7 @@ import { createWebSocketClient } from "../api/websocket";
 import { createWorkSurfaceChannel } from "../api/work-surface";
 import * as conversationsApi from "../api/conversations";
 import type { ServerEvent } from "../types";
+import { MockWebSocket, installMockWebSocket } from "./fixtures/websocket";
 
 interface Read {
   path: string;
@@ -27,40 +28,9 @@ vi.mock("../api/gateway-socket", () => ({
     new Promise<string>((resolve, reject) => reads.push({ path, resolve, reject })),
 }));
 
-class FakeSocket {
-  static instances: FakeSocket[] = [];
-  static CONNECTING = 0;
-  static OPEN = 1;
-  readyState = FakeSocket.CONNECTING;
-  sent: string[] = [];
-  onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-
-  constructor(public url: string) {
-    FakeSocket.instances.push(this);
-  }
-
-  send(data: string): void {
-    this.sent.push(data);
-  }
-
-  close(): void {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-
-  open(): void {
-    this.readyState = FakeSocket.OPEN;
-    this.onopen?.();
-  }
-}
-
 beforeEach(() => {
   reads.length = 0;
-  FakeSocket.instances = [];
-  vi.stubGlobal("WebSocket", FakeSocket);
+  installMockWebSocket();
   vi.spyOn(conversationsApi, "getConversation").mockRejectedValue(new TypeError("offline"));
   vi.useFakeTimers();
 });
@@ -78,15 +48,15 @@ describe("the conversation socket while its address is read", () => {
     client.onEvent((event) => errors.push(event));
     client.connect("conversation-a");
     client.send({ type: "send_message", content: "hello" });
-    expect(FakeSocket.instances).toHaveLength(0);
+    expect(MockWebSocket.instances).toHaveLength(0);
     expect(errors).toHaveLength(0);
 
     reads[0].resolve("ws://gateway/api/conversations/conversation-a/ws?page_token=t");
     await vi.advanceTimersByTimeAsync(0);
-    FakeSocket.instances[0].open();
+    MockWebSocket.instances[0].simulateOpen();
 
-    expect(FakeSocket.instances[0].url).toContain("page_token=t");
-    expect(FakeSocket.instances[0].sent.some((frame) => frame.includes("hello"))).toBe(true);
+    expect(MockWebSocket.instances[0].url).toContain("page_token=t");
+    expect(MockWebSocket.instances[0].sentMessages.some((frame) => frame.includes("hello"))).toBe(true);
   });
 
   it("dials only the conversation connected last when an earlier read settles late", async () => {
@@ -98,7 +68,7 @@ describe("the conversation socket while its address is read", () => {
     reads[0].resolve("ws://gateway/a");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(FakeSocket.instances.map((socket) => socket.url)).toEqual(["ws://gateway/b"]);
+    expect(MockWebSocket.instances.map((socket) => socket.url)).toEqual(["ws://gateway/b"]);
   });
 
   it("treats a failed read as a failed open: the held message fails and the read is retried", async () => {
@@ -127,7 +97,7 @@ describe("the conversation socket while its address is read", () => {
     reads[0].resolve("ws://gateway/a");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(FakeSocket.instances).toHaveLength(0);
+    expect(MockWebSocket.instances).toHaveLength(0);
   });
 });
 
@@ -137,7 +107,7 @@ describe("the work-surface channel while its address is read", () => {
     closedEarly.close();
     reads[0].resolve("ws://gateway/api/work-surface/ws");
     await vi.advanceTimersByTimeAsync(0);
-    expect(FakeSocket.instances).toHaveLength(0);
+    expect(MockWebSocket.instances).toHaveLength(0);
 
     const channel = createWorkSurfaceChannel();
     reads[1].reject(new Error("gateway unreachable"));
