@@ -7,6 +7,7 @@
   reaches the control through the gateway's session signal.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import ApprovalCard from "./ApprovalCard.svelte";
   import { getPermissionPreset, switchPermissionPreset } from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
@@ -44,22 +45,41 @@
     }
   }
 
+  let activeSessionId: string | null = null;
+  let responseVersion = 0;
+  let switching = false;
+  let refreshAfterSwitch = false;
+
+  function isCurrent(id: string, version: number): boolean {
+    return id === activeSessionId && version === responseVersion;
+  }
+
   function reread(id: string): void {
+    if (id !== activeSessionId) return;
+    // Signals can arrive while a switch is being committed. Read after
+    // settling the latest selection so an earlier snapshot cannot replace it.
+    if (switching) {
+      refreshAfterSwitch = true;
+      return;
+    }
+    const version = ++responseVersion;
     getPermissionPreset(id)
-      .then((response) => { if (id === sessionId) settle(response); })
-      // The shown preset stands until a read succeeds; a switch reports its
-      // own failure.
-      .catch((err: unknown) => { console.warn("Could not read the session's preset:", err); });
+      .then((response) => { if (isCurrent(id, version)) settle(response); })
+      .catch((err: unknown) => {
+        if (isCurrent(id, version)) console.warn("Could not read the session's preset:", err);
+      });
   }
 
   $effect(() => {
     const id = sessionId;
+    const seed = untrack(() => initial);
+    activeSessionId = id;
+    preset = seed ?? null;
+    selected = seed ?? "workspace";
     pending = null;
     error = null;
-    if (initial) {
-      preset = initial;
-      selected = initial;
-    }
+    switching = false;
+    refreshAfterSwitch = false;
     reread(id);
     const channel = openChannel();
     channel.onSignal((event) => {
@@ -68,16 +88,36 @@
       }
     });
     channel.onReconnect(() => reread(id));
-    return () => channel.close();
+    return () => {
+      activeSessionId = null;
+      responseVersion++;
+      channel.close();
+    };
   });
 
   async function request(next: PermissionPreset): Promise<void> {
+    const id = activeSessionId;
+    if (id === null) return;
+    const version = ++responseVersion;
+    switching = true;
     error = null;
     try {
-      settle(await switchPermissionPreset(sessionId, { preset: next }));
+      const response = await switchPermissionPreset(id, { preset: next });
+      if (isCurrent(id, version)) settle(response);
     } catch (err) {
-      selected = preset ?? selected;
-      error = err instanceof Error ? err.message : "Could not switch the preset.";
+      if (isCurrent(id, version)) {
+        selected = preset ?? selected;
+        error = err instanceof Error ? err.message : "Could not switch the preset.";
+        refreshAfterSwitch = true;
+      }
+    } finally {
+      if (isCurrent(id, version)) {
+        switching = false;
+        if (refreshAfterSwitch) {
+          refreshAfterSwitch = false;
+          reread(id);
+        }
+      }
     }
   }
 </script>
