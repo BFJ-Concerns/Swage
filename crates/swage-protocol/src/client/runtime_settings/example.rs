@@ -1,10 +1,12 @@
 //! A single file table and read member can have two save routes.
 
 use super::save::{GeneralSettingsSave, declare_section};
-use crate::client::settings::{ApprovalTimeoutPolicy, ContextTransferField};
+use crate::client::settings::{ApprovalTimeoutPolicy, ContextTransferField, RequireApprovalEntry};
+use crate::client::settings_section::SettingsSection;
+use std::collections::BTreeMap;
 
 declare_section! {
-    section exchange in "automation" as Exchange / PartialExchange {
+    section forwarding as Forwarding / PartialForwarding {
         /// Fallback action when an answer is late.
         policy: Option<ApprovalTimeoutPolicy> = None => {
             label: "Fallback action", levels: [Global, Topic]
@@ -13,13 +15,23 @@ declare_section! {
         roles: Vec<ContextTransferField> = vec![] => {
             label: "Message roles", levels: [Global, Topic]
         },
+        /// Named sets of roles.
+        groups: BTreeMap<String, Vec<ContextTransferField>> = BTreeMap::new(),
     }
     scoped_security {
         /// Operations that need a person's approval.
-        approvals: Vec<String> = vec![] => {
+        approvals: Vec<RequireApprovalEntry> = vec![] => {
             label: "Require approval", levels: [Global, Topic]
         },
-    } update ExchangeUpdate / PartialExchangeUpdate
+    } update ForwardingUpdate / PartialForwardingUpdate
+}
+
+declare_section! {
+    section exchange as Exchange / PartialExchange {
+        enabled: bool = true,
+    }
+    flatten { forwarding: Forwarding => ForwardingUpdate }
+    update ExchangeUpdate / PartialExchangeUpdate
 }
 
 #[test]
@@ -32,6 +44,12 @@ fn file_and_save_accept_the_enum_names_and_general_saves_preserve_scoped_values(
         .into_root_schema_for::<Exchange>()
         .to_value();
     let fields = &schema["properties"];
+    assert!(fields.get("forwarding").is_none());
+    assert_eq!(
+        Exchange::SCHEMA.field("roles"),
+        Forwarding::SCHEMA.field("roles")
+    );
+    assert!(Exchange::SCHEMA.field("forwarding").is_none());
     assert_eq!(
         fields["policy"]["enum"],
         json!(["reject", "interrupt", null])
@@ -46,30 +64,67 @@ fn file_and_save_accept_the_enum_names_and_general_saves_preserve_scoped_values(
     );
 
     for invalid in [
-        json!({"policy": "unknown", "roles": []}),
-        json!({"policy": null, "roles": ["operator"]}),
-        json!({"policy": null, "roles": [{"user": null}]}),
+        json!({"enabled": true, "groups": {}, "policy": "unknown", "roles": []}),
+        json!({"enabled": true, "groups": {}, "policy": null, "roles": ["operator"]}),
+        json!({"enabled": true, "groups": {}, "policy": null, "roles": [{"user": null}]}),
     ] {
         assert!(from_value::<PartialExchange>(invalid.clone()).is_err());
         assert!(from_value::<ExchangeUpdate>(invalid).is_err());
     }
-    let general = json!({"policy": "interrupt", "roles": ["user"]});
+    let general = json!({"enabled": true, "groups": {}, "policy": "interrupt", "roles": ["user"]});
     let update = from_value::<ExchangeUpdate>(general.clone()).unwrap();
     let mut with_scoped = general;
     with_scoped["approvals"] = json!(["shell"]);
-    assert!(from_value::<ExchangeUpdate>(with_scoped).is_err());
+    assert!(from_value::<ExchangeUpdate>(with_scoped.clone()).is_err());
+    assert!(from_value::<Exchange>(with_scoped).is_ok());
+    assert!(from_value::<PartialExchange>(json!({"forwarding": {"roles": []}})).is_err());
     let mut file = from_value::<PartialExchange>(json!({
-        "policy": null, "roles": [], "approvals": ["shell"]
+        "policy": null, "roles": [], "approvals": ["shell", {"tool": "write", "timeout": 5}]
     }))
     .unwrap();
     let mut running = file.clone().resolve();
-    for approvals in [None, Some(vec!["shell".into()])] {
-        file.approvals = approvals.clone();
+    let approvals = running.forwarding.approvals.clone();
+    assert_eq!(approvals[0].tool_name(), "shell");
+    assert_eq!(approvals[1].tool_name(), "write");
+    for approvals in [None, Some(approvals.clone())] {
+        file.forwarding.approvals = approvals.clone();
         GeneralSettingsSave::<Exchange>::write_to(update.clone(), &mut file);
-        assert_eq!(file.approvals, approvals);
+        assert_eq!(file.forwarding.approvals, approvals);
     }
     update.apply(&mut running);
-    assert_eq!(running.policy, Some(ApprovalTimeoutPolicy::Interrupt));
-    assert_eq!(running.approvals, ["shell"]);
-    assert_eq!(file.resolve().roles, [ContextTransferField::User]);
+    assert_eq!(
+        running.forwarding.policy,
+        Some(ApprovalTimeoutPolicy::Interrupt)
+    );
+    assert_eq!(running.forwarding.approvals, approvals);
+    assert_eq!(
+        file.resolve().forwarding.roles,
+        [ContextTransferField::User]
+    );
+}
+
+#[test]
+fn flattened_fields_keep_their_own_overlay_rules() {
+    use serde_json::{from_value, json, to_value};
+
+    let base = from_value::<PartialExchange>(json!({
+        "enabled": false,
+        "roles": ["user", "assistant"],
+        "groups": {"chat": ["user"], "instructions": ["system"]}
+    }))
+    .unwrap();
+    let child = from_value(json!({
+        "roles": [],
+        "groups": {"chat": ["assistant"]}
+    }))
+    .unwrap();
+    let merged = to_value(base.overlay(child)).unwrap();
+    assert_eq!(
+        merged,
+        json!({
+            "enabled": false,
+            "roles": [],
+            "groups": {"chat": ["assistant"], "instructions": ["system"]}
+        })
+    );
 }

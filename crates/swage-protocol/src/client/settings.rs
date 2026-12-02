@@ -326,7 +326,7 @@ super::settings_section::settings_choice! {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct RequireApprovalOptions {
@@ -336,7 +336,7 @@ pub struct RequireApprovalOptions {
     pub timeout_policy: Option<ApprovalTimeoutPolicy>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(untagged)]
 #[ts(optional_fields = nullable)]
 pub enum RequireApprovalEntry {

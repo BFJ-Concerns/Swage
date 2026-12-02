@@ -2,10 +2,12 @@
 //! A section saves through general Settings unless it declares
 //! `via scoped_security` after its panel. Scoped sections appear in the
 //! control schema and retain the scope and clear semantics of the Security API.
-//! A table shared by the two routes has one file and response member. Append
-//! `scoped_security { ... } update Name / PartialName` to its declaration.
-//! Only the fields before that block enter the general update. Section rules
-//! shared by the file and general save can refer to those fields.
+//! A table shared by the two routes has one file and response member.
+//! Its `scoped_security { ... }` fields belong to Security. A
+//! `flatten { member: Group => GroupUpdate }` block exposes a group's fields
+//! in the same table and delegates saves to its general update type. Finish
+//! either declaration with `update Name / PartialName`. Shared section rules
+//! can refer to the fields present in the general update.
 
 #[cfg(test)]
 mod example;
@@ -25,15 +27,21 @@ macro_rules! runtime_settings {
     ($(
         $(#[$attr:meta])*
         section $table:ident in $panel:literal $(via $route:ident)? as $section:ident / $partial:ident $fields:tt
+        $(flatten $group:tt)*
         $(problems($value:ident) $rules:block)?
-        $(scoped_security $scoped:tt update $update:ident / $partial_update:ident)?
+        $(scoped_security $scoped:tt)? $(update $update:ident / $partial_update:ident)?
     )+) => {
         $(
             declare_section! {
                 $(#[$attr])*
-                section $table in $panel $(via $route)? as $section / $partial $fields
+                #[schemars(extend(
+                    "x-settings-panel" = $panel,
+                    "x-settings-save-route" = runtime_settings!(@route $($route)?)
+                ))]
+                section $table $(via $route)? as $section / $partial $fields
+                $(flatten $group)*
                 $(problems($value) $rules)?
-                $(scoped_security $scoped update $update / $partial_update)?
+                $(scoped_security $scoped)? $(update $update / $partial_update)?
             }
         )+
 
@@ -80,6 +88,9 @@ macro_rules! runtime_settings {
 
         runtime_settings!(@admit [] $(($table $section $($route)? $(update $update)?))+);
     };
+
+    (@route) => { "general" };
+    (@route scoped_security) => { "scoped_security" };
 
     // Only general sections become members of the closed save request.
     (@admit [$($general:tt)*] ($table:ident $section:ident scoped_security) $($rest:tt)*) => {

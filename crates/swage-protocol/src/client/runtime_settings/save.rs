@@ -8,46 +8,37 @@ pub(super) trait GeneralSettingsSave<S: SettingsSection> {
     fn apply(self, running: &mut S);
 }
 
-impl<S: SettingsSection> GeneralSettingsSave<S> for S
-where
-    S::Partial: From<S>,
-{
-    fn write_to(self, file: &mut S::Partial) {
-        *file = self.into();
-    }
-
-    fn apply(self, running: &mut S) {
-        *running = self;
-    }
-}
-
 macro_rules! declare_section {
-    ($(#[$attr:meta])* section $table:ident in $panel:literal $(via $route:ident)?
+    ($(#[$attr:meta])* section $table:ident $(via $route:ident)?
         as $section:ident / $partial:ident $fields:tt $(problems($value:ident) $rules:block)?) => {
         crate::settings_section! {
             $(#[$attr])*
-            #[schemars(extend(
-                "x-settings-panel" = $panel,
-                "x-settings-save-route" = declare_section!(@route $($route)?)
-            ))]
             section (stringify!($table)) as $section / $partial $fields
             $(problems($value) $rules)?
         }
+        declare_section!(@save $section / $partial $($route)?);
     };
-    (@route) => { "general" };
-    (@route scoped_security) => { "scoped_security" };
-    ($(#[$attr:meta])* section $table:ident in $panel:literal as $section:ident / $partial:ident {
+    (@save $section:ident / $partial:ident scoped_security) => {};
+    (@save $section:ident / $partial:ident) => {
+        impl $crate::client::runtime_settings::save::GeneralSettingsSave<$section> for $section {
+            fn write_to(self, file: &mut $partial) { *file = self.into(); }
+            fn apply(self, running: &mut $section) { *running = self; }
+        }
+    };
+    ($(#[$attr:meta])* section $table:ident as $section:ident / $partial:ident {
         $($(#[$general_attr:meta])* $field:ident: $ty:ty = $default:expr $(=> $control:tt)?),+ $(,)?
-    } $(problems($value:ident) $rules:block)? scoped_security {
+    } $(flatten { $group:ident: $group_ty:ty => $group_update:ty })*
+    $(problems($value:ident) $rules:block)? $(scoped_security {
         $($(#[$scoped_attr:meta])* $scoped:ident: $scoped_ty:ty = $scoped_default:expr $(=> $scoped_control:tt)?),+ $(,)?
-    } update $update:ident / $partial_update:ident) => {
-        declare_section! {
+    })? update $update:ident / $partial_update:ident) => {
+        crate::settings_section! {
             $(#[$attr])*
-            section $table in $panel as $section / $partial {
+            section (stringify!($table)) as $section / $partial {
                 $($(#[$general_attr])* $field: $ty = $default $(=> $control)?,)+
-                $($(#[$scoped_attr])* #[schemars(extend("x-settings-save-route" = "scoped_security"))]
-                    $scoped: $scoped_ty = $scoped_default $(=> $scoped_control)?,)+
+                $($($(#[$scoped_attr])* #[schemars(extend("x-settings-save-route" = "scoped_security"))]
+                    $scoped: $scoped_ty = $scoped_default $(=> $scoped_control)?,)+)?
             }
+            $(flatten { $group: $group_ty })*
             $(problems($value) $rules)?
         }
 
@@ -56,16 +47,20 @@ macro_rules! declare_section {
             section (stringify!($table)) as $update / $partial_update {
                 $($(#[$general_attr])* $field: $ty = $default $(=> $control)?,)+
             }
+            $(flatten { $group: $group_update })*
             $(problems($value) $rules)?
         }
 
         impl $crate::client::runtime_settings::save::GeneralSettingsSave<$section> for $update {
             fn write_to(self, file: &mut $partial) {
-                let layer = $partial_update::from(self);
-                $(file.$field = layer.$field;)+
+                $(file.$field = Some(<$ty as $crate::client::settings_section::SettingsField>::into_layer(self.$field));)+
+                $($crate::client::runtime_settings::save::GeneralSettingsSave::<$group_ty>::write_to(
+                    self.$group, &mut file.$group);)*
             }
             fn apply(self, running: &mut $section) {
                 $(running.$field = self.$field;)+
+                $($crate::client::runtime_settings::save::GeneralSettingsSave::<$group_ty>::apply(
+                    self.$group, &mut running.$group);)*
             }
         }
     };
