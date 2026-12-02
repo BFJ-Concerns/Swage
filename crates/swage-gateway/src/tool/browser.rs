@@ -9,7 +9,9 @@ use swage_storage::NewAuditEvent;
 use swage_tool::context::ToolContext;
 use tokio::io::AsyncWriteExt;
 
-use crate::browser::{BrowserActionAudit, BrowserActionKind, BrowserHost, BrowserObservation};
+use crate::browser::{
+    BrowserActionAudit, BrowserActionKind, BrowserHost, BrowserObservation, SiteDecisions,
+};
 use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
 use crate::tool_executor::GatewayToolContext;
@@ -74,13 +76,11 @@ impl Tool for BrowserNavigateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
-        let observation = with_site_decisions(
-            &self.host,
-            self.name(),
-            ctx,
-            true,
-            self.host.navigate(ctx.session_id(), url),
-        )
+        let observation = with_site_decisions(&self.host, self.name(), ctx, true, async |sites| {
+            self.host
+                .navigate_with_sites(ctx.session_id(), url, sites)
+                .await
+        })
         .await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
     }
@@ -183,45 +183,43 @@ pub(crate) async fn decide_site(
     }
 }
 
-/// Run a browser action whose page may go on to other sites, deciding each
-/// site it reaches while the request waits unsent (`decide_site`), so that
-/// an allowed request — a form's POST included — goes on unchanged. A
-/// `fresh` action decides every site again; one on an open page keeps the
-/// sites already decided for it under the same call policy. Outside a turn's policy the page opens
-/// every site the address checks pass.
+/// Decide the sites a browser action reaches while its page holds each
+/// request unsent. The action installs the question channel once it owns
+/// the page. The action and questions are polled together so process
+/// shutdown can end the command even while a question is waiting.
 async fn with_site_decisions<T>(
     browser: &BrowserHost,
     tool_name: &str,
     ctx: &dyn ToolContext,
     fresh: bool,
-    action: impl std::future::Future<Output = Result<T, ToolError>>,
+    action: impl AsyncFnOnce(SiteDecisions) -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
     let policy = ctx
         .as_any()
         .downcast_ref::<GatewayToolContext>()
         .and_then(GatewayToolContext::call_policy);
     let Some(policy) = policy else {
-        browser.open_sites(ctx.session_id());
-        return action.await;
+        return action(SiteDecisions::Open).await;
     };
-    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let _hold = browser.hold_sites(ctx.session_id(), asker, fresh, policy);
-    let mut action = std::pin::pin!(action);
-    loop {
-        tokio::select! {
-            biased;
-            Some(request) = requests.recv() => {
-                let outcome = decide_site(browser, tool_name, &request.url, ctx)
-                    .await
-                    .map(drop)
-                    .map_err(|error| match error {
-                        ToolError::ExecutionFailed { message, .. } => message,
-                        error => error.to_string(),
-                    });
-                request.answer(outcome);
-            }
-            result = &mut action => return result,
+    let (asker, mut requests) =
+        tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
+    let decisions = async {
+        while let Some(request) = requests.recv().await {
+            let outcome = decide_site(browser, tool_name, &request.url, ctx)
+                .await
+                .map(drop)
+                .map_err(|error| match error {
+                    ToolError::ExecutionFailed { message, .. } => message,
+                    error => error.to_string(),
+                });
+            request.answer(outcome);
         }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        biased;
+        result = action(SiteDecisions::Ask { asker, fresh, policy }) => result,
+        finished = decisions => match finished {},
     }
 }
 
@@ -298,14 +296,13 @@ impl Tool for BrowserClickTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
-        let (observation, audit) = with_site_decisions(
-            &self.host,
-            self.name(),
-            ctx,
-            false,
-            self.host.click(ctx.session_id(), reference),
-        )
-        .await?;
+        let (observation, audit) =
+            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
+                self.host
+                    .click_with_sites(ctx.session_id(), reference, sites)
+                    .await
+            })
+            .await?;
         finish_action_call(self.name(), ctx, &self.host, observation, audit).await
     }
 }
@@ -367,15 +364,13 @@ impl Tool for BrowserTypeTool {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let (observation, audit) = with_site_decisions(
-            &self.host,
-            self.name(),
-            ctx,
-            false,
-            self.host
-                .type_text(ctx.session_id(), reference, text, replace, submit),
-        )
-        .await?;
+        let (observation, audit) =
+            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
+                self.host
+                    .type_text_with_sites(ctx.session_id(), reference, text, replace, submit, sites)
+                    .await
+            })
+            .await?;
         finish_action_call(self.name(), ctx, &self.host, observation, audit).await
     }
 }
@@ -420,14 +415,13 @@ impl Tool for BrowserSelectTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
         let value = string_param(&params, "value", self.name())?;
-        let (observation, audit) = with_site_decisions(
-            &self.host,
-            self.name(),
-            ctx,
-            false,
-            self.host.select(ctx.session_id(), reference, value),
-        )
-        .await?;
+        let (observation, audit) =
+            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
+                self.host
+                    .select_with_sites(ctx.session_id(), reference, value, sites)
+                    .await
+            })
+            .await?;
         finish_action_call(self.name(), ctx, &self.host, observation, audit).await
     }
 }
@@ -490,14 +484,13 @@ impl Tool for BrowserScrollTool {
                 message: "provide either direction or ref".to_string(),
             });
         }
-        let (observation, audit) = with_site_decisions(
-            &self.host,
-            self.name(),
-            ctx,
-            false,
-            self.host.scroll(ctx.session_id(), direction, reference),
-        )
-        .await?;
+        let (observation, audit) =
+            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
+                self.host
+                    .scroll_with_sites(ctx.session_id(), direction, reference, sites)
+                    .await
+            })
+            .await?;
         finish_action_call(self.name(), ctx, &self.host, observation, audit).await
     }
 }

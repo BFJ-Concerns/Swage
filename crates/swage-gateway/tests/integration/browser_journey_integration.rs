@@ -286,6 +286,150 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_site_question_leaves_another_conversation_free_to_browse() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = BrowserHost::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (first_tx, first_rx) = tokio::sync::mpsc::channel(4);
+    let (second_tx, second_rx) = tokio::sync::mpsc::channel(4);
+    let (first_reply_tx, first_reply_rx) = tokio::sync::mpsc::channel(4);
+    let (second_reply_tx, second_reply_rx) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(vec![first_rx, second_rx, second_reply_rx, first_reply_rx]);
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
+        swage_gateway::tool::browser::browser_tools(Arc::clone(&host)),
+    );
+    let (router, addr) =
+        start_browser_tool_server(temp.path(), provider, dispatcher, storage).await;
+
+    let (_, first) = http(&router, "POST", "/api/conversations").await;
+    let (_, second) = http(&router, "POST", "/api/conversations").await;
+    let first = first["id"].as_str().expect("first conversation");
+    let second = second["id"].as_str().expect("second conversation");
+    host.navigate(second, &fixture.url("/form"))
+        .await
+        .expect("second page");
+
+    let send_message = |content: &str| json!({"type": "send_message", "content": content});
+    let subscribe_tools = json!({"type": "subscribe", "channels": ["tools"]});
+    let send_tool = |call_id: &str, name: &str, arguments| {
+        [
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    };
+    for chunk in send_tool(
+        "held-navigation",
+        "browser_navigate",
+        json!({"url": fixture.url("/away")}),
+    ) {
+        first_tx.send(chunk).await.unwrap();
+    }
+    drop(first_tx);
+    let (mut first_write, mut first_read) = connect_ws(addr, first).await;
+    ws_send(&mut first_write, subscribe_tools.clone()).await;
+    ws_send(&mut first_write, send_message("Open the redirect")).await;
+    let question = ws_recv_until(&mut first_read, |event| {
+        event["type"] == "approval_required"
+    })
+    .await;
+    assert_eq!(
+        question["subject"],
+        json!({"kind": "site", "host": "localhost"})
+    );
+    assert_eq!(fixture.landed(), 0);
+
+    let second_url = fixture.url("/form?second-navigation");
+    for chunk in [
+        StreamChunk::ToolUse {
+            call_id: "snapshot".into(),
+            name: "browser_snapshot".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "second-navigation".into(),
+            name: "browser_navigate".into(),
+            arguments: json!({"url": second_url}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ] {
+        second_tx.send(chunk).await.unwrap();
+    }
+    drop(second_tx);
+    let (mut second_write, mut second_read) = connect_ws(addr, second).await;
+    ws_send(&mut second_write, subscribe_tools).await;
+    ws_send(&mut second_write, send_message("Read the form")).await;
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let snapshot = ws_recv_until(&mut second_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "snapshot"
+        })
+        .await;
+        let navigation = ws_recv_until(&mut second_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "second-navigation"
+        })
+        .await;
+        (snapshot, navigation)
+    })
+    .await;
+
+    second_reply_tx
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    drop(second_reply_tx);
+    ws_send(
+        &mut first_write,
+        json!({
+            "type": "approval_decision",
+            "approval_id": question["approval_id"],
+            "decision": "rejected",
+        }),
+    )
+    .await;
+    let refused = ws_recv_until(&mut first_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "held-navigation"
+    })
+    .await;
+    first_reply_tx
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    drop(first_reply_tx);
+    host.shutdown().await;
+
+    let (snapshot, navigation) =
+        observed.expect("the second conversation can browse while the first awaits an answer");
+    assert_eq!(snapshot["status"], "success", "{snapshot}");
+    assert!(
+        snapshot["result"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Send"),
+        "{snapshot}"
+    );
+    assert_eq!(navigation["status"], "success", "{navigation}");
+    assert_eq!(navigation["result"]["url"], second_url);
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert_eq!(fixture.landed(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {

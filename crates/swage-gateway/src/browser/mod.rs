@@ -5,6 +5,7 @@
 //! module as implementation detail.
 
 mod render;
+mod session_pages;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -36,10 +37,12 @@ use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
 use swage_tool::session_policy::TurnCallPolicy;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, tail_truncate};
+use session_pages::SessionPages;
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
@@ -123,11 +126,23 @@ enum SiteAuthority {
 
 type SiteAuthorities = std::sync::Mutex<HashMap<String, SiteAuthority>>;
 
+/// Site handling for one browser command, installed when it owns the page.
+pub(crate) enum SiteDecisions {
+    Keep,
+    Open,
+    Ask {
+        asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
+        fresh: bool,
+        policy: TurnCallPolicy,
+    },
+}
+
 /// While held, the session's page asks its call about each site not yet
 /// decided; dropping it ends the asking, and the decided hosts remain.
 pub struct SiteHold {
     authorities: Arc<SiteAuthorities>,
     session_id: String,
+    asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
 }
 
 impl Drop for SiteHold {
@@ -137,6 +152,9 @@ impl Drop for SiteHold {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&self.session_id)
+            && asker
+                .as_ref()
+                .is_some_and(|current| current.same_channel(&self.asker))
         {
             *asker = None;
         }
@@ -196,20 +214,20 @@ pub struct BrowserActionAudit {
 
 pub struct BrowserHost {
     config: BrowserConfig,
-    inner: Mutex<BrowserState>,
-    /// The Chromium process on the gateway's shared process lifecycle:
-    /// started on the first navigation, stopped after `process_idle`
-    /// without a page in use and at gateway stop.
-    processes: ProcessKeeper<BrowserProcess>,
+    lifecycle: Mutex<BrowserState>,
     /// Each session's site authority, read by its page's navigation watch.
     sites: Arc<SiteAuthorities>,
 }
 
+/// Process selection and page reservation change together under this lock.
+/// A browser action carries its reservation outside the lock.
 struct BrowserState {
-    sessions: HashMap<String, PageSession>,
+    sessions: SessionPages,
+    processes: ProcessKeeper<BrowserProcess>,
 }
 
 struct BrowserProcess {
+    closed: CancellationToken,
     pid: u32,
     child: Mutex<ChildProcessManager>,
     browser: Mutex<Browser>,
@@ -219,10 +237,17 @@ struct BrowserProcess {
 #[async_trait]
 impl Held for BrowserProcess {
     async fn stop(&self, reason: PluginProcessStopReason) {
+        self.closed.cancel();
         if let Err(error) = self.browser.lock().await.close().await {
             debug!(%error, ?reason, "browser CDP close failed");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+        self.reap().await;
+    }
+}
+
+impl BrowserProcess {
+    async fn reap(&self) {
         if let Some(handler) = self
             .handler
             .lock()
@@ -238,7 +263,7 @@ impl Held for BrowserProcess {
             .graceful_shutdown(Duration::from_secs(2))
             .await
         {
-            warn!(%error, ?reason, "browser process did not shut down cleanly");
+            warn!(%error, "browser process did not shut down cleanly");
         }
     }
 }
@@ -256,7 +281,6 @@ struct PageSession {
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
     snapshot_seq: u64,
-    last_used: Instant,
 }
 
 impl BrowserHost {
@@ -264,24 +288,29 @@ impl BrowserHost {
         let process_idle = config.process_idle;
         Arc::new(Self {
             config,
-            inner: Mutex::new(BrowserState {
-                sessions: HashMap::new(),
+            lifecycle: Mutex::new(BrowserState {
+                sessions: SessionPages::default(),
+                processes: ProcessKeeper::new(process_idle),
             }),
-            processes: ProcessKeeper::new(process_idle),
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
     pub async fn shutdown(&self) {
-        self.inner.lock().await.sessions.clear();
-        self.processes
+        let mut state = self.lifecycle.lock().await;
+        state.sessions = SessionPages::default();
+        state
+            .processes
             .stop_all(PluginProcessStopReason::GatewayStopping)
             .await;
     }
 
     #[doc(hidden)]
     pub async fn browser_pid_for_tests(&self) -> Option<u32> {
-        self.processes
+        self.lifecycle
+            .lock()
+            .await
+            .processes
             .current(INSTALL_SCOPE)
             .await
             .map(|process| process.pid)
@@ -291,23 +320,52 @@ impl BrowserHost {
     /// Chromium unused for `process_idle` stops.
     pub async fn sweep_idle(&self) {
         let now = Instant::now();
-        let no_pages = {
-            let mut state = self.inner.lock().await;
-            state
-                .sessions
-                .retain(|_, session| now.duration_since(session.last_used) < self.config.page_idle);
-            state.sessions.is_empty()
+        let expired = {
+            let mut state = self.lifecycle.lock().await;
+            let expired = state.sessions.take_idle(now, self.config.page_idle);
+            if state.sessions.is_empty() {
+                state.processes.sweep_idle(now).await;
+            }
+            expired
         };
-        if no_pages {
-            self.processes.sweep_idle(now).await;
+        for session in expired {
+            if let Err(error) = session.page.close().await {
+                debug!(%error, "failed to close an expired browser page");
+            }
         }
     }
 
+    /// Run a non-navigation action on the session's existing page.
+    async fn with_existing_page<R>(
+        &self,
+        session_id: &str,
+        sites: SiteDecisions,
+        action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
+    ) -> Result<Option<R>, ToolError> {
+        let reservation = self.lifecycle.lock().await.sessions.existing(session_id);
+        let Some(reservation) = reservation else {
+            return Ok(None);
+        };
+        reservation
+            .run(async |slot| match slot.as_mut() {
+                Some(page) => {
+                    let _hold = self.install_site_decisions(session_id, sites);
+                    action(page).await.map(Some)
+                }
+                None => Ok(None),
+            })
+            .await
+    }
+}
+
+impl BrowserState {
     /// The install's Chromium, started on first use. A Chromium that died
     /// since takes every page with it: the pages are dropped, the next
     /// navigation starts afresh, and this call says so.
-    async fn ensure_process(&self) -> Result<Arc<BrowserProcess>, ToolError> {
-        let config = &self.config;
+    async fn ensure_process(
+        &mut self,
+        config: &BrowserConfig,
+    ) -> Result<Arc<BrowserProcess>, ToolError> {
         let process = self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
@@ -329,17 +387,11 @@ impl BrowserHost {
                 message: "the gateway is stopping; no browser starts now".to_string(),
             })
             .await?;
-        if !process.child.lock().await.is_running() {
-            if let Some(handler) = process
-                .handler
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
-                handler.abort();
-            }
+        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
+            process.closed.cancel();
+            process.reap().await;
+            self.sessions = SessionPages::default();
             self.processes.forget(INSTALL_SCOPE, &process).await;
-            self.inner.lock().await.sessions.clear();
             return Err(ToolError::ExecutionFailed {
                 name: "browser".to_string(),
                 message: "the browser restarted and page state was lost — navigate again"
@@ -348,7 +400,9 @@ impl BrowserHost {
         }
         Ok(process)
     }
+}
 
+impl BrowserHost {
     /// Decide each site `session_id`'s page goes on to by asking `asker`,
     /// until the returned hold is dropped. Each top-level request to a host
     /// neither configured nor decided waits, unsent, for the answer. Hosts
@@ -377,12 +431,13 @@ impl BrowserHost {
                 hosts,
                 generation: Arc::new(()),
                 policy,
-                asker: Some(asker),
+                asker: Some(asker.clone()),
             },
         );
         SiteHold {
             authorities: Arc::clone(&self.sites),
             session_id: session_id.to_string(),
+            asker,
         }
     }
 
@@ -427,6 +482,21 @@ impl BrowserHost {
             .insert(session_id.to_string(), SiteAuthority::Open);
     }
 
+    fn install_site_decisions(&self, session_id: &str, sites: SiteDecisions) -> Option<SiteHold> {
+        match sites {
+            SiteDecisions::Keep => None,
+            SiteDecisions::Open => {
+                self.open_sites(session_id);
+                None
+            }
+            SiteDecisions::Ask {
+                asker,
+                fresh,
+                policy,
+            } => Some(self.hold_sites(session_id, asker, fresh, policy)),
+        }
+    }
+
     /// Open `url`. Its top-level requests — the address, its redirects and
     /// anything the page opens on load — meet the session's site authority
     /// (`hold_sites`, `open_sites`) and the address checks before they are
@@ -436,52 +506,83 @@ impl BrowserHost {
         session_id: &str,
         url: &str,
     ) -> Result<BrowserObservation, ToolError> {
+        self.navigate_with_sites(session_id, url, SiteDecisions::Keep)
+            .await
+    }
+
+    pub(crate) async fn navigate_with_sites(
+        &self,
+        session_id: &str,
+        url: &str,
+        sites: SiteDecisions,
+    ) -> Result<BrowserObservation, ToolError> {
         let parsed = parse_browser_url(url)?;
         self.ensure_navigation_is_allowed(&parsed).await?;
 
-        let process = self.ensure_process().await?;
-        let mut state = self.inner.lock().await;
-        let page = state
-            .ensure_page(session_id, &process, &self.config.allow_hosts, &self.sites)
-            .await?;
-        let released = {
-            let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-            gate.stopped = None;
-            gate.released
+        let (process, reservation) = {
+            let mut state = self.lifecycle.lock().await;
+            let process = state.ensure_process(&self.config).await?;
+            let reservation = state.sessions.reserve(session_id, &process.closed);
+            (process, reservation)
         };
-        let went = page.page.goto(NavigateParams::new(parsed.as_str())).await;
-        let stopped = page
-            .sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stopped
-            .take();
-        if let Some(stopped) = stopped {
-            page.refs.clear();
-            return Err(stopped.into_error());
-        }
-        // A navigation that waited on a person can outlast the command's
-        // own wait; once let go on, it loads regardless.
-        if page.released_since(released) == 0 {
-            went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
-        }
-        page.settle().await;
-        page.refs.clear();
-        page.masked_backend_nodes.clear();
-        page.masked_selectors.clear();
-        self.observe_locked(page, BrowserActionKind::Read).await
+        reservation
+            .run(async |slot| {
+                let _hold = self.install_site_decisions(session_id, sites);
+                let page = match slot {
+                    Some(page) => page,
+                    None => slot.insert(
+                        PageSession::open(
+                            &process,
+                            session_id,
+                            &self.config.allow_hosts,
+                            &self.sites,
+                        )
+                        .await?,
+                    ),
+                };
+                let released = {
+                    let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    gate.stopped = None;
+                    gate.released
+                };
+                let went = page
+                    .page
+                    .goto(NavigateParams::new(parsed.as_str()))
+                    .await
+                    .map(drop);
+                page.settle().await;
+                let stopped = page
+                    .sites
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stopped
+                    .take();
+                if let Some(stopped) = stopped {
+                    page.refs.clear();
+                    return Err(stopped.into_error());
+                }
+                // A navigation that waited on a person can outlast the command's
+                // own wait; once let go on, it loads regardless.
+                if page.released_since(released) == 0 {
+                    went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
+                }
+                page.refs.clear();
+                page.masked_backend_nodes.clear();
+                page.masked_selectors.clear();
+                self.observe_locked(page, BrowserActionKind::Read).await
+            })
+            .await
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<BrowserObservation, ToolError> {
-        let mut state = self.inner.lock().await;
-        let Some(page) = state.sessions.get_mut(session_id) else {
-            return Err(ToolError::ExecutionFailed {
-                name: "browser_snapshot".to_string(),
-                message: "navigate first with browser_navigate before taking a snapshot"
-                    .to_string(),
-            });
-        };
-        self.observe_locked(page, BrowserActionKind::Read).await
+        self.with_existing_page(session_id, SiteDecisions::Keep, async |page| {
+            self.observe_locked(page, BrowserActionKind::Read).await
+        })
+        .await?
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser_snapshot".to_string(),
+            message: "navigate first with browser_navigate before taking a snapshot".to_string(),
+        })
     }
 
     pub async fn click(
@@ -489,18 +590,35 @@ impl BrowserHost {
         session_id: &str,
         reference: &str,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.act_on_ref(session_id, reference, "browser_click", false, |object_id| {
-            CallFunctionOnParams::builder()
-                .function_declaration(
-                    "function () { this.scrollIntoView({block: 'center', inline: 'center'}); this.click(); }",
-                )
-                .object_id(object_id)
-                .user_gesture(true)
-                .await_promise(true)
-                .build()
-                .expect("valid click function")
+        self.click_with_sites(session_id, reference, SiteDecisions::Keep)
+            .await
+    }
+
+    pub(crate) async fn click_with_sites(
+        &self,
+        session_id: &str,
+        reference: &str,
+        sites: SiteDecisions,
+    ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
+        self.with_existing_page(session_id, sites, async |page| {
+            self.act_on_ref(page, reference, "browser_click", false, |object_id| {
+                CallFunctionOnParams::builder()
+                    .function_declaration(
+                        "function () { this.scrollIntoView({block: 'center', inline: 'center'}); this.click(); }",
+                    )
+                    .object_id(object_id)
+                    .user_gesture(true)
+                    .await_promise(true)
+                    .build()
+                    .expect("valid click function")
+            })
+            .await
         })
-        .await
+        .await?
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser_click".to_string(),
+            message: "navigate first with browser_navigate before acting on the page".to_string(),
+        })
     }
 
     pub async fn type_text(
@@ -511,52 +629,79 @@ impl BrowserHost {
         replace: bool,
         submit: bool,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        let quoted_text = serde_json::to_string(text).expect("text serialises");
-        if let Some(result) = self
-            .act_on_selector_ref(
-                session_id,
-                reference,
-                "browser_type",
-                true,
-                format!(
-                    "(el) => {{ el.scrollIntoView({{block:'center',inline:'center'}}); el.focus(); el.value = ({replace} ? '' : el.value) + {quoted_text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); if ({submit} && el.form) el.form.requestSubmit(); }}"
-                ),
-            )
-            .await?
-        {
-            return Ok(result);
-        }
-        let text_value = json!(text);
-        self.act_on_ref(session_id, reference, "browser_type", true, move |object_id| {
-            CallFunctionOnParams::builder()
-                .function_declaration(
-                    "function (text, replace, submit) {
-                        this.scrollIntoView({block: 'center', inline: 'center'});
-                        this.focus();
-                        if (replace) {
-                            this.value = '';
-                            this.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'deleteContent'}));
-                        }
-                        this.value = (replace ? '' : this.value) + String(text);
-                        this.dispatchEvent(new InputEvent('input', {bubbles: true, data: String(text)}));
-                        this.dispatchEvent(new Event('change', {bubbles: true}));
-                        if (submit) {
-                            this.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
-                            const form = this.form;
-                            if (form) form.requestSubmit();
-                        }
-                    }",
-                )
-                .object_id(object_id)
-                .argument(CallArgument::builder().value(text_value.clone()).build())
-                .argument(CallArgument::builder().value(json!(replace)).build())
-                .argument(CallArgument::builder().value(json!(submit)).build())
-                .user_gesture(true)
-                .await_promise(true)
-                .build()
-                .expect("valid type function")
-        })
+        self.type_text_with_sites(
+            session_id,
+            reference,
+            text,
+            replace,
+            submit,
+            SiteDecisions::Keep,
+        )
         .await
+    }
+
+    pub(crate) async fn type_text_with_sites(
+        &self,
+        session_id: &str,
+        reference: &str,
+        text: &str,
+        replace: bool,
+        submit: bool,
+        sites: SiteDecisions,
+    ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
+        self.with_existing_page(session_id, sites, async |page| {
+            let quoted_text = serde_json::to_string(text).expect("text serialises");
+            if let Some(result) = self
+                .act_on_selector_ref(
+                    page,
+                    reference,
+                    "browser_type",
+                    true,
+                    format!(
+                        "(el) => {{ el.scrollIntoView({{block:'center',inline:'center'}}); el.focus(); el.value = ({replace} ? '' : el.value) + {quoted_text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); if ({submit} && el.form) el.form.requestSubmit(); }}"
+                    ),
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+            let text_value = json!(text);
+            self.act_on_ref(page, reference, "browser_type", true, move |object_id| {
+                CallFunctionOnParams::builder()
+                    .function_declaration(
+                        "function (text, replace, submit) {
+                            this.scrollIntoView({block: 'center', inline: 'center'});
+                            this.focus();
+                            if (replace) {
+                                this.value = '';
+                                this.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'deleteContent'}));
+                            }
+                            this.value = (replace ? '' : this.value) + String(text);
+                            this.dispatchEvent(new InputEvent('input', {bubbles: true, data: String(text)}));
+                            this.dispatchEvent(new Event('change', {bubbles: true}));
+                            if (submit) {
+                                this.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+                                const form = this.form;
+                                if (form) form.requestSubmit();
+                            }
+                        }",
+                    )
+                    .object_id(object_id)
+                    .argument(CallArgument::builder().value(text_value.clone()).build())
+                    .argument(CallArgument::builder().value(json!(replace)).build())
+                    .argument(CallArgument::builder().value(json!(submit)).build())
+                    .user_gesture(true)
+                    .await_promise(true)
+                    .build()
+                    .expect("valid type function")
+            })
+            .await
+        })
+        .await?
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser_type".to_string(),
+            message: "navigate first with browser_navigate before acting on the page".to_string(),
+        })
     }
 
     pub async fn select(
@@ -565,45 +710,63 @@ impl BrowserHost {
         reference: &str,
         value: &str,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        let quoted_value = serde_json::to_string(value).expect("value serialises");
-        if let Some(result) = self
-            .act_on_selector_ref(
-                session_id,
-                reference,
-                "browser_select",
-                false,
-                format!(
-                    "(el) => {{ const wanted = {quoted_value}; const option = Array.from(el.options || []).find(o => o.value === wanted || o.label === wanted || o.textContent.trim() === wanted); if (!option) throw new Error('option not found: ' + wanted); el.value = option.value; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }}"
-                ),
-            )
-            .await?
-        {
-            return Ok(result);
-        }
-        let option_value = json!(value);
-        self.act_on_ref(session_id, reference, "browser_select", false, move |object_id| {
-            CallFunctionOnParams::builder()
-                .function_declaration(
-                    "function (wanted) {
-                        this.scrollIntoView({block: 'center', inline: 'center'});
-                        this.focus();
-                        const wantedString = String(wanted);
-                        const options = Array.from(this.options || []);
-                        const option = options.find(o => o.value === wantedString || o.label === wantedString || o.textContent.trim() === wantedString);
-                        if (!option) throw new Error('option not found: ' + wantedString);
-                        this.value = option.value;
-                        this.dispatchEvent(new Event('input', {bubbles: true}));
-                        this.dispatchEvent(new Event('change', {bubbles: true}));
-                    }",
+        self.select_with_sites(session_id, reference, value, SiteDecisions::Keep)
+            .await
+    }
+
+    pub(crate) async fn select_with_sites(
+        &self,
+        session_id: &str,
+        reference: &str,
+        value: &str,
+        sites: SiteDecisions,
+    ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
+        self.with_existing_page(session_id, sites, async |page| {
+            let quoted_value = serde_json::to_string(value).expect("value serialises");
+            if let Some(result) = self
+                .act_on_selector_ref(
+                    page,
+                    reference,
+                    "browser_select",
+                    false,
+                    format!(
+                        "(el) => {{ const wanted = {quoted_value}; const option = Array.from(el.options || []).find(o => o.value === wanted || o.label === wanted || o.textContent.trim() === wanted); if (!option) throw new Error('option not found: ' + wanted); el.value = option.value; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }}"
+                    ),
                 )
-                .object_id(object_id)
-                .argument(CallArgument::builder().value(option_value.clone()).build())
-                .user_gesture(true)
-                .await_promise(true)
-                .build()
-                .expect("valid select function")
+                .await?
+            {
+                return Ok(result);
+            }
+            let option_value = json!(value);
+            self.act_on_ref(page, reference, "browser_select", false, move |object_id| {
+                CallFunctionOnParams::builder()
+                    .function_declaration(
+                        "function (wanted) {
+                            this.scrollIntoView({block: 'center', inline: 'center'});
+                            this.focus();
+                            const wantedString = String(wanted);
+                            const options = Array.from(this.options || []);
+                            const option = options.find(o => o.value === wantedString || o.label === wantedString || o.textContent.trim() === wantedString);
+                            if (!option) throw new Error('option not found: ' + wantedString);
+                            this.value = option.value;
+                            this.dispatchEvent(new Event('input', {bubbles: true}));
+                            this.dispatchEvent(new Event('change', {bubbles: true}));
+                        }",
+                    )
+                    .object_id(object_id)
+                    .argument(CallArgument::builder().value(option_value.clone()).build())
+                    .user_gesture(true)
+                    .await_promise(true)
+                    .build()
+                    .expect("valid select function")
+            })
+            .await
         })
-        .await
+        .await?
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser_select".to_string(),
+            message: "navigate first with browser_navigate before acting on the page".to_string(),
+        })
     }
 
     pub async fn scroll(
@@ -612,67 +775,78 @@ impl BrowserHost {
         direction: Option<&str>,
         reference: Option<&str>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        let mut state = self.inner.lock().await;
-        let Some(page) = state.sessions.get_mut(session_id) else {
-            return Err(ToolError::ExecutionFailed {
-                name: "browser_scroll".to_string(),
-                message: "navigate first with browser_navigate before scrolling".to_string(),
-            });
-        };
-        let url_before = current_url(&page.page).await.ok();
-        let target = if let Some(reference) = reference {
-            let entry =
-                page.refs.get(reference).cloned().ok_or_else(|| {
-                    stale_ref_error("browser_scroll", reference, page.snapshot_seq)
-                })?;
-            let object_id =
-                resolve_object(&page.page, entry.backend_node_id, "browser_scroll").await?;
-            page.page
-                .execute(
-                    CallFunctionOnParams::builder()
-                        .function_declaration(
-                            "function () { this.scrollIntoView({block: 'center', inline: 'center'}); }",
-                        )
-                        .object_id(object_id)
-                        .user_gesture(true)
-                        .await_promise(true)
-                        .build()
-                        .expect("valid scroll-to-ref function"),
-                )
-                .await
-                .map_err(browser_error("browser_scroll", "that element is no longer on the page — call browser_snapshot for the current state"))?;
-            Some(entry)
-        } else {
-            let dir = direction.unwrap_or("down");
-            let delta = match dir {
-                "down" => 1,
-                "up" => -1,
-                _ => {
-                    return Err(ToolError::InvalidParameters {
-                        name: "browser_scroll".to_string(),
-                        message: "direction must be \"up\" or \"down\"".to_string(),
-                    });
-                }
+        self.scroll_with_sites(session_id, direction, reference, SiteDecisions::Keep)
+            .await
+    }
+
+    pub(crate) async fn scroll_with_sites(
+        &self,
+        session_id: &str,
+        direction: Option<&str>,
+        reference: Option<&str>,
+        sites: SiteDecisions,
+    ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
+        self.with_existing_page(session_id, sites, async |page| {
+            let url_before = current_url(&page.page).await.ok();
+            let target = if let Some(reference) = reference {
+                let entry =
+                    page.refs.get(reference).cloned().ok_or_else(|| {
+                        stale_ref_error("browser_scroll", reference, page.snapshot_seq)
+                    })?;
+                let object_id =
+                    resolve_object(&page.page, entry.backend_node_id, "browser_scroll").await?;
+                page.page
+                    .execute(
+                        CallFunctionOnParams::builder()
+                            .function_declaration(
+                                "function () { this.scrollIntoView({block: 'center', inline: 'center'}); }",
+                            )
+                            .object_id(object_id)
+                            .user_gesture(true)
+                            .await_promise(true)
+                            .build()
+                            .expect("valid scroll-to-ref function"),
+                    )
+                    .await
+                    .map_err(browser_error("browser_scroll", "that element is no longer on the page — call browser_snapshot for the current state"))?;
+                Some(entry)
+            } else {
+                let dir = direction.unwrap_or("down");
+                let delta = match dir {
+                    "down" => 1,
+                    "up" => -1,
+                    _ => {
+                        return Err(ToolError::InvalidParameters {
+                            name: "browser_scroll".to_string(),
+                            message: "direction must be \"up\" or \"down\"".to_string(),
+                        });
+                    }
+                };
+                page.page
+                    .evaluate_function(format!(
+                        "() => window.scrollBy({{top: {} * window.innerHeight * 0.9, behavior: 'instant'}})",
+                        delta
+                    ))
+                    .await
+                    .map_err(browser_error("browser_scroll", "failed to scroll page"))?;
+                None
             };
-            page.page
-                .evaluate_function(format!(
-                    "() => window.scrollBy({{top: {} * window.innerHeight * 0.9, behavior: 'instant'}})",
-                    delta
-                ))
-                .await
-                .map_err(browser_error("browser_scroll", "failed to scroll page"))?;
-            None
-        };
-        page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
-        let audit = BrowserActionAudit {
-            url_before: url_before.clone(),
-            url_after: observation.url.clone(),
-            title_after: observation.title.clone(),
-            target,
-            navigated: url_before.as_deref() != Some(observation.url.as_str()),
-        };
-        Ok((observation, audit))
+            page.settle().await;
+            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let audit = BrowserActionAudit {
+                url_before: url_before.clone(),
+                url_after: observation.url.clone(),
+                title_after: observation.title.clone(),
+                target,
+                navigated: url_before.as_deref() != Some(observation.url.as_str()),
+            };
+            Ok((observation, audit))
+        })
+        .await?
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser_scroll".to_string(),
+            message: "navigate first with browser_navigate before scrolling".to_string(),
+        })
     }
 
     pub async fn screenshot_after_action(
@@ -688,29 +862,26 @@ impl BrowserHost {
         if tool_name == "browser_type" {
             return Ok(None);
         }
-        let mut state = self.inner.lock().await;
-        let Some(page) = state.sessions.get_mut(session_id) else {
-            return Ok(None);
-        };
-        let bytes = page
-            .page
-            .screenshot(
-                CaptureScreenshotParams::builder()
-                    .format(CaptureScreenshotFormat::Jpeg)
-                    .quality(60)
-                    .build(),
-            )
-            .await
-            .map_err(browser_error(
-                "browser",
-                "failed to capture browser screenshot",
-            ))?;
-        Ok(Some(bytes))
+        self.with_existing_page(session_id, SiteDecisions::Keep, async |page| {
+            page.page
+                .screenshot(
+                    CaptureScreenshotParams::builder()
+                        .format(CaptureScreenshotFormat::Jpeg)
+                        .quality(60)
+                        .build(),
+                )
+                .await
+                .map_err(browser_error(
+                    "browser",
+                    "failed to capture browser screenshot",
+                ))
+        })
+        .await
     }
 
     async fn act_on_ref<F>(
         &self,
-        session_id: &str,
+        page: &mut PageSession,
         reference: &str,
         tool_name: &str,
         mask_target_after_action: bool,
@@ -719,14 +890,6 @@ impl BrowserHost {
     where
         F: FnOnce(chromiumoxide::cdp::js_protocol::runtime::RemoteObjectId) -> CallFunctionOnParams,
     {
-        let mut state = self.inner.lock().await;
-        let Some(page) = state.sessions.get_mut(session_id) else {
-            return Err(ToolError::ExecutionFailed {
-                name: tool_name.to_string(),
-                message: "navigate first with browser_navigate before acting on the page"
-                    .to_string(),
-            });
-        };
         let target = page
             .refs
             .get(reference)
@@ -783,16 +946,12 @@ impl BrowserHost {
 
     async fn act_on_selector_ref(
         &self,
-        session_id: &str,
+        page: &mut PageSession,
         reference: &str,
         tool_name: &str,
         mask_target_after_action: bool,
         function: String,
     ) -> Result<Option<(BrowserObservation, BrowserActionAudit)>, ToolError> {
-        let mut state = self.inner.lock().await;
-        let Some(page) = state.sessions.get_mut(session_id) else {
-            return Ok(None);
-        };
         let Some(target) = page.refs.get(reference).cloned() else {
             return Ok(None);
         };
@@ -831,7 +990,6 @@ impl BrowserHost {
         page: &mut PageSession,
         kind: BrowserActionKind,
     ) -> Result<BrowserObservation, ToolError> {
-        page.last_used = Instant::now();
         page.snapshot_seq += 1;
         let held_back = page
             .sites
@@ -1148,54 +1306,41 @@ impl Hop {
     }
 }
 
-impl BrowserState {
-    async fn ensure_page(
-        &mut self,
-        session_id: &str,
+impl PageSession {
+    async fn open(
         process: &BrowserProcess,
+        session_id: &str,
         configured: &[String],
         authorities: &Arc<SiteAuthorities>,
-    ) -> Result<&mut PageSession, ToolError> {
-        if !self.sessions.contains_key(session_id) {
-            let page = process
-                .browser
-                .lock()
-                .await
-                .new_page("about:blank")
-                .await
-                .map_err(browser_error("browser", "failed to create browser page"))?;
-            let sites = Arc::new(std::sync::Mutex::new(SiteGate::default()));
-            let site_watch = watch_sites(
-                &page,
-                Arc::clone(&sites),
-                session_id.to_string(),
-                Arc::clone(authorities),
-                configured.to_vec(),
-            )
-            .await?;
-            self.sessions.insert(
-                session_id.to_string(),
-                PageSession {
-                    page,
-                    sites,
-                    _site_watch: site_watch,
-                    released_seen: 0,
-                    refs: HashMap::new(),
-                    masked_backend_nodes: HashSet::new(),
-                    masked_selectors: HashSet::new(),
-                    snapshot_seq: 0,
-                    last_used: Instant::now(),
-                },
-            );
-        }
-        Ok(self
-            .sessions
-            .get_mut(session_id)
-            .expect("session just inserted"))
+    ) -> Result<Self, ToolError> {
+        let page = process
+            .browser
+            .lock()
+            .await
+            .new_page("about:blank")
+            .await
+            .map_err(browser_error("browser", "failed to create browser page"))?;
+        let sites = Arc::new(std::sync::Mutex::new(SiteGate::default()));
+        let site_watch = watch_sites(
+            &page,
+            Arc::clone(&sites),
+            session_id.to_string(),
+            Arc::clone(authorities),
+            configured.to_vec(),
+        )
+        .await?;
+        Ok(Self {
+            page,
+            sites,
+            _site_watch: site_watch,
+            released_seen: 0,
+            refs: HashMap::new(),
+            masked_backend_nodes: HashSet::new(),
+            masked_selectors: HashSet::new(),
+            snapshot_seq: 0,
+        })
     }
-}
 
-impl PageSession {
     /// How many held navigations have gone on since the gate stood at
     /// `since`.
     fn released_since(&self, since: u64) -> u64 {
@@ -1304,7 +1449,10 @@ async fn spawn_browser(
             return Err(error);
         }
     };
+    let closed = CancellationToken::new();
+    let connection = closed.clone().drop_guard();
     let handler = tokio::spawn(async move {
+        let _connection = connection;
         while let Some(event) = handler.next().await {
             if let Err(error) = event {
                 debug!(%error, "browser CDP handler event failed");
@@ -1312,6 +1460,7 @@ async fn spawn_browser(
         }
     });
     Ok(Arc::new(BrowserProcess {
+        closed,
         pid: child.pid(),
         child: Mutex::new(child),
         browser: Mutex::new(browser),
