@@ -306,12 +306,44 @@ changes apply to new turns.
 
 ## Tool permission model
 
-### Skipping approval prompts
+### Permission presets
+
+`PermissionPreset` (`swage-protocol/src/client/permission.rs`) is one of
+`workspace` (default), `read_only` or `unrestricted`. The scope default is
+`permission_preset` at the top level of the configuration, a topic's over
+the install's. A session stores its own in `sessions.permission_preset`,
+settled from the scope default the first time the session is resolved
+(`swage-gateway/src/permission_preset.rs`) and kept thereafter; the turn's
+resolved config carries the session's preset.
+
+`SessionPolicy` (`swage-tool/src/session_policy.rs`) applies it to every
+call after the grants, through the `TurnCallPolicy` attached to the main,
+plugin and nested Python dispatchers:
+
+- A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
+  `python_execute`). Read-only refuses anything but `Observe`.
+- Workspace asks per call for a `Run` tool when the turn is unsandboxed.
+- Unrestricted turns the sandbox off for the turn (recorded as
+  `SandboxDisabled`) and allows unanswered location reach, writing a
+  `reach_allowed_unanswered` audit event for each. `SessionPolicy::site`
+  exists for browser destinations but no navigation consults it yet.
+- Read-only refuses reach beyond the workspace before the judge runs.
+- A nested Python call keeps the review of the `python_execute` call that
+  runs it; grants and the read-only refusal still apply to it.
+- The Codex harness runs its own sandbox read-only under a read-only session.
+
+`GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
+A switch to unrestricted without a remembered answer returns
+`confirmation_required` with the `unrestricted` question subject (scopes
+`once`, `everywhere`); the client repeats the request with `answer`. Each
+switch is recorded with entity kind `session_permission_preset`.
+
+### Skipping questions
 
 Setting `dangerously_skip_permissions = true` in the session or gateway
-startup configuration removes per-tool approval requirements. The dispatcher
-still applies the agent's allow list, bundles and explicit denies. A session
-with the setting enabled also pre-approves location and hook questions.
+startup configuration answers every question — approvals, locations, sites
+and hooks — without asking. Grants, bundles, explicit denies and the
+read-only refusal still apply.
 
 ### Resolution order
 
@@ -340,11 +372,10 @@ The file-config default (`ToolPermissionConfig::default()` in
 
 - `allow: ["*"]` — all tools permitted
 - `deny: []`
-- Four high-risk tools gated behind `require_approval`:
-  `shell`, `file_edit`, `file_write`, `python_execute`. Browser actions do not
-  require approval by default. A `require_approval` list at any configuration
-  level replaces this list (`merge.rs`), so
-  `require_approval = []` removes the prompts.
+- `require_approval: []` — nothing asks by default; the sandbox and the
+  session's preset decide what runs inside the workspace. A
+  `require_approval` list at any configuration level replaces this list
+  (`merge.rs`).
 - Default bundles: `browsing`, `browser_actions`, `scheduling`,
   `session-authoring`, `definition-authoring`, `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
