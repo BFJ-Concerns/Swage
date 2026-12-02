@@ -689,6 +689,15 @@ impl BrowserHost {
         })
     }
 
+    /// Whether the configuration allows the browser on `host` outright
+    /// (`tools.browser.allow_hosts`).
+    pub(crate) fn host_configured(&self, host: &str) -> bool {
+        self.config
+            .allow_hosts
+            .iter()
+            .any(|allowed| allowed == host)
+    }
+
     async fn ensure_navigation_is_allowed(&self, url: &Url) -> Result<(), ToolError> {
         if let Some(host) = url.host_str()
             && self
@@ -1285,7 +1294,7 @@ async fn dom_snapshot(
     })
 }
 
-fn parse_browser_url(raw: &str) -> Result<Url, ToolError> {
+pub(crate) fn parse_browser_url(raw: &str) -> Result<Url, ToolError> {
     crate::tool::url_fetch::parse_fetch_url(raw, "browser_navigate")
 }
 

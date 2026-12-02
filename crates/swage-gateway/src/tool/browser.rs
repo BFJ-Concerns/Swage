@@ -74,8 +74,95 @@ impl Tool for BrowserNavigateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
+        self.decide_site(url, ctx).await?;
         let observation = self.host.navigate(ctx.session_id(), url).await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
+    }
+}
+
+impl BrowserNavigateTool {
+    /// Decide the site a navigation opens under the turn's call policy, as a
+    /// location is decided: a site the configuration or an answer the
+    /// session keeps allows opens; otherwise the preset decides — an
+    /// attended workspace session asks once, through the running call, and
+    /// keeps the answer at the scope the person gives it; an unrestricted
+    /// session, or one that skips questions, opens it and records that; a
+    /// read-only or unattended one refuses. Outside a turn there is no
+    /// policy, and only the address's own checks apply.
+    async fn decide_site(&self, url: &str, ctx: &dyn ToolContext) -> Result<(), ToolError> {
+        use swage_tool::session_policy::Reach;
+        let parsed = crate::browser::parse_browser_url(url)?;
+        let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+            return Ok(());
+        };
+        let Some(gateway) = ctx
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        else {
+            return Ok(());
+        };
+        let Some(policy) = gateway.call_policy() else {
+            return Ok(());
+        };
+        let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
+        let subject =
+            swage_protocol::client::question::QuestionSubject::Site { host: host.clone() };
+        let answered = self.host.host_configured(&host)
+            || match (gateway.app_state(), session_id) {
+                (Some(state), Some(session_id)) => {
+                    crate::question::SessionAnswers::load(state, Some(session_id), None)
+                        .await
+                        .cover(&subject)
+                }
+                _ => false,
+            };
+        match policy.session.site(&host, policy.attendance, |_| answered) {
+            Reach::Granted(()) => Ok(()),
+            Reach::AllowAndRecord((), subject) => {
+                let recorded = match ctx.turn_id() {
+                    Some(turn_id) => {
+                        crate::question::record_unanswered_reach(
+                            gateway.storage().as_ref(),
+                            crate::question::UnansweredReach {
+                                session_id,
+                                turn_id,
+                                tool: self.name(),
+                                parent_call_id: None,
+                                subject: &subject,
+                                reached: format!("open {host}"),
+                                policy: &policy.session,
+                            },
+                        )
+                        .await
+                    }
+                    None => false,
+                };
+                if recorded {
+                    Ok(())
+                } else {
+                    Err(ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: format!(
+                            "opening {host} could not be recorded, so it was not opened"
+                        ),
+                    })
+                }
+            }
+            Reach::Ask(subject) => ctx
+                .ask(swage_tool::question::ToolQuestion {
+                    subject,
+                    tool_name: self.name().into(),
+                    arguments: json!({ "url": url }),
+                    prompt: format!("Allow the browser to open {host}?"),
+                    context: None,
+                })
+                .await
+                .map(|_| ()),
+            Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: format!("{reason}: the browser may not open {host}"),
+            }),
+        }
     }
 }
 
@@ -528,4 +615,224 @@ fn host_for_summary(url: &str) -> String {
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .unwrap_or_else(|| url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{
+        AnswerScope, QuestionPlace, QuestionSubject, RememberedAnswer,
+    };
+    use swage_storage::store::ApprovalStore;
+    use swage_storage::{AuditStore, SessionStore, SqliteStorage, Storage, TopicStore};
+    use swage_tool::context::MockToolContext;
+    use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+    use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+    use super::*;
+    use crate::tool_executor::GatewayToolContext;
+
+    /// Answers every question with `answer`, keeping what it was asked.
+    struct Person {
+        answer: Result<AnswerScope, ()>,
+        asked: Mutex<Vec<QuestionSubject>>,
+    }
+
+    #[async_trait]
+    impl AskQuestion for Person {
+        async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            self.asked.lock().unwrap().push(question.subject);
+            self.answer.map_err(|()| QuestionError::Rejected)
+        }
+    }
+
+    struct Fixture {
+        state: crate::state::AppState,
+        storage: Arc<SqliteStorage>,
+        session_id: uuid::Uuid,
+        tool: BrowserNavigateTool,
+        _root: tempfile::TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let general = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(general.id))
+            .await
+            .unwrap();
+        let state = crate::state::AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+        let host = BrowserHost::new(crate::browser::BrowserConfig {
+            binary_path: None,
+            profile_root: root.path().join("profiles"),
+            page_idle: std::time::Duration::from_secs(30),
+            process_idle: std::time::Duration::from_secs(30),
+            max_snapshot_bytes: 40_000,
+            screenshots: swage_config::BrowserScreenshotPolicy::Off,
+            allow_hosts: vec!["configured.example".into()],
+        });
+        Fixture {
+            state,
+            storage,
+            session_id: session.id,
+            tool: BrowserNavigateTool::new(host),
+            _root: root,
+        }
+    }
+
+    impl Fixture {
+        /// Decide `url` for a call of a turn under `preset`, answering any
+        /// question with `answer`; what the person was asked comes back too.
+        async fn decide(
+            &self,
+            url: &str,
+            preset: PermissionPreset,
+            attendance: TurnAttendance,
+            answer: Result<AnswerScope, ()>,
+        ) -> (Result<(), ToolError>, Vec<QuestionSubject>) {
+            let person = Arc::new(Person {
+                answer,
+                asked: Mutex::new(Vec::new()),
+            });
+            let mut base = MockToolContext::new("agent", self.session_id.to_string());
+            base.turn_id = Some(uuid::Uuid::new_v4());
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = GatewayToolContext::new(
+                &base,
+                ws_tx,
+                Arc::clone(&self.storage) as Arc<dyn Storage>,
+            )
+            .with_app_state(Some(self.state.clone()))
+            .with_questions(Some(Arc::clone(&person) as Arc<dyn AskQuestion>))
+            .with_call_policy(Some(TurnCallPolicy {
+                session: SessionPolicy {
+                    preset,
+                    sandbox_enabled: true,
+                    skip_questions: false,
+                    allow_unanswered_unattended: false,
+                },
+                attendance,
+                sandboxed: true,
+            }));
+            let result = self.tool.decide_site(url, &ctx).await;
+            let asked = person.asked.lock().unwrap().clone();
+            (result, asked)
+        }
+    }
+
+    fn site(host: &str) -> QuestionSubject {
+        QuestionSubject::Site { host: host.into() }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_site_is_asked_about_once_and_an_allowed_one_opens() {
+        let fixture = fixture().await;
+        let attended = TurnAttendance::Attended;
+        let workspace = PermissionPreset::Workspace;
+
+        let (result, asked) = fixture
+            .decide(
+                "https://News.example/today",
+                workspace,
+                attended,
+                Ok(AnswerScope::Session),
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(asked, vec![site("news.example")]);
+
+        let (result, asked) = fixture
+            .decide("https://news.example/", workspace, attended, Err(()))
+            .await;
+        assert!(result.is_err(), "a refused site does not open");
+        assert_eq!(asked, vec![site("news.example")]);
+
+        let (result, asked) = fixture
+            .decide("https://configured.example/", workspace, attended, Err(()))
+            .await;
+        assert!(
+            result.is_ok() && asked.is_empty(),
+            "a configured site never asks"
+        );
+
+        let place = QuestionPlace {
+            session_id: fixture.session_id,
+            topic_id: None,
+        };
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer::given(site("kept.example"), AnswerScope::Everywhere, &place)
+                    .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (result, asked) = fixture
+            .decide("https://kept.example/a/b", workspace, attended, Err(()))
+            .await;
+        assert!(
+            result.is_ok() && asked.is_empty(),
+            "a kept answer opens the site"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_site_follows_the_preset_where_nobody_is_asked() {
+        let fixture = fixture().await;
+        let (result, asked) = fixture
+            .decide(
+                "https://news.example/",
+                PermissionPreset::Workspace,
+                TurnAttendance::Unattended,
+                Ok(AnswerScope::Once),
+            )
+            .await;
+        assert!(result.is_err() && asked.is_empty(), "unattended refuses");
+
+        let (result, asked) = fixture
+            .decide(
+                "https://news.example/",
+                PermissionPreset::ReadOnly,
+                TurnAttendance::Attended,
+                Ok(AnswerScope::Once),
+            )
+            .await;
+        assert!(result.is_err() && asked.is_empty(), "read-only refuses");
+
+        let (result, asked) = fixture
+            .decide(
+                "https://news.example/",
+                PermissionPreset::Unrestricted,
+                TurnAttendance::Attended,
+                Err(()),
+            )
+            .await;
+        assert!(
+            result.is_ok() && asked.is_empty(),
+            "unrestricted opens unasked"
+        );
+        let recorded = fixture
+            .storage
+            .list_audit_events_by_session(fixture.session_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "reach_allowed_unanswered")
+            .collect::<Vec<_>>();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].metadata["subject"]["host"], "news.example");
+    }
 }
