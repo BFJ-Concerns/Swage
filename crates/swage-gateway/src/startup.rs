@@ -175,6 +175,13 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 std::process::exit(1);
             }),
     );
+    // The install's security settings take effect now, for requests outside
+    // any turn as much as for turns: a relaxation a hand edit made — the
+    // access gate off, the sandbox off — is recorded before anything uses it.
+    if let Err(error) = crate::security_settings::record_install_settings_in_force(&state).await {
+        eprintln!("Failed to record the install's security settings: {error}");
+        std::process::exit(1);
+    }
     // Installed plugins come up from their records; their tools join the
     // dispatcher once their isolates are serving.
     if let Err(error) = state.plugins.load().await {
