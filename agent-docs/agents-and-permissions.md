@@ -322,7 +322,8 @@ plugin and nested Python dispatchers:
 
 - A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
   `python_execute`). Read-only refuses anything but `Observe`.
-- Workspace asks per call for a `Run` tool when the turn is unsandboxed.
+- Workspace asks per call for every `Act` and `Run` tool — anything that
+  can change state outside the conversation — when the turn is unsandboxed.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
@@ -330,8 +331,15 @@ plugin and nested Python dispatchers:
   (`tool/browser.rs`): a host in the browser's `allow_hosts`, or one a
   remembered answer covers, opens; otherwise an attended workspace turn asks
   a `site` question, read-only and unattended turns refuse, and unrestricted
-  opens it and records `reach_allowed_unanswered`. A remote device that runs
-  the browser itself is not consulted.
+  opens it and records `reach_allowed_unanswered`. Every top-level request
+  the page then makes — a redirect, or a navigation on load — is held by
+  the browser host's site gate (`browser/mod.rs`, Fetch interception) until
+  its host is configured or decided for the call; an undecided one is
+  failed before it is sent, returned as `Navigation::Stopped`, and decided
+  by `browser_navigate` in the same way before it goes on. Each hop also
+  meets the address checks. A navigation a click or typing starts is held
+  the same way and reported with the next observation. A remote device that
+  runs the browser itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
   (`tool/nested_tool_runtime.rs`): grants and the read-only refusal, then a
