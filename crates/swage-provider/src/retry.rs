@@ -826,8 +826,9 @@ mod tests {
             assert_eq!(
                 chunks,
                 vec![StreamChunk::Error {
-                    message: format!("authentication failed for provider {body}"),
-                }]
+                    message: format!("authentication failed for provider {adapter}-test-route"),
+                }],
+                "the error names the configured route, not the response body"
             );
         }
     }
