@@ -1357,14 +1357,18 @@ pub(crate) mod tests;
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Whether the succession step's summariser ran this turn: a compaction
-/// record the step requested as its own. A degradation diagnosis answers
-/// the same successor shape without the summariser, and a turn under the
-/// threshold ran no summariser at all; neither is the summariser serving.
+/// Whether the succession step's summariser served this turn: a compaction
+/// the step requested as its own that built a successor. A degradation
+/// diagnosis answers the same successor shape without the summariser, a
+/// turn under the threshold ran no summariser at all, and a succession that
+/// failed left the agent runtime to compact the turn; none of them is the
+/// summariser serving.
 fn succession_ran(records: &[swage_protocol::client::context::CompactionRecord]) -> bool {
-    records
-        .iter()
-        .any(|record| record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY)
+    use swage_context::succession::THRESHOLD_STRATEGY;
+    records.iter().any(|record| {
+        record.requested_strategy == THRESHOLD_STRATEGY
+            && record.actual_strategy == THRESHOLD_STRATEGY
+    })
 }
 
 /// A reason a slot is not served as chosen, after an earlier one where

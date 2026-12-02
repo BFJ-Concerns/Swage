@@ -27887,6 +27887,25 @@ fn the_summariser_served_only_where_the_succession_step_requested_the_compaction
     )]));
 }
 
+/// A threshold succession that could not build a successor — a history too
+/// short to split, or a summariser that failed — leaves the agent runtime to
+/// compact the turn; the summariser is not named as having served it.
+#[test]
+fn the_summariser_is_not_named_as_serving_a_succession_that_failed() {
+    let history = vec![swage_core::ChatMessage::new(
+        swage_core::Role::User,
+        "hello",
+    )];
+    let failed = swage_context::succession::failure_record(
+        &history,
+        &swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o"),
+        None,
+        swage_context::succession::THRESHOLD_STRATEGY,
+        &swage_context::succession::SuccessionError::Summariser("endpoint refused".into()),
+    );
+    assert!(!super::succession_ran(&[failed]));
+}
+
 /// The real coordinator resolves the shipped part and its topic variant,
 /// then records both resolution and execution failures as kernel fallback.
 #[tokio::test(flavor = "multi_thread")]
