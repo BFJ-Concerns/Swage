@@ -12,13 +12,12 @@
 //! once the dispatcher has settled stays the coordinator's.
 
 use super::{
-    AgentConfig, AppState, BuildScopes, CancellationToken,
-    GatewayDispatcherBuild, GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
+    AgentConfig, AppState, BuildScopes, CancellationToken, GatewayDispatcherBuild,
+    GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
-    build_gateway_dispatcher, mpsc, record_build_audit, record_sandbox_setup_failure,
-    record_failed_turn_and_release_on_error, record_terminal_state_and_release,
-    record_turn_isolation, release_active_turn, request_sandbox_degradation_approval,
-    shutdown_sandbox_guard,
+    build_gateway_dispatcher, mpsc, record_build_audit, record_failed_turn_and_release_on_error,
+    record_sandbox_setup_failure, record_terminal_state_and_release, record_turn_isolation,
+    release_active_turn, request_sandbox_degradation_approval, shutdown_sandbox_guard,
 };
 use std::sync::Arc;
 

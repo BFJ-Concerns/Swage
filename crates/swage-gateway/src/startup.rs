@@ -1044,8 +1044,9 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 }
 
 /// The `python_execute` tool for this host. Host workers are kept warm
-/// where turns will run Python on the host: the install's sandbox off, or
-/// a machine that cannot sandbox.
+/// where turns will run Python on the host with no boundary: the install's
+/// sandbox off. A turn in the permitted fallback starts its own worker under
+/// its policy, as a sandboxed turn does.
 fn python_execute_tool(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
@@ -1062,7 +1063,7 @@ fn python_execute_tool(
             return PythonExecuteTool::unavailable(reason, storage);
         }
     };
-    let warm_host_workers = !config.sandbox.enabled || !runtime.sandbox_supported();
+    let warm_host_workers = !config.sandbox.enabled;
     match swage_python::WorkerPool::new(Arc::clone(&runtime), warm_host_workers) {
         Ok(pool) => {
             info!("Python worker runtime available — python_execute tool registered");

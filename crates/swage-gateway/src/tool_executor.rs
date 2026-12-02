@@ -25,11 +25,23 @@ use crate::secret::SecretManager;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 
+/// Where a turn's Python runs: the boundary its shell commands run under,
+/// with the turn's sandbox whose policy at each call that call's worker
+/// takes.
+#[derive(Clone)]
+pub(crate) enum PythonBoundary {
+    /// On the host with no boundary: the turn's sandbox is switched off.
+    Host,
+    /// Inside bubblewrap under the turn's policy.
+    Sandboxed(Arc<crate::turn::TurnSandbox>),
+    /// On the host under the turn's policy, as Landlock rules: the
+    /// permitted fallback where bubblewrap cannot run.
+    Governed(Arc<crate::turn::TurnSandbox>),
+}
+
 #[derive(Clone)]
 pub struct PythonExecution {
-    /// The turn's sandbox, whose policy at each call that call's worker
-    /// runs under; none where the turn runs Python on the host.
-    pub(crate) sandbox: Option<Arc<crate::turn::TurnSandbox>>,
+    pub(crate) boundary: PythonBoundary,
     pub egress: Option<swage_sandbox::EgressSetup>,
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
     // Keep the private IPC service alive through nested calls and workers.

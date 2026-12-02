@@ -1030,7 +1030,10 @@ async fn python_uses_the_callers_workspace_masks_and_recording_proxy() {
     };
     let runtime = swage_python::PythonWorkerRuntime::new(Default::default()).unwrap();
     let mut worker = runtime
-        .spawn_worker_for_turn(Some(policy), Some(egress))
+        .spawn_worker_for_turn(
+            swage_python::WorkerBoundary::Sandboxed(policy),
+            Some(egress),
+        )
         .await
         .unwrap();
     let code = format!(
@@ -1146,7 +1149,7 @@ shutil.copytree(stdlib, root / 'lib' / stdlib.name,
         .unwrap();
     let started = runtime
         .spawn_worker_for_turn(
-            Some(policy),
+            swage_python::WorkerBoundary::Sandboxed(policy),
             Some(EgressSetup {
                 policy: Arc::new(Refuse),
                 recorder: Arc::new(Connections::default()),

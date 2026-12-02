@@ -110,28 +110,36 @@ impl PythonWorkerRuntime {
         &self,
         sandboxed: bool,
     ) -> Result<ReadyWorker, PythonWorkerError> {
-        self.spawn_worker(sandboxed, None, None).await
+        let placement = if sandboxed {
+            Placement::Sandboxed(None)
+        } else {
+            Placement::Host
+        };
+        self.spawn_worker(placement, None).await
     }
 
-    /// A worker for one turn's call. A policy runs the worker sandboxed
-    /// under it; none runs it on the host, which the calling turn decides:
-    /// its sandbox switched off, or a degraded host where Python need not be
-    /// sandboxed. An egress setup puts the worker's network behind the
-    /// recording proxy.
+    /// A worker for one turn's call, placed where `boundary` says — the
+    /// boundary the calling turn's own commands run under. An egress setup
+    /// puts the worker's network behind the recording proxy.
     pub async fn spawn_worker_for_turn(
         &self,
-        policy: Option<SandboxConfig>,
+        boundary: WorkerBoundary,
         egress: Option<EgressSetup>,
     ) -> Result<ReadyWorker, PythonWorkerError> {
-        self.spawn_worker(policy.is_some(), policy, egress).await
+        let placement = match boundary {
+            WorkerBoundary::Host => Placement::Host,
+            WorkerBoundary::Sandboxed(policy) => Placement::Sandboxed(Some(policy)),
+            WorkerBoundary::Governed(policy) => Placement::Governed(policy),
+        };
+        self.spawn_worker(placement, egress).await
     }
 
     async fn spawn_worker(
         &self,
-        sandboxed: bool,
-        policy: Option<SandboxConfig>,
+        placement: Placement,
         egress: Option<EgressSetup>,
     ) -> Result<ReadyWorker, PythonWorkerError> {
+        let sandboxed = matches!(placement, Placement::Sandboxed(_));
         if sandboxed && !self.sandbox_supported() {
             return Err(PythonWorkerError::SandboxUnavailable(
                 "bubblewrap is required".to_string(),
@@ -146,13 +154,14 @@ impl PythonWorkerRuntime {
             ))
         })?;
 
-        let scoped = policy.is_some();
+        let scoped = !matches!(placement, Placement::Host | Placement::Sandboxed(None));
         let proxy = egress
             .map(swage_sandbox::egress::EgressProxy::start)
             .transpose()
             .map_err(|error| PythonWorkerError::SandboxUnavailable(error.to_string()))?;
-        // Unsandboxed workers do not enter the sandbox command launcher, so
-        // their TCP-to-Unix proxy bridge lives beside the worker on the host.
+        // Workers outside bubblewrap do not enter the sandbox command
+        // launcher, so their TCP-to-Unix proxy bridge lives beside the worker
+        // on the host.
         let bridge = if !sandboxed {
             match proxy.as_ref() {
                 Some(proxy) => Some(WorkerEgressBridge::start(proxy.socket_path()).await?),
@@ -161,21 +170,29 @@ impl PythonWorkerRuntime {
         } else {
             None
         };
-        let mut command = if sandboxed {
-            let policy = policy.unwrap_or_else(|| {
-                SandboxConfig::builder()
-                    .working_directory(worker_dir.work_dir())
-                    .write_path(worker_dir.work_dir())
-                    .build()
-                    .expect("worker directory")
-            });
-            std::fs::write(worker_dir.bootstrap_path(), BOOTSTRAP_SCRIPT)
-                .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
-            build_sandboxed_command(&self.runtime, &worker_dir, policy, proxy.as_ref())?
-        } else {
-            let mut command = build_unsandboxed_command(&self.runtime, &worker_dir);
-            command.kill_on_drop(true);
-            command
+        let mut command = match placement {
+            Placement::Sandboxed(policy) => {
+                let policy = policy.unwrap_or_else(|| {
+                    SandboxConfig::builder()
+                        .working_directory(worker_dir.work_dir())
+                        .write_path(worker_dir.work_dir())
+                        .build()
+                        .expect("worker directory")
+                });
+                std::fs::write(worker_dir.bootstrap_path(), BOOTSTRAP_SCRIPT)
+                    .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
+                build_sandboxed_command(&self.runtime, &worker_dir, policy, proxy.as_ref())?
+            }
+            Placement::Governed(policy) => {
+                let mut command = build_governed_command(&self.runtime, &worker_dir, policy)?;
+                command.kill_on_drop(true);
+                command
+            }
+            Placement::Host => {
+                let mut command = build_unsandboxed_command(&self.runtime, &worker_dir);
+                command.kill_on_drop(true);
+                command
+            }
         };
 
         if let Some(bridge) = &bridge {
@@ -440,6 +457,28 @@ impl Drop for WorkerEgressBridge {
     }
 }
 
+/// Where a turn's Python worker runs: the boundary the turn's own commands
+/// run under.
+#[derive(Debug, Clone)]
+pub enum WorkerBoundary {
+    /// On the host with no boundary: the turn's sandbox is switched off.
+    Host,
+    /// Inside bubblewrap under the policy.
+    Sandboxed(SandboxConfig),
+    /// On the host under the policy's Landlock rules, applied by the
+    /// governor: the permitted fallback on a machine where bubblewrap cannot
+    /// run, as the turn's shell commands run there.
+    Governed(SandboxConfig),
+}
+
+/// [`WorkerBoundary`] as a spawn sees it, where a warm sandboxed worker
+/// takes a policy of its own directory alone.
+enum Placement {
+    Host,
+    Sandboxed(Option<SandboxConfig>),
+    Governed(SandboxConfig),
+}
+
 pub struct ReadyWorker {
     child: ChildProcessManager,
     transport: WorkerTransport,
@@ -628,6 +667,31 @@ fn build_unsandboxed_command(
         worker_dir.socket_path().display().to_string(),
     );
     command
+}
+
+/// The worker on the host under `policy`'s Landlock rules, through the
+/// governor the turn's own fallback commands run under: what the policy lets
+/// it write, it writes, and nothing else outside `/tmp`. Its bootstrap
+/// arrives on stdin as a host worker's does.
+fn build_governed_command(
+    runtime: &ResolvedPythonRuntime,
+    worker_dir: &WorkerDirectory,
+    mut policy: SandboxConfig,
+) -> Result<Command, PythonWorkerError> {
+    policy.write_paths.push(worker_dir.work_dir().to_owned());
+    let args: Vec<String> = worker_python_startup_args(runtime)
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let mut command = swage_sandbox::governed_command(&policy, &runtime.executable_path, &args)
+        .map_err(|error| PythonWorkerError::SandboxUnavailable(error.to_string()))?;
+    command.current_dir(worker_dir.work_dir());
+    apply_environment(&mut command, &runtime.environment);
+    command.env(
+        "SWAGE_PYTHON_WORKER_SOCKET",
+        worker_dir.socket_path().display().to_string(),
+    );
+    Ok(command)
 }
 
 fn build_sandboxed_command(

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use crate::worker_host::{PythonWorkerError, PythonWorkerRuntime, ReadyWorker};
+use crate::worker_host::{PythonWorkerError, PythonWorkerRuntime, ReadyWorker, WorkerBoundary};
 
 pub struct WorkerPool {
     runtime: Arc<PythonWorkerRuntime>,
@@ -39,10 +39,9 @@ pub struct WorkerLease {
 
 impl WorkerPool {
     /// A pool over `runtime`. `warm_host_workers` is whether calls will run
-    /// Python on the host — the sandbox off, or a machine that cannot
-    /// sandbox — so idle host workers are kept ready for them; otherwise
-    /// every call starts its own worker under its turn's policy, and none
-    /// is kept warm.
+    /// Python on the host with no boundary — the sandbox off — so idle host
+    /// workers are kept ready for them; otherwise every call starts its own
+    /// worker under its turn's policy, and none is kept warm.
     pub fn new(
         runtime: Arc<PythonWorkerRuntime>,
         warm_host_workers: bool,
@@ -113,16 +112,16 @@ impl WorkerPool {
         })
     }
 
-    /// A worker for one turn's call. A call with neither a sandbox policy
-    /// nor a recording proxy is what a warm worker already is, so it takes
-    /// one. A scoped call starts its own worker and leaves the warm pool as
-    /// it is, ending a warm worker only for its permit when no other is free.
+    /// A worker for one turn's call, placed at `boundary`. A host call with
+    /// no recording proxy is what a warm worker already is, so it takes one.
+    /// A scoped call starts its own worker and leaves the warm pool as it
+    /// is, ending a warm worker only for its permit when no other is free.
     pub async fn acquire_for_turn(
         self: &Arc<Self>,
-        policy: Option<swage_sandbox::SandboxConfig>,
+        boundary: WorkerBoundary,
         egress: Option<swage_sandbox::EgressSetup>,
     ) -> Result<WorkerLease, PythonWorkerError> {
-        if policy.is_none() && egress.is_none() && !self.spawn_sandboxed {
+        if matches!(boundary, WorkerBoundary::Host) && egress.is_none() && !self.spawn_sandboxed {
             return self.acquire().await;
         }
         let permit = match self.semaphore.clone().try_acquire_owned() {
@@ -147,7 +146,7 @@ impl WorkerPool {
                 .await
                 .map_err(|_| PythonWorkerError::Protocol("worker semaphore closed".into()))?,
         };
-        let worker = self.runtime.spawn_worker_for_turn(policy, egress).await?;
+        let worker = self.runtime.spawn_worker_for_turn(boundary, egress).await?;
         Ok(WorkerLease {
             pool: Arc::downgrade(self),
             worker: Some(worker),
@@ -492,7 +491,7 @@ raise SystemExit(1)
         let pool = WorkerPool::new(runtime.clone(), true).unwrap();
         let mut lease = pool
             .acquire_for_turn(
-                None,
+                WorkerBoundary::Host,
                 Some(EgressSetup {
                     policy: Arc::new(LocalOnly),
                     recorder: recorded.clone(),
@@ -689,7 +688,7 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
         let lease = tokio::time::timeout(
             Duration::from_secs(10),
             pool.acquire_for_turn(
-                None,
+                WorkerBoundary::Host,
                 Some(swage_sandbox::EgressSetup {
                     policy: Arc::new(NoEgress),
                     recorder: Arc::new(NoRecord),
@@ -829,14 +828,17 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
         };
 
         let warm = idle_pid().await;
-        let mut lease = pool.acquire_for_turn(None, None).await.unwrap();
+        let mut lease = pool
+            .acquire_for_turn(WorkerBoundary::Host, None)
+            .await
+            .unwrap();
         assert_eq!(lease.worker_mut().pid(), warm, "the warm worker serves");
         lease.mark_spent().await;
 
         let warm = idle_pid().await;
         let mut lease = pool
             .acquire_for_turn(
-                None,
+                WorkerBoundary::Host,
                 Some(EgressSetup {
                     policy: Arc::new(Closed),
                     recorder: Arc::new(Discard),

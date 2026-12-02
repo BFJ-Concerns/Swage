@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use swage_core::ToolError;
-use swage_python::{PythonWorkerRuntime, WorkerPool};
+use swage_python::{PythonWorkerRuntime, WorkerBoundary, WorkerPool};
+
+use crate::tool_executor::PythonBoundary;
 use swage_storage::store::Storage;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 
@@ -146,24 +148,31 @@ impl Tool for PythonExecuteTool {
         // The policy the turn's commands run under at this call, held to
         // the call's end: the host services it names live as long as it
         // does.
-        let policy = match &execution.sandbox {
-            Some(sandbox) => {
+        let turn_policy = |sandbox: &Arc<crate::turn::TurnSandbox>| {
+            let sandbox = Arc::clone(sandbox);
+            async move {
                 sandbox
                     .policy()
                     .await
                     .map_err(|error| ToolError::ExecutionFailed {
-                        name: self.name().to_owned(),
+                        name: "python_execute".to_owned(),
                         message: error.to_string(),
-                    })?
+                    })
             }
-            None => None,
+        };
+        let (policy, governed) = match &execution.boundary {
+            PythonBoundary::Host => (None, false),
+            PythonBoundary::Sandboxed(sandbox) => (turn_policy(sandbox).await?, false),
+            PythonBoundary::Governed(sandbox) => (turn_policy(sandbox).await?, true),
+        };
+        let boundary = match (&policy, governed) {
+            (None, _) => WorkerBoundary::Host,
+            (Some(policy), false) => WorkerBoundary::Sandboxed(policy.sandbox().clone()),
+            (Some(policy), true) => WorkerBoundary::Governed(policy.sandbox().clone()),
         };
         let mut lease = engine
             .pool
-            .acquire_for_turn(
-                policy.as_ref().map(|policy| policy.sandbox().clone()),
-                execution.egress.clone(),
-            )
+            .acquire_for_turn(boundary, execution.egress.clone())
             .await
             .map_err(|error| ToolError::ExecutionFailed {
                 name: self.name().to_owned(),

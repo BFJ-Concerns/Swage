@@ -1539,13 +1539,19 @@ pub(crate) async fn build_gateway_dispatcher(
     );
     let isolation = turn_sandbox.isolation().clone();
     tracing::debug!(backend = ?turn_sandbox.backend(), "selected turn sandbox backend");
-    // Python runs under the turn's own policy wherever the turn is
-    // sandboxed. Where it is not — the sandbox switched off, or a turn
-    // permitted to run without it on a machine that cannot sandbox — Python
-    // runs on the host as the shell does.
-    let python_sandbox = (config.tools.python_execute.enabled
-        && turn_sandbox.backend() == SandboxBackend::Bubblewrap)
-        .then(|| Arc::clone(&turn_sandbox));
+    // Python runs under the boundary the turn's shell commands run under:
+    // inside bubblewrap under the turn's policy, under the same policy's
+    // Landlock rules in the permitted fallback, and plainly on the host only
+    // where the turn has no sandbox at all.
+    let python_boundary = match turn_sandbox.backend() {
+        SandboxBackend::Bubblewrap => {
+            crate::tool_executor::PythonBoundary::Sandboxed(Arc::clone(&turn_sandbox))
+        }
+        SandboxBackend::Fallback => {
+            crate::tool_executor::PythonBoundary::Governed(Arc::clone(&turn_sandbox))
+        }
+        _ => crate::tool_executor::PythonBoundary::Host,
+    };
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
@@ -1639,7 +1645,7 @@ pub(crate) async fn build_gateway_dispatcher(
     // Python's network included.
     let python_egress = egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled);
     let python_execution = crate::tool_executor::PythonExecution {
-        sandbox: python_sandbox,
+        boundary: python_boundary,
         egress: python_egress,
         dispatcher: Arc::new(nested_dispatcher),
         credentials,
@@ -2051,11 +2057,27 @@ mod tests {
     }
 
     /// A turn permitted to run without the sandbox on a machine that cannot
-    /// sandbox runs Python on the host as it runs the shell, its network
-    /// still recorded through the proxy.
+    /// sandbox runs Python as it runs the shell: on the host under the
+    /// turn's policy as Landlock rules, so it writes the workspace and not
+    /// outside it, its network still recorded through the proxy.
     #[test]
     fn degraded_python_records_http_without_bubblewrap() {
         let name = "turn::dispatcher::tests::degraded_python_records_http_without_bubblewrap";
+        // The governor the worker starts under: this binary, given the
+        // program by the agent script below.
+        if let Some(program) = std::env::var_os("SWAGE_TEST_GOVERNED_PROGRAM") {
+            let args = program
+                .to_str()
+                .unwrap()
+                .split_whitespace()
+                .map(std::ffi::OsString::from)
+                .collect();
+            let code = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(swage_sandbox::run_sandboxed_command(args))
+                .unwrap();
+            std::process::exit(code);
+        }
         if std::env::var_os("SWAGE_IPC_SOCKET").is_some() {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 swage_sandbox::run_agent_loop(Vec::new()).await.unwrap();
@@ -2075,8 +2097,9 @@ mod tests {
                 // The fallback child is given the constructed environment, so
                 // the path is written in rather than read from a variable.
                 format!(
-                    "#!/bin/sh\nexec \"{}\" --exact {name} --nocapture\n",
-                    binary.display()
+                    "#!/bin/sh\nif [ \"$1\" = {flag} ]; then shift; SWAGE_TEST_GOVERNED_PROGRAM=\"$*\"; export SWAGE_TEST_GOVERNED_PROGRAM; fi\nexec \"{}\" --exact {name} --nocapture\n",
+                    binary.display(),
+                    flag = swage_sandbox::SANDBOX_EXEC_FLAG,
                 ),
             )
             .unwrap();
@@ -2085,9 +2108,14 @@ mod tests {
                 &swage_config::model::PythonExecuteToolConfig::default(),
             )
             .unwrap();
+            // Outside the workspace and outside /tmp, which the policy
+            // always leaves writable.
+            let outside =
+                tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
             let output = std::process::Command::new(&binary)
                 .args(["--exact", name, "--nocapture"])
                 .env("SWAGE_DEGRADED_PYTHON_CHILD", "1")
+                .env("SWAGE_TEST_OUTSIDE", outside.path())
                 .env("SWAGE_TEST_DISPATCHER_BINARY", &binary)
                 .env("SWAGE_SANDBOX_AGENT_BINARY", agent)
                 .env("SWAGE_ENABLE_TEST_SANDBOX", "1")
@@ -2179,14 +2207,15 @@ mod tests {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture",
                 ).await.unwrap();
             });
-            let outside = root.path().join("outside-workspace");
+            let outside = std::path::PathBuf::from(std::env::var("SWAGE_TEST_OUTSIDE").unwrap())
+                .join("outside-workspace");
             let code = format!(
-                "import os, pathlib, urllib.request\nos.environ['no_proxy'] = ''\nos.environ['NO_PROXY'] = ''\npathlib.Path({:?}).write_text('unsandboxed')\nprint(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().decode())",
+                "import os, pathlib, urllib.request\nos.environ['no_proxy'] = ''\nos.environ['NO_PROXY'] = ''\npathlib.Path('inside').write_text('governed')\ntry:\n    pathlib.Path({:?}).write_text('unsandboxed')\nexcept PermissionError:\n    pass\nprint(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().decode())",
                 outside.to_str().unwrap(),
             );
             let mut ctx = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
             ctx.working_directory = workspace.clone();
-            ctx.allowed_paths = vec![workspace];
+            ctx.allowed_paths = vec![workspace.clone()];
             ctx.turn_id = Some(turn_id);
             ctx.call_id = Some("degraded-python".into());
             let result = build.dispatcher.dispatch(
@@ -2194,7 +2223,15 @@ mod tests {
             ).await;
             assert!(result.is_ok(), "degraded Python must run: {result:?}");
             assert_eq!(result.unwrap().result["output"].as_str().unwrap().trim(), "fixture");
-            assert_eq!(std::fs::read_to_string(outside).unwrap(), "unsandboxed");
+            assert!(
+                !outside.exists(),
+                "the turn's policy keeps fallback Python from writing outside its workspace"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("inside")).unwrap(),
+                "governed",
+                "fallback Python writes where the turn's policy lets it"
+            );
             tokio::time::timeout(std::time::Duration::from_secs(5), fixture)
                 .await.unwrap().unwrap();
             let events = state.storage.list_audit_events().await.unwrap();
