@@ -1540,9 +1540,10 @@ pub(crate) async fn build_gateway_dispatcher(
     let isolation = turn_sandbox.isolation().clone();
     tracing::debug!(backend = ?turn_sandbox.backend(), "selected turn sandbox backend");
     // Python runs under the boundary the turn's shell commands run under:
-    // inside bubblewrap under the turn's policy, under the same policy's
-    // Landlock rules in the permitted fallback, and plainly on the host only
-    // where the turn has no sandbox at all.
+    // inside bubblewrap under the turn's policy, through the same governor
+    // in the permitted fallback (the policy's Landlock rules, where the
+    // kernel has Landlock), and plainly on the host only where the turn has
+    // no sandbox at all.
     let python_boundary = match turn_sandbox.backend() {
         SandboxBackend::Bubblewrap => {
             crate::tool_executor::PythonBoundary::Sandboxed(Arc::clone(&turn_sandbox))

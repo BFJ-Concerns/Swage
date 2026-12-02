@@ -34,8 +34,9 @@ pub(crate) enum PythonBoundary {
     Host,
     /// Inside bubblewrap under the turn's policy.
     Sandboxed(Arc<crate::turn::TurnSandbox>),
-    /// On the host under the turn's policy, as Landlock rules: the
-    /// permitted fallback where bubblewrap cannot run.
+    /// On the host under the turn's policy, as Landlock rules where the
+    /// kernel has Landlock and unconfined where it has not: the permitted
+    /// fallback where bubblewrap cannot run.
     Governed(Arc<crate::turn::TurnSandbox>),
 }
 

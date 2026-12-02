@@ -466,8 +466,9 @@ pub enum WorkerBoundary {
     /// Inside bubblewrap under the policy.
     Sandboxed(SandboxConfig),
     /// On the host under the policy's Landlock rules, applied by the
-    /// governor: the permitted fallback on a machine where bubblewrap cannot
-    /// run, as the turn's shell commands run there.
+    /// governor where the kernel has Landlock: the permitted fallback on a
+    /// machine where bubblewrap cannot run, as the turn's shell commands run
+    /// there.
     Governed(SandboxConfig),
 }
 
@@ -671,7 +672,8 @@ fn build_unsandboxed_command(
 
 /// The worker on the host under `policy`'s Landlock rules, through the
 /// governor the turn's own fallback commands run under: what the policy lets
-/// it write, it writes, and nothing else outside `/tmp`. Its bootstrap
+/// it write, it writes, and — where the kernel has Landlock — nothing else
+/// outside `/tmp`. Its bootstrap
 /// arrives on stdin as a host worker's does.
 fn build_governed_command(
     runtime: &ResolvedPythonRuntime,

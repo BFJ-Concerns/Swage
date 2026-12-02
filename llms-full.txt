@@ -575,29 +575,47 @@ fails to start, the recovery path depends on the turn's attendance:
 - **Attended turns** (interactive client connected) — the turn pauses with
   the `unsandboxed` question, naming what stops the sandbox and the ways out
   (make bubblewrap work and restart, or turn the sandbox off for the
-  install). An approval is offered for the session and remembered there, so
-  an approving session is asked once; a refusal is not remembered, and the
-  next turn asks again. The client may approve (the turn runs degraded),
-  reject (the turn is marked Failed), or the question may time out or be
-  interrupted.
+  install). An approval is offered for the session and remembered there as
+  a `SessionAnswers` cover of the `unsandboxed` subject: later turns in the
+  session whose sandbox cannot start build the fallback without asking, and
+  a turn whose sandbox starts still runs in it. A refusal is not remembered,
+  and the next turn asks again. The client may approve (the turn runs
+  degraded) or reject (the turn is marked Failed, its failure saying the
+  person declined); a question whose timer runs out is marked Expired and
+  follows its timeout policy — `reject` fails the turn with a failure saying
+  the question expired unanswered, `interrupt` interrupts it; a cancelled
+  turn is cancelled.
 - **Unattended or delegated turns** — the turn is blocked and marked Failed,
-  its failure naming the same problem and ways out. The failed setup is
-  recorded in the audit trail as a `sandbox_setup_failed` event;
-  `execution_isolation_degraded` is recorded only when a turn's tools are
-  about to run without the sandbox.
+  its failure naming the same problem and ways out. A delegated child's
+  failed build (`build_gateway_dispatcher_for_unattended_execution`) is
+  refused the same way.
+
+Every failed setup is recorded in the audit trail as a `sandbox_setup_failed`
+event (`record_sandbox_setup_failure`) on the turn the build was made for —
+for a delegated child, the sender's turn, with the child's `agent_id` in
+its metadata. `execution_isolation_degraded` is recorded only when a
+turn's tools are about to run without the sandbox.
 
 `allow_degraded_execution = true` also opts in to unsandboxed execution
-without the question, for both attended and unattended turns. The
-degradation is recorded in the audit trail regardless of how it was
-authorised.
+without the question, for both attended and unattended turns. Like
+`enabled`, a topic's or agent's layer can set it, and the turn follows its
+resolved value. The degradation is recorded in the audit trail regardless
+of how it was authorised.
 
 `python_execute` is registered wherever `tools.python_execute.enabled` is
 true. Its worker takes the boundary the turn's commands run under
-(`WorkerBoundary`): inside bubblewrap under the turn's policy, under the same
-policy's Landlock rules through the governor in the permitted fallback, and
-plainly on the host only where the turn's sandbox is switched off. Where no Python
-runtime resolves or the worker pool cannot start, the registered tool
-refuses each call with the reason (`PythonExecuteTool::unavailable`).
+(`WorkerBoundary`): inside bubblewrap under the turn's policy; in the
+permitted fallback, through the governor (`swage_sandbox::governed_command`)
+that the shell and plugin processes also start under; and plainly on the
+host only where the turn's sandbox is switched off. The governor applies the
+policy's writable paths as Landlock rules where the kernel supports
+Landlock; on a kernel without it, `LandlockRuleset::apply` returns
+`Unavailable` and the command runs with no file confinement, which an
+approval to run without the sandbox accepts. The fallback has no mount
+layer, so masked paths stay readable (the degraded record's `unmasked:`
+list). Where no Python runtime resolves or the worker pool cannot start,
+the registered tool refuses each call with the reason
+(`PythonExecuteTool::unavailable`).
 
 ### Requests beyond the grants
 

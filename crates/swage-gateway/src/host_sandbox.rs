@@ -82,15 +82,18 @@ impl HostSandbox {
 }
 
 /// What happens to a turn whose sandbox is on, on a machine that cannot
-/// sandbox, until a way out is taken: under the install's configuration
-/// that permits it, it runs without isolation unasked; otherwise an attended
-/// session is asked and an approval is remembered for it (a refusal is
-/// not), and an unattended turn fails.
+/// sandbox, until a way out is taken, under the install's own configuration —
+/// a topic or agent may set otherwise: where it permits it, the turn runs
+/// without isolation unasked; otherwise an attended turn asks, an approval
+/// lets the session's later turns run so unasked (a refusal is not
+/// remembered), and an unattended turn fails. Then what running without
+/// isolation still confines: the governor's Landlock rules, where the kernel
+/// has Landlock.
 pub fn until_then(allow_degraded_execution: bool) -> &'static str {
     if allow_degraded_execution {
-        "Until then, this install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking."
+        "Until then, the install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking, unless its topic or agent sets otherwise. Without isolation, commands and Python are kept to the turn's writable folders only where this machine's kernel provides Landlock."
     } else {
-        "Until then, a session whose sandbox is on is asked before its turns run without isolation, and an approval holds for the rest of that session; an unattended turn there fails."
+        "Until then, unless a topic or agent sets otherwise, a turn whose sandbox is on asks before it runs without isolation, and allowing it lets that session's later turns do the same without asking; an unattended turn fails. Without isolation, commands and Python are kept to the turn's writable folders only where this machine's kernel provides Landlock."
     }
 }
 
@@ -231,10 +234,16 @@ mod tests {
         let told = notice(&response(Some(HostSandboxProblem::Missing), true, false)).unwrap();
         assert!(told.contains("bwrap not found on PATH"), "{told}");
         assert!(told.contains("Install bubblewrap"), "{told}");
-        assert!(told.contains("an approval holds"), "{told}");
+        assert!(told.contains("asks before it runs"), "{told}");
+        assert!(told.contains("later turns do the same"), "{told}");
+        assert!(
+            told.contains("unless a topic or agent sets otherwise"),
+            "{told}"
+        );
+        assert!(told.contains("Landlock"), "{told}");
         let permitted = notice(&response(Some(HostSandboxProblem::Missing), true, true)).unwrap();
         assert!(permitted.contains("without asking"), "{permitted}");
-        assert!(!permitted.contains("is asked"), "{permitted}");
+        assert!(!permitted.contains("asks before"), "{permitted}");
         assert!(notice(&response(Some(HostSandboxProblem::Missing), false, false)).is_none());
         assert!(notice(&response(None, true, false)).is_none());
     }

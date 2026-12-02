@@ -601,21 +601,29 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation asks before its turns run
-without sandbox isolation, and remembers an approval for that conversation
-(after a refusal it asks again at the next message);
-an unattended or delegated turn fails, naming what stops the sandbox and the
-ways out. Setting `allow_degraded_execution` to `true` runs such turns
-without the question, for both attended and unattended turns. Each turn that
-runs without the sandbox it was meant to have is recorded in the audit
-trail, however it was allowed.
+Until one is taken, an attended conversation asks before a turn runs
+without sandbox isolation. Allowing it lets that turn run, and lets the
+conversation's later turns run without the sandbox, without asking again,
+whenever theirs cannot start; a turn whose sandbox does start still runs in
+it. A refusal is not remembered: the next message asks again. A question
+left unanswered until its timer runs out ends the turn as the timeout
+policy says, recorded as expired rather than refused. An unattended or
+delegated turn fails, naming what stops the sandbox and the ways out.
+Setting `allow_degraded_execution` to `true` runs such turns without the
+question, for both attended and unattended turns. A topic's or agent's own
+configuration can set either setting differently from the install's, and
+the turn follows its own. Each turn that runs without the sandbox it was
+meant to have is recorded in the audit trail, however it was allowed, and
+so is each sandbox that failed to start.
 
 `python_execute` is offered on every machine, and a program runs where the
-turn's commands do. A turn running without the sandbox on a machine that
-cannot sandbox still holds Python to what the turn may write, as it holds the
-shell; only with the sandbox turned off does Python run on the host
-unconfined. Where Python itself cannot run, as when no Python runtime is
-found, the tool refuses each call with the reason.
+turn's commands do. Without the sandbox, the shell and Python run on the
+host, held to what the turn may write by Landlock where the kernel provides
+it; on a kernel without Landlock they run with nothing confining what they
+write. Either way, nothing hides the files the sandbox would have masked.
+Only with the sandbox turned off do both run on the host with no such
+rules. Where Python itself cannot run, as when no Python runtime is found,
+the tool refuses each call with the reason.
 
 On a machine that can sandbox, a turn whose sandbox still fails to start is
 handled the same way: an attended turn asks, an unattended one fails.
