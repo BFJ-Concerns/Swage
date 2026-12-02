@@ -578,44 +578,6 @@ pub struct CommunicationConfig {
     pub expiry_interval_secs: u64,
 }
 
-/// The longest archive delay a session list may be set to, in days.
-pub const MAX_ARCHIVE_AFTER_DAYS: u64 = 3650;
-
-settings_section! {
-    /// Session list housekeeping.
-    section "sessions" as SessionsConfig / PartialSessionsConfig {
-        /// Days without a user or assistant message after which a session leaves
-        /// the recent list. Only a session with a turn executing is exempt, and
-        /// a new turn on an archived session brings it back. Archiving is
-        /// visibility only — nothing is cancelled and nothing queued is blocked.
-        #[ts(type = "number")]
-        archive_after_days: u64 = 7,
-        /// Maximum number of child levels in a delegation chain.
-        #[ts(type = "number")]
-        #[schemars(range(min = 1))]
-        max_delegation_depth: u64 = 4,
-    }
-    problems(section) {
-        let mut problems = Vec::new();
-        if !(1..=MAX_ARCHIVE_AFTER_DAYS).contains(&section.archive_after_days) {
-            problems.push(SettingsProblem {
-                field: "archive_after_days",
-                message: format!(
-                    "sessions.archive_after_days must be between 1 and {MAX_ARCHIVE_AFTER_DAYS}, got {}",
-                    section.archive_after_days
-                ),
-            });
-        }
-        if section.max_delegation_depth == 0 {
-            problems.push(SettingsProblem {
-                field: "max_delegation_depth",
-                message: "sessions.max_delegation_depth must be at least 1".into(),
-            });
-        }
-        problems
-    }
-}
-
 settings_section! {
     /// Admission policy for image references submitted with a turn.
     section "attachments" as AttachmentsConfig / PartialAttachmentsConfig {
@@ -646,24 +608,10 @@ settings_section! {
 }
 
 pub use super::runtime_settings::{
-    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, PartialMemoryConfig, RuntimeSettings,
-    RuntimeSettingsUpdate,
+    JudgeConfig, MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, MemoryConfig,
+    PartialJudgeConfig, PartialMemoryConfig, PartialSessionsConfig, RuntimeSettings,
+    RuntimeSettingsUpdate, SessionsConfig,
 };
-
-settings_section! {
-    /// The judging model: who answers for a request a session's grants do
-    /// not cover — alone in an unattended turn, and first in an attended one,
-    /// where the person takes the cases it is not sure of.
-    section "judge" as JudgeConfig / PartialJudgeConfig {
-        /// The model catalogue key, or an alias, of the model that judges
-        /// such requests. Empty means no judge, and an unattended request
-        /// beyond the session's grants then fails closed.
-        model: String = String::new(),
-    }
-    problems(_section) {
-        Vec::new()
-    }
-}
 
 /// Model routes for voice, served by the default provider's endpoint. An
 /// unset id leaves that capability unavailable.
@@ -697,10 +645,8 @@ pub struct SettingsResponse {
     pub pricing: PricingConfig,
     pub observability: ObservabilityConfig,
     pub communication: CommunicationConfig,
-    pub sessions: SessionsConfig,
     #[serde(flatten)]
     pub runtime: RuntimeSettings,
-    pub judge: JudgeConfig,
     pub attachments: AttachmentsConfig,
     pub voice: VoiceConfig,
     pub restart_required: bool,
@@ -755,14 +701,8 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub communication: Option<CommunicationConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub sessions: Option<SessionsConfig>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub judge: Option<JudgeConfig>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub attachments: Option<AttachmentsConfig>,

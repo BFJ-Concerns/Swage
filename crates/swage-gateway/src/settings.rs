@@ -150,10 +150,8 @@ fn settings_from_config(
         pricing: config.pricing.clone(),
         observability: config.observability.clone(),
         communication: try_wire_from_config(config.communication)?,
-        sessions: config.sessions,
         runtime: config.runtime,
         attachments: config.attachments,
-        judge: config.judge,
         voice: try_wire_from_config(config.voice)?,
         restart_required,
         can_restart,
@@ -231,10 +229,8 @@ pub async fn save_settings(
         pricing,
         observability,
         communication,
-        sessions,
         runtime,
         attachments,
-        judge,
         voice,
     } = request;
 
@@ -319,9 +315,7 @@ pub async fn save_settings(
             pricing: pricing.clone(),
             observability: observability.clone(),
             communication: communication.clone(),
-            sessions: sessions.clone(),
             attachments: attachments.clone(),
-            judge: judge.clone(),
             voice: voice.clone(),
         },
     )?;
@@ -405,10 +399,8 @@ pub async fn save_settings(
         observability.unwrap_or_else(|| runtime_config.observability.clone());
     runtime_config.communication =
         communication.unwrap_or_else(|| runtime_config.communication.clone());
-    runtime_config.sessions = sessions.unwrap_or_else(|| runtime_config.sessions.clone());
     runtime.apply(&mut runtime_config.runtime);
     runtime_config.attachments = attachments.unwrap_or_else(|| runtime_config.attachments.clone());
-    runtime_config.judge = judge.unwrap_or_else(|| runtime_config.judge.clone());
     runtime_config.voice = voice.unwrap_or_else(|| runtime_config.voice.clone());
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
@@ -711,10 +703,8 @@ fn settings_response_from_saved_config(
         pricing: wire_from_config(active_config.pricing),
         observability: wire_from_config(active_config.observability),
         communication: wire_from_config(active_config.communication),
-        sessions: active_config.sessions,
         runtime: active_config.runtime,
         attachments: active_config.attachments,
-        judge: active_config.judge,
         voice: wire_from_config(active_config.voice),
         restart_required: true,
         can_restart: state.managed_gateway,
@@ -915,13 +905,11 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     // Declared sections carry their own semantic check: the same rule the
     // config file loader applies, so the API never admits what a file would
     // refuse.
-    refuse_declared_section_problems(request.sessions.as_ref())?;
     let problems = request.runtime.problems();
     if !problems.is_empty() {
         return Err(ApiError::validation(problems.join("; ")));
     }
     refuse_declared_section_problems(request.attachments.as_ref())?;
-    refuse_declared_section_problems(request.judge.as_ref())?;
     if let Some(voice) = &request.voice
         && [&voice.transcription_model, &voice.speech_model]
             .into_iter()
@@ -967,9 +955,7 @@ struct RuntimeSectionUpdates {
     pricing: Option<swage_config::PricingConfig>,
     observability: Option<swage_config::ObservabilityConfig>,
     communication: Option<swage_config::CommunicationConfig>,
-    sessions: Option<swage_config::SessionsConfig>,
     attachments: Option<swage_config::AttachmentsConfig>,
-    judge: Option<swage_config::JudgeConfig>,
     voice: Option<swage_config::VoiceConfig>,
 }
 
@@ -985,20 +971,12 @@ fn apply_runtime_settings_to_partial(
         pricing,
         observability,
         communication,
-        sessions,
         attachments,
-        judge,
         voice,
     } = updates;
     // A declared section's partial is its own `From`: no field is restated.
-    if let Some(sessions) = sessions {
-        partial.sessions = Some(sessions.into());
-    }
     if let Some(attachments) = attachments {
         partial.attachments = Some(attachments.into());
-    }
-    if let Some(judge) = judge {
-        partial.judge = Some(judge.into());
     }
     if let Some(voice) = voice {
         partial.voice = Some(swage_config::merge::PartialVoiceConfig {
@@ -2602,10 +2580,8 @@ mod tests {
             pricing: None,
             observability: None,
             communication: None,
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice: None,
         };
 
@@ -2818,10 +2794,8 @@ mod tests {
             pricing: None,
             observability: None,
             communication: None,
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice,
         }
     }
@@ -2894,12 +2868,12 @@ mod tests {
             None,
         );
         assert_eq!(
-            serde_json::to_value(state.active_config().sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(state.active_config().runtime.sessions).unwrap()["max_delegation_depth"],
             4,
             "the gateway loads the depth default"
         );
         let mut request = voice_settings_request(None);
-        request.sessions = Some(
+        request.runtime.sessions = Some(
             serde_json::from_value(
                 serde_json::json!({"archive_after_days": 7, "max_delegation_depth": 2}),
             )
@@ -2907,11 +2881,11 @@ mod tests {
         );
         let response = save_settings(&state, request.clone()).await.unwrap();
         assert_eq!(
-            serde_json::to_value(response.sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(response.runtime.sessions).unwrap()["max_delegation_depth"],
             2
         );
         assert_eq!(
-            serde_json::to_value(state.active_config().sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(state.active_config().runtime.sessions).unwrap()["max_delegation_depth"],
             2,
             "new chains read the saved depth without a restart"
         );
@@ -2922,11 +2896,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            serde_json::to_value(reloaded.sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(reloaded.runtime.sessions).unwrap()["max_delegation_depth"],
             2,
             "the declared setting survives a file reload"
         );
-        request.sessions = Some(
+        request.runtime.sessions = Some(
             serde_json::from_value(
                 serde_json::json!({"archive_after_days": 7, "max_delegation_depth": 0}),
             )
@@ -2941,7 +2915,7 @@ mod tests {
                 .contains("sessions.max_delegation_depth")
         );
         assert_eq!(
-            serde_json::to_value(state.active_config().sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(state.active_config().runtime.sessions).unwrap()["max_delegation_depth"],
             2,
             "a refused save leaves the active setting intact"
         );
@@ -3102,10 +3076,8 @@ mod tests {
             pricing: None,
             observability: None,
             communication: None,
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice: None,
         };
         save_settings(&state, request)
@@ -3222,10 +3194,8 @@ mod tests {
             pricing: None,
             observability: None,
             communication: None,
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice: None,
         };
 
@@ -3386,10 +3356,8 @@ mod tests {
             pricing: Some(wire_from_config(pricing)),
             observability: Some(wire_from_config(observability)),
             communication: Some(wire_from_config(communication.clone())),
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice: None,
         };
 
@@ -3433,10 +3401,8 @@ mod tests {
             pricing: None,
             observability: None,
             communication: None,
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice: None,
         };
 
@@ -3535,10 +3501,8 @@ mod tests {
             pricing: None,
             observability: None,
             communication: None,
-            sessions: None,
             runtime: Default::default(),
             attachments: None,
-            judge: None,
             voice: None,
         };
         validate_settings_request(&request).expect("an empty preset the loader takes saves back");

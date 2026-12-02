@@ -105,7 +105,21 @@ macro_rules! runtime_settings {
 /// The longest idle wait before a memory curation pass, in minutes: a week.
 pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
 
+/// The longest archive delay a session list may be set to, in days.
+pub const MAX_ARCHIVE_AFTER_DAYS: u64 = 3650;
+
 runtime_settings! {
+    /// The judging model: who answers for a request a session's grants do
+    /// not cover — alone in an unattended turn, and first in an attended one,
+    /// where the person takes the cases it is not sure of.
+    section judge in "automation" as JudgeConfig / PartialJudgeConfig {
+        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.
+        model: String = String::new() => {
+            label: "Judge model",
+            levels: [Global],
+            input_label: "Judge model",
+        },
+    }
     /// Memory curation for attended conversations.
     section memory in "automation" as MemoryConfig / PartialMemoryConfig {
         /// Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.
@@ -116,6 +130,28 @@ runtime_settings! {
             range: (1, MAX_CURATOR_IDLE_MINUTES),
             input_label: "Curate memory after idle minutes",
             quantity: "Memory curation idle minutes",
+        },
+    }
+
+    /// Session list housekeeping and delegation bounds.
+    section sessions in "automation" as SessionsConfig / PartialSessionsConfig {
+        /// Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.
+        #[ts(type = "number")]
+        max_delegation_depth: u64 = 4 => {
+            label: "Delegation depth",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            input_label: "Maximum delegation depth",
+        },
+        /// Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.
+        #[ts(type = "number")]
+        archive_after_days: u64 = 7 => {
+            label: "Session archiving",
+            levels: [Global],
+            range: (1, MAX_ARCHIVE_AFTER_DAYS),
+            input_label: "Archive sessions after days",
+            quantity: "Archive delay",
+            unit: "days",
         },
     }
 }

@@ -680,7 +680,7 @@ api_key = "x"
         running.instructions = "RUNNING_INSTRUCTIONS".to_string();
         running.tools.shell_timeout_secs = 321;
         running.communication.message_ttl_secs = 55;
-        running.sessions.archive_after_days = 30;
+        running.runtime.sessions.archive_after_days = 30;
         running.sandbox.allow_degraded_execution = true;
         running.experimentation.enabled = false;
 

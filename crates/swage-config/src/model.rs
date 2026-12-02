@@ -969,12 +969,9 @@ pub struct ResolvedConfig {
     pub communication: CommunicationConfig,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
-    /// Session list housekeeping: the inactivity archive.
-    pub sessions: SessionsConfig,
+    /// The declared runtime sections: `[judge]`, `[memory]` and `[sessions]`.
     #[serde(flatten)]
     pub runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
-    /// `[judge]` — the model that decides a request beyond a session's grants.
-    pub judge: JudgeConfig,
     /// Image reference schemes admitted before provider capability checks.
     pub attachments: AttachmentsConfig,
     /// Model routes for transcription and speech synthesis.

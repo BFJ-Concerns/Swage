@@ -14,7 +14,7 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
@@ -168,9 +168,9 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  function wholeNumberAtLeastOne(value: number | null | undefined, max = Number.MAX_SAFE_INTEGER): boolean {
+  function wholeNumberAtLeastOne(value: number | null | undefined): boolean {
     const number = nullableNumber(value);
-    return number != null && Number.isInteger(number) && number >= 1 && number <= max;
+    return number != null && Number.isInteger(number) && number >= 1;
   }
 
   // The values the page refuses to send, each with what it says beside its
@@ -178,8 +178,6 @@
   // a save of anything else.
   function fieldRefusals(current: SettingsResponse, last: SettingsResponse): Partial<Record<RefusedField, string>> {
     const found: Partial<Record<RefusedField, string>> = runtimeFieldRefusals(current);
-    if (!wholeNumberAtLeastOne(current.sessions.archive_after_days, MAX_ARCHIVE_AFTER_DAYS)) found.archive_after_days = `Archive delay must be a whole number of days from 1 to ${MAX_ARCHIVE_AFTER_DAYS}.`;
-    if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
     // A refused preset the gateway holds is sent as it holds it; one it does
     // not hold yet is left out of the save altogether.
     const held = (id: string) => Boolean(last.generation_presets[id]);
@@ -282,13 +280,7 @@
       pricing: current.pricing,
       observability: current.observability,
       communication: current.communication,
-      sessions: {
-        ...current.sessions,
-        archive_after_days: refused.archive_after_days ? last.sessions.archive_after_days : current.sessions.archive_after_days,
-        max_delegation_depth: refused.max_delegation_depth ? last.sessions.max_delegation_depth : current.sessions.max_delegation_depth,
-      },
       ...runtimeSettingsForSave(current, last, refused),
-      judge: current.judge,
       attachments: current.attachments,
       voice: current.voice,
     } satisfies SettingsPayload)) as SettingsPayload;

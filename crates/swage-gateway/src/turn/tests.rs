@@ -25663,7 +25663,7 @@ async fn exercise_delegation_bound(
     config.tools.permissions.allow = vec!["delegate".into()];
     config.tools.permissions.require_approval = vec![];
     if let Some(limit) = limit {
-        config.sessions = serde_json::from_value(
+        config.runtime.sessions = serde_json::from_value(
             serde_json::json!({"archive_after_days": 7, "max_delegation_depth": limit}),
         )
         .unwrap();

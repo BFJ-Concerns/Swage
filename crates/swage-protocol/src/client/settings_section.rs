@@ -148,8 +148,9 @@ pub trait SettingsSection: Sized + Default {
 ///
 /// Editable sections use this declaration inside the collection in
 /// [`runtime_settings`](crate::client::runtime_settings). A labelled field
-/// names the levels that can set it. Its optional inclusive range drives the
-/// schema and the value check. A string can instead name its accepted choices.
+/// names the levels that can set it. Its optional inclusive range, or a lower
+/// bound alone (`at_least`), drives the schema and the value check. A string
+/// can instead name its accepted choices.
 /// Section rules handle semantics specific to the section.
 ///
 /// Field attributes are applied to the section struct only (the partial
@@ -165,9 +166,11 @@ macro_rules! settings_section {
                 $field:ident : $ty:ty = $default:expr
                 $(=> { label: $label:literal, levels: [$($level:ident),+]
                         $(, range: ($min:expr, $max:expr))?
+                        $(, at_least: $floor:expr)?
                         $(, choices: $choices:expr)?
                         $(, input_label: $input:literal)?
-                        $(, quantity: $quantity:literal)? $(,)? })?
+                        $(, quantity: $quantity:literal)?
+                        $(, unit: $unit:literal)? $(,)? })?
             ),+ $(,)?
         }
         $(problems($this:ident) $problems:block)?
@@ -187,8 +190,10 @@ macro_rules! settings_section {
                     "x-settings-levels" = [$(stringify!($level)),+]
                     $(, "x-input-label" = $input)?
                     $(, "x-quantity" = $quantity)?
+                    $(, "x-unit" = $unit)?
                 ))]
                 $(#[schemars(range(min = $min, max = $max))])?
+                $(#[schemars(range(min = $floor))])?
                 $(#[schemars(extend("enum" = $choices))])?)?
                 pub $field: $ty,
             )+
@@ -263,7 +268,7 @@ macro_rules! settings_section {
                 )?
                 $(
                     $crate::settings_section!(@check problems, self.$field, $field;
-                        $($(range($min, $max))? $(choices($choices))?)?
+                        $($(range($min, $max))? $(at_least($floor))? $(choices($choices))?)?
                     );
                 )+
                 problems
@@ -276,6 +281,14 @@ macro_rules! settings_section {
             $problems.push($crate::client::settings_section::SettingsProblem {
                 field: stringify!($field),
                 message: format!("must be between {} and {}, got {}", $min, $max, $value),
+            });
+        }
+    };
+    (@check $problems:ident, $value:expr, $field:ident; at_least($floor:expr)) => {
+        if $value < $floor {
+            $problems.push($crate::client::settings_section::SettingsProblem {
+                field: stringify!($field),
+                message: format!("must be at least {}, got {}", $floor, $value),
             });
         }
     };

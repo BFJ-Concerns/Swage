@@ -2483,14 +2483,21 @@
         "description": "The judging model: who answers for a request a session's grants do\nnot cover — alone in an unattended turn, and first in an attended one,\nwhere the person takes the cases it is not sure of.",
         "properties": {
           "model": {
-            "description": "The model catalogue key, or an alias, of the model that judges\nsuch requests. Empty means no judge, and an unattended request\nbeyond the session's grants then fails closed.",
-            "type": "string"
+            "default": "",
+            "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
+            "title": "Judge model",
+            "type": "string",
+            "x-input-label": "Judge model",
+            "x-settings-levels": [
+              "Global"
+            ]
           }
         },
         "required": [
           "model"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "automation"
       },
       "KnowledgeSearchResponse": {
         "properties": {
@@ -7053,26 +7060,44 @@
       },
       "SessionsConfig": {
         "additionalProperties": false,
-        "description": "Session list housekeeping.",
+        "description": "Session list housekeeping and delegation bounds.",
         "properties": {
           "archive_after_days": {
-            "description": "Days without a user or assistant message after which a session leaves\nthe recent list. Only a session with a turn executing is exempt, and\na new turn on an archived session brings it back. Archiving is\nvisibility only — nothing is cancelled and nothing queued is blocked.",
+            "default": 7,
+            "description": "Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "maximum": 3650,
+            "minimum": 1,
+            "title": "Session archiving",
+            "type": "integer",
+            "x-input-label": "Archive sessions after days",
+            "x-quantity": "Archive delay",
+            "x-settings-levels": [
+              "Global"
+            ],
+            "x-unit": "days"
           },
           "max_delegation_depth": {
-            "description": "Maximum number of child levels in a delegation chain.",
+            "default": 4,
+            "description": "Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.",
             "format": "uint64",
             "minimum": 1,
-            "type": "integer"
+            "title": "Delegation depth",
+            "type": "integer",
+            "x-input-label": "Maximum delegation depth",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           }
         },
         "required": [
-          "archive_after_days",
-          "max_delegation_depth"
+          "max_delegation_depth",
+          "archive_after_days"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "automation"
       },
       "SettingsResponse": {
         "properties": {
@@ -7160,9 +7185,9 @@
           "pricing",
           "observability",
           "communication",
-          "sessions",
-          "memory",
           "judge",
+          "memory",
+          "sessions",
           "attachments",
           "voice",
           "restart_required",

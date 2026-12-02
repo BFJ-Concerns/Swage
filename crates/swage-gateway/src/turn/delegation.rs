@@ -917,6 +917,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
                         ))
                     })?
+                    .runtime
                     .sessions
                     .max_delegation_depth,
             };

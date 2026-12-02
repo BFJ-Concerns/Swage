@@ -8,12 +8,14 @@ interface FieldLabels {
   description: string;
   "x-input-label"?: string;
   "x-quantity"?: string;
+  /** What one step of a whole-number field counts, such as "days". */
+  "x-unit"?: string;
   "x-settings-levels": readonly string[];
 }
 
 type Field = FieldLabels & (
-  | { type: "integer"; minimum: number; maximum: number; default: number }
-  | { type: "string"; enum: readonly string[]; default: string }
+  | { type: "integer"; minimum: number; maximum?: number; default: number }
+  | { type: "string"; enum?: readonly string[]; default: string }
 );
 
 export const runtimeControls = settingsControls.flatMap(({ section, panel, fields }) =>
@@ -31,11 +33,17 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
     const values: Record<string, unknown> = current[section];
     const value = values[name];
     if (schema.type === "integer") {
-      if (typeof value !== "number" || !Number.isInteger(value) || value < schema.minimum || value > schema.maximum) {
+      const { minimum, maximum } = schema;
+      if (typeof value !== "number" || !Number.isInteger(value) || value < minimum || (maximum != null && value > maximum)) {
         const quantity = schema["x-quantity"] ?? schema.title;
-        refusals[path] = `${quantity} must be a whole number from ${schema.minimum} to ${schema.maximum}.`;
+        const unit = schema["x-unit"] ? ` of ${schema["x-unit"]}` : "";
+        refusals[path] = maximum == null
+          ? `${quantity} must be a whole number${unit} of at least ${minimum}.`
+          : `${quantity} must be a whole number${unit} from ${minimum} to ${maximum}.`;
       }
-    } else if (typeof value !== "string" || !schema.enum.includes(value)) {
+    } else if (typeof value !== "string") {
+      refusals[path] = `${schema.title} must be text.`;
+    } else if (schema.enum && !schema.enum.includes(value)) {
       refusals[path] = `${schema.title} must be one of ${schema.enum.join(", ")}.`;
     }
   }
@@ -55,4 +63,10 @@ export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSe
     Object.assign(update, { [section]: accepted });
   }
   return update;
+}
+
+/** The accepted range a field's hint opens with, where it declares a unit. */
+export function rangeHint(schema: Field): string {
+  if (schema.type !== "integer" || schema.maximum == null || !schema["x-unit"]) return "";
+  return `From ${schema.minimum} to ${schema.maximum} ${schema["x-unit"]}. `;
 }

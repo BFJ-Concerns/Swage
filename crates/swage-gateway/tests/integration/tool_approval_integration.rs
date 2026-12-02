@@ -393,7 +393,7 @@ fn config_with_judge(judge_model: &str) -> ResolvedConfig {
             ..Default::default()
         },
     );
-    config.judge.model = judge_model.to_owned();
+    config.runtime.judge.model = judge_model.to_owned();
     config
 }
 

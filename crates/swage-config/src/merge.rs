@@ -273,10 +273,8 @@ pub struct PartialConfig {
     pub hitl: Option<PartialHitlConfig>,
     pub communication: Option<PartialCommunicationConfig>,
     pub scheduling: Option<PartialSchedulingConfig>,
-    pub sessions: Option<PartialSessionsConfig>,
     #[serde(flatten)]
     pub runtime: PartialRuntimeSettings,
-    pub judge: Option<PartialJudgeConfig>,
     pub attachments: Option<PartialAttachmentsConfig>,
     pub voice: Option<PartialVoiceConfig>,
     pub generation: Option<PartialGenerationConfig>,
@@ -315,9 +313,7 @@ impl From<ResolvedConfig> for PartialConfig {
             declared_skills: _,
             communication,
             scheduling,
-            sessions,
             runtime,
-            judge,
             attachments,
             voice,
             generation,
@@ -479,9 +475,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 run_history_max_age_days: Some(scheduling.run_history_max_age_days),
                 run_history_max_per_schedule: Some(scheduling.run_history_max_per_schedule),
             }),
-            sessions: Some(sessions.into()),
             runtime: runtime.into(),
-            judge: Some(judge.into()),
             attachments: Some(attachments.into()),
             voice: Some(PartialVoiceConfig {
                 transcription_model: voice.transcription_model,
@@ -761,13 +755,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             }
         }),
         scheduling: merge_overlay_section(base.scheduling, overlay.scheduling),
-        sessions: merge_section(
-            base.sessions,
-            overlay.sessions,
-            PartialSessionsConfig::overlay,
-        ),
         runtime: base.runtime.overlay(overlay.runtime),
-        judge: merge_section(base.judge, overlay.judge, PartialJudgeConfig::overlay),
         attachments: merge_section(
             base.attachments,
             overlay.attachments,
@@ -1068,9 +1056,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                     .unwrap_or(ds.run_history_max_per_schedule),
             }
         },
-        sessions: partial.sessions.unwrap_or_default().resolve(),
         runtime: partial.runtime.resolve(),
-        judge: partial.judge.unwrap_or_default().resolve(),
         attachments: partial.attachments.unwrap_or_default().resolve(),
         voice: {
             let v = partial.voice.unwrap_or_default();
@@ -2106,7 +2092,7 @@ mod tests {
     #[test]
     fn delegation_depth_cascades_through_partial_config() {
         assert_eq!(
-            serde_json::to_value(resolve(PartialConfig::default()).sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(resolve(PartialConfig::default()).runtime.sessions).unwrap()["max_delegation_depth"],
             4,
             "the runtime cascade supplies the declared depth default"
         );
@@ -2115,17 +2101,17 @@ mod tests {
             toml::from_str("[sessions]\nmax_delegation_depth = 6\n").unwrap();
         let resolved = resolve(merge_partial(base, overlay));
         assert_eq!(
-            serde_json::to_value(&resolved.sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(&resolved.runtime.sessions).unwrap()["max_delegation_depth"],
             6,
             "the child layer controls delegation depth"
         );
         let reloaded = resolve(PartialConfig::from(resolved.clone()));
         assert_eq!(
-            serde_json::to_value(&reloaded.sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(&reloaded.runtime.sessions).unwrap()["max_delegation_depth"],
             6
         );
         assert_eq!(
-            serde_json::to_value(resolve(PartialConfig::default()).sessions).unwrap()["max_delegation_depth"],
+            serde_json::to_value(resolve(PartialConfig::default()).runtime.sessions).unwrap()["max_delegation_depth"],
             4
         );
     }
@@ -2134,27 +2120,16 @@ mod tests {
     fn sessions_archive_delay_defaults_and_overlays() {
         assert_eq!(
             resolve(PartialConfig::default())
+                .runtime
                 .sessions
                 .archive_after_days,
             7
         );
 
-        let base = PartialConfig {
-            sessions: Some(PartialSessionsConfig {
-                archive_after_days: Some(30),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let overlay = PartialConfig {
-            sessions: Some(PartialSessionsConfig {
-                archive_after_days: Some(3),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let base = toml::from_str("[sessions]\narchive_after_days = 30").unwrap();
+        let overlay = toml::from_str("[sessions]\narchive_after_days = 3").unwrap();
         let resolved = resolve(merge_partial(base, overlay));
-        assert_eq!(resolved.sessions.archive_after_days, 3);
+        assert_eq!(resolved.runtime.sessions.archive_after_days, 3);
     }
 
     #[test]
@@ -2175,7 +2150,7 @@ mod tests {
         // Resolved → partial → resolved keeps the declared section whole.
         let again = resolve(PartialConfig::from(resolved.clone()));
         assert_eq!(again.runtime.memory, resolved.runtime.memory);
-        assert_eq!(again.sessions, resolved.sessions);
+        assert_eq!(again.runtime, resolved.runtime);
     }
 
     #[test]

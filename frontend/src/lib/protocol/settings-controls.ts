@@ -2,6 +2,22 @@
 export const settingsControls = [
   {
     "fields": {
+      "model": {
+        "default": "",
+        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
+        "title": "Judge model",
+        "type": "string",
+        "x-input-label": "Judge model",
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "automation",
+    "section": "judge"
+  },
+  {
+    "fields": {
       "curator_idle_minutes": {
         "default": 10,
         "description": "Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.",
@@ -19,5 +35,40 @@ export const settingsControls = [
     },
     "panel": "automation",
     "section": "memory"
+  },
+  {
+    "fields": {
+      "archive_after_days": {
+        "default": 7,
+        "description": "Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.",
+        "format": "uint64",
+        "maximum": 3650,
+        "minimum": 1,
+        "title": "Session archiving",
+        "type": "integer",
+        "x-input-label": "Archive sessions after days",
+        "x-quantity": "Archive delay",
+        "x-settings-levels": [
+          "Global"
+        ],
+        "x-unit": "days"
+      },
+      "max_delegation_depth": {
+        "default": 4,
+        "description": "Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.",
+        "format": "uint64",
+        "minimum": 1,
+        "title": "Delegation depth",
+        "type": "integer",
+        "x-input-label": "Maximum delegation depth",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      }
+    },
+    "panel": "automation",
+    "section": "sessions"
   }
 ] as const;

@@ -2536,6 +2536,41 @@ allowed_fields = ["user"]
     }
 
     #[test]
+    fn a_layer_sets_only_what_the_running_consumer_reads_at_its_level() {
+        // The delegation bound is read from a session's own scope layers;
+        // the archive delay and the judge are read from the running gateway.
+        for level in [HierarchyLevel::Topic, HierarchyLevel::Agent] {
+            assert!(
+                parse_and_validate_at_level(
+                    "[sessions]\nmax_delegation_depth = 2\n",
+                    &path("config.toml"),
+                    &level,
+                )
+                .is_ok()
+            );
+            for (body, field) in [
+                (
+                    "[sessions]\narchive_after_days = 3\n",
+                    "sessions.archive_after_days",
+                ),
+                ("[judge]\nmodel = \"haiku\"\n", "judge.model"),
+            ] {
+                let problems =
+                    parse_and_validate_at_level(body, &path("config.toml"), &level).unwrap_err();
+                assert_eq!(problems[0].field_path.as_deref(), Some(field));
+            }
+        }
+        let problems = validate_toml_string(
+            "[sessions]\nmax_delegation_depth = 0\n",
+            &path("config.toml"),
+        );
+        assert_eq!(
+            problems[0].field_path.as_deref(),
+            Some("sessions.max_delegation_depth")
+        );
+    }
+
+    #[test]
     fn a_declared_section_validates_through_its_declaration() {
         // [memory] is declared once with settings_section!; the walker takes
         // its unknown-field, type and semantic checks from that declaration,

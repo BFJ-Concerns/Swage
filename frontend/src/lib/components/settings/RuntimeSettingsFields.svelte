@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { runtimeControls, type RuntimeRefusals } from "../../runtime-settings";
+  import { rangeHint, runtimeControls, type RuntimeRefusals } from "../../runtime-settings";
   import type { SettingsResponse } from "../../types";
 
   interface Props {
@@ -29,7 +29,7 @@
   <div class="field">
     <div class="key">
       <label for={fieldId}>{schema.title}</label>
-      <small id={`${fieldId}-hint`}>{schema.description}</small>
+      <small id={`${fieldId}-hint`}>{rangeHint(schema)}{schema.description}</small>
     </div>
     <div class="val">
       {#if schema.type === "integer"}
@@ -40,12 +40,19 @@
           min={schema.minimum} max={schema.maximum} step="1" placeholder={String(schema.default)}
           oninput={(event) => change(control, event.currentTarget.valueAsNumber)}
         />
-      {:else}
+      {:else if schema.enum}
         <select id={fieldId} class="text" aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           value={value} onchange={(event) => change(control, event.currentTarget.value)}>
           {#each schema.enum as choice (choice)}<option value={choice}>{choice}</option>{/each}
         </select>
+      {:else}
+        <input id={fieldId} type="text" class="text" autocomplete="off"
+          aria-label={schema["x-input-label"] ?? schema.title}
+          aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
+          value={typeof value === "string" ? value : ""} placeholder={schema.default || undefined}
+          oninput={(event) => change(control, event.currentTarget.value)}
+        />
       {/if}
       {#if problem}<small id={`${fieldId}-error`} role="alert">{problem}</small>{/if}
     </div>

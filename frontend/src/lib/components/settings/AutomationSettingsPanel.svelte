@@ -2,9 +2,7 @@
   import type { RuntimeFieldPath } from "../../runtime-settings";
 
   /** A field whose value the Settings page refuses to send. */
-  export type RefusedField = "archive_after_days" | "max_delegation_depth" | RuntimeFieldPath | "search" | "search_provider" | "generation_presets" | "context_assembly" | "context_timeout" | "context_budget" | "hitl_timeout";
-  /** The longest archive delay the gateway takes, in days (`MAX_ARCHIVE_AFTER_DAYS`). */
-  export const MAX_ARCHIVE_AFTER_DAYS = 3650;
+  export type RefusedField = RuntimeFieldPath | "search" | "search_provider" | "generation_presets" | "context_assembly" | "context_timeout" | "context_budget" | "hitl_timeout";
   /** The search backends the gateway's web search implements (`SUPPORTED_SEARCH_PROVIDERS`). */
   export const SUPPORTED_SEARCH_PROVIDERS: readonly string[] = ["searxng"];
 </script>
@@ -62,11 +60,8 @@
   }
 </script>
 
-<div class="field"><div class="key">{SETTINGS_LABELS["judge.model"]}<small>The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.</small></div><div class="val"><input type="text" class="text" aria-label={SETTINGS_LABELS["judge.model"]} bind:value={settings.judge.model} oninput={changed} placeholder="none"/></div></div>
-<div class="field"><div class="key">{SETTINGS_LABELS["attachments.accepted_schemes"]}<small>Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.</small></div><div class="val"><textarea class="text" rows="3" aria-label="Accepted image reference schemes" value={lines(settings.attachments.accepted_schemes)} oninput={(event) => { settings.attachments.accepted_schemes = parseLines(event.currentTarget.value); changed(); }}></textarea></div></div>
 <RuntimeSettingsFields panel="automation" bind:settings {refusals} />
-<div class="field"><div class="key">Delegation depth<small>Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.</small></div><div class="val"><input type="number" class="text small" aria-label="Maximum delegation depth" aria-invalid={refusals.max_delegation_depth ? "true" : undefined} aria-describedby={refusals.max_delegation_depth ? `${id}-depth-error` : undefined} bind:value={settings.sessions.max_delegation_depth} oninput={changed} min="1" step="1" placeholder="4"/>{#if refusals.max_delegation_depth}<small id={`${id}-depth-error`} role="alert">{refusals.max_delegation_depth}</small>{/if}</div></div>
-<div class="field"><div class="key">{SETTINGS_LABELS["sessions.archive_after_days"]}<small id="archive-delay-hint">From 1 to {MAX_ARCHIVE_AFTER_DAYS} days. Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.</small></div><div class="val"><input type="number" class="text small" aria-label="Archive sessions after days" aria-invalid={refusals.archive_after_days ? "true" : undefined} aria-describedby={refusals.archive_after_days ? "archive-delay-hint archive-delay-error" : "archive-delay-hint"} bind:value={settings.sessions.archive_after_days} oninput={changed} min="1" max={MAX_ARCHIVE_AFTER_DAYS} step="1" placeholder="7"/>{#if refusals.archive_after_days}<small id="archive-delay-error" role="alert">{refusals.archive_after_days}</small>{/if}</div></div>
+<div class="field"><div class="key">{SETTINGS_LABELS["attachments.accepted_schemes"]}<small>Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.</small></div><div class="val"><textarea class="text" rows="3" aria-label="Accepted image reference schemes" value={lines(settings.attachments.accepted_schemes)} oninput={(event) => { settings.attachments.accepted_schemes = parseLines(event.currentTarget.value); changed(); }}></textarea></div></div>
 <div class="field"><div class="key">{SETTINGS_LABELS["tool_runtime.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
   <label><input type="checkbox" aria-label="Enable web search" checked={settings.tool_runtime.search != null} onchange={(event) => {
     settings.tool_runtime.search = event.currentTarget.checked ? { provider_type: "searxng", base_url: "" } : null;
