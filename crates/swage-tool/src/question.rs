@@ -1,0 +1,34 @@
+//! Questions a running tool can put to the person after its policy calls for an answer.
+
+use async_trait::async_trait;
+use serde_json::Value;
+use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+
+/// The action being reviewed, including a nested call's own name and arguments.
+/// Its owner, offered scopes and timer come from the execution hosting the tool.
+pub struct ToolQuestion {
+    pub subject: QuestionSubject,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub prompt: String,
+    pub context: Option<Value>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum QuestionError {
+    #[error("A tool may ask about a tool call, a location or a site")]
+    UnsupportedSubject,
+    #[error("The requested action was refused")]
+    Rejected,
+    #[error("The question expired before the action was approved")]
+    Expired,
+    #[error("This execution cannot receive questions")]
+    Unavailable,
+}
+
+/// Wait for an answer before continuing the action. Only approval returns
+/// success. The tool still needs its ordinary grants to carry out the action.
+#[async_trait]
+pub trait AskQuestion: Send + Sync {
+    async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError>;
+}

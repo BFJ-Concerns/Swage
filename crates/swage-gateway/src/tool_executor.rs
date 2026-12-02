@@ -37,6 +37,7 @@ pub struct PythonExecution {
 }
 
 pub struct GatewayToolContext {
+    questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -64,6 +65,7 @@ impl GatewayToolContext {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
+            questions: ctx.questions(),
             base: serialise_tool_context(ctx),
             python_execution: None,
             ws_tx,
@@ -124,6 +126,10 @@ impl GatewayToolContext {
 }
 
 impl ToolContext for GatewayToolContext {
+    fn questions(&self) -> Option<Arc<dyn swage_tool::question::AskQuestion>> {
+        self.questions.clone()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

@@ -4,7 +4,6 @@
 //! manages sessions and threads, and processes messages through the LLM with
 //! tool dispatch, hooks, leak detection, and context compaction.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -2126,16 +2125,27 @@ impl Agent {
                         )
                     }
                     .await;
-                    let approval_timed_out =
-                        matches!(&dispatch_result, Err(AgentError::ApprovalTimedOut));
-                    let dispatch_result = match dispatch_result {
-                        Err(AgentError::ApprovalTimedOut) => (
-                            "Tool call rejected: approval timed out before execution".to_string(),
-                            true,
-                            "expired".to_string(),
-                        )
-                            .into(),
-                        result => result?,
+                    let (dispatch_result, interruption) = match dispatch_result {
+                        Err(error @ AgentError::ApprovalTimedOut) => (
+                            (
+                                "Tool call rejected: approval timed out before execution"
+                                    .to_owned(),
+                                true,
+                                "expired".to_owned(),
+                            )
+                                .into(),
+                            Some(error),
+                        ),
+                        Err(error @ AgentError::ToolQuestionTimedOut) => {
+                            let mut result: ToolDispatchResult =
+                                (error.to_string(), true, "expired".to_owned()).into();
+                            result.execution =
+                                swage_protocol::client::conversation::ToolExecution::cancelled(
+                                    true,
+                                );
+                            (result, Some(error))
+                        }
+                        result => (result?, None),
                     };
 
                     let duration_ms = start.elapsed().as_millis() as u64;
@@ -2227,8 +2237,8 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
-                    if approval_timed_out {
-                        return Err(AgentError::ApprovalTimedOut);
+                    if let Some(error) = interruption {
+                        return Err(error);
                     }
 
                     if !self.config.approval_prompts_enabled && is_error {
@@ -2259,10 +2269,10 @@ impl Agent {
             .await;
             let tool_results = match tool_dispatch_result {
                 Ok(tool_results) => tool_results,
-                Err(AgentError::ApprovalTimedOut) => {
+                Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut)) => {
                     self.persist_terminal_response(&execution, &accumulated)
                         .await?;
-                    return Err(AgentError::ApprovalTimedOut);
+                    return Err(error);
                 }
                 Err(AgentError::Cancelled) => {
                     // This function owns the accumulated partial: no cancellation
@@ -3042,61 +3052,109 @@ fn compact_tool_error_detail(message: &str) -> String {
 }
 
 impl Agent {
-    async fn race_tool_dispatch<F>(
+    #[allow(clippy::too_many_arguments)]
+    async fn race_tool_dispatch(
         &self,
-        dispatch_future: F,
+        dispatcher: &ToolDispatcher,
         call: &ToolCall,
+        action: &ToolCall,
         execution: &TurnExecutionContext,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
-        dispatch_started_at: std::time::Instant,
+        approval_scope: &mut TurnApprovalScope,
         ctx: &AgentToolContext,
-    ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError>
-    where
-        F: Future<Output = Result<ToolOutput, swage_core::ToolError>>,
-    {
-        tokio::pin!(dispatch_future);
-
-        tokio::select! {
-            result = &mut dispatch_future => Ok(result),
-            _ = cancel_token.cancelled() => {
-                let _ = self
-                    .storage
-                    .update_turn_state(execution.turn_id, TurnState::Cancelled)
-                    .await;
-                let _ = self
-                    .storage
-                    .update_state(execution.thread_id, ThreadState::Idle)
-                    .await;
-                let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(ctx.execution_started.load(std::sync::atomic::Ordering::SeqCst));
-                let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
-                if let Some(record_id) = ctx.tool_call_record_id {
-                    let model_result = swage_core::compact_tool_result_for_model_with_reference(
-                        swage_storage::store::CANCELLED_TOOL_RESULT, true,
-                        swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
-                    );
-                    if let Err(error) = self.storage.update_tool_call_result(
-                        record_id, swage_storage::store::CANCELLED_TOOL_RESULT, &model_result,
-                        swage_storage::store::CANCELLED_TOOL_STATUS, duration_ms as i64,
-                        false, None, Some(execution_outcome),
-                    ).await {
-                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                            turn_id: execution.turn_id,
-                            reason: format!("cancelled tool '{}' could not be settled: {error}", call.name),
-                        });
+        reviewed: bool,
+        dispatch_started_at: std::time::Instant,
+    ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
+        let (questions, mut requests) = crate::tool_questions::channel();
+        let mut ctx = ctx.clone();
+        ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
+            .then_some(questions);
+        let dispatch = async {
+            if reviewed {
+                dispatcher
+                    .dispatch_approved(
+                        &action.name,
+                        action.arguments.clone(),
+                        &ctx,
+                        &self.config.agent_id,
+                    )
+                    .await
+            } else {
+                dispatcher
+                    .dispatch(
+                        &action.name,
+                        action.arguments.clone(),
+                        &ctx,
+                        &self.config.agent_id,
+                    )
+                    .await
+            }
+        };
+        tokio::pin!(dispatch);
+        loop {
+            tokio::select! {
+                result = &mut dispatch => return Ok(result),
+                _ = cancel_token.cancelled() => break,
+                Some(request) = requests.recv() => {
+                    match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
+                        Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
+                        result => result?,
                     }
                 }
-                let _ = event_tx.send(AgentEvent::ToolEnd {
-                    execution: Some(execution_outcome),
-                    call_id: call.call_id.clone(),
-                    tool_name: call.name.clone(),
-                    result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
-                    status: "cancelled".to_string(),
-                    duration_ms: Some(duration_ms),
-                });
-                Err(AgentError::Cancelled)
             }
         }
+        let _ = self
+            .storage
+            .update_turn_state(execution.turn_id, TurnState::Cancelled)
+            .await;
+        let _ = self
+            .storage
+            .update_state(execution.thread_id, ThreadState::Idle)
+            .await;
+        let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
+            ctx.execution_started
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
+        if let Some(record_id) = ctx.tool_call_record_id {
+            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+                swage_storage::store::CANCELLED_TOOL_RESULT,
+                true,
+                swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
+            );
+            if let Err(error) = self
+                .storage
+                .update_tool_call_result(
+                    record_id,
+                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    &model_result,
+                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                    duration_ms as i64,
+                    false,
+                    None,
+                    Some(execution_outcome),
+                )
+                .await
+            {
+                let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                    turn_id: execution.turn_id,
+                    reason: format!(
+                        "cancelled tool '{}' could not be settled: {error}",
+                        call.name
+                    ),
+                });
+            }
+        }
+        let _ = event_tx.send(AgentEvent::ToolEnd {
+            execution: Some(execution_outcome),
+            call_id: call.call_id.clone(),
+            tool_name: call.name.clone(),
+            result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
+            status: "cancelled".to_string(),
+            duration_ms: Some(duration_ms),
+        });
+        Err(AgentError::Cancelled)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3150,17 +3208,17 @@ impl Agent {
             let mut granted_ctx = ctx.clone();
             granted_ctx.allowed_paths.push(root);
             let result = self
-                .dispatch_into_location(
+                .race_tool_dispatch(
                     dispatcher,
                     call,
                     action,
                     execution,
                     event_tx,
                     cancel_token,
+                    approval_scope,
                     &granted_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
-                    ctx,
                 )
                 .await?;
             return tool_dispatch_result(result);
@@ -3200,7 +3258,6 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    ctx,
                     &approved_ctx,
                     prompt,
                     subject,
@@ -3231,17 +3288,17 @@ impl Agent {
                 return Ok(result);
             }
             let result = self
-                .dispatch_into_location(
+                .race_tool_dispatch(
                     dispatcher,
                     call,
                     action,
                     execution,
                     event_tx,
                     cancel_token,
+                    approval_scope,
                     &approved_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
-                    ctx,
                 )
                 .await?;
             return tool_dispatch_result(result).map(|mut result| {
@@ -3258,7 +3315,6 @@ impl Agent {
             event_tx,
             cancel_token,
             approval_scope,
-            ctx,
             &approved_ctx,
             prompt,
             subject,
@@ -3281,7 +3337,6 @@ impl Agent {
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        ctx: &AgentToolContext,
         approved_ctx: &AgentToolContext,
         prompt: String,
         subject: QuestionSubject,
@@ -3309,17 +3364,17 @@ impl Agent {
         {
             ApprovalGateOutcome::Approved { scope } => {
                 let result = self
-                    .dispatch_into_location(
+                    .race_tool_dispatch(
                         dispatcher,
                         call,
                         action,
                         execution,
                         event_tx,
                         cancel_token,
+                        approval_scope,
                         approved_ctx,
                         skip_tool_permission_gate,
                         dispatch_started_at,
-                        ctx,
                     )
                     .await?;
                 tool_dispatch_result(result)
@@ -3333,58 +3388,6 @@ impl Agent {
             }
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
             ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
-        }
-    }
-
-    /// Run the call with the requested location added to its context —
-    /// through the approved path when the tool gate was already passed,
-    /// through ordinary dispatch otherwise.
-    #[allow(clippy::too_many_arguments)]
-    async fn dispatch_into_location(
-        &self,
-        dispatcher: &ToolDispatcher,
-        call: &ToolCall,
-        action: &ToolCall,
-        execution: &TurnExecutionContext,
-        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-        cancel_token: &tokio_util::sync::CancellationToken,
-        approved_ctx: &AgentToolContext,
-        skip_tool_permission_gate: bool,
-        dispatch_started_at: std::time::Instant,
-        ctx: &AgentToolContext,
-    ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
-        if skip_tool_permission_gate {
-            self.race_tool_dispatch(
-                dispatcher.dispatch_approved(
-                    &action.name,
-                    action.arguments.clone(),
-                    approved_ctx,
-                    &self.config.agent_id,
-                ),
-                call,
-                execution,
-                event_tx,
-                cancel_token,
-                dispatch_started_at,
-                ctx,
-            )
-            .await
-        } else {
-            self.race_tool_dispatch(
-                dispatcher.dispatch(
-                    &action.name,
-                    action.arguments.clone(),
-                    approved_ctx,
-                    &self.config.agent_id,
-                ),
-                call,
-                execution,
-                event_tx,
-                cancel_token,
-                dispatch_started_at,
-                ctx,
-            )
-            .await
         }
     }
 
@@ -3524,18 +3527,16 @@ impl Agent {
         let dispatch_started_at = std::time::Instant::now();
         match self
             .race_tool_dispatch(
-                dispatcher.dispatch(
-                    &call.name,
-                    call.arguments.clone(),
-                    &ctx,
-                    &self.config.agent_id,
-                ),
+                dispatcher,
+                call,
                 call,
                 execution,
                 event_tx,
                 cancel_token,
-                dispatch_started_at,
+                approval_scope,
                 &ctx,
+                false,
+                dispatch_started_at,
             )
             .await?
         {
@@ -3569,18 +3570,16 @@ impl Agent {
                 if approval_scope.passes_review(&subject) {
                     match self
                         .race_tool_dispatch(
-                            dispatcher.dispatch_approved(
-                                &gated_name,
-                                gated_arguments.clone(),
-                                &ctx,
-                                &self.config.agent_id,
-                            ),
+                            dispatcher,
                             call,
+                            &gated_call,
                             execution,
                             event_tx,
                             cancel_token,
-                            dispatch_started_at,
+                            approval_scope,
                             &ctx,
+                            true,
+                            dispatch_started_at,
                         )
                         .await?
                     {
@@ -3641,18 +3640,16 @@ impl Agent {
                         // Re-dispatch skipping the permission check.
                         let result = match self
                             .race_tool_dispatch(
-                                dispatcher.dispatch_approved(
-                                    &gated_name,
-                                    gated_arguments.clone(),
-                                    &ctx,
-                                    &self.config.agent_id,
-                                ),
+                                dispatcher,
                                 call,
+                                &gated_call,
                                 execution,
                                 event_tx,
                                 cancel_token,
-                                dispatch_started_at,
+                                approval_scope,
                                 &ctx,
+                                true,
+                                dispatch_started_at,
                             )
                             .await?
                         {
@@ -3989,7 +3986,7 @@ impl Agent {
     /// The timer a question of `kind` runs under: the one its asker set
     /// (a tool's own entry in `require_approval`, a hook's request), or else
     /// the turn's timer for that kind. `None` waits until answered.
-    fn question_timer(
+    pub(crate) fn question_timer(
         &self,
         kind: swage_protocol::client::question::QuestionKind,
         asker_timeout: Option<std::time::Duration>,

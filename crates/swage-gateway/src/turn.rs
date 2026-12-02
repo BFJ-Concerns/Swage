@@ -1113,7 +1113,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 let _ = ws_tx.send(ServerEvent::Cancelled {});
             }
         }
-        Ok(Err(error @ AgentError::ApprovalTimedOut)) => {
+        Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {
             let message = error.to_string();
             if let Some(reason) = projection::record_failure_explanation(
                 state,

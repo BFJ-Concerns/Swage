@@ -15,6 +15,7 @@ pub mod filesystem_authority;
 pub mod output;
 pub mod params;
 pub mod permission;
+pub mod question;
 pub mod rate_limit;
 pub mod registry;
 pub mod tool;
