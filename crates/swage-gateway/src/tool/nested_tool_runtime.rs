@@ -14,6 +14,7 @@ use swage_storage::store::Storage;
 use swage_tool::context::{SerializableToolContext, ToolContext};
 use swage_tool::dispatch::ToolDispatcher;
 
+use crate::tool_executor::GatewayToolContext;
 use crate::websocket::ServerEvent;
 
 pub struct NestedToolRuntime {
@@ -127,16 +128,11 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             turn_id: Some(self.turn_id),
             ..self.base_context.clone()
         };
-        let dispatched = dispatch_on_behalf(
-            &self.dispatcher,
-            tool_name,
-            arguments,
-            &ctx,
-            &self.ws_tx,
-            &self.storage,
-            self.app_state.as_ref(),
-        )
-        .await;
+        let gateway_ctx =
+            GatewayToolContext::new(&ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
+                .with_app_state(self.app_state.clone());
+        let dispatched =
+            dispatch_on_behalf(&self.dispatcher, tool_name, arguments, &gateway_ctx).await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // The settlement is the second half of a constitutive record
@@ -219,30 +215,18 @@ pub(crate) async fn dispatch_on_behalf(
     dispatcher: &ToolDispatcher,
     tool_name: &str,
     arguments: Value,
-    ctx: &SerializableToolContext,
-    ws_tx: &mpsc::UnboundedSender<ServerEvent>,
-    storage: &Arc<dyn Storage>,
-    app_state: Option<&crate::state::AppState>,
+    ctx: &GatewayToolContext,
 ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
-    let agent_id = ctx.agent_id().to_owned();
+    let agent_id = ctx.agent_id();
 
-    // Nested native file tools run on the gateway through a no-strategy
-    // dispatcher. Their wire context has no attachment authority, so check
-    // the gateway's stored permissions before entering that dispatcher.
-    let gateway_ctx =
-        crate::tool_executor::GatewayToolContext::new(ctx, ws_tx.clone(), Arc::clone(storage))
-            .with_app_state(app_state.cloned());
     match crate::tool::workspace::require_native_file_write_access(
-        tool_name,
-        &arguments,
-        &gateway_ctx,
-        false,
+        tool_name, &arguments, ctx, false,
     )
     .await
     {
         Ok(()) => {
             match dispatcher
-                .dispatch(tool_name, arguments.clone(), &gateway_ctx, &agent_id)
+                .dispatch(tool_name, arguments.clone(), ctx, agent_id)
                 .await
             {
                 // A location the person has already allowed, with the
@@ -257,7 +241,7 @@ pub(crate) async fn dispatch_on_behalf(
                     timeout_secs,
                     timeout_policy,
                 }) => {
-                    let root = match (app_state, Uuid::parse_str(ctx.session_id())) {
+                    let root = match (ctx.app_state(), Uuid::parse_str(ctx.session_id())) {
                         (Some(state), Ok(session_id)) => {
                             crate::question::remembered_location_root(
                                 state,
@@ -271,16 +255,9 @@ pub(crate) async fn dispatch_on_behalf(
                         _ => None,
                     };
                     if let Some(root) = root {
-                        let mut allowed = ctx.clone();
-                        allowed.allowed_paths.push(root);
-                        let allowed = crate::tool_executor::GatewayToolContext::new(
-                            &allowed,
-                            ws_tx.clone(),
-                            Arc::clone(storage),
-                        )
-                        .with_app_state(app_state.cloned());
+                        let allowed = ctx.clone().with_allowed_path(root);
                         dispatcher
-                            .dispatch(tool_name, arguments, &allowed, &agent_id)
+                            .dispatch(tool_name, arguments, &allowed, agent_id)
                             .await
                     } else {
                         Err(swage_core::ToolError::RequiresLocationApproval {

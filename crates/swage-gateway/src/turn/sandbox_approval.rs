@@ -107,7 +107,7 @@ pub(super) async fn request_sandbox_degradation_approval(
 
     let _ = ws_tx.send(ServerEvent::ApprovalRequired {
         approval_id: approval.id,
-        turn_id,
+        owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
         agent_id: agent_id.to_owned(),
         subject,
         offered,

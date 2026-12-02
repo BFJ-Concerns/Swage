@@ -7,17 +7,18 @@
 //! handler calls runs on the reply's session through a dispatcher built for
 //! that session as a turn's is — the same registry, permissions, sandbox and
 //! file-write checks the model's calls meet — so the action is governed as
-//! the plugin's tool calls are. No turn is running, so nothing can be put to
-//! the person: a call that needs an approval the person has not already
-//! given for the session or its topic is refused, as is a location outside
-//! what the session may reach.
+//! the plugin's tool calls are. The action owns its effects. The stored
+//! reply identifies the thread those effects may read.
 //!
 //! Each invocation leaves one audit event of the session — the plugin,
 //! revision, control and reply, the text, every tool call the handler made
 //! with its outcome, and the handler's result or failure — so what the
 //! control did is reconstructable from the local record.
 
-use std::sync::{Arc, Mutex};
+mod action;
+pub(crate) use action::ReplyAction;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -34,6 +35,7 @@ use uuid::Uuid;
 
 use super::PluginServiceError;
 use crate::state::AppState;
+use crate::tool_executor::GatewayToolContext;
 
 /// Why a reply control was not run, or did not succeed.
 #[derive(Debug, thiserror::Error)]
@@ -123,7 +125,12 @@ pub async fn invoke(
     }
 
     let scope = SessionScope::resolve(state, &session).await?;
-    let invocation_id = Uuid::new_v4();
+    let action = Arc::new(ReplyAction::new(
+        call.plugin,
+        &message,
+        crate::question::session_question_place(session.id, &scope.topic),
+    ));
+    let invocation_id = action.reference.invocation_id;
     let context = InvocationContext {
         session_id: session.id.to_string(),
         agent_id: session.agent_id.clone(),
@@ -136,9 +143,8 @@ pub async fn invoke(
         state: state.clone(),
         session: session.clone(),
         scope,
-        invocation_id,
+        action: Arc::clone(&action),
         session_tools: tokio::sync::Mutex::new(None),
-        calls: Mutex::new(Vec::new()),
     });
     // The invocation is on the record before the plugin can act, so an
     // action cut short — a gateway stopped mid-way — still left a trace.
@@ -158,8 +164,9 @@ pub async fn invoke(
                 "invocation_id": invocation_id,
                 "revision": target.revision,
                 "control": call.control,
-                "message_id": message.id,
-                "turn_id": message.turn_id,
+                "message_id": action.reference.message_id,
+                "thread_id": action.thread_id,
+                "reply_turn_id": action.reply_turn_id,
                 "text": text,
             }),
         })
@@ -174,7 +181,6 @@ pub async fn invoke(
         message_id: message.id,
         content: message.content.clone(),
         text: text.clone(),
-        settings: target.settings,
     };
     let outcome = target
         .runtime
@@ -198,12 +204,7 @@ pub async fn invoke(
         )
         .await;
     }
-    let tool_calls = std::mem::take(
-        &mut *host
-            .calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    );
+    let tool_calls = action.take_calls();
     let (outcome_name, detail) = match &outcome {
         Ok(result) => (
             "succeeded",
@@ -215,8 +216,9 @@ pub async fn invoke(
         "invocation_id": invocation_id,
         "revision": target.revision,
         "control": call.control,
-        "message_id": message.id,
-        "turn_id": message.turn_id,
+        "message_id": action.reference.message_id,
+        "thread_id": action.thread_id,
+        "reply_turn_id": action.reply_turn_id,
         "text": text,
         "outcome": outcome_name,
         "tool_calls": tool_calls,
@@ -253,18 +255,6 @@ pub async fn invoke(
         ))),
         Err(error) => Err(ReplyControlError::Failed(error.to_string())),
     }
-}
-
-/// One tool call a reply control's handler made, as its invocation's
-/// record keeps it.
-#[derive(serde::Serialize)]
-struct RecordedCall {
-    /// Empty for a call refused before it was given an id.
-    call_id: String,
-    tool: String,
-    arguments: Value,
-    status: &'static str,
-    result: Value,
 }
 
 /// Where the reply's session works: its topic, the configuration a turn of
@@ -316,7 +306,7 @@ impl SessionScope {
 /// turn of the session would be given, and the context its calls run under.
 struct SessionTools {
     build: crate::turn::GatewayDispatcherBuild,
-    context: SerializableToolContext,
+    context: GatewayToolContext,
 }
 
 /// The host a reply control's handler runs under: the reply session's
@@ -328,9 +318,8 @@ struct ReplyControlHost {
     state: AppState,
     session: swage_storage::model::Session,
     scope: SessionScope,
-    invocation_id: Uuid,
+    action: Arc<ReplyAction>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
-    calls: Mutex<Vec<RecordedCall>>,
 }
 
 impl ReplyControlHost {
@@ -343,7 +332,7 @@ impl ReplyControlHost {
             config,
             agent_config,
         } = &self.scope;
-        // Nobody follows these calls live; the record is the invocation's.
+        // Model-turn tool events have no place in the reply's finished stream.
         let (ws_tx, _) = tokio::sync::mpsc::unbounded_channel();
         // No `tool_call` hook: that point sees the model's calls, and a
         // plugin's own call waiting on a hook served by the same isolate
@@ -356,8 +345,10 @@ impl ReplyControlHost {
                 session_metadata: self.session.metadata.as_ref(),
                 topic_id: Some(topic.id),
                 active_workspace_attachment_id: self.session.active_workspace_attachment_id,
-                ws_tx,
+                ws_tx: ws_tx.clone(),
                 session_id: Some(self.session.id),
+                // The sandbox and egress builders attribute this ID to a model
+                // turn. Call ownership travels on the gateway tool context.
                 turn_id: None,
                 call_hook: None,
             },
@@ -397,6 +388,9 @@ impl ReplyControlHost {
             call_id: None,
             turn_id: None,
         };
+        let context = GatewayToolContext::new(&context, ws_tx, Arc::clone(&state.storage))
+            .with_app_state(Some(state.clone()))
+            .for_reply_action(Arc::clone(&self.action));
         Ok(SessionTools { build, context })
     }
 
@@ -411,44 +405,12 @@ impl ReplyControlHost {
         }
     }
 
-    /// Put a call the handler is about to make on the record.
-    async fn record_intent(
+    async fn dispatch_tool(
         &self,
-        call_id: &str,
-        tool: &str,
+        call_id: String,
+        name: &str,
         arguments: &Value,
-    ) -> Result<(), swage_core::StorageError> {
-        self.state
-            .storage
-            .create_audit_event(NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id: Some(self.session.id),
-                entity_kind: "plugin".to_owned(),
-                entity_id: self.plugin.clone(),
-                event_kind: "plugin_reply_control_call".to_owned(),
-                summary: format!("Plugin {} calls {tool} from a reply control", self.plugin),
-                metadata: serde_json::json!({
-                    "invocation_id": self.invocation_id,
-                    "call_id": call_id,
-                    "tool": tool,
-                    "arguments": arguments,
-                }),
-            })
-            .await
-            .map(drop)
-    }
-
-    fn record(&self, call: RecordedCall) {
-        self.calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(call);
-    }
-}
-
-#[async_trait]
-impl PluginHost for ReplyControlHost {
-    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
+    ) -> Result<swage_tool::output::ToolOutput, HostCallFailure> {
         let refuse = |name: &str, message: String| HostCallFailure {
             name: name.to_owned(),
             message,
@@ -469,102 +431,42 @@ impl PluginHost for ReplyControlHost {
         }
         let mut tools = self.session_tools.lock().await;
         if tools.is_none() {
-            match self.session_tools().await {
-                Ok(built) => *tools = Some(built),
-                Err(reason) => {
-                    let message =
-                        format!("the conversation's tools could not be prepared: {reason}");
-                    self.record(RecordedCall {
-                        call_id: String::new(),
-                        tool: name.to_owned(),
-                        arguments,
-                        status: "error",
-                        result: Value::String(message.clone()),
-                    });
-                    return Err(refuse("HostUnavailableError", message));
-                }
-            }
+            *tools = Some(self.session_tools().await.map_err(|reason| {
+                refuse(
+                    "HostUnavailableError",
+                    format!("the conversation's tools could not be prepared: {reason}"),
+                )
+            })?);
         }
         let tools = tools.as_ref().expect("built above");
-        let call_id = format!("{}:{}", self.invocation_id, Uuid::new_v4());
-        // As a turn's nested call is, the call is recorded before it can
-        // take effect; one whose record cannot be written does not run.
-        if let Err(error) = self.record_intent(&call_id, name, &arguments).await {
-            let message = format!("'{name}' was not run: its call could not be recorded ({error})");
-            self.record(RecordedCall {
-                call_id,
-                tool: name.to_owned(),
-                arguments,
-                status: "error",
-                result: Value::String(message.clone()),
-            });
-            return Err(refuse("HostUnavailableError", message));
-        }
-        let context = SerializableToolContext {
-            call_id: Some(call_id.clone()),
-            ..tools.context.clone()
-        };
-        let (ws_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let dispatched = crate::tool::nested_tool_runtime::dispatch_on_behalf(
+        let context = tools.context.clone().with_call_id(call_id);
+        crate::tool::nested_tool_runtime::dispatch_on_behalf(
             &tools.build.dispatcher,
             name,
             arguments.clone(),
             &context,
-            &ws_tx,
-            &self.state.storage,
-            Some(&self.state),
         )
-        .await;
-        match dispatched {
-            Ok(output)
-                if output.execution.outcome
-                    == swage_protocol::client::conversation::ToolOutcome::Succeeded =>
-            {
-                self.record(RecordedCall {
-                    call_id: call_id.clone(),
-                    tool: name.to_owned(),
-                    arguments,
-                    status: "success",
-                    result: output.result.clone(),
-                });
-                Ok(output.result)
-            }
-            Ok(output) => {
-                self.record(RecordedCall {
-                    call_id: call_id.clone(),
-                    tool: name.to_owned(),
-                    arguments,
-                    status: "error",
-                    result: output.result.clone(),
-                });
-                Err(refuse("ToolError", output.result.to_string()))
-            }
-            Err(swage_core::ToolError::RequiresApproval { .. }) => {
-                let message = format!(
-                    "'{name}' needs the person's approval, which a reply control cannot ask for; \
-                     it runs from a control once the person allows it for this conversation or its topic"
-                );
-                self.record(RecordedCall {
-                    call_id: call_id.clone(),
-                    tool: name.to_owned(),
-                    arguments,
-                    status: "error",
-                    result: Value::String(message.clone()),
-                });
-                Err(refuse("ToolError", message))
-            }
-            Err(error) => {
-                let message = error.to_string();
-                self.record(RecordedCall {
-                    call_id: call_id.clone(),
-                    tool: name.to_owned(),
-                    arguments,
-                    status: "error",
-                    result: Value::String(message.clone()),
-                });
-                Err(refuse("ToolError", message))
-            }
-        }
+        .await
+        .map_err(|error| {
+            let message = match error {
+                swage_core::ToolError::RequiresApproval { .. } => {
+                    format!("'{name}' needs the person's approval before it can run")
+                }
+                other => other.to_string(),
+            };
+            refuse("ToolError", message)
+        })
+    }
+}
+
+#[async_trait]
+impl PluginHost for ReplyControlHost {
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
+        self.action
+            .call(self.state.storage.as_ref(), None, name, &arguments, |id| {
+                self.dispatch_tool(id, name, &arguments)
+            })
+            .await
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
@@ -620,7 +522,7 @@ mod tests {
     "#;
 
     const NOTES_SCRIPT: &str = r#"
-        swage.provide.replyControl("save_note", async ({ content, text, settings }) => {
+        swage.provide.replyControl("save_note", async ({ content, text }, { settings }) => {
           const entry = text ? content + "\n" + text : content;
           const result = await swage.callTool("file_write", {
             path: settings.notes.destination,

@@ -30,6 +30,23 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+/// The execution waiting for the person's decision. Only a turn-owned
+/// question can suspend a model turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionOwner {
+    #[serde(rename = "turn_id")]
+    Turn(Uuid),
+    ReplyAction(ReplyActionRef),
+}
+
+/// One invocation of a control on a stored reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ReplyActionRef {
+    pub invocation_id: Uuid,
+    pub message_id: Uuid,
+}
+
 /// What the person is asked to allow.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]

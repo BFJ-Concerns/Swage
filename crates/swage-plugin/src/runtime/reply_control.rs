@@ -1,9 +1,9 @@
 //! Invocation of a declared control on a stored assistant reply.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use serde::Serialize;
-use swage_protocol::client::plugin::{PluginReplyControl, PluginSettingValue, ReplyControlResult};
+use swage_protocol::client::plugin::{PluginReplyControl, ReplyControlResult};
 use uuid::Uuid;
 
 use super::{InvocationContext, InvocationKind, PluginError, PluginHost, PluginRuntime};
@@ -15,7 +15,6 @@ pub struct ReplyControlInput {
     pub message_id: Uuid,
     pub content: String,
     pub text: Option<String>,
-    pub settings: BTreeMap<String, BTreeMap<String, PluginSettingValue>>,
 }
 
 impl PluginRuntime {

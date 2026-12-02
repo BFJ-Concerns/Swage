@@ -21882,7 +21882,7 @@ fn approval_required_routes_to_ws_tx() {
     match rx.try_recv().expect("ws_tx must receive the event") {
         ServerEvent::ApprovalRequired {
             approval_id: aid,
-            turn_id: tid,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(tid),
             agent_id,
             subject,
             offered,
@@ -23866,7 +23866,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
     let (approval_id, turn_id) = loop {
         if let ServerEvent::ApprovalRequired {
             approval_id,
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             ..
         } = rx.recv().await.unwrap()
         {
@@ -24364,7 +24364,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     let (approval_id, turn_id) = loop {
         if let ServerEvent::ApprovalRequired {
             approval_id,
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             ..
         } = rx.recv().await.unwrap()
         {

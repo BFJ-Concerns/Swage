@@ -1278,7 +1278,9 @@ field. Each accepted save is a `configuration_change` audit event for
 revision and section label, and each field's label and value, the prior state
 saying whether its values were saved or the defaults. A later revision keeps each saved value
 whose field it still declares with the same type, and reads its declared
-default for the rest.
+default for the rest. Each isolate handler receives these values in its
+second argument as `context.settings[section][field]`. A queued invocation
+keeps the values it received.
 
 This package appends the selected reply and an optional note to a file
 chosen in settings.
@@ -1304,7 +1306,7 @@ default = "reply-notes.md"
 ```
 
 ```js
-swage.provide.replyControl("save_note", async ({ content, text, settings }) => {
+swage.provide.replyControl("save_note", async ({ content, text }, { settings }) => {
   const entry = text ? content + "\n" + text : content;
   const result = await swage.callTool("file_write", {
     path: settings.notes.destination,
@@ -1328,8 +1330,7 @@ the handler with the reply's `content`, the `text` and every section's
 A `swage.callTool` from the handler runs on the reply's session with the
 session's registry, grants, deny list, sandbox and file-location checks,
 the same gates a turn's calls meet, the session agent's stored
-definition included. No turn is running, so a control cannot put a
-question to the person. A call to a tool that asks for approval, such as
+definition included. Pressing the control grants no tool approval. A gated call, such as
 `file_write` under the default settings, is refused unless the person has
 already allowed that tool for the conversation or its topic. A path outside
 what the session may reach is refused the same way. The handler's returned `message` is shown

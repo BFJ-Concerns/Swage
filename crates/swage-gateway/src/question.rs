@@ -39,10 +39,17 @@ pub(crate) async fn question_place(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    Ok(QuestionPlace {
+    Ok(session_question_place(session_id, &topic))
+}
+
+pub(crate) fn session_question_place(
+    session_id: Uuid,
+    topic: &swage_storage::Topic,
+) -> QuestionPlace {
+    QuestionPlace {
         session_id,
         topic_id: (!topic.is_general).then_some(topic.id),
-    })
+    }
 }
 
 /// The session a question was raised in.

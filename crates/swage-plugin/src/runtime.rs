@@ -25,6 +25,10 @@ use tokio_util::sync::CancellationToken;
 use crate::manifest::{HostGrant, PluginManifest};
 
 pub mod reply_control;
+mod settings;
+
+use settings::InvocationSettings;
+pub use settings::PluginSettings;
 
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
@@ -146,6 +150,7 @@ struct Invocation {
 
 /// A plugin's isolate and the thread it lives on.
 pub struct PluginRuntime {
+    settings: InvocationSettings,
     name: String,
     invocations: mpsc::UnboundedSender<Invocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
@@ -182,6 +187,7 @@ impl PluginRuntime {
         let cancellation = CancellationToken::new();
         let thread_cancellation = cancellation.clone();
         let name = manifest.name.clone();
+        let settings = InvocationSettings::new(manifest.provides.settings_sections.clone());
         std::thread::Builder::new()
             .name(format!("plugin-{name}"))
             .spawn(move || {
@@ -248,11 +254,17 @@ impl PluginRuntime {
             .map_err(|error| PluginError::Engine(error.to_string()))?;
         loaded_rx.await.map_err(|_| PluginError::Stopped)??;
         Ok(Arc::new(Self {
+            settings,
             name,
             invocations,
             state,
             cancellation,
         }))
+    }
+
+    /// Publish the saved values to subsequent invocations of this revision.
+    pub fn set_saved_settings(&self, saved: &PluginSettings) {
+        self.settings.replace(saved);
     }
 
     pub fn name(&self) -> &str {
@@ -320,7 +332,7 @@ impl PluginRuntime {
                 kind,
                 tool: tool.to_owned(),
                 params_json: params.to_string(),
-                context_json: serde_json::to_string(context).expect("a context serialises"),
+                context_json: self.settings.context_json(Some(context)),
                 host,
                 caller: tokio::runtime::Handle::current(),
                 reply,
@@ -491,7 +503,10 @@ fn host_shim(manifest: &PluginManifest) -> String {
             error.name = "PluginHandlerError";
             throw error;
         }
-        const result = await handler(JSON.parse(inputJson), JSON.parse(contextJson));
+        const input = JSON.parse(inputJson);
+        const context = JSON.parse(contextJson);
+        if (table === replyControls) input.settings = context.settings;
+        const result = await handler(input, context);
         return JSON.stringify(result === undefined ? null : result);
     };
     Object.defineProperty(globalThis, "__swagePlugin", {

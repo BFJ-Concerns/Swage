@@ -80,8 +80,6 @@ pub struct ReplyControlTarget {
     /// Whether the plugin holds the `tools` grant, so its handler may call
     /// the session's tools.
     pub calls_tools: bool,
-    /// Every declared section's values, by section name.
-    pub settings: BTreeMap<String, BTreeMap<String, PluginSettingValue>>,
 }
 
 /// How an installed plugin runs: in the kernel's isolate, built at install
@@ -105,31 +103,8 @@ struct InstalledPlugin {
     disabled_topics: HashSet<Uuid>,
     /// The values the person saved, by section then field, as last
     /// accepted; a revision that declares the section differently reads
-    /// them through [`Self::section_values`].
-    saved_settings: BTreeMap<String, BTreeMap<String, PluginSettingValue>>,
-}
-
-/// A section's values a handler and the settings page read: each declared
-/// field's saved value where one of the declared type is saved, its default
-/// otherwise, so a revision that adds a field or changes its type reads its
-/// own default for it and keeps the person's other answers.
-fn section_values(
-    section: &PluginSettingsSection,
-    saved: Option<&BTreeMap<String, PluginSettingValue>>,
-) -> BTreeMap<String, PluginSettingValue> {
-    section
-        .fields
-        .iter()
-        .map(|(name, field)| {
-            let value = saved
-                .and_then(|saved| saved.get(name))
-                .filter(|value| {
-                    std::mem::discriminant(*value) == std::mem::discriminant(&field.default)
-                })
-                .unwrap_or(&field.default);
-            (name.clone(), value.clone())
-        })
-        .collect()
+    /// them through [`PluginSettingsSection::resolved_values`].
+    saved_settings: swage_plugin::runtime::PluginSettings,
 }
 
 /// A settings section's state as the settings surface shows it, for the
@@ -162,19 +137,10 @@ fn settings_state(
 }
 
 impl InstalledPlugin {
-    /// Every declared section's values, by section name.
-    fn settings(&self) -> BTreeMap<String, BTreeMap<String, PluginSettingValue>> {
-        self.manifest
-            .provides
-            .settings_sections
-            .iter()
-            .map(|section| {
-                (
-                    section.name.clone(),
-                    section_values(section, self.saved_settings.get(&section.name)),
-                )
-            })
-            .collect()
+    fn publish_settings(&self) {
+        if let Ok(Execution::Isolate(runtime)) = &self.execution {
+            runtime.set_saved_settings(&self.saved_settings);
+        }
     }
 
     fn settings_section(&self, section: &str) -> Option<&PluginSettingsSection> {
@@ -482,6 +448,7 @@ impl PluginService {
                     }
                 }
             }
+            plugin.publish_settings();
             installed.insert(name, plugin);
         }
         *self.write() = installed;
@@ -745,6 +712,7 @@ impl PluginService {
             plugin.active = record.clone();
             plugin.manifest = installed_package.manifest.clone();
             let superseded = std::mem::replace(&mut plugin.execution, Ok(execution));
+            plugin.publish_settings();
             (plugin.summary(), superseded)
         };
         // The earlier revision's processes are told a newer one took over;
@@ -844,7 +812,7 @@ impl PluginService {
             .ok_or_else(|| undeclared_section(name, section))?;
         Ok(PluginSettingsSectionValues {
             revision: plugin.active.revision,
-            values: section_values(declared, plugin.saved_settings.get(section)),
+            values: declared.resolved_values(plugin.saved_settings.get(section)),
         })
     }
 
@@ -878,7 +846,7 @@ impl PluginService {
             declared
                 .validate_values(&values.values)
                 .map_err(PluginServiceError::Refused)?;
-            let prior_values = section_values(declared, plugin.saved_settings.get(section));
+            let prior_values = declared.resolved_values(plugin.saved_settings.get(section));
             (
                 declared.clone(),
                 plugin.saved_settings.contains_key(section),
@@ -895,6 +863,7 @@ impl PluginService {
             plugin
                 .saved_settings
                 .insert(section.to_owned(), values.values.clone());
+            plugin.publish_settings();
         }
         let summary = format!("Saved {} settings of plugin {name}", declared.label);
         crate::config_change::record_config_change_in(
@@ -982,7 +951,6 @@ impl PluginService {
             declaration,
             runtime,
             calls_tools: plugin.manifest.grants(HostGrant::Tools),
-            settings: plugin.settings(),
         })
     }
 

@@ -62,6 +62,23 @@ pub struct PluginSettingsSection {
 }
 
 impl PluginSettingsSection {
+    /// Each declared field takes its matching saved value or its current default.
+    pub fn resolved_values(
+        &self,
+        saved: Option<&BTreeMap<String, PluginSettingValue>>,
+    ) -> BTreeMap<String, PluginSettingValue> {
+        self.fields
+            .iter()
+            .map(|(name, field)| {
+                let value = saved
+                    .and_then(|saved| saved.get(name))
+                    .filter(|value| value.kind() == field.default.kind())
+                    .unwrap_or(&field.default);
+                (name.clone(), value.clone())
+            })
+            .collect()
+    }
+
     /// Check a whole section before saving it. A missing saved section uses
     /// the declared defaults.
     pub fn validate_values(
