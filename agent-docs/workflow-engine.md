@@ -883,15 +883,18 @@ workflow in the topic.
 
 Each shipped skill carries its own workflows: the development-process
 skills — commission, maestro, assembly, and shakedown — carry their
-pipelines and waves, and the research skill carries its sweep. When a
-skill is active on a session, its carried workflows become available, and any available
-workflow starts by name through `workflow_run`. The research skill
-(`shipped/skills/research/`) carries `research-sweep`.
+pipelines and waves, and the research skill carries its sweep. A
+session's effective workflows (`workflow::list_scripts_for_session`) are
+the topic's saved scripts plus the workflows carried by every skill
+`discover_available_for_session` returns for it — available, not only
+activated. `workflow_list` projects that list, and `workflow_run` starts
+any entry by `name`. Starting a carried workflow does not activate its
+skill. The research skill (`shipped/skills/research/`) carries
+`research-sweep`.
 
 ### Running a research sweep
 
-Activate the research skill on a session (via `activate_skill`), then
-dispatch its carried workflow with `workflow_run`:
+Start the carried workflow with `workflow_run`:
 
 ```json
 { "name": "research-sweep", "args": { "subject": "…", "purpose": "…", "maxSources": 8 } }
