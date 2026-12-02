@@ -348,25 +348,40 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn explicit_bind_is_read_from_the_gateway_command_line() {
-        let spawned =
-            b"/usr/bin/swage\0--server-mode\0gateway\0start\0--port\018731\0--host\00.0.0.0\0";
+        // /proc/<pid>/cmdline: each argument followed by a NUL.
+        let cmdline = |arguments: &[&str]| -> Vec<u8> {
+            arguments
+                .iter()
+                .flat_map(|argument| argument.bytes().chain(std::iter::once(0)))
+                .collect()
+        };
+        let spawned = cmdline(&[
+            "/usr/bin/swage",
+            "--server-mode",
+            "gateway",
+            "start",
+            "--port",
+            "18731",
+            "--host",
+            "0.0.0.0",
+        ]);
         assert_eq!(
-            explicit_bind_from_cmdline(spawned),
+            explicit_bind_from_cmdline(&spawned),
             ExplicitBind {
                 host: Some("0.0.0.0".into()),
                 port: Some(18731),
             }
         );
-        let foreground = b"swage\0gateway\0start\0--foreground\0--port=4100\0";
+        let foreground = cmdline(&["swage", "gateway", "start", "--foreground", "--port=4100"]);
         assert_eq!(
-            explicit_bind_from_cmdline(foreground),
+            explicit_bind_from_cmdline(&foreground),
             ExplicitBind {
                 host: None,
                 port: Some(4100),
             }
         );
         assert_eq!(
-            explicit_bind_from_cmdline(b"swage\0--server-mode\0gateway\0start\0"),
+            explicit_bind_from_cmdline(&cmdline(&["swage", "--server-mode", "gateway", "start"])),
             ExplicitBind::default()
         );
     }
