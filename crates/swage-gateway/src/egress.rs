@@ -397,22 +397,23 @@ mod tests {
                 basis: "the judge (judge): scripted".into()
             }
         );
-        let asked = judge.asked.lock().unwrap();
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].tool_name, EGRESS_TOOL_NAME);
-        assert_eq!(
-            asked[0].reach,
-            RequestedReach::NetworkHost {
-                host: "example.org".into(),
-                port: 443
-            }
-        );
-        assert_eq!(
-            asked[0].task.as_deref(),
-            Some("fetch the deps and build"),
-            "the judge is shown the task the turn is doing"
-        );
-        drop(asked);
+        {
+            let asked = judge.asked.lock().unwrap();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].tool_name, EGRESS_TOOL_NAME);
+            assert_eq!(
+                asked[0].reach,
+                RequestedReach::NetworkHost {
+                    host: "example.org".into(),
+                    port: 443
+                }
+            );
+            assert_eq!(
+                asked[0].task.as_deref(),
+                Some("fetch the deps and build"),
+                "the judge is shown the task the turn is doing"
+            );
+        }
 
         // The judgement is on the record like every other, beside the
         // connection event the proxy writes.

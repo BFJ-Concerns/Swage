@@ -1931,16 +1931,17 @@ mod tests {
         );
         // Each rewrite is recorded with the plugin that made it, from the
         // call as raised to the call as left.
-        let recorded = rewrites.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].plugin, "guard");
-        assert_eq!(
-            (recorded[0].from_name.as_str(), recorded[0].to_name.as_str()),
-            ("probe_read", "probe_denied")
-        );
-        assert_eq!(recorded[0].from_arguments, json!({ "path": "/etc" }));
-        assert_eq!(recorded[1].to_arguments, json!({ "marked": true }));
-        drop(recorded);
+        {
+            let recorded = rewrites.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].plugin, "guard");
+            assert_eq!(
+                (recorded[0].from_name.as_str(), recorded[0].to_name.as_str()),
+                ("probe_read", "probe_denied")
+            );
+            assert_eq!(recorded[0].from_arguments, json!({ "path": "/etc" }));
+            assert_eq!(recorded[1].to_arguments, json!({ "marked": true }));
+        }
 
         // Attached as an observer, the same handler's rewrites and vetoes are
         // beyond its mode: the calls continue as raised.

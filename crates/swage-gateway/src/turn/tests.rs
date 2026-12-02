@@ -11088,7 +11088,7 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() {
-    let _guard = crate::secret::tests::with_secret_env();
+    let _guard = crate::secret::tests::with_secret_env().await;
     let secret = "unique-long-fixture-material-\n".repeat(110);
     let text = format!("prefix {secret}");
     let (state, session_id) = start_result_turn(text, Arc::new(EchoMockTool)).await;
@@ -12975,7 +12975,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         "the delegated child record must retain the request, response, and reasoning diagnostics its undelegated twin records"
     );
 
-    let captured_requests = captured_requests.lock().unwrap();
+    let captured_requests = captured_requests.lock().unwrap().clone();
     assert_eq!(
         captured_requests.len(),
         7,
@@ -13145,7 +13145,6 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
             && !next_child_request_text.contains("\n\nTask-defined delegated instruction."),
         "a subsequent child turn must re-resolve the edited task definition: {next_child_request_text}"
     );
-    drop(captured_requests);
 
     assert_delegation_fails_before_child_creation(
         &state,
@@ -13585,16 +13584,18 @@ async fn completed_detached_result_reaches_parent_next_turn() {
     assert_eq!(child_turns[0].state, TurnState::Completed);
     assert_eq!(child_turns[0].parent_turn_id, Some(root_turn.id));
 
-    let captured = captured_requests.lock().unwrap();
-    assert!(
-        captured.len() >= 4,
-        "expected initial parent, detached child, resumed parent, and next-turn requests: {captured:?}"
-    );
-    let next_turn_request = captured.last().expect("next-turn provider request");
-    assert!(
-        next_turn_request.contains(&child_marker),
-        "completed detached result marker {child_marker} absent from parent next turn while result row status was {pre_turn_result_status:?}; request: {next_turn_request}"
-    );
+    {
+        let captured = captured_requests.lock().unwrap();
+        assert!(
+            captured.len() >= 4,
+            "expected initial parent, detached child, resumed parent, and next-turn requests: {captured:?}"
+        );
+        let next_turn_request = captured.last().expect("next-turn provider request");
+        assert!(
+            next_turn_request.contains(&child_marker),
+            "completed detached result marker {child_marker} absent from parent next turn while result row status was {pre_turn_result_status:?}; request: {next_turn_request}"
+        );
+    }
     let delivered_result = state
         .storage
         .get_agent_message(result_message.id)
@@ -14207,21 +14208,22 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
     );
     assert_eq!(sessions_after_second[0].id, child_session_id);
 
-    let requests = captured_requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 2, "two child turns ran");
-    let second = requests[1]
-        .messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        second.contains("scout the eastern approach")
-            && second.contains("the eastern approach is clear")
-            && second.contains("the bridge is unsafe after dusk"),
-        "the returned-to child still sees what it was told and what it answered: {second}"
-    );
-    drop(requests);
+    {
+        let requests = captured_requests.lock().expect("captured requests");
+        assert_eq!(requests.len(), 2, "two child turns ran");
+        let second = requests[1]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            second.contains("scout the eastern approach")
+                && second.contains("the eastern approach is clear")
+                && second.contains("the bridge is unsafe after dusk"),
+            "the returned-to child still sees what it was told and what it answered: {second}"
+        );
+    }
 
     handler
         .handle_delegation(
@@ -14243,26 +14245,27 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         )
         .await
         .expect("third delegation completes");
-    let requests = captured_requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 3, "three child turns ran");
-    let third = requests[2]
-        .messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    for retained in [
-        "scout the eastern approach",
-        "the eastern approach is clear",
-        "now report what you found",
-        "as I said, the eastern approach",
-    ] {
-        assert!(
-            third.contains(retained),
-            "the third turn must retain every earlier task and response ({retained:?}): {third}"
-        );
+    {
+        let requests = captured_requests.lock().expect("captured requests");
+        assert_eq!(requests.len(), 3, "three child turns ran");
+        let third = requests[2]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for retained in [
+            "scout the eastern approach",
+            "the eastern approach is clear",
+            "now report what you found",
+            "as I said, the eastern approach",
+        ] {
+            assert!(
+                third.contains(retained),
+                "the third turn must retain every earlier task and response ({retained:?}): {third}"
+            );
+        }
     }
-    drop(requests);
 
     let parent = storage
         .get_session(session.id)
@@ -22842,31 +22845,32 @@ async fn a_failed_tool_call_settlement_ends_the_call_as_an_error_for_the_client(
         ends[0].1.contains("record could not be settled"),
         "the ToolEnd names the record failure: {ends:?}"
     );
-    let requests = captured.lock().unwrap();
-    let next = requests
-        .get(1)
-        .expect("provider continuation after the tool");
-    let results: Vec<_> = next
-        .messages
-        .iter()
-        .filter_map(ChatMessage::tool_replay)
-        .flatten()
-        .filter_map(|part| match part {
-            ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        results
+    {
+        let requests = captured.lock().unwrap();
+        let next = requests
+            .get(1)
+            .expect("provider continuation after the tool");
+        let results: Vec<_> = next
+            .messages
             .iter()
-            .any(|result| result.contains("record could not be settled")),
-        "model received record failure: {results:?}"
-    );
-    assert!(
-        !results.iter().any(|result| result.contains("hello")),
-        "model must not receive the executed output: {results:?}"
-    );
-    drop(requests);
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results
+                .iter()
+                .any(|result| result.contains("record could not be settled")),
+            "model received record failure: {results:?}"
+        );
+        assert!(
+            !results.iter().any(|result| result.contains("hello")),
+            "model must not receive the executed output: {results:?}"
+        );
+    }
     let turn = storage
         .db
         .lock()
@@ -22883,22 +22887,23 @@ async fn a_failed_tool_call_settlement_ends_the_call_as_an_error_for_the_client(
     );
 
     run_echo_turn(&state, session_id).await;
-    let requests = captured.lock().unwrap();
-    let next_turn = requests.get(2).expect("next turn provider request");
-    let next_turn_parts: Vec<_> = next_turn
-        .messages
-        .iter()
-        .filter_map(ChatMessage::tool_replay)
-        .flatten()
-        .collect();
-    assert!(
-        next_turn_parts.iter().any(
-            |part| matches!(part, ToolReplayPart::ToolCall { call_id, .. } if call_id == "call_1")
-        ),
-        "next turn provider must see the call: {next_turn_parts:?}"
-    );
-    assert!(next_turn_parts.iter().any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, .. } if call_id == "call_1" && content.contains(swage_storage::store::INTERRUPTED_TOOL_RESULT))), "next turn provider must see the unknown outcome: {next_turn_parts:?}");
-    drop(requests);
+    {
+        let requests = captured.lock().unwrap();
+        let next_turn = requests.get(2).expect("next turn provider request");
+        let next_turn_parts: Vec<_> = next_turn
+            .messages
+            .iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .collect();
+        assert!(
+            next_turn_parts.iter().any(
+                |part| matches!(part, ToolReplayPart::ToolCall { call_id, .. } if call_id == "call_1")
+            ),
+            "next turn provider must see the call: {next_turn_parts:?}"
+        );
+        assert!(next_turn_parts.iter().any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, .. } if call_id == "call_1" && content.contains(swage_storage::store::INTERRUPTED_TOOL_RESULT))), "next turn provider must see the unknown outcome: {next_turn_parts:?}");
+    }
 
     let thread_id = turn.thread_id;
     let replay = super::history::rebuild_thread_history_messages(&*storage, thread_id)
@@ -25445,22 +25450,23 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         "an existing child ignores new forced pins: {:?}",
         result.err()
     );
-    let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 2, "both child turns reached the provider");
-    assert_eq!(
-        requests[1].model, requests[0].model,
-        "continuation retains its creation model"
-    );
-    assert_eq!(
-        requests[0].effort.as_ref().map(|effort| effort.requested),
-        Some(swage_core::Effort::Low),
-        "creation applies the configured effort"
-    );
-    assert_eq!(
-        requests[1].effort, requests[0].effort,
-        "continuation retains its creation effort"
-    );
-    drop(requests);
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "both child turns reached the provider");
+        assert_eq!(
+            requests[1].model, requests[0].model,
+            "continuation retains its creation model"
+        );
+        assert_eq!(
+            requests[0].effort.as_ref().map(|effort| effort.requested),
+            Some(swage_core::Effort::Low),
+            "creation applies the configured effort"
+        );
+        assert_eq!(
+            requests[1].effort, requests[0].effort,
+            "continuation retains its creation effort"
+        );
+    }
     if !invalid_pin {
         handler
             .handle_delegation(
@@ -25482,13 +25488,14 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
             )
             .await
             .unwrap();
-        let requests = captured.lock().unwrap();
-        assert_eq!(
-            requests[2].model.as_deref(),
-            Some("changed"),
-            "fresh child uses the changed task model pin"
-        );
-        drop(requests);
+        {
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests[2].model.as_deref(),
+                Some("changed"),
+                "fresh child uses the changed task model pin"
+            );
+        }
         let children = storage.list_sessions_by_agent_id("a").await.unwrap();
         assert!(children.iter().any(|child| child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"] == "second"));
     }
@@ -25856,16 +25863,17 @@ async fn delegated_prompt_audit_failure_still_runs_child() {
         "task-prompt audit insert failure must not abort the child: {:?}",
         result.err()
     );
-    let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 1, "the child actually runs");
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(|message| message.text_content().contains("Report the findings.")),
-        "the child serves the definition default prompt"
-    );
-    drop(requests);
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1, "the child actually runs");
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.text_content().contains("Report the findings.")),
+            "the child serves the definition default prompt"
+        );
+    }
     let child = storage
         .list_sessions_by_agent_id("a")
         .await

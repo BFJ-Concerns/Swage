@@ -478,41 +478,43 @@ async fn live_listener_turns_set_and_update_the_values_used_by_composition() {
         json!({"task":"verify audit with durable evidence"})
     );
 
-    let requests = captured_requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
-    let first_context = requests[0]
-        .messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        first_context.contains("Task: {{task}}; owner: {{owner}}"),
-        "literal prompts should preserve brace-shaped text: {first_context}"
-    );
-    assert!(
-        first_context.contains("Current work: ⟦unset:task⟧"),
-        "the foreground turn should compose named elements from its populated hierarchy: {first_context}"
-    );
-    let second_turn_context = requests[2]
-        .messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        second_turn_context.contains("Task: {{task}}; owner: {{owner}}"),
-        "literal prompts should remain unchanged after session values are saved: {second_turn_context}"
-    );
-    assert!(
-        second_turn_context.contains("Reloaded current work: inspect storage"),
-        "the second foreground turn must re-read the rewritten named briefing: {second_turn_context}"
-    );
-    for context in [&first_context, &second_turn_context] {
+    {
+        let requests = captured_requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let first_context = requests[0]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            context.contains("## Working norms"),
-            "the named JavaScript assembly must deliver working-norm text to the provider: {context}"
+            first_context.contains("Task: {{task}}; owner: {{owner}}"),
+            "literal prompts should preserve brace-shaped text: {first_context}"
         );
+        assert!(
+            first_context.contains("Current work: ⟦unset:task⟧"),
+            "the foreground turn should compose named elements from its populated hierarchy: {first_context}"
+        );
+        let second_turn_context = requests[2]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            second_turn_context.contains("Task: {{task}}; owner: {{owner}}"),
+            "literal prompts should remain unchanged after session values are saved: {second_turn_context}"
+        );
+        assert!(
+            second_turn_context.contains("Reloaded current work: inspect storage"),
+            "the second foreground turn must re-read the rewritten named briefing: {second_turn_context}"
+        );
+        for context in [&first_context, &second_turn_context] {
+            assert!(
+                context.contains("## Working norms"),
+                "the named JavaScript assembly must deliver working-norm text to the provider: {context}"
+            );
+        }
     }
     assert_eq!(
         context_reports.len(),
@@ -656,17 +658,18 @@ async fn live_listener_default_assembly_delivers_working_norms_to_the_provider()
             .any(|element| element["name"] == "working_norms"),
         "the default assembly must account for its working-norms element: {report}"
     );
-    let requests = captured_requests.lock().unwrap();
-    assert_eq!(requests.len(), 1, "one foreground provider request");
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(|message| message.text_content().contains("## Working norms")),
-        "the default assembly must deliver working-norm text to the provider: {:?}",
-        requests[0].messages
-    );
-    drop(requests);
+    {
+        let requests = captured_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "one foreground provider request");
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.text_content().contains("## Working norms")),
+            "the default assembly must deliver working-norm text to the provider: {:?}",
+            requests[0].messages
+        );
+    }
     let audit = storage
         .list_audit_events_by_session(session_id)
         .await

@@ -104,7 +104,7 @@ format_collect = "allow"
 format_push_string = "allow"
 
 # --- Async safety ---
-await_holding_lock = "allow" # test fixture guards and assertions still need scoped review
+await_holding_lock = "warn"
 await_holding_refcell_ref = "warn"
 async_yields_async = "warn"
 let_underscore_future = "warn"

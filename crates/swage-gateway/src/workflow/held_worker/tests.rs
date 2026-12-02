@@ -250,20 +250,21 @@ async fn a_held_worker_carries_its_first_turn_into_its_second_and_records_its_li
     assert_eq!(output["reading"]["stale"], Value::Null);
     assert_eq!(output["reading"]["thresholdMs"], Value::Null);
 
-    let requests = provider.requests.lock().expect("requests");
-    assert_eq!(requests.len(), 2, "two turns reached the provider");
-    let second_turn = requests[1]
-        .messages
-        .iter()
-        .map(swage_core::ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        second_turn.contains("restate the brief")
-            && second_turn.contains("restated: gather the sources"),
-        "the second turn carries the first turn's exchange: {second_turn}"
-    );
-    drop(requests);
+    {
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2, "two turns reached the provider");
+        let second_turn = requests[1]
+            .messages
+            .iter()
+            .map(swage_core::ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            second_turn.contains("restate the brief")
+                && second_turn.contains("restated: gather the sources"),
+            "the second turn carries the first turn's exchange: {second_turn}"
+        );
+    }
 
     let journal = storage
         .list_workflow_journal(run.id)

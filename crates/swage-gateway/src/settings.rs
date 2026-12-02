@@ -1690,7 +1690,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_that_cannot_be_stored_is_named_and_the_configuration_stays_saved() {
         let home = SwageHomeGuard::new();
-        let _key = crate::secret::tests::with_secret_env();
+        let _key = crate::secret::tests::with_secret_env().await;
         let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let state = AppState::new_with_config_root(
             storage.clone(),
@@ -1781,7 +1781,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn provider_settings_rotate_the_reference_created_by_the_first_save() {
         let home = SwageHomeGuard::new();
-        let _key = crate::secret::tests::with_secret_env();
+        let _key = crate::secret::tests::with_secret_env().await;
         let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
@@ -1845,7 +1845,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn provider_settings_refuse_pasted_rotation_of_external_credentials() {
         let home = SwageHomeGuard::new();
-        let _key = crate::secret::tests::with_secret_env();
+        let _key = crate::secret::tests::with_secret_env().await;
         let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
