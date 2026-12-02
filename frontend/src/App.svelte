@@ -15,7 +15,7 @@
   none) and the first message creates the conversation there.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
   import { getConversation, getThread } from "./lib/api/conversations";
@@ -151,6 +151,7 @@
 
   // Surfaces and session lists share the gateway’s page-wide signal channel.
   const surfacesStore = createSurfacesStore();
+  onDestroy(() => surfacesStore.stopListening());
 
   // ---------------------------------------------------------------------------
   // Router-aware conversation actions
