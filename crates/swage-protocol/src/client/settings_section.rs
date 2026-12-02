@@ -53,6 +53,9 @@ impl SettingsFieldKind {
     }
 }
 
+mod choice;
+pub(crate) use choice::settings_choice;
+
 #[cfg(test)]
 mod example;
 mod field;

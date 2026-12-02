@@ -2,6 +2,15 @@
 //! A section saves through general Settings unless it declares
 //! `via scoped_security` after its panel. Scoped sections appear in the
 //! control schema and retain the scope and clear semantics of the Security API.
+//! A table shared by the two routes has one file and response member. Append
+//! `scoped_security { ... } update Name / PartialName` to its declaration.
+//! Only the fields before that block enter the general update. Section rules
+//! shared by the file and general save can refer to those fields.
+
+#[cfg(test)]
+mod example;
+mod save;
+use save::{GeneralSettingsSave, declare_section};
 
 use super::settings::CompactionThresholdConfig;
 use super::settings_section::{SettingsField, SettingsFieldKind, SettingsProblem, SettingsSection};
@@ -15,16 +24,14 @@ macro_rules! runtime_settings {
         $(#[$attr:meta])*
         section $table:ident in $panel:literal $(via $route:ident)? as $section:ident / $partial:ident $fields:tt
         $(problems($value:ident) $rules:block)?
+        $(scoped_security $scoped:tt update $update:ident / $partial_update:ident)?
     )+) => {
         $(
-            crate::settings_section! {
+            declare_section! {
                 $(#[$attr])*
-                #[schemars(extend(
-                    "x-settings-panel" = $panel,
-                    "x-settings-save-route" = runtime_settings!(@route $($route)?)
-                ))]
-                section (stringify!($table)) as $section / $partial $fields
+                section $table in $panel $(via $route)? as $section / $partial $fields
                 $(problems($value) $rules)?
+                $(scoped_security $scoped update $update / $partial_update)?
             }
         )+
 
@@ -69,19 +76,20 @@ macro_rules! runtime_settings {
             };
         }
 
-        runtime_settings!(@admit [] $(($table $section $($route)?))+);
+        runtime_settings!(@admit [] $(($table $section $($route)? $(update $update)?))+);
     };
-    (@route) => { "general" };
-    (@route scoped_security) => { "scoped_security" };
 
     // Only general sections become members of the closed save request.
     (@admit [$($general:tt)*] ($table:ident $section:ident scoped_security) $($rest:tt)*) => {
         runtime_settings!(@admit [$($general)*] $($rest)*);
     };
-    (@admit [$($general:tt)*] ($table:ident $section:ident) $($rest:tt)*) => {
-        runtime_settings!(@admit [$($general)* ($table $section)] $($rest)*);
+    (@admit [$($general:tt)*] ($table:ident $section:ident update $update:ident) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)* ($table $section $update)] $($rest)*);
     };
-    (@admit [$(($table:ident $section:ident))*]) => {
+    (@admit [$($general:tt)*] ($table:ident $section:ident) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)* ($table $section $section)] $($rest)*);
+    };
+    (@admit [$(($table:ident $section:ident $accepted:ident))*]) => {
         // Flattened into the install-wide save envelope.
         #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
         #[serde(deny_unknown_fields)]
@@ -89,7 +97,7 @@ macro_rules! runtime_settings {
         pub struct RuntimeSettingsUpdate {
             $(
                 #[schemars(default)]
-                pub $table: Option<$section>,
+                pub $table: Option<$accepted>,
             )*
         }
 
@@ -105,13 +113,14 @@ macro_rules! runtime_settings {
 
             pub fn write_to(&self, file: &mut PartialRuntimeSettings) {
                 $(if let Some(value) = &self.$table {
-                    file.$table = Some(value.clone().into());
+                    let layer = file.$table.get_or_insert_with(Default::default);
+                    GeneralSettingsSave::<$section>::write_to(value.clone(), layer);
                 })*
             }
 
             pub fn apply(self, running: &mut RuntimeSettings) {
                 $(if let Some(value) = self.$table {
-                    running.$table = value;
+                    value.apply(&mut running.$table);
                 })*
             }
         }

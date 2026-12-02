@@ -1,4 +1,5 @@
 import { settingsControls } from "./protocol/settings-controls";
+import type { SaveSettingsRequest } from "./protocol/SaveSettingsRequest";
 import type { RuntimeSettings } from "./protocol/RuntimeSettings";
 
 // A renderer handles only schema shapes it understands. A new kind of field
@@ -46,7 +47,14 @@ export function scalarInputValue(field: Field, input: HTMLInputElement | HTMLSel
   return input.value.trim();
 }
 
-const generalSections = settingsControls.filter(({ saveRoute }) => saveRoute === "general");
+const generalSections = settingsControls
+  .filter(({ saveRoute }) => saveRoute === "general")
+  .map(({ section, panel, fields }) => ({
+    section, panel,
+    fields: Object.fromEntries(Object.entries(fields).filter(([, field]) =>
+      !("x-settings-save-route" in field) || field["x-settings-save-route"] === "general",
+    )),
+  }));
 
 // A field the declaration leaves unlabelled, and every field of a section on
 // no panel, has no Settings control: the file sets it and a save carries it.
@@ -105,12 +113,13 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
 // Each refused draft keeps its last saved value in the request. Copy only
 // declared sections, since the response also carries read-only information.
 export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSettings, refusals: RuntimeRefusals) {
-  const update: Partial<RuntimeSettings> = {};
+  const update: Pick<SaveSettingsRequest, keyof RuntimeSettings & keyof SaveSettingsRequest> = {};
   for (const { section, fields } of generalSections) {
     const saved: Record<string, unknown> = last[section];
-    const accepted = { ...current[section] };
+    const draft: Record<string, unknown> = current[section];
+    const accepted: Record<string, unknown> = {};
     for (const name of Object.keys(fields)) {
-      if (refusals[`${section}.${name}`]) Object.assign(accepted, { [name]: saved[name] });
+      accepted[name] = refusals[`${section}.${name}`] ? saved[name] : draft[name];
     }
     Object.assign(update, { [section]: accepted });
   }
