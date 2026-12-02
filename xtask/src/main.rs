@@ -800,16 +800,41 @@ fn check_shipped_workflows_parse() -> Result<()> {
     Ok(())
 }
 
+/// Where swage-protocol's projection test writes the contract it projects.
+const PROJECTION_DIRECTORIES: [&str; 2] =
+    ["crates/swage-protocol/schema", "frontend/src/lib/protocol"];
+
 /// swage-protocol's projection test *rewrites* the committed JSON Schema and
 /// TypeScript contract as it runs. Passing tests therefore prove the contract
 /// regenerates, not that what was committed matches — a dirty tree here means
-/// the projections in the commit were stale. Runs last, once the tests that
-/// regenerate them are done.
+/// the projections in the commit were stale, and a projection file git does
+/// not track means a type the commit projects was never committed. Runs last,
+/// once the tests that regenerate them are done.
 fn check_projections_are_current() -> Result<()> {
     run_command(
         "Checking protocol projections are current",
         command("git", ["diff", "--exit-code"]),
-    )
+    )?;
+    let untracked = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard", "--"])
+        .args(PROJECTION_DIRECTORIES)
+        .output()?;
+    if !untracked.status.success() {
+        return Err(format!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&untracked.stderr)
+        )
+        .into());
+    }
+    let untracked = String::from_utf8_lossy(&untracked.stdout);
+    if !untracked.trim().is_empty() {
+        return Err(format!(
+            "generated protocol projections are not committed:\n{}",
+            untracked.trim_end()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn run_sweep() -> Result<()> {
