@@ -344,6 +344,31 @@ pub trait TurnQueueStore: Send + Sync {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError>;
+    /// Sources and admission decisions in queue order, including vetoed rows.
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError>;
+    /// Admission sources for delivery and delegation recovery. A turn that
+    /// did not drain the queue has its own attribution (None). A drained
+    /// batch with no admitted input has an empty set of destinations.
+    async fn admitted_queued_sources(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
+        use crate::turn_input_account::InputOutcome;
+        let accounts = self.turn_input_accounts(batch_turn_id).await?;
+        if accounts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            accounts
+                .into_iter()
+                .filter(|account| account.outcome == InputOutcome::Admitted)
+                .map(|account| account.source)
+                .collect(),
+        ))
+    }
     /// Every session with something queued.
     async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError>;
 }
@@ -2317,6 +2342,12 @@ mod tests {
             _: Uuid,
             _: &str,
         ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+            unimplemented!()
+        }
+        async fn turn_input_accounts(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
             unimplemented!()
         }
         async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {

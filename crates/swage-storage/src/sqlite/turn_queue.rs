@@ -344,6 +344,16 @@ impl TurnQueueStore for SqliteStorage {
                         item.origin.as_str(),
                     ],
                 )?;
+                let source = crate::turn_input_account::QueuedInputSource::from(item);
+                tx.execute(
+                    "INSERT INTO turn_input_accounts
+                     (message_id, batch_turn_id, seq, source, turn_id, outcome)
+                     VALUES (?1, ?2, ?3, ?4, ?2, 'awaiting')",
+                    params![
+                        message_id.to_string(), turn_id.to_string(), item.seq,
+                        serde_json::to_string(&source).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+                    ],
+                )?;
                 messages.push(Message {
                     id: message_id,
                     thread_id,
@@ -420,6 +430,50 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
+        use crate::turn_input_account::{InputOutcome, TurnInputAccount};
+        self.with_conn(move |conn| {
+            let mut query = conn.prepare(
+                "SELECT message_id, source, turn_id, outcome FROM turn_input_accounts
+                 WHERE batch_turn_id = ?1 ORDER BY seq",
+            )?;
+            query
+                .query_map(params![batch_turn_id.to_string()], |row| {
+                    let source =
+                        serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    let outcome = match row.get::<_, String>(3)?.as_str() {
+                        "awaiting" => InputOutcome::AwaitingAdmission,
+                        "admitted" => InputOutcome::Admitted,
+                        "refused" => InputOutcome::Refused,
+                        other => {
+                            return Err(rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Text,
+                                format!("unknown admission outcome {other}").into(),
+                            ));
+                        }
+                    };
+                    Ok(TurnInputAccount {
+                        message_id: parse_uuid(&row.get::<_, String>(0)?)?,
+                        source,
+                        turn_id: parse_uuid(&row.get::<_, String>(2)?)?,
+                        outcome,
+                    })
+                })?
+                .collect()
+        })
+        .await
+    }
+
     async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt =
@@ -482,6 +536,66 @@ mod tests {
             schedule_run_id: None,
             channel_message_ids: Vec::new(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admission_accounts_survive_equal_text_and_discarded_messages() {
+        use crate::model::{QueuedInputAdmission, QueuedMessageRefusal};
+        use crate::store::{MessageStore, TurnStore};
+        use crate::turn_input_account::{InputOutcome, QueuedInputSource};
+
+        let (storage, session, thread) = session_and_thread().await;
+        for attended in [false, true] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    client_id: Some(Uuid::new_v4()),
+                    attended,
+                    delivery_targets: vec![serde_json::json!({"chat": Uuid::new_v4()})],
+                    ..queued(session, thread, "same")
+                })
+                .await
+                .unwrap();
+        }
+        let batch = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let split = storage
+            .refuse_queued_message(batch.messages[0].id, QueuedMessageRefusal::Discarded)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .settle_queued_input(batch.turn.id, QueuedInputAdmission::Discarded)
+            .await
+            .unwrap();
+        let rows = storage.turn_input_accounts(batch.turn.id).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for ((account, input), message) in rows.iter().zip(&batch.inputs).zip(&batch.messages) {
+            assert_eq!(account.source, QueuedInputSource::from(input));
+            assert_eq!(account.message_id, message.id);
+            assert_eq!(account.outcome, InputOutcome::Refused);
+            assert!(storage.get_message(message.id).await.unwrap().is_none());
+        }
+        assert_eq!(rows[0].turn_id, split);
+        assert!(
+            !storage
+                .get_turn(split)
+                .await
+                .unwrap()
+                .unwrap()
+                .attribution
+                .attended
+        );
+        assert_eq!(rows[1].turn_id, batch.turn.id);
+        assert_eq!(
+            storage
+                .admitted_queued_sources(batch.turn.id)
+                .await
+                .unwrap(),
+            Some(vec![])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1396,6 +1510,23 @@ mod tests {
             one_row.attachments.len(),
             1,
             "the neighbour keeps its attachments"
+        );
+
+        storage
+            .settle_queued_input(
+                drained.turn.id,
+                crate::QueuedInputAdmission::Admitted(vec![(one.id, one.content.clone())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .admitted_queued_sources(drained.turn.id)
+                .await
+                .unwrap(),
+            Some(vec![crate::turn_input_account::QueuedInputSource::from(
+                &drained.inputs[0]
+            )])
         );
 
         let draining = storage.get_turn(drained.turn.id).await.unwrap().unwrap();

@@ -205,7 +205,9 @@ impl MessageStore for SqliteStorage {
         turn_id: Uuid,
         admission: QueuedInputAdmission,
     ) -> Result<(), StorageError> {
-        const AWAITING: &str = "turn_id = ?1 AND role = 'user' AND transcript_only = 1";
+        const AWAITING: &str = "turn_id = ?1 AND role = 'user' AND transcript_only = 1
+            AND id IN (SELECT message_id FROM turn_input_accounts
+                       WHERE batch_turn_id = ?1 AND outcome = 'awaiting')";
         let mut admission = admission;
         if let QueuedInputAdmission::Admitted(rows) = &mut admission {
             for (_, content) in rows {
@@ -215,15 +217,27 @@ impl MessageStore for SqliteStorage {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let turn_id = turn_id.to_string();
+            let refused = matches!(
+                admission,
+                QueuedInputAdmission::Refused | QueuedInputAdmission::Discarded
+            );
             match admission {
                 QueuedInputAdmission::Admitted(rows) => {
                     for (id, content) in rows {
-                        tx.execute(
+                        let changed = tx.execute(
                             &format!(
                                 "UPDATE messages SET content = ?2, transcript_only = 0
                                  WHERE id = ?3 AND {AWAITING}"
                             ),
                             params![turn_id, content, id.to_string()],
+                        )?;
+                        if changed == 0 {
+                            continue;
+                        }
+                        tx.execute(
+                            "UPDATE turn_input_accounts SET outcome = 'admitted'
+                             WHERE batch_turn_id = ?1 AND message_id = ?2 AND outcome = 'awaiting'",
+                            params![turn_id, id.to_string()],
                         )?;
                     }
                 }
@@ -240,6 +254,13 @@ impl MessageStore for SqliteStorage {
                     )?;
                 }
             }
+            if refused {
+                tx.execute(
+                    "UPDATE turn_input_accounts SET outcome = 'refused'
+                     WHERE batch_turn_id = ?1 AND outcome = 'awaiting'",
+                    params![turn_id],
+                )?;
+            }
             tx.commit()
         })
         .await
@@ -254,8 +275,10 @@ impl MessageStore for SqliteStorage {
             let tx = conn.unchecked_transaction()?;
             let awaiting = tx
                 .query_row(
-                    "SELECT m.thread_id, m.turn_id, m.content, t.agent_id, t.attended, t.automation_owned, t.created_at
+                    "SELECT m.thread_id, m.turn_id, m.content, t.agent_id,
+                            json_extract(a.source, '$.attended'), m.origin IN ('workflow','schedule'), t.created_at
                      FROM messages m JOIN turns t ON t.id = m.turn_id
+                     JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
                      WHERE m.id = ?1 AND m.role = 'user' AND m.transcript_only = 1
                        AND t.state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
                     params![message_id.to_string()],
@@ -313,6 +336,11 @@ impl MessageStore for SqliteStorage {
                     attended,
                     automation_owned,
                 ],
+            )?;
+            tx.execute(
+                "UPDATE turn_input_accounts SET outcome = 'refused', turn_id = ?2
+                 WHERE message_id = ?1 AND outcome = 'awaiting'",
+                params![message_id.to_string(), refused_turn_id.to_string()],
             )?;
             match refusal {
                 QueuedMessageRefusal::Kept => tx.execute(

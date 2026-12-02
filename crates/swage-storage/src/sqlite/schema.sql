@@ -18,6 +18,17 @@ CREATE TABLE turn_queue (
     UNIQUE (session_id, seq)
 );
 
+-- message_id remains the request's identity after a veto deletes its message.
+CREATE TABLE turn_input_accounts (
+    message_id     TEXT PRIMARY KEY NOT NULL,
+    batch_turn_id  TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,
+    source         TEXT NOT NULL,
+    turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused')),
+    UNIQUE (batch_turn_id, seq)
+);
+
 CREATE TABLE turn_queue_channel_messages (
     queued_id TEXT NOT NULL REFERENCES turn_queue(id) ON DELETE CASCADE,
     message_id TEXT NOT NULL UNIQUE REFERENCES channel_inbound_messages(id) ON DELETE CASCADE

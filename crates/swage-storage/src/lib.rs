@@ -5,6 +5,7 @@ pub mod fixtures;
 pub mod model;
 pub mod sqlite;
 pub mod store;
+pub mod turn_input_account;
 
 pub use crate::sqlite::secret::{
     MANAGED_SECRET_KEY_ENV, ManagedSecretEncryptionDiagnostics,
