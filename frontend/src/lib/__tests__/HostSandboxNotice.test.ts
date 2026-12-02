@@ -6,7 +6,12 @@ import * as client from "../protocol/client";
 import * as settings from "../api/settings";
 import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
-import { savedInstallSecurity } from "../stores/install-security";
+import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
+
+// An install save published as the API layer does.
+function publish(value: SecuritySettingsResponse): void {
+  savedInstallSecurity.set({ asked: securityRequestOrder(), value });
+}
 
 vi.mock("../protocol/client", () => ({ hostSandbox: vi.fn() }));
 vi.mock("../api/settings", () => ({ saveInstallSecuritySettings: vi.fn() }));
@@ -55,7 +60,7 @@ it("turns the install's sandbox off through its security settings and goes away"
   show(missing);
   vi.mocked(settings.saveInstallSecuritySettings).mockImplementation(async () => {
     const saved = { effective: { sandbox_enabled: false } } as SecuritySettingsResponse;
-    savedInstallSecurity.set(saved);
+    publish(saved);
     return saved;
   });
   await settle();
@@ -78,28 +83,30 @@ it("keeps the notice and says why when the setting cannot be saved", async () =>
 it("goes when the install's sandbox is turned off in Settings → Security, and returns when turned on", async () => {
   show(missing);
   await settle();
-  savedInstallSecurity.set({ effective: { sandbox_enabled: false } } as SecuritySettingsResponse);
+  publish({ effective: { sandbox_enabled: false } } as SecuritySettingsResponse);
   await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).toBeNull();
-  savedInstallSecurity.set({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse);
+  publish({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse);
   await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
 });
 
 it("reads a save made before it opened without rewriting its finding again and again", async () => {
-  savedInstallSecurity.set({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse);
+  publish({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse);
   show(missing);
   await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
   expect(client.hostSandbox).toHaveBeenCalledTimes(1);
 });
 
-it("says a conversation asks and an approval holds for that conversation", async () => {
+it("says a turn asks, what an approval allows later, and where it is not the install's to say", async () => {
   show(missing);
   await settle();
-  const text = document.body.textContent ?? "";
-  expect(text).toContain("asks before its turns run");
-  expect(text).toContain("an approval holds for the rest of that");
+  const text = (document.body.textContent ?? "").replace(/\s+/g, " ");
+  expect(text).toContain("asks before it runs without isolation");
+  expect(text).toContain("lets that conversation's later turns do the same without asking");
+  expect(text).toContain("unless a topic or agent sets otherwise");
+  expect(text).toContain("only where this machine's kernel provides Landlock");
 });
 
 it("says turns run without asking where the install's configuration permits it", async () => {
@@ -115,7 +122,7 @@ it("keeps a save made while its own reading was still on its way", async () => {
   vi.mocked(client.hostSandbox).mockReturnValue(new Promise(resolve => { answer = resolve; }));
   component = mount(HostSandboxNotice, { target: document.body });
   await settle();
-  savedInstallSecurity.set({ effective: { sandbox_enabled: false } } as SecuritySettingsResponse);
+  publish({ effective: { sandbox_enabled: false } } as SecuritySettingsResponse);
   await settle();
   // The reading was taken before the save, and still says the sandbox is on.
   answer(missing);

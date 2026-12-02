@@ -5,7 +5,12 @@ import SecuritySettingsPanel from "../components/settings/SecuritySettingsPanel.
 import * as api from "../api/settings";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettingsRequest";
-import { savedInstallSecurity } from "../stores/install-security";
+import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
+
+// An install save made elsewhere on the page, published as the API layer does.
+function savedElsewhere(value: SecuritySettingsResponse): void {
+  savedInstallSecurity.set({ asked: securityRequestOrder(), value });
+}
 
 vi.mock("../api/settings", () => ({
   fetchInstallSecuritySettings: vi.fn(), saveInstallSecuritySettings: vi.fn(),
@@ -106,7 +111,7 @@ it("follows the install's sandbox saved elsewhere on the page", async () => {
   await settle();
   const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!;
   expect(select().value).toBe("inherit");
-  savedInstallSecurity.set(reading(false));
+  savedElsewhere(reading(false));
   await settle();
   expect(select().value).toBe("off");
   expect(document.body.textContent).toContain("Sandbox: Off");
@@ -121,12 +126,12 @@ it("reloads a topic's checks once for a save made elsewhere, and only then", asy
     relaxed: [],
   });
   // A save made before the panel opened is still held for the page.
-  savedInstallSecurity.set({ ...reading(), scope: { kind: "install" } });
+  savedElsewhere({ ...reading(), scope: { kind: "install" } });
   vi.mocked(api.fetchTopicSecuritySettings).mockImplementation(async () => reading());
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
   await settle();
   expect(api.fetchTopicSecuritySettings).toHaveBeenCalledTimes(1);
-  savedInstallSecurity.set({ ...reading(), scope: { kind: "install" } });
+  savedElsewhere({ ...reading(), scope: { kind: "install" } });
   await settle();
   await settle();
   expect(api.fetchTopicSecuritySettings).toHaveBeenCalledTimes(2);
@@ -149,7 +154,7 @@ it("shows a save made elsewhere while keeping the draft being edited", async () 
   const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for the install"]')!;
   network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
-  savedInstallSecurity.set(installReading(false));
+  savedElsewhere(installReading(false));
   await settle();
   expect(document.body.textContent).toContain("Sandbox: Off");
   expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
@@ -164,7 +169,7 @@ it("keeps a save made elsewhere while its first reading was still on its way", a
   vi.mocked(api.fetchInstallSecuritySettings).mockReturnValue(new Promise(resolve => { answer = resolve; }));
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
   await settle();
-  savedInstallSecurity.set(installReading(false));
+  savedElsewhere(installReading(false));
   await settle();
   // The reading was taken before the save, and still says the sandbox is on.
   answer(installReading(true));
@@ -184,7 +189,7 @@ it("keeps a topic draft through the reading a save elsewhere starts", async () =
   await settle();
   let answer!: (value: SecuritySettingsResponse) => void;
   vi.mocked(api.fetchTopicSecuritySettings).mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
-  savedInstallSecurity.set(installReading(false));
+  savedElsewhere(installReading(false));
   await settle();
   // Edited while the topic's checks are being read again.
   const sandbox = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this topic"]')!;
@@ -193,4 +198,35 @@ it("keeps a topic draft through the reading a save elsewhere starts", async () =
   await settle();
   expect(document.body.textContent).toContain("Sandbox: Off");
   expect(sandbox.value, "the edit made during the read survives it").toBe("on");
+});
+
+it("keeps a save made elsewhere that was shown before this panel's own save answered", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(installReading(true));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
+  await settle();
+  let answer!: (value: SecuritySettingsResponse) => void;
+  vi.mocked(api.saveInstallSecuritySettings).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for the install"]')!;
+  network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  // The notice's save is sent after this panel's and answered first.
+  savedElsewhere(installReading(false));
+  await settle();
+  answer({ ...installReading(true), effective: { ...installReading(true).effective, sandbox_network: "none" } });
+  await settle();
+  expect(document.body.textContent).toContain("Sandbox: Off");
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
+});
+
+it("clears a failed reading once a later reading is shown", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockRejectedValue(new Error("gateway unavailable"));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
+  await settle();
+  const alert = () => document.querySelector('[aria-label="Security settings"] [role="alert"]');
+  expect(alert()?.textContent).toBe("gateway unavailable");
+  savedElsewhere(installReading(false));
+  await settle();
+  expect(document.body.textContent).toContain("Sandbox: Off");
+  expect(alert(), "the recovered panel still shows the failed read").toBeNull();
 });

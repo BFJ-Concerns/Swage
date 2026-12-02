@@ -5,16 +5,17 @@
   bubblewrap work and restart the gateway, or run the install without the
   sandbox — the install's own Sandbox setting, saved here as it would be in
   Settings → Security and recorded as a relaxation. Until one is taken it
-  says what applies: a conversation whose sandbox is on asks before its
-  turns run unsandboxed and remembers an approval for that conversation —
-  or runs them so without asking where the install's configuration permits
-  that.
+  says what the install's configuration does where a topic or agent does
+  not set otherwise: a turn whose sandbox is on asks before it runs
+  unsandboxed, and an approval lets the conversation's later turns do so
+  without asking — or runs them so without asking where the configuration
+  permits that — and what running without isolation still confines.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { hostSandbox } from "../protocol/client";
   import { saveInstallSecuritySettings } from "../api/settings";
-  import { savedInstallSecurity } from "../stores/install-security";
+  import { savedInstallSecurity, securityRequestOrder, type SavedInstallSecurity } from "../stores/install-security";
   import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 
   let finding = $state<HostSandboxResponse | null>(null);
@@ -34,21 +35,31 @@
   onMount(() => {
     // A save of the install's checks anywhere on the page — here or in
     // Settings → Security — decides whether the install still asks for the
-    // sandbox, and is newer than any reading this notice has or is still
-    // waiting for. Subscribed on mount, not in an effect, so the finding the
-    // callback rewrites never re-runs the subscription; the value the store
-    // already held when this mounted is no newer than the read below.
-    let savedSandbox: boolean | null = null;
+    // sandbox, where it was sent after the reading this notice shows
+    // (stores/install-security.ts). Subscribed on mount, not in an effect,
+    // so the finding the callback rewrites never re-runs the subscription;
+    // the value the store already held when this mounted is no newer than
+    // the read below.
+    let shownAsked = 0;
+    let saved: SavedInstallSecurity | null = null;
     let subscribed = false;
-    const unsubscribe = savedInstallSecurity.subscribe((saved) => {
-      if (!subscribed || !saved) return;
-      savedSandbox = saved.effective.sandbox_enabled;
-      if (finding) finding = { ...finding, sandbox_enabled: savedSandbox };
+    const unsubscribe = savedInstallSecurity.subscribe((value) => {
+      if (!subscribed || !value || value.asked <= shownAsked) return;
+      saved = value;
+      shownAsked = value.asked;
+      if (finding) finding = { ...finding, sandbox_enabled: value.value.effective.sandbox_enabled };
     });
     subscribed = true;
+    const asked = securityRequestOrder();
     void hostSandbox().then(
-      (found) =>
-        (finding = savedSandbox === null ? found : { ...found, sandbox_enabled: savedSandbox }),
+      (found) => {
+        if (asked > shownAsked) {
+          shownAsked = asked;
+          finding = found;
+        } else {
+          finding = { ...found, sandbox_enabled: saved!.value.effective.sandbox_enabled };
+        }
+      },
       // A gateway that cannot answer this says so elsewhere; the notice
       // only speaks to what it was told.
       () => (finding = null),
@@ -79,13 +90,17 @@
     <p>
       {firstWayOut}, or run this install without the sandbox.
       {#if finding.allow_degraded_execution}
-        Until then, this install's configuration lets a turn whose sandbox is on
-        run without isolation, without asking.
+        Until then, the install's configuration lets a turn whose sandbox is on
+        run without isolation, without asking, unless its topic or agent sets
+        otherwise.
       {:else}
-        Until then, a conversation whose sandbox is on asks before its turns run
-        without isolation, and an approval holds for the rest of that
-        conversation; unattended work there fails.
+        Until then, unless a topic or agent sets otherwise, a turn whose sandbox
+        is on asks before it runs without isolation, and allowing it lets that
+        conversation's later turns do the same without asking; unattended work
+        fails.
       {/if}
+      Without isolation, commands and Python are kept to the turn's writable
+      folders only where this machine's kernel provides Landlock.
     </p>
     <div class="actions">
       <button type="button" disabled={busy} onclick={runWithoutSandbox}>
