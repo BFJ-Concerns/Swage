@@ -86,36 +86,89 @@ pub struct BrowserObservation {
     pub refs: RefTable,
 }
 
-/// Where a navigation ended: on a page, or stopped before a site the
-/// caller has not decided the page may open.
-#[derive(Debug, Clone)]
-pub enum Navigation {
-    Arrived(BrowserObservation),
-    /// The page went on — by a redirect, script or link — to `url` on
-    /// `host`, and no request was sent there.
-    Stopped {
-        url: String,
-        host: String,
+/// A top-level navigation held before its request is sent, while the
+/// running call decides its site. Answering lets that very request go on —
+/// a form's POST with its body included — or fails it.
+#[derive(Debug)]
+pub struct SiteRequest {
+    pub url: String,
+    pub host: String,
+    reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+impl SiteRequest {
+    /// Let the held request go on (`Ok`), or fail it with the reason.
+    pub fn answer(self, outcome: Result<(), String>) {
+        let _ = self.reply.send(outcome);
+    }
+}
+
+/// Who decides the sites a session's page may open.
+enum SiteAuthority {
+    /// No site policy applies: every destination the address checks pass
+    /// opens.
+    Open,
+    /// The hosts decided so far and, while a call runs, where to ask about
+    /// another. With no call running, an undecided host is refused.
+    Decided {
+        hosts: HashSet<String>,
+        asker: Option<tokio::sync::mpsc::UnboundedSender<SiteRequest>>,
     },
 }
 
-/// Which hosts a page's top-level navigations may reach, and the first
-/// navigation held back since the page was last observed.
+type SiteAuthorities = std::sync::Mutex<HashMap<String, SiteAuthority>>;
+
+/// While held, the session's page asks its call about each site not yet
+/// decided; dropping it ends the asking, and the decided hosts remain.
+pub struct SiteHold {
+    authorities: Arc<SiteAuthorities>,
+    session_id: String,
+}
+
+impl Drop for SiteHold {
+    fn drop(&mut self) {
+        if let Some(SiteAuthority::Decided { asker, .. }) = self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.session_id)
+        {
+            *asker = None;
+        }
+    }
+}
+
+/// A page's held navigations: the first refused since the page was last
+/// observed, how many are waiting on a decision, and how many have been let
+/// go on after one.
 #[derive(Debug, Default)]
 struct SiteGate {
-    /// The hosts decided for the page, besides the configured ones; `None`
-    /// where no site policy applies and only the address checks do.
-    allowed: Option<HashSet<String>>,
     stopped: Option<StoppedNavigation>,
+    held: usize,
+    released: u64,
 }
 
 #[derive(Debug, Clone)]
 struct StoppedNavigation {
     url: String,
     host: String,
-    /// Set where the address checks refused the destination, which no
-    /// answer can open.
+    /// Why it was refused, where a decision or the address checks gave a
+    /// reason; `None` where nothing running could decide it.
     refusal: Option<String>,
+}
+
+impl StoppedNavigation {
+    fn into_error(self) -> ToolError {
+        ToolError::ExecutionFailed {
+            name: "browser_navigate".to_string(),
+            message: self.refusal.unwrap_or_else(|| {
+                format!(
+                    "the page went on to {}, which this session has not allowed",
+                    self.host
+                )
+            }),
+        }
+    }
 }
 
 /// The task holding a page's top-level requests, ended with its page.
@@ -143,6 +196,8 @@ pub struct BrowserHost {
     /// started on the first navigation, stopped after `process_idle`
     /// without a page in use and at gateway stop.
     processes: ProcessKeeper<BrowserProcess>,
+    /// Each session's site authority, read by its page's navigation watch.
+    sites: Arc<SiteAuthorities>,
 }
 
 struct BrowserState {
@@ -190,6 +245,8 @@ struct PageSession {
     sites: Arc<std::sync::Mutex<SiteGate>>,
     /// Held only so that the watch ends with the page.
     _site_watch: SiteWatch,
+    /// The gate's `released` count when the page was last settled.
+    released_seen: u64,
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
@@ -206,6 +263,7 @@ impl BrowserHost {
                 sessions: HashMap::new(),
             }),
             processes: ProcessKeeper::new(process_idle),
+            sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -286,47 +344,65 @@ impl BrowserHost {
         Ok(process)
     }
 
-    /// Open `url` where no site policy applies: every destination the
-    /// address checks pass, redirects included, opens.
+    /// Decide each site `session_id`'s page goes on to by asking `asker`,
+    /// until the returned hold is dropped. Each top-level request to a host
+    /// neither configured nor decided waits, unsent, for the answer. A
+    /// `fresh` hold forgets the hosts decided before it.
+    pub fn hold_sites(
+        &self,
+        session_id: &str,
+        asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
+        fresh: bool,
+    ) -> SiteHold {
+        let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        let hosts = match authorities.remove(session_id) {
+            Some(SiteAuthority::Decided { hosts, .. }) if !fresh => hosts,
+            _ => HashSet::new(),
+        };
+        authorities.insert(
+            session_id.to_string(),
+            SiteAuthority::Decided {
+                hosts,
+                asker: Some(asker),
+            },
+        );
+        SiteHold {
+            authorities: Arc::clone(&self.sites),
+            session_id: session_id.to_string(),
+        }
+    }
+
+    /// Let `session_id`'s page open every destination the address checks
+    /// pass, as where no site policy applies.
+    pub fn open_sites(&self, session_id: &str) {
+        self.sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), SiteAuthority::Open);
+    }
+
+    /// Open `url`. Its top-level requests — the address, its redirects and
+    /// anything the page opens on load — meet the session's site authority
+    /// (`hold_sites`, `open_sites`) and the address checks before they are
+    /// sent.
     pub async fn navigate(
         &self,
         session_id: &str,
         url: &str,
     ) -> Result<BrowserObservation, ToolError> {
-        match self.navigate_within(session_id, url, None).await? {
-            Navigation::Arrived(observation) => Ok(observation),
-            Navigation::Stopped { host, .. } => Err(ToolError::ExecutionFailed {
-                name: "browser_navigate".to_string(),
-                message: format!("the page went on to {host}, which it may not open"),
-            }),
-        }
-    }
-
-    /// Open `url`, letting the page's top-level navigations — the address
-    /// itself, its redirects, and anything the page does on load — reach
-    /// only the configured hosts and `sites`, where a site policy applies
-    /// (`None` where none does). A navigation to any other host is held
-    /// before its request is sent and returned as `Navigation::Stopped`,
-    /// for the caller to decide. Every hop meets the address checks.
-    pub async fn navigate_within(
-        &self,
-        session_id: &str,
-        url: &str,
-        sites: Option<HashSet<String>>,
-    ) -> Result<Navigation, ToolError> {
         let parsed = parse_browser_url(url)?;
         self.ensure_navigation_is_allowed(&parsed).await?;
 
         let process = self.ensure_process().await?;
         let mut state = self.inner.lock().await;
         let page = state
-            .ensure_page(session_id, &process, &self.config.allow_hosts)
+            .ensure_page(session_id, &process, &self.config.allow_hosts, &self.sites)
             .await?;
-        {
+        let released = {
             let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-            gate.allowed = sites;
             gate.stopped = None;
-        }
+            gate.released
+        };
         let went = page.page.goto(NavigateParams::new(parsed.as_str())).await;
         let stopped = page
             .sites
@@ -336,25 +412,18 @@ impl BrowserHost {
             .take();
         if let Some(stopped) = stopped {
             page.refs.clear();
-            return match stopped.refusal {
-                Some(message) => Err(ToolError::ExecutionFailed {
-                    name: "browser_navigate".to_string(),
-                    message,
-                }),
-                None => Ok(Navigation::Stopped {
-                    url: stopped.url,
-                    host: stopped.host,
-                }),
-            };
+            return Err(stopped.into_error());
         }
-        went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
-        tokio::time::sleep(LOAD_SETTLE).await;
+        // A navigation that waited on a person can outlast the command's
+        // own wait; once let go on, it loads regardless.
+        if page.released_since(released) == 0 {
+            went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
+        }
+        page.settle().await;
         page.refs.clear();
         page.masked_backend_nodes.clear();
         page.masked_selectors.clear();
-        Ok(Navigation::Arrived(
-            self.observe_locked(page, BrowserActionKind::Read).await?,
-        ))
+        self.observe_locked(page, BrowserActionKind::Read).await
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<BrowserObservation, ToolError> {
@@ -548,7 +617,7 @@ impl BrowserHost {
                 .map_err(browser_error("browser_scroll", "failed to scroll page"))?;
             None
         };
-        tokio::time::sleep(LOAD_SETTLE).await;
+        page.settle().await;
         let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
@@ -632,7 +701,7 @@ impl BrowserHost {
             if mask_target_after_action {
                 page.mask_ref_target(&target).await;
             }
-            tokio::time::sleep(LOAD_SETTLE).await;
+            page.settle().await;
             let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
@@ -654,7 +723,7 @@ impl BrowserHost {
         if mask_target_after_action {
             page.mask_ref_target(&target).await;
         }
-        tokio::time::sleep(LOAD_SETTLE).await;
+        page.settle().await;
         let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
@@ -699,7 +768,7 @@ impl BrowserHost {
         if mask_target_after_action {
             page.mask_ref_target(&target).await;
         }
-        tokio::time::sleep(LOAD_SETTLE).await;
+        page.settle().await;
         let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
@@ -727,7 +796,7 @@ impl BrowserHost {
             .map(|stopped| match stopped.refusal {
                 Some(refusal) => format!("The page tried to go on to {}: {refusal}\n\n", stopped.host),
                 None => format!(
-                    "The page tried to go on to {}, which this session has not allowed, and stayed here; open {} with browser_navigate to ask.\n\n",
+                    "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
                     stopped.host, stopped.url
                 ),
             });
@@ -836,12 +905,15 @@ impl BrowserHost {
 }
 
 /// Hold each top-level document request the page makes until its host is
-/// decided: a configured host, or one the gate allows, goes on once the
-/// address checks pass; any other is failed before it is sent and kept as
-/// the gate's stopped navigation. Frames inside the page are not held.
+/// decided: a configured host goes on; any other meets the session's site
+/// authority — asked about while a call runs — and then the address
+/// checks. A refused request fails unsent and is kept as the gate's stopped
+/// navigation. Frames inside the page are not held.
 async fn watch_sites(
     page: &Page,
-    sites: Arc<std::sync::Mutex<SiteGate>>,
+    gate: Arc<std::sync::Mutex<SiteGate>>,
+    session_id: String,
+    authorities: Arc<SiteAuthorities>,
     configured: Vec<String>,
 ) -> Result<SiteWatch, ToolError> {
     use chromiumoxide::cdp::browser_protocol::fetch::{
@@ -875,83 +947,146 @@ async fn watch_sites(
         "failed to find the page's main frame",
     ))?;
     let page = page.clone();
+    let hop = Arc::new(Hop {
+        gate,
+        session_id,
+        authorities,
+        configured,
+    });
     Ok(SiteWatch(tokio::spawn(async move {
         while let Some(event) = paused.next().await {
             let top_level = main_frame
                 .as_ref()
                 .is_none_or(|frame| *frame == event.frame_id);
-            let stopped = if top_level {
-                decide_hop(&event.request.url, &sites, &configured).await
-            } else {
-                None
-            };
-            let answered = match stopped {
-                None => page
-                    .execute(ContinueRequestParams::new(event.request_id.clone()))
-                    .await
-                    .map(drop),
-                Some(stopped) => {
-                    // Kept before the request fails, so the navigation that
-                    // fails finds it.
-                    sites
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .stopped
-                        .get_or_insert(stopped);
-                    page.execute(FailRequestParams::new(
-                        event.request_id.clone(),
-                        ErrorReason::BlockedByClient,
-                    ))
-                    .await
-                    .map(drop)
+            let (page, hop) = (page.clone(), Arc::clone(&hop));
+            // Each request is decided on its own, so one waiting on a person
+            // holds back no other.
+            tokio::spawn(async move {
+                let stopped = if top_level {
+                    hop.decide(&event.request.url).await
+                } else {
+                    None
+                };
+                let answered = match stopped {
+                    None => page
+                        .execute(ContinueRequestParams::new(event.request_id.clone()))
+                        .await
+                        .map(drop),
+                    Some(stopped) => {
+                        // Kept before the request fails, so the navigation
+                        // that fails finds it.
+                        hop.gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .stopped
+                            .get_or_insert(stopped);
+                        page.execute(FailRequestParams::new(
+                            event.request_id.clone(),
+                            ErrorReason::BlockedByClient,
+                        ))
+                        .await
+                        .map(drop)
+                    }
+                };
+                if let Err(error) = answered {
+                    debug!(%error, "a held page request could not be released");
                 }
-            };
-            if let Err(error) = answered {
-                debug!(%error, "a held page request could not be released");
-            }
+            });
         }
     })))
 }
 
-/// Whether a top-level request to `url` may go on: `None` where it may,
-/// the stopped navigation where it may not.
-async fn decide_hop(
-    url: &str,
-    sites: &std::sync::Mutex<SiteGate>,
-    configured: &[String],
-) -> Option<StoppedNavigation> {
-    let parsed = Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
+/// What a page's navigation watch decides each top-level request by.
+struct Hop {
+    gate: Arc<std::sync::Mutex<SiteGate>>,
+    session_id: String,
+    authorities: Arc<SiteAuthorities>,
+    configured: Vec<String>,
+}
+
+enum HopAuthority {
+    Check,
+    Ask(tokio::sync::mpsc::UnboundedSender<SiteRequest>),
+    Refuse,
+}
+
+impl Hop {
+    /// Whether a top-level request to `url` may go on: `None` where it may,
+    /// the stopped navigation where it may not.
+    async fn decide(&self, url: &str) -> Option<StoppedNavigation> {
+        let parsed = Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if self
+            .configured
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+        {
+            return None;
+        }
+        let stopped = |refusal| {
+            Some(StoppedNavigation {
+                url: url.to_string(),
+                host: host.clone(),
+                refusal,
+            })
+        };
+        let authority = match self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.session_id)
+        {
+            None | Some(SiteAuthority::Open) => HopAuthority::Check,
+            Some(SiteAuthority::Decided { hosts, .. }) if hosts.contains(&host) => {
+                HopAuthority::Check
+            }
+            Some(SiteAuthority::Decided {
+                asker: Some(asker), ..
+            }) => HopAuthority::Ask(asker.clone()),
+            Some(SiteAuthority::Decided { asker: None, .. }) => HopAuthority::Refuse,
+        };
+        match authority {
+            HopAuthority::Check => {}
+            HopAuthority::Refuse => return stopped(None),
+            HopAuthority::Ask(asker) => {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                self.gate.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
+                let outcome = match asker.send(SiteRequest {
+                    url: url.to_string(),
+                    host: host.clone(),
+                    reply,
+                }) {
+                    Ok(()) => answer.await.ok(),
+                    Err(_) => None,
+                };
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.held -= 1;
+                match outcome {
+                    Some(Ok(())) => {
+                        gate.released += 1;
+                        drop(gate);
+                        if let Some(SiteAuthority::Decided { hosts, .. }) = self
+                            .authorities
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&self.session_id)
+                        {
+                            hosts.insert(host.clone());
+                        }
+                    }
+                    Some(Err(reason)) => return stopped(Some(reason)),
+                    None => return stopped(None),
+                }
+            }
+        }
+        match crate::tool::url_fetch::ensure_url_target_is_safe(&parsed, "browser_navigate").await {
+            Ok(()) => None,
+            Err(error) => stopped(Some(error.to_string())),
+        }
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if configured
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host))
-    {
-        return None;
-    }
-    let allowed = sites
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allowed
-        .as_ref()
-        .is_none_or(|allowed| allowed.contains(&host));
-    if !allowed {
-        return Some(StoppedNavigation {
-            url: url.to_string(),
-            host,
-            refusal: None,
-        });
-    }
-    crate::tool::url_fetch::ensure_url_target_is_safe(&parsed, "browser_navigate")
-        .await
-        .err()
-        .map(|error| StoppedNavigation {
-            url: url.to_string(),
-            host,
-            refusal: Some(error.to_string()),
-        })
 }
 
 impl BrowserState {
@@ -960,6 +1095,7 @@ impl BrowserState {
         session_id: &str,
         process: &BrowserProcess,
         configured: &[String],
+        authorities: &Arc<SiteAuthorities>,
     ) -> Result<&mut PageSession, ToolError> {
         if !self.sessions.contains_key(session_id) {
             let page = process
@@ -970,13 +1106,21 @@ impl BrowserState {
                 .await
                 .map_err(browser_error("browser", "failed to create browser page"))?;
             let sites = Arc::new(std::sync::Mutex::new(SiteGate::default()));
-            let site_watch = watch_sites(&page, Arc::clone(&sites), configured.to_vec()).await?;
+            let site_watch = watch_sites(
+                &page,
+                Arc::clone(&sites),
+                session_id.to_string(),
+                Arc::clone(authorities),
+                configured.to_vec(),
+            )
+            .await?;
             self.sessions.insert(
                 session_id.to_string(),
                 PageSession {
                     page,
                     sites,
                     _site_watch: site_watch,
+                    released_seen: 0,
                     refs: HashMap::new(),
                     masked_backend_nodes: HashSet::new(),
                     masked_selectors: HashSet::new(),
@@ -993,6 +1137,34 @@ impl BrowserState {
 }
 
 impl PageSession {
+    /// How many held navigations have gone on since the gate stood at
+    /// `since`.
+    fn released_since(&self, since: u64) -> u64 {
+        self.sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .released
+            - since
+    }
+
+    /// Wait for the page after an action: the usual settle, and longer
+    /// while a navigation it started waits on its site's decision or has
+    /// just been let go on.
+    async fn settle(&mut self) {
+        tokio::time::sleep(LOAD_SETTLE).await;
+        loop {
+            let (held, released) = {
+                let gate = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+                (gate.held, gate.released)
+            };
+            if held == 0 && released == self.released_seen {
+                break;
+            }
+            self.released_seen = released;
+            tokio::time::sleep(LOAD_SETTLE).await;
+        }
+    }
+
     async fn mask_ref_target(&mut self, target: &RefEntry) {
         // AX and DOM fallback snapshots use different native identifiers. Keep
         // both populated where possible so a masked field stays masked when the

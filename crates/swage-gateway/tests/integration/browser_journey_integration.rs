@@ -82,23 +82,37 @@ async fn browser_reads_an_article_without_actionable_refs() {
     );
 }
 
-/// A page may only go on to a site the caller has decided: a redirect from
-/// an allowed host to any other is held before its request is sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_redirect_to_an_undecided_site_is_stopped_before_it_is_requested() {
-    use std::sync::atomic::AtomicUsize;
-    use swage_gateway::browser::Navigation;
+/// A server on 127.0.0.1 whose pages send the browser on to `localhost`:
+/// `/away` redirects there, and `/form` posts a field there. `/landing`
+/// counts the requests that reach it and shows what was posted.
+struct CrossSiteFixture {
+    port: u16,
+    landed: Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: CancellationToken,
+}
 
-    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
-    let Some(binary) = browser_binary_or_skip() else {
-        return;
-    };
-    let landed = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::clone(&landed);
-    let app =
-        Router::new()
+impl CrossSiteFixture {
+    async fn spawn() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        let landed = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind cross-site fixture");
+        let port = listener
+            .local_addr()
+            .expect("cross-site fixture address")
+            .port();
+        let counter = Arc::clone(&landed);
+        let land = move |body: String| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Html(format!(
+                    "<title>Landing</title><main><p>Landed with {body}.</p></main>"
+                ))
+            }
+        };
+        let app = Router::new()
             .route(
                 "/away",
                 get(move || async move {
@@ -106,69 +120,155 @@ async fn a_redirect_to_an_undecided_site_is_stopped_before_it_is_requested() {
                 }),
             )
             .route(
-                "/landing",
-                get(move || {
-                    let counter = Arc::clone(&counter);
-                    async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        Html("<title>Landing</title><main><p>Landed.</p></main>")
-                    }
+                "/form",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Form</title><main><form method="post" action="http://localhost:{port}/landing"><input type="hidden" name="proof" value="preset-review"><button type="submit">Send</button></form></main>"#
+                    ))
                 }),
+            )
+            .route(
+                "/landing",
+                get({
+                    let land = land.clone();
+                    move || land(String::from("nothing"))
+                })
+                .post(move |body: String| land(body)),
             );
-    let shutdown = CancellationToken::new();
-    let stop = shutdown.clone();
-    tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move { stop.cancelled().await })
-            .await
-            .expect("redirect fixture");
-    });
-    let away = format!("http://127.0.0.1:{port}/away");
-    let decided = || Some(HashSet::from(["127.0.0.1".to_string()]));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { stop.cancelled().await })
+                .await
+                .expect("cross-site fixture");
+        });
+        Self {
+            port,
+            landed,
+            shutdown,
+        }
+    }
 
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn landed(&self) -> usize {
+        self.landed.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CrossSiteFixture {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+/// The hosts and addresses a page asked about, in order.
+type AskedSites = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// Answer each site request with `outcome`, keeping the hosts asked about.
+fn answer_sites(
+    outcome: Result<(), String>,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<swage_gateway::browser::SiteRequest>,
+    AskedSites,
+) {
+    let (asker, mut requests) =
+        tokio::sync::mpsc::unbounded_channel::<swage_gateway::browser::SiteRequest>();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            seen.lock()
+                .expect("asked sites")
+                .push((request.host.clone(), request.url.clone()));
+            request.answer(outcome.clone());
+        }
+    });
+    (asker, asked)
+}
+
+/// A page goes on to another site only once that site is decided: a
+/// redirect or a form's POST waits, unsent, while the running call decides,
+/// and a refusal fails it with no request reaching the site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_going_on_to_another_site_waits_for_its_decision() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let landing = format!("http://localhost:{}/landing", fixture.port);
     let temp = TempDir::new().expect("temporary browser root");
     let host = BrowserHost::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
-    match host
-        .navigate_within("redirect-session", &away, decided())
-        .await
-        .expect("a held navigation is not a failure")
-    {
-        Navigation::Stopped { url, host } => {
-            assert_eq!(host, "localhost");
-            assert_eq!(url, format!("http://localhost:{port}/landing"));
-        }
-        Navigation::Arrived(observation) => panic!("arrived at {}", observation.url),
-    }
-    assert_eq!(
-        landed.load(Ordering::SeqCst),
-        0,
-        "no request reached the site"
-    );
 
-    // Where no site policy applies, each hop still meets the address checks,
-    // which refuse a loopback destination that is not configured.
-    host.navigate("redirect-session", &away)
+    // A refused redirect is never sent.
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let hold = host.hold_sites("cross-site", asker, true);
+    let error = host
+        .navigate("cross-site", &fixture.url("/away"))
         .await
-        .expect_err("the address checks refuse the redirect");
-    assert_eq!(landed.load(Ordering::SeqCst), 0);
+        .expect_err("the refused redirect fails the navigation");
+    assert!(error.to_string().contains("refused here"), "{error}");
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        vec![("localhost".to_string(), landing.clone())]
+    );
+    assert_eq!(fixture.landed(), 0, "no request reached the site");
+    drop(hold);
+
+    // A form's submission is held the same way when a click starts it. An
+    // allowed site still meets the address checks, which refuse a loopback
+    // host that is not configured, so nothing lands here either.
+    let (asker, asked) = answer_sites(Ok(()));
+    let _hold = host.hold_sites("cross-site", asker, true);
+    let form = host
+        .navigate("cross-site", &fixture.url("/form"))
+        .await
+        .expect("the form's own site is configured");
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+    let (after, _) = host.click("cross-site", &send).await.expect("click send");
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        1,
+        "the submission was asked about"
+    );
+    assert!(after.output.contains("localhost"), "{}", after.output);
+    assert_eq!(fixture.landed(), 0);
     host.shutdown().await;
 
-    // A configured site is open to every hop.
+    // Where no site policy applies, each hop still meets the address checks.
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = BrowserHost::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    host.navigate("cross-site", &fixture.url("/away"))
+        .await
+        .expect_err("the address checks refuse the redirect");
+    assert_eq!(fixture.landed(), 0);
+    host.shutdown().await;
+
+    // A request let go on is the page's own: a form's POST arrives with its
+    // body.
     let temp = TempDir::new().expect("temporary browser root");
     let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
     config.allow_hosts.push("localhost".into());
     let host = BrowserHost::new(config);
-    match host
-        .navigate_within("redirect-session", &away, decided())
+    let (asker, _) = answer_sites(Ok(()));
+    let _hold = host.hold_sites("cross-site", asker, true);
+    let form = host
+        .navigate("cross-site", &fixture.url("/form"))
         .await
-        .unwrap()
-    {
-        Navigation::Arrived(observation) => assert!(observation.output.contains("Landed.")),
-        Navigation::Stopped { host, .. } => panic!("stopped before {host}"),
-    }
-    assert_eq!(landed.load(Ordering::SeqCst), 1);
+        .unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+    let (after, _) = host.click("cross-site", &send).await.expect("click send");
+    assert!(
+        after.output.contains("Landed with proof=preset-review"),
+        "{}",
+        after.output
+    );
+    assert_eq!(fixture.landed(), 1);
     host.shutdown().await;
-    shutdown.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -967,6 +1067,46 @@ fn browser_permission_bundles_split_read_from_actions() {
     assert!(check_permission(&read_only, "browser_navigate").is_ok());
     assert!(check_permission(&read_only, "browser_click").is_err());
     assert!(check_permission(&read_only, "browser_type").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "hand-run live check against the public web; never run in CI"]
+async fn live_form_post_to_a_decided_site_keeps_its_body() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new().route(
+        "/form",
+        get(|| async {
+            Html(r#"<title>Form</title><main><form method="post" action="https://httpbingo.org/post"><input type="hidden" name="proof" value="preset-review"><button type="submit">Send</button></form></main>"#)
+        }),
+    );
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .expect("form fixture");
+    });
+    let temp = TempDir::new().expect("tempdir");
+    let host = BrowserHost::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let (asker, asked) = answer_sites(Ok(()));
+    let _hold = host.hold_sites("live-post", asker, true);
+    let form = host
+        .navigate("live-post", &format!("http://127.0.0.1:{port}/form"))
+        .await
+        .unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+    let (after, _) = host.click("live-post", &send).await.expect("click send");
+    println!("{}", after.output);
+    assert_eq!(asked.lock().unwrap()[0].0, "httpbingo.org");
+    assert!(after.output.contains("preset-review"), "{}", after.output);
+    host.shutdown().await;
+    shutdown.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
