@@ -15,6 +15,8 @@ use swage_protocol::{channel, client, device, hosting, plugin};
 
 #[path = "support/projection_output.rs"]
 mod projection_output;
+#[path = "support/typescript_against_schema.rs"]
+mod typescript_against_schema;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -120,6 +122,10 @@ fn typescript_bindings_are_regenerated() {
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");
     client::turn::SubmitTurnRequest::export_all(&cfg).expect("export submit turn");
     client::turn::SubmitTurnResponse::export_all(&cfg).expect("export submit turn response");
+    client::conversation::RecentSessionsQuery::export_all(&cfg)
+        .expect("export recent session filters");
+    client::turn::TurnListQuery::export_all(&cfg).expect("export turn filters");
+    client::turn::TurnListResponse::export_all(&cfg).expect("export turn listing");
     client::turn::TurnPollResponse::export_all(&cfg).expect("export turn polling");
     client::turn::SendMessageRequest::export_all(&cfg).expect("export send message");
     client::turn::MessageResponse::export_all(&cfg).expect("export message response");
@@ -261,6 +267,32 @@ fn typescript_bindings_are_regenerated() {
     assert_option_fields_project_as_optional_nullable(
         &repo_root().join("frontend/src/lib/protocol"),
     );
+
+    let disagreements = typescript_against_schema::disagreements(
+        &surface_schemas(),
+        &repo_root().join("frontend/src/lib/protocol"),
+    );
+    assert!(
+        disagreements.is_empty(),
+        "{} TypeScript member(s) reject a value the canonical schema accepts:\n{}",
+        disagreements.len(),
+        disagreements.join("\n")
+    );
+}
+
+/// The canonical schema of every published surface, as written to disk.
+fn surface_schemas() -> Vec<serde_json::Value> {
+    fn schema<T: schemars::JsonSchema>() -> serde_json::Value {
+        serde_json::to_value(schemars::schema_for!(T)).expect("schema serialises")
+    }
+    vec![
+        schema::<client::ClientSurface>(),
+        schema::<device::DeviceSurface>(),
+        schema::<channel::ChannelSurface>(),
+        schema::<hosting::HostingSurface>(),
+        schema::<plugin::PluginProcessSurface>(),
+        schema::<plugin::provider::PluginProviderSurface>(),
+    ]
 }
 
 /// A field the wire contract fills in for itself when the sender omits it.
@@ -471,6 +503,11 @@ fn plugin_process_schema_is_regenerated() {
 #[test]
 fn plugin_provider_schema_is_regenerated() {
     write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");
+}
+
+#[test]
+fn sandbox_schema_is_regenerated() {
+    write_schema::<swage_protocol::sandbox::SandboxSurface>("sandbox.json");
 }
 
 fn write_schema<T: schemars::JsonSchema>(name: &str) {

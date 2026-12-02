@@ -244,7 +244,7 @@ pub struct WorkflowDecisionEventPayload {
     #[ts(optional, as = "Option<_>")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "unknown[]")]
+    #[ts(optional, type = "unknown[] | null")]
     pub dispositions: Option<Vec<Value>>,
 }
 
@@ -454,7 +454,7 @@ pub struct WorkflowRun {
     #[ts(type = "unknown")]
     pub args: Value,
     pub budget: WorkflowBudget,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub final_output: Option<Value>,
     pub handover: Option<WorkflowRunHandover>,
     /// The run's terminal account: how it ended and where its workers stood.

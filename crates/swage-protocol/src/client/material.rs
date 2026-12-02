@@ -45,7 +45,7 @@ pub struct BackgroundJobResponse {
     pub kind: String,
     pub state: String,
     pub attachment_id: Option<Uuid>,
-    #[ts(type = "Record<string, unknown> | null")]
+    #[ts(optional, type = "unknown")]
     pub result: Option<serde_json::Value>,
     pub error_message: Option<String>,
     #[ts(type = "number")]

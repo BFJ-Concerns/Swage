@@ -366,7 +366,8 @@ describe("OperatorHistoryPane", () => {
       errors: [],
       declared_omissions: [],
       effective_tool_permissions: undefined,
-      provider_visible: { requests: [{ api_key: secretValue }] },
+      // A recorded value neither the history entry nor the inspector shows.
+      provider_visible: { reasoning: [{ round: 1, content: "", details: { api_key: secretValue } }] },
       duration: { secs: 0, nanos: 1 },
     }, running: false });
 

@@ -279,7 +279,9 @@ pub(crate) fn map_http_error(
     retry_after: Option<u64>,
 ) -> ProviderError {
     match status {
-        401 => ProviderError::Auth { provider: body },
+        401 => ProviderError::Auth {
+            provider: provider_id.to_owned(),
+        },
         // Rate limiting and upstream overload have different causes.
         429 => ProviderError::RateLimited {
             provider: provider_id.to_owned(),
@@ -518,7 +520,10 @@ mod tests {
     #[test]
     fn map_401_to_auth_error() {
         let err = map_http_error("test-provider", 401, "Unauthorized".into(), None);
-        assert!(matches!(err, ProviderError::Auth { .. }));
+        assert!(
+            matches!(&err, ProviderError::Auth { provider } if provider == "test-provider"),
+            "the error names the configured provider, not the response body: {err}"
+        );
     }
 
     #[test]

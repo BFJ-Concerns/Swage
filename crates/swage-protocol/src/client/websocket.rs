@@ -90,7 +90,7 @@ pub enum ServerEvent {
     ToolStart {
         call_id: String,
         tool: String,
-        #[ts(type = "Record<string, unknown>")]
+        #[ts(type = "unknown")]
         arguments: serde_json::Value,
         /// call_id of the enclosing tool if this is a sub-tool invocation.
         ///
@@ -106,11 +106,11 @@ pub enum ServerEvent {
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         execution: Option<super::conversation::ToolExecution>,
         call_id: String,
         tool: String,
-        #[ts(type = "string | Record<string, unknown> | null")]
+        #[ts(type = "unknown")]
         result: serde_json::Value,
         /// "success" or "error".
         status: String,
@@ -205,14 +205,14 @@ pub enum ServerEvent {
         turn_id: Uuid,
         /// Output-limit cause when the reply is incomplete.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         incomplete_reason: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
+        #[ts(optional, type = "number | null")]
         cost_microcents: Option<i64>,
         /// Validated, parsed JSON output when an output schema was configured and
         /// validation passed. Absent (serialised as omitted) when no schema is
@@ -278,7 +278,7 @@ pub enum ServerEvent {
     DelegationCompleted {
         /// Output-limit cause when the child response is incomplete.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         incomplete_reason: Option<String>,
         parent_turn_id: Uuid,
         child_turn_id: Option<Uuid>,
@@ -350,18 +350,18 @@ pub enum ServerEvent {
         tool_name: Option<String>,
         /// That call's parsed arguments, for display with the question.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "Record<string, unknown>")]
+        #[ts(optional, type = "unknown")]
         tool_arguments: Option<serde_json::Value>,
         /// Human-readable description of the action to be approved.
         prompt: String,
         /// Additional context the client may render to assist the decision.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "Record<string, unknown>")]
+        #[ts(optional, type = "unknown")]
         context: Option<serde_json::Value>,
         /// ISO 8601 timestamp at which the question's timer runs out; absent
         /// where it has none and waits until answered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         timeout_at: Option<String>,
         /// Policy applied on expiry: `"reject"` or `"interrupt"`.
         timeout_policy: String,

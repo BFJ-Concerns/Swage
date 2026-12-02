@@ -700,6 +700,7 @@ mod tests {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         }
     }
 
@@ -760,6 +761,7 @@ mod tests {
                     finish_reason: r.finish_reason,
                     cost: r.cost,
                     tool_calls: vec![],
+                    model: None,
                 })
         }
 

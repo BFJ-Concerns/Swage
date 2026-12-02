@@ -170,7 +170,16 @@
         "duration": {
           "$ref": "#/$defs/Duration"
         },
-        "effective_tool_permissions": true,
+        "effective_tool_permissions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectiveToolPermissions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "elements": {
           "items": {
             "$ref": "#/$defs/ElementReport"
@@ -190,14 +199,40 @@
           },
           "type": "array"
         },
-        "provider_visible": true,
-        "tool_scope": true,
+        "provider_visible": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderVisibleSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "total_tokens": {
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "turn_graph": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnGraphAccount"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "description": "The turn-graph revision the turn ran under and what filled its\nslots — the kernel's own implementation, a plugin, or a workflow —\nwith the hooks attached and the branches that shadowed it."
         },
         "warnings": {
@@ -884,6 +919,27 @@
       "required": [
         "assembly",
         "timeout"
+      ],
+      "type": "object"
+    },
+    "ContextProgramAccount": {
+      "properties": {
+        "fallback": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filler": {
+          "$ref": "#/$defs/StepFiller"
+        },
+        "served": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "filler",
+        "served"
       ],
       "type": "object"
     },
@@ -1934,6 +1990,30 @@
       ],
       "type": "object"
     },
+    "EffectiveModel": {
+      "description": "The model selected for the turn. Each attempt records the route it took.",
+      "properties": {
+        "catalogue_entry": {
+          "type": "string"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "catalogue_entry",
+        "model_id",
+        "provider_id",
+        "source"
+      ],
+      "type": "object"
+    },
     "EffectiveSecurityChecks": {
       "description": "The security checks as a session in the scope runs under them.",
       "properties": {
@@ -1961,6 +2041,35 @@
         "sandbox_network",
         "require_approval",
         "access_gate"
+      ],
+      "type": "object"
+    },
+    "EffectiveToolPermissions": {
+      "description": "The expanded tool settings in force for this turn.",
+      "properties": {
+        "allow": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deny": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_approval": {
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "allow",
+        "deny",
+        "require_approval"
       ],
       "type": "object"
     },
@@ -2052,6 +2161,73 @@
           },
           "required": [
             "control"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EffortControl": {
+      "description": "The control a provider adapter puts on the wire.",
+      "oneOf": [
+        {
+          "description": "A named level the model accepts natively.",
+          "properties": {
+            "kind": {
+              "const": "level",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/Effort"
+            }
+          },
+          "required": [
+            "kind",
+            "level"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A numeric thinking budget, for a model whose control is a budget.",
+          "properties": {
+            "kind": {
+              "const": "budget",
+              "type": "string"
+            },
+            "tokens": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reasoning switched off through the model's own disable.",
+          "properties": {
+            "kind": {
+              "const": "disabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "No control sent: the model declares none.",
+          "properties": {
+            "kind": {
+              "const": "omitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }
@@ -3436,6 +3612,26 @@
       ],
       "type": "object"
     },
+    "OutputLimitSource": {
+      "description": "Where a resolved output limit came from.",
+      "oneOf": [
+        {
+          "const": "caller",
+          "description": "The request's own value: a generation preset, or a bounded job's cap.",
+          "type": "string"
+        },
+        {
+          "const": "catalogue",
+          "description": "The catalogue entry's `capabilities.output_limit`.",
+          "type": "string"
+        },
+        {
+          "const": "adapter",
+          "description": "The provider adapter's account of the model's documented limit.",
+          "type": "string"
+        }
+      ]
+    },
     "PageTokenQuery": {
       "description": "The query a WebSocket URL carries to present the page token:\n`…/ws?page_token=<token>`.",
       "properties": {
@@ -4158,6 +4354,53 @@
       ],
       "type": "object"
     },
+    "ProviderCaptureError": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ProviderCaptureErrorKind"
+        },
+        "round": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "round",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ProviderCaptureErrorKind": {
+      "enum": [
+        "secret_redaction_unavailable"
+      ],
+      "type": "string"
+    },
+    "ProviderContentBlockWitness": {
+      "description": "Shape and size of provider content blocks without retaining their content.",
+      "properties": {
+        "block_type": {
+          "type": "string"
+        },
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "block_type",
+        "count",
+        "bytes"
+      ],
+      "type": "object"
+    },
     "ProviderProtocol": {
       "oneOf": [
         {
@@ -4181,6 +4424,116 @@
           "type": "string"
         }
       ]
+    },
+    "ProviderReasoningCapture": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "details": {
+          "description": "Replay metadata in the provider's own format."
+        },
+        "round": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "round",
+        "content"
+      ],
+      "type": "object"
+    },
+    "ProviderRequestCapture": {
+      "properties": {
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "description": "Redacted provider-native payload, or null when capture was unavailable."
+        },
+        "round": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "round",
+        "request"
+      ],
+      "type": "object"
+    },
+    "ProviderResponseCapture": {
+      "properties": {
+        "round": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "witness": {
+          "$ref": "#/$defs/ProviderResponseWitness"
+        }
+      },
+      "required": [
+        "round",
+        "witness"
+      ],
+      "type": "object"
+    },
+    "ProviderResponseWitness": {
+      "description": "Content-free evidence describing one provider streaming response.",
+      "properties": {
+        "content_blocks": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProviderContentBlockWitness"
+          },
+          "type": "array"
+        },
+        "http_status": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_event": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "http_status"
+      ],
+      "type": "object"
     },
     "ProviderSettings": {
       "properties": {
@@ -4292,6 +4645,66 @@
         "expired"
       ],
       "type": "string"
+    },
+    "ProviderVisibleSummary": {
+      "description": "A snapshot can be read while the turn is still gathering these records.\nConcrete attempts are identified by the report's provider_attempts.",
+      "properties": {
+        "capture_errors": {
+          "items": {
+            "$ref": "#/$defs/ProviderCaptureError"
+          },
+          "type": "array"
+        },
+        "effective_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectiveModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResolvedEffort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResolvedOutputLimit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reasoning": {
+          "items": {
+            "$ref": "#/$defs/ProviderReasoningCapture"
+          },
+          "type": "array"
+        },
+        "requests": {
+          "items": {
+            "$ref": "#/$defs/ProviderRequestCapture"
+          },
+          "type": "array"
+        },
+        "responses": {
+          "items": {
+            "$ref": "#/$defs/ProviderResponseCapture"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
@@ -4619,6 +5032,23 @@
         "last_activity",
         "automated"
       ],
+      "type": "object"
+    },
+    "RecentSessionsQuery": {
+      "description": "Filters for the recent-sessions list across topics.",
+      "properties": {
+        "archived": {
+          "default": false,
+          "type": "boolean"
+        },
+        "topic_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "RecentSessionsResponse": {
@@ -4989,6 +5419,60 @@
       },
       "required": [
         "tool"
+      ],
+      "type": "object"
+    },
+    "ResolvedEffort": {
+      "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
+      "properties": {
+        "clamped_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the control expresses a different level from the request —\na clamp, or `off` on a model that cannot disable — the level the\ncontrol stands for; `None` when the request was honoured as is."
+        },
+        "control": {
+          "$ref": "#/$defs/EffortControl",
+          "description": "The control the adapter sends."
+        },
+        "note": {
+          "description": "A one-line account of any substitution, for the record.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested": {
+          "$ref": "#/$defs/Effort",
+          "description": "The intent as chosen."
+        }
+      },
+      "required": [
+        "requested",
+        "control"
+      ],
+      "type": "object"
+    },
+    "ResolvedOutputLimit": {
+      "description": "The output limit a request carries, and where it came from.",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/OutputLimitSource"
+        },
+        "tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens",
+        "source"
       ],
       "type": "object"
     },
@@ -7726,6 +8210,51 @@
       ],
       "type": "object"
     },
+    "SuccessionAccount": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "removed": {
+              "const": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "removed"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fallback": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "filler": {
+              "$ref": "#/$defs/StepFiller"
+            },
+            "served": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summariser": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "filler",
+            "summariser"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SuccessionCall": {
       "description": "One model call a succession pass made.",
       "properties": {
@@ -8075,6 +8604,26 @@
       ],
       "type": "object"
     },
+    "TokenUsage": {
+      "description": "Token usage statistics.",
+      "properties": {
+        "input_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    },
     "ToolCallView": {
       "properties": {
         "arguments": true,
@@ -8301,6 +8850,17 @@
       ],
       "type": "object"
     },
+    "ToolScope": {
+      "properties": {
+        "effective_root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "effective_root"
+      ],
+      "type": "object"
+    },
     "TopicDefaultSurfaceRequest": {
       "description": "Designate a library entry as one of a topic's defaults — the surfaces\nevery new session in the topic opens with.",
       "properties": {
@@ -8491,6 +9051,39 @@
       ],
       "type": "object"
     },
+    "TurnGraphAccount": {
+      "description": "The revision, slot implementations, hooks and branches recorded for a turn.",
+      "properties": {
+        "branches": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context_program": {
+          "$ref": "#/$defs/ContextProgramAccount"
+        },
+        "hooks": {
+          "$ref": "#/$defs/TurnHookAccount"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "succession": {
+          "$ref": "#/$defs/SuccessionAccount"
+        }
+      },
+      "required": [
+        "revision",
+        "context_program",
+        "succession",
+        "hooks",
+        "branches"
+      ],
+      "type": "object"
+    },
     "TurnGraphDiff": {
       "description": "What changed from one revision to another.",
       "properties": {
@@ -8627,6 +9220,27 @@
       ],
       "type": "object"
     },
+    "TurnHookAccount": {
+      "properties": {
+        "attached": {
+          "items": {
+            "$ref": "#/$defs/HookAttachment"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "$ref": "#/$defs/HookAttachment"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "attached",
+        "skipped"
+      ],
+      "type": "object"
+    },
     "TurnIsolationView": {
       "description": "A turn's execution isolation: sandboxed on the host, unsandboxed because\nthe configuration switched the sandbox off, or degraded for a stated\nreason.",
       "oneOf": [
@@ -8671,6 +9285,45 @@
           "type": "object"
         }
       ]
+    },
+    "TurnListQuery": {
+      "description": "Filters for the turns listed in a conversation.",
+      "properties": {
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TurnListResponse": {
+      "properties": {
+        "turns": {
+          "items": {
+            "$ref": "#/$defs/TurnPollResponse"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "turns"
+      ],
+      "type": "object"
     },
     "TurnPollResponse": {
       "properties": {
@@ -12285,6 +12938,9 @@
     "recent_sessions": {
       "$ref": "#/$defs/RecentSessionsResponse"
     },
+    "recent_sessions_query": {
+      "$ref": "#/$defs/RecentSessionsQuery"
+    },
     "recovery_exports": {
       "$ref": "#/$defs/RecoveryExportListResponse"
     },
@@ -12398,6 +13054,12 @@
     },
     "turn_graph_diff": {
       "$ref": "#/$defs/TurnGraphDiff"
+    },
+    "turn_list": {
+      "$ref": "#/$defs/TurnListResponse"
+    },
+    "turn_list_query": {
+      "$ref": "#/$defs/TurnListQuery"
     },
     "turn_poll": {
       "$ref": "#/$defs/TurnPollResponse"
@@ -12514,6 +13176,9 @@
     "create_conversation_request",
     "create_conversation_branch_request",
     "conversation",
+    "recent_sessions_query",
+    "turn_list_query",
+    "turn_list",
     "conversation_list",
     "recent_sessions",
     "conversation_detail",

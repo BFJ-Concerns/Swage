@@ -30,7 +30,7 @@ export interface PendingApproval {
   offered: AnswerScope[];
   tool_name: string | null;
   /** The arguments of the call the question asks about, shown with it. */
-  tool_arguments: Record<string, unknown> | null;
+  tool_arguments: unknown;
   prompt: string;
   /** When the question's timer runs out; null where it waits until answered. */
   timeout_at: string | null;

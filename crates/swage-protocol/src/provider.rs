@@ -58,3 +58,65 @@ pub enum EffortControl {
     /// No control sent: the model declares none.
     Omitted,
 }
+
+/// The outcome of resolving an intent against a capability — what was
+/// asked, what is sent, and whether the two differ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ResolvedEffort {
+    /// The intent as chosen.
+    pub requested: Effort,
+    /// The control the adapter sends.
+    pub control: EffortControl,
+    /// When the control expresses a different level from the request —
+    /// a clamp, or `off` on a model that cannot disable — the level the
+    /// control stands for; `None` when the request was honoured as is.
+    pub clamped_to: Option<Effort>,
+    /// A one-line account of any substitution, for the record.
+    pub note: Option<String>,
+}
+
+/// Where a resolved output limit came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputLimitSource {
+    /// The request's own value: a generation preset, or a bounded job's cap.
+    Caller,
+    /// The catalogue entry's `capabilities.output_limit`.
+    Catalogue,
+    /// The provider adapter's account of the model's documented limit.
+    Adapter,
+}
+
+/// The output limit a request carries, and where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ResolvedOutputLimit {
+    pub tokens: u32,
+    pub source: OutputLimitSource,
+}
+
+/// Content-free evidence describing one provider streaming response.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderResponseWitness {
+    pub http_status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub content_blocks: Vec<ProviderContentBlockWitness>,
+}
+
+/// Shape and size of provider content blocks without retaining their content.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderContentBlockWitness {
+    pub block_type: String,
+    pub count: u32,
+    #[ts(type = "number")]
+    pub bytes: u64,
+}

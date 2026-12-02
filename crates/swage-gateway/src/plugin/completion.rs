@@ -131,7 +131,10 @@ fn completion_event(
         event_kind: "plugin_completion".to_owned(),
         summary: format!("Plugin {plugin} asked the model for a completion"),
         metadata: json!({
-            "model": request.get("model").and_then(Value::as_str),
+            "model": reply
+                .and_then(|reply| reply.get("model"))
+                .and_then(Value::as_str)
+                .or_else(|| request.get("model").and_then(Value::as_str)),
             "turn_id": current_attribution().and_then(|scope| scope.turn_id),
             "input_tokens": reply.and_then(|reply| reply.get("input_tokens")),
             "output_tokens": reply.and_then(|reply| reply.get("output_tokens")),
@@ -194,9 +197,6 @@ async fn request_completion(
         metadata: None,
         tool_definitions: Vec::new(),
     };
-    let answered_by = model
-        .clone()
-        .unwrap_or_else(|| provider.model_id().to_owned());
     // A call made for a session is that session's completion wherever the
     // plugin was invoked from, so the provider serves it as the session's —
     // a plugin adapter under the topic's enablement — and the completion is
@@ -220,6 +220,11 @@ async fn request_completion(
         name: "ProviderError".into(),
         message: error.to_string(),
     })?;
+    let answered_by = response
+        .model
+        .clone()
+        .or(model)
+        .unwrap_or_else(|| provider.model_id().to_owned());
     // Counts the provider did not report stay absent rather than read as
     // a completion that spent nothing.
     let (input_tokens, output_tokens) = if response.usage_reported {

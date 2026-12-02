@@ -7,7 +7,6 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use swage_core::GatewayError;
@@ -18,7 +17,8 @@ use crate::{
 };
 
 pub use swage_protocol::client::turn::{
-    SubmitTurnRequest, SubmitTurnResponse, TurnIsolationView, TurnPollResponse,
+    SubmitTurnRequest, SubmitTurnResponse, TurnIsolationView, TurnListQuery, TurnListResponse,
+    TurnPollResponse,
 };
 
 /// `POST /api/conversations/:id/cancel` — stop the conversation's running turn.
@@ -317,20 +317,6 @@ fn isolation_view(isolation: swage_storage::TurnIsolation) -> TurnIsolationView 
         swage_storage::TurnIsolation::SandboxDisabled => TurnIsolationView::SandboxDisabled,
         swage_storage::TurnIsolation::Degraded { reason } => TurnIsolationView::Degraded { reason },
     }
-}
-
-/// Turn listing response for a conversation.
-#[derive(Debug, Serialize)]
-pub struct TurnListResponse {
-    pub turns: Vec<TurnPollResponse>,
-}
-
-/// Query parameters for turn listing.
-#[derive(Debug, Deserialize)]
-pub struct TurnListQuery {
-    pub thread_id: Option<Uuid>,
-    pub state: Option<String>,
-    pub agent_id: Option<String>,
 }
 
 /// `GET /api/conversations/:id/turns` — list turns in a conversation.

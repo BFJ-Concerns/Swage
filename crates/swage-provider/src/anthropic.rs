@@ -598,14 +598,7 @@ impl AnthropicStreamWitness {
                 finish_reason: Some(finish_reason),
             }
         };
-        let usage = witness
-            .usage
-            .clone()
-            .filter(|_| matches!(terminal, StreamChunk::Done { .. }))
-            .map(StreamChunk::Usage);
-        std::iter::once(StreamChunk::ProviderResponseWitness(witness))
-            .chain(usage)
-            .chain(std::iter::once(terminal))
+        [StreamChunk::ProviderResponseWitness(witness), terminal]
     }
 
     fn witness_chunk(self) -> StreamChunk {
@@ -621,6 +614,7 @@ async fn forward_anthropic_stream(
     tokio::pin!(sse_stream);
     let mut tool_acc = ToolUseAccumulator::new();
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
+    let mut usage = crate::provider::ReportedUsage::default();
     let mut stopped = false;
 
     while let Some(result) = sse_stream.next().await {
@@ -642,6 +636,11 @@ async fn forward_anthropic_stream(
             let _ = tx.send(StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
             });
+            return;
+        }
+        if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
+            && tx.send(StreamChunk::Usage(growth)).is_err()
+        {
             return;
         }
 
@@ -1398,6 +1397,7 @@ impl LlmProvider for AnthropicProvider {
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -1437,6 +1437,7 @@ impl LlmProvider for AnthropicProvider {
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             cost: None,
             tool_calls,
+            model: None,
         })
     }
 
@@ -2006,11 +2007,13 @@ mod tests {
         )])
         .await;
 
-        let StreamChunk::ProviderResponseWitness(witness) = &chunks[0] else {
-            panic!("first chunk should retain the response witness");
+        // The usage the stream reported goes out as it arrives.
+        assert!(matches!(chunks[0], StreamChunk::Usage(_)), "{chunks:?}");
+        let StreamChunk::ProviderResponseWitness(witness) = &chunks[1] else {
+            panic!("the response witness precedes the failure: {chunks:?}");
         };
         assert_eq!(witness.terminal_event.as_deref(), Some("message_start"));
-        assert!(matches!(chunks[1], StreamChunk::ProviderAnomaly { .. }));
+        assert!(matches!(chunks[2], StreamChunk::ProviderAnomaly { .. }));
     }
 
     #[tokio::test]
@@ -2032,8 +2035,16 @@ mod tests {
         ])
         .await;
 
-        let StreamChunk::ProviderResponseWitness(witness) = &chunks[0] else {
-            panic!("first chunk should retain the response witness");
+        assert_eq!(
+            chunks[0],
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 17,
+                output_tokens: 0
+            }),
+            "the usage the stream reported goes out as it arrives"
+        );
+        let StreamChunk::ProviderResponseWitness(witness) = &chunks[1] else {
+            panic!("the response witness precedes the failure: {chunks:?}");
         };
         assert_eq!(witness.http_status, 200);
         assert_eq!(witness.request_id.as_deref(), Some("req_fixture"));
@@ -2051,10 +2062,10 @@ mod tests {
             }]
         );
         assert!(matches!(
-            &chunks[1],
+            &chunks[2],
             StreamChunk::Error { message } if message.contains("connection lost")
         ));
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.len(), 3);
     }
 
     #[tokio::test]
@@ -2075,11 +2086,12 @@ mod tests {
         ])
         .await;
 
-        assert!(matches!(chunks[0], StreamChunk::ProviderResponseWitness(_)));
-        assert!(matches!(chunks[1], StreamChunk::Error { .. }));
+        assert!(matches!(chunks[0], StreamChunk::Usage(_)));
+        assert!(matches!(chunks[1], StreamChunk::ProviderResponseWitness(_)));
+        assert!(matches!(chunks[2], StreamChunk::Error { .. }));
         assert_eq!(
             chunks.len(),
-            2,
+            3,
             "forwarding must terminate at the error frame"
         );
     }
