@@ -82,8 +82,6 @@ pub struct AppState {
     /// not included in the `Storage` supertrait — consumers that need topic
     /// operations import it independently.
     pub topic_store: Arc<dyn TopicStore>,
-    /// LLM provider for streaming message generation.
-    pub provider: Arc<dyn LlmProvider>,
     /// Hot-swapped voice provider for speech-to-text and text-to-speech.
     pub voice_provider: Arc<RwLock<Arc<dyn VoiceProvider>>>,
     /// Resolved configuration (server, provider, workspace, etc.).
@@ -349,7 +347,6 @@ impl AppState {
             config_updates: Arc::new(AsyncMutex::new(())),
             storage: storage.clone(),
             topic_store,
-            provider: provider.clone(),
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
                 "voice is unavailable for the configured runtime",
             )))),

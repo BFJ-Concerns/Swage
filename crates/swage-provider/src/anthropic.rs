@@ -1446,8 +1446,7 @@ impl LlmProvider for AnthropicProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         // stream() is synchronous, so we spawn a task that drives the async
-        // SSE stream and forwards chunks to the caller via a channel — the
-        // same pattern used by the legacy stream_message().
+        // SSE stream and forwards chunks to the caller via a channel.
         let body = self.build_request_for_completion(&request, true);
         let client = self.make_http_client(true);
         let caller = request.max_tokens;
