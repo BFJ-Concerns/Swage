@@ -273,6 +273,37 @@ async fn anthropic_keeps_reported_usage_when_the_stream_fails() {
     );
 }
 
+/// A failed Responses reply reports what it spent before the failure; the
+/// counts reach the caller ahead of the error.
+#[tokio::test]
+async fn responses_keeps_reported_usage_when_the_response_fails() {
+    let body = events(
+        &[
+            json!({"type":"response.output_text.delta","delta":"hel"}),
+            json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"The server had an error"},"usage":{"input_tokens":21,"output_tokens":2}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    let error = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Error { .. }))
+        .unwrap_or_else(|| panic!("no error in {chunks:?}"));
+    assert_eq!(
+        summed_usage(&chunks[..error]),
+        TokenUsage {
+            input_tokens: 21,
+            output_tokens: 2
+        },
+        "{chunks:?}"
+    );
+}
+
 #[tokio::test]
 async fn gemini_delivers_usage_as_it_is_reported() {
     let frames = events(
