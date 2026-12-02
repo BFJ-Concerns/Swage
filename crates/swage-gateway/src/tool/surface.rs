@@ -678,6 +678,15 @@ pub struct SurfaceLibraryTool;
 
 #[async_trait]
 impl Tool for SurfaceLibraryTool {
+    fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
+        use swage_tool::session_policy::CallEffect;
+        if params.is_object() && params.get("add").is_none() {
+            CallEffect::Observe
+        } else {
+            CallEffect::Act
+        }
+    }
+
     fn name(&self) -> &str {
         LIBRARY_TOOL
     }

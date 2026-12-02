@@ -490,6 +490,106 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn read_only_dispatch_allows_only_observational_operations_on_mixed_tools() {
+        use swage_core::{PermissionDeniedReason, ToolError};
+        use swage_tool::context::MockToolContext;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        use crate::tool::{
+            Tool, ToolDispatcher, agent_definition::AgentDefinitionTool, schedule::ScheduleTool,
+            surface::SurfaceLibraryTool, task_definition::TaskDefinitionTool,
+        };
+
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = MockToolContext::new("gateway", session_id.to_string());
+        let ctx = crate::tool_executor::GatewayToolContext::new(&base, tx, storage)
+            .with_app_state(Some(state));
+        let tools: [Arc<dyn Tool>; 4] = [
+            Arc::new(TaskDefinitionTool),
+            Arc::new(SurfaceLibraryTool),
+            Arc::new(AgentDefinitionTool),
+            Arc::new(ScheduleTool),
+        ];
+        let dispatcher = ToolDispatcher::allow_all(tools).with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::ReadOnly,
+                sandbox_enabled: true,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: true,
+        });
+
+        for (tool, arguments, field) in [
+            (
+                "task_definition",
+                serde_json::json!({"action": "list"}),
+                "definitions",
+            ),
+            (
+                "agent_definition",
+                serde_json::json!({"action": "list"}),
+                "definitions",
+            ),
+            (
+                "schedule",
+                serde_json::json!({"action": "list"}),
+                "schedules",
+            ),
+            ("surface_library", serde_json::json!({}), "entries"),
+            (
+                "surface_library",
+                serde_json::json!({"all": true, "tag": "planning"}),
+                "entries",
+            ),
+        ] {
+            let output = dispatcher
+                .dispatch(tool, arguments, &ctx, "gateway")
+                .await
+                .unwrap();
+            assert!(
+                output.result[field].is_array(),
+                "{tool}: {:?}",
+                output.result
+            );
+        }
+
+        for (tool, arguments) in [
+            (
+                "task_definition",
+                serde_json::json!({"action": "upsert", "id": "review", "instructions": "Review."}),
+            ),
+            (
+                "task_definition",
+                serde_json::json!({"action": "delete", "id": "review"}),
+            ),
+            (
+                "agent_definition",
+                serde_json::json!({"action": "delete", "id": "review"}),
+            ),
+            (
+                "schedule",
+                serde_json::json!({"action": "pause", "schedule_id": Uuid::nil()}),
+            ),
+            ("surface_library", serde_json::json!({"add": Uuid::nil()})),
+        ] {
+            let result = dispatcher.dispatch(tool, arguments, &ctx, "gateway").await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ToolError::PermissionDenied {
+                        reason: PermissionDeniedReason::ReadOnlySession,
+                        ..
+                    })
+                ),
+                "{tool}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_read_only_switch_drains_a_turn_waiting_to_write() {
         use futures::StreamExt;
         use swage_core::{
