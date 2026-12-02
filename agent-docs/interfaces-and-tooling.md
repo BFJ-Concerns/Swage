@@ -69,9 +69,8 @@ the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 - Any other changing request carries the `x-swage-page-request` header
   (`PAGE_REQUEST_HEADER` in `swage-protocol`'s `page_token.rs`). Another
   site's page cannot send it without a CORS preflight, and the gateway
-  answers none. Every web UI request is built by `gatewayRequestInit` in
-  the generated `frontend/src/lib/protocol/client.ts`, which sets the header
-  on every method but `GET`.
+  answers none. The generated client's `gatewayRequestInit` adds the header
+  on methods other than `GET`. Some reads call `fetch` directly.
 
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
 `page_token` query and the header through unchanged. Pairing admission uses
@@ -324,8 +323,8 @@ material to work from. A PNG or JPEG image (chosen, or pasted into the message
 field) goes with the next message as an [image attachment](#image-attachments).
 A text file, and each text file of a chosen folder, is registered at once as
 the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. The composer skips
-files with any path segment starting with a dot. It rejects the whole folder
+name or, for a folder, by its path within the folder. When attaching a folder,
+the composer skips files with any path segment starting with a dot. It rejects the whole folder
 if more than 500 files remain, before checking their size or content. For
 an accepted folder it skips empty files, files over 1 MiB and decoded files
 containing a NUL character. The list under the message field shows the
@@ -613,7 +612,7 @@ answers it by refetching the catalogue, so the library page
 (`/library`, `SurfaceLibrary.svelte`) and the surfaces pane's picker show a
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
-door (no session) it is read-only.
+door, removal is available and adding a surface requires an open session.
 
 ### Annotations
 
@@ -873,9 +872,9 @@ write can leave a gap.
 
 ### Status
 
-`swage gateway status` reports the running gateway's state: PID, bound
+`swage gateway status` reports the running gateway's state: PID, discovery
 address, uptime, and health. When no runtime metadata file exists and no
-running gateway can be recovered at the configured address, it prints
+running gateway can be recovered at the recovery address, it prints
 "Gateway is not running" and exits successfully (exit 0). When stale
 metadata points to a dead PID, it removes the stale file and exits with
 an error (non-zero).
@@ -886,8 +885,11 @@ an error (non-zero).
 runtime metadata names a PID that has terminated (even if the parent
 process has not yet reaped it), it cleans up the stale metadata file and
 proceeds with a fresh start. If no metadata file exists, it probes the
-configured address for a running gateway whose metadata was lost, and if
-found, writes recovery metadata and reports it as already running.
+address from explicit `--host` and `--port`, then lifecycle defaults from
+`service.json`, then `127.0.0.1:3000`. Status uses the saved lifecycle
+defaults or the built-in address. Recovery does not read `config.toml` for
+the probe. A successful probe writes recovery metadata and reports the
+existing gateway.
 
 ## Wire error contract
 
@@ -950,60 +952,12 @@ JSON Schema contracts for the client, hosting, device and channel surfaces
 are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
 HTTP failures use the [wire error contract](#wire-error-contract).
 
-## Verification gate
+## Build and test commands
 
-`xtask` (`xtask/src/main.rs`) orchestrates the verification gate; the
-`Justfile` is a thin dispatch into `cargo run -p xtask -- <subcommand>`.
-Most logic is Rust, but `xtask` shells out for some checks (e.g.
-`scripts/check-tracked-local-state.sh`).
-
-### Recipes
-
-| Recipe | What it runs |
-|---|---|
-| `just check-gate` | The seven static stages below; no tests |
-| `just check` | `cargo check --workspace --all-targets` + frontend type check (`npm run check`) |
-| `just test` | Full test suite with failure aggregation (see below) |
-| `just verify` (alias: `just ci`) | `check-gate`, then the test and projection stages below; the gate CI runs |
-
-### Verify stages
-
-`check-gate` runs stages 1–7 and aborts on the first failure (`?` operator).
-Stages 8–9 run regardless; their results are combined.
-
-| # | Stage | Short-circuits? |
-|---|---|---|
-| 1 | Tracked-local-state check (`scripts/check-tracked-local-state.sh`) | Yes |
-| 2 | Tracker-tag check (`xtask/src/tracker_tags.rs`, `check_tracker_tags`) | Yes |
-| 3 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
-| 4 | Type check (`cargo check --workspace --all-targets` + frontend) | Yes |
-| 5 | Frontend design-token check | Yes |
-| 6 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
-| 7 | Clippy (`-D warnings`) | Yes |
-| 8 | Test suite (Rust, frontend, desktop smoke) | No |
-| 9 | Projection freshness (`check_projections_are_current`: `git diff --exit-code` — the working tree against the index, so staged changes pass — then no untracked files under `PROJECTION_DIRECTORIES`) | No |
-
-The Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
-variable. The Justfile defaults it to `nextest`, so `just verify` runs
-nextest unless overridden. When set to `nextest` (the default), Rust tests
-run under `cargo nextest run` with a `ci` profile (which retries flaky
-tests), followed by a separate `cargo test --workspace --doc` stage for
-doctests (nextest cannot run doctests). When set to `cargo`, Rust tests run
-under `cargo test --workspace --no-fail-fast`.
-
-`just verify` clears any inherited `SWAGE_HOME`. Gateway test state owns a
-temporary data root, and tests of discovery set their own roots explicitly.
-Gateway integration tests, browser E2E runs and desktop smoke tests create
-disposable browser state under `SWAGE_TEST_SCRATCH_DIR` when it is set.
-Otherwise they use the system temporary directory.
-
-When both tests and projections fail, both errors surface in one message.
-The test suite aggregates Rust, frontend, and desktop-smoke failures rather
-than aborting on the first.
-
-The verify body runs inside `run_with_final_sweep`, which runs
-`cargo sweep` after the gate (even on failure) and reports the artefact
-budget.
+See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
+for test prerequisites, runner selection and scratch scope. `just verify`
+adds repository checks to the test suite. Its cleanup runs `cargo sweep`
+when `cargo-sweep` is installed.
 
 ## Client-side route preservation
 
@@ -1065,7 +1019,8 @@ depends on the reading turn's tool set and is generated when history is
 assembled.
 
 When a tool-call result cannot be recorded (the settlement write fails),
-the turn ends as `Failed` — the result is not silently dropped.
+the gateway reports the record loss and attempts to mark the turn
+`Failed`. A turn already in `Cancelled` keeps that state.
 
 Stopping a turn ends a shell command running inside the sandbox — in both
 bubblewrap and fallback modes — and its tool-call record settles as
@@ -1111,6 +1066,28 @@ both during the turn and after reload.
 The active revision specifies the fillers for fixed kernel slots. Declaration
 order leaves slot execution order unchanged. The `succession` slot can use a
 saved workflow from the general scope. Hook attachments have their own order.
+
+Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
+`steps` is required. `hooks` and `branches` default to empty arrays.
+A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
+`{"kind":"plugin","name":"…"}` or `{"kind":"workflow","name":"…"}`.
+
+- The live path requires `context_program`, `tool_dispatch`, `curator` and
+  `judge` once each. It may include `succession` once. All slots take built-in
+  fillers. Only `context_program` and `succession` take plugins, and only
+  `succession` takes a saved general-scope workflow. A plugin must serve
+  the named slot.
+- A hook is `{point, plugin, mode}`. Points are `message_inbound`,
+  `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
+  plugin's declared hook at that point, at most once per plugin and point.
+  Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
+  mode must be at or below the declared mode.
+- A branch is `{id, from, steps}`. `from` is the live succession step's ID.
+  A branch has exactly one step, also in `succession`. Branch IDs must be
+  unique, and step IDs must be unique across live and branch steps.
+
+See the [client schema](../crates/swage-protocol/schema/client.json)
+(`$defs.ProposeTurnGraphRequest`).
 
 | Request | Response and behaviour |
 |---|---|
@@ -1193,67 +1170,71 @@ gateway locally. `shell` is the sandbox-eligible built-in tool.
 `python_execute` runs in the gateway and starts its program under the
 turn's sandbox.
 
+Use the tool definition supplied with the current turn for its exact
+argument schema and required fields. Tool availability depends on the
+turn's grants and installed capabilities.
+
 ### Filesystem
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `file_read` | `file_read.rs` |
-| `file_write` | `file_write.rs` |
-| `file_edit` | `file_edit.rs` |
-| `file_list` | `file_list.rs` |
-| `file_search` | `file_search.rs` |
-| `shell` | `shell.rs` — sandbox-eligible |
-| `python_execute` | `python_execute.rs` |
+| `file_read` | Read a file by `path`. |
+| `file_write` | Write `content` at `path`. |
+| `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
+| `file_list` | List directory entries by `path`. |
+| `file_search` | Search files by `pattern`. |
+| `shell` | Run `command` under the turn’s execution policy. |
+| `python_execute` | Run `code` under the turn’s execution policy. |
 
 ### Browser
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `browser_navigate` | `browser.rs` |
-| `browser_snapshot` | `browser.rs` |
-| `browser_click` | `browser.rs` |
-| `browser_type` | `browser.rs` |
-| `browser_select` | `browser.rs` |
-| `browser_scroll` | `browser.rs` |
+| `browser_navigate` | Open a URL. |
+| `browser_snapshot` | Inspect the current page. |
+| `browser_click` | Click a page element. |
+| `browser_type` | Enter text into a page element. |
+| `browser_select` | Choose an option in a page control. |
+| `browser_scroll` | Scroll the current page. |
 
 ### Knowledge base
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `knowledge_search` | `knowledge.rs` |
-| `knowledge_record` | `knowledge.rs` |
-| `knowledge_curate` | `knowledge.rs` |
-| `knowledge_cite` | `knowledge.rs` |
-| `knowledge_orient` | `knowledge.rs` |
-| `knowledge_curate_orientation` | `knowledge.rs` |
+| `knowledge_search` | Search the knowledge base visible to the session. |
+| `knowledge_record` | Record a source-backed observation. |
+| `knowledge_curate` | Mark a captured observation as duplicate, superseded or stale. |
+| `knowledge_cite` | Record a verified citation using the observation, version and exact quote. |
+| `knowledge_orient` | Read orientation before searching or interpreting evidence. |
+| `knowledge_curate_orientation` | Author, supersede or retire orientation cards. |
 
 ### Workflow
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `workflow_run` | `workflow_run.rs` |
-| `workflow_list` | `workflow_list.rs` |
+| `workflow_run` | Start a workflow by name. |
+| `workflow_list` | List workflows available to the session. |
 | `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
-| `workflow_save` | `workflow_save.rs` |
+| `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
 | `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
 | `surface_read` | `surface.rs` — the calling session's surfaces |
 | `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
 | `surface_library` | `surface.rs` — the catalogue narrowed by the session's topic tags, widened on request; add an entry to the session |
-| `run_event_post` | `run_event.rs` |
+| `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `schedule` | `schedule.rs` |
-| `wake_me_later` | `schedule.rs` |
+| `schedule` | Manage scheduled work. |
+| `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
 
@@ -1264,30 +1245,30 @@ turn's sandbox.
 
 ### Session and memory
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `session_values` | `session_variable.rs` |
+| `session_values` | Set or remove a named session value. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
-| `tool_result_read` | `tool_result_read.rs` |
+| `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
 ### Delegation
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
 | `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent: one with a stored definition, or one configured only by files, whose file configuration it runs under (`turn/delegation.rs`). |
 
 ### External
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `url_fetch` | `url_fetch.rs` |
-| `web_search` | `web_search.rs` |
+| `url_fetch` | Fetch content from a URL. |
+| `web_search` | Search through the configured web search provider. |
 
 ### Documentation
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
 | `docs_read` | `docs_read.rs` — list or read the gateway's hosted documentation; see [Hosted documentation](#hosted-documentation) |
 

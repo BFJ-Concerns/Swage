@@ -38,13 +38,8 @@ four, and persists the run record before launching. The cap is a soft admission 
 callers: child runs created through composition and resumed runs bypass it,
 and concurrent `start_run` calls race the async mutex without serialisation.
 
-The launch path (`launch_existing_run`) is shared between new and resumed runs.
-It loads the journal replay, computes the initial token count from settled
-entries and the initial call count from every agent call except budget
-refusals, spawns the host-command loop, and starts a dedicated OS
-thread running the V8 isolate. When the engine finishes, the spawned
-completion task resolves the terminal state — recording the output, the error,
-or the handover depending on the outcome.
+Interrupted runs replay their journal on resume. A completed run exposes
+its output; a failed run exposes its error and handover.
 
 ### Starting a first run
 
@@ -86,8 +81,9 @@ Reaching a limit stops the script and fails the run. The audit trail records
 A script may open with a `export const meta = { ... };` header declaring
 portable metadata: `name`, `description`, `task` (an opaque identity for
 grouping runs of the same task), and `argumentSchema` (a JSON Schema
-governing the arguments of a saved or carried workflow; a script run from
-source is not checked against it). The meta header is parsed at save time;
+for validating arguments). Named starts of saved or carried workflows and
+the succession slot check that schema. Inline starts and children started
+with `workflow(name, args)` skip this check. The meta header is parsed at save time;
 the caged runtime never sees it.
 
 A script may open with `export const defaults = { ... };` to set default
@@ -106,6 +102,16 @@ worktree. `wait({ watches, timerMs })` races a set of handles against a
 journalled timer and reports the first handle to complete or the timer
 when it fires first.
 
+With a provider and default model configured, a bare call needs only a
+prompt:
+
+```js
+return await agent("Summarise what this workflow does.");
+```
+
+See the [agent-call options table](../agent-docs/workflow-engine.md#agent-options)
+for option types and defaults.
+
 The optional `tools` array narrows a fresh worker call to the named tools. It
 is intersected with the worker's effective grants and therefore cannot grant
 new authority; continuations retain the allow-list chosen at worker creation.
@@ -119,13 +125,13 @@ journal, and `assembly` selects the context assembly strategy for the worker.
 ### Held workers
 
 Use `session()` when several stages should return to the same worker and keep
-its accumulated conversation. Creation fixes the worker's agent, task, tools,
+its accumulated conversation. Creation fixes the worker's agent, tools,
 skills, model, effort, working directory, and isolation. The model and effort
 are resolved when the worker opens, so a later settings change cannot move the
 conversation to another route. Per-turn controls remain separate:
 
 ```js
-const reviewer = await session({ agent: "reviewer", model: "careful" });
+const reviewer = await session();
 await send(reviewer, "Inspect the evidence.");
 
 const reading = await staleness(reviewer);
@@ -134,6 +140,10 @@ if (reading.stale !== true) {
 }
 await close(reviewer);
 ```
+
+Leave `task` unset for repeated sends. A task-bound worker can take its
+first turn, but the gateway rejects the next send once the worker has a
+continuation token.
 
 `send()` accepts `schema`, `maxAttempts`, `timeoutMs`, and `label`. Turns are
 sequential: a second turn cannot start while the worker is busy. Effective
@@ -173,8 +183,10 @@ is unavailable or the provider refuses or fails it before output; schema
 exhaustion and failures after output still return the established `null` result
 or throw. The completed call record's `served_model` names the model that
 actually served the call. Continuation calls ignore `fallbackModel` and never
-make a fallback attempt; they use the worker's persisted model selection,
-including a fallback selected at creation.
+make a fallback attempt. A persisted selection, including a selected
+fallback, carries forward. An ordinary `agentStart()` worker with neither
+can use the current configured default on continuation. Held workers
+resolve their model when opened.
 
 ### Effort floor
 
@@ -230,13 +242,10 @@ independent of Tokio's scheduler timing.
 
 ### Replay matching
 
-Each journal entry stores an `args_hash`: the SHA-256 of the request's
-canonical JSON. On replay, the current request's hash is compared against
-the recorded entry. A mismatch produces a `NondeterministicReplayError`,
-which surfaces in the script as a `NondeterministicCallError`. This catch
-exists because replay depends on the script issuing the same host calls in
-the same order — any deviation means the script's state has diverged from
-the journal.
+Replay normally compares the current request with the journal at the same
+sequence. A mismatch throws `NondeterministicCallError`. Calls to `log()`
+and `phase()` skip an occupied sequence without checking the message or
+the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
@@ -296,11 +305,12 @@ calls on the route are checked against the closing limit.
 start wind-down on an explicit route.
 
 Declared fallback models that resolve to a routed provider entry are admitted
-against that entry's ledger, not the primary model's. A call whose usage is
-unavailable adds no tokens; it counts in its ledger's
-`usage_unavailable_calls`, that ledger's balances read as unknown, and
-every later new call against that ledger is refused with
-`BudgetUsageUnavailableError`.
+against that entry's ledger. When a provider reports no usage, the ledger
+adds no tokens, increments `usage_unavailable_calls` and reports unknown balances.
+Explicit route ledgers and a capped top-level ledger refuse later new
+calls. An uncapped top-level ledger can still admit them. The refusal
+throws `AgentCallError` with a message starting
+`BudgetUsageUnavailableError:`.
 
 `budgetSnapshot()` returns balances for configured routes in its
 `per_route` map. Each entry reports `spent`, `remaining`,
@@ -531,7 +541,8 @@ Swage records a dispatch before provider work begins for an admitted agent
 call. A call refused before dispatch, for example by the effort floor,
 has no dispatch record. The dispatch captures the prompt, agent definition,
 requested model and effort, working directory and write access, and
-call-scoped tool grants after applying the dispatcher's permissions. It also
+the requested tool list after intersecting it with any inherited workflow
+tool list. The worker's turn applies its own permission checks later. It also
 shows each attempt that opened. The model, effort, session, thread and turn are filled
 in as the attempt resolves. A call interrupted by a crash and re-dispatched
 on replay records both attempts, so the record keeps the interrupted work
@@ -589,13 +600,13 @@ surface during execution.
 
 ### Worktree completion
 
-When a worker ran in an isolated worktree, the call detail and journal result
-carry the worktree's final Git state: `base_commit` (the commit the worktree
+For a successfully completed isolated call, the call detail and journal
+result carry the worktree's final Git state: `base_commit` (the commit the worktree
 was cut from), `tip_commit` (HEAD when the worker settled), `changed` (whether
 the worktree differs from the base: new commits, or uncommitted or untracked
 files), and `removed` (whether the worktree was cleaned
-up after settlement). The completion is resolved after the worker settles by
-reading the worktree's state through the worktree host.
+up after settlement). Failed or timed-out calls have no final Git-state
+record.
 
 ## Terminal account
 

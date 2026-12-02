@@ -4,6 +4,9 @@ description: Provider setup and credentials, protocol selection, network access,
 
 # Interfaces and tooling
 
+Use this reference to configure gateway access and providers, operate
+sessions, workspaces and devices, or look up the API and plugin interfaces.
+
 For a source build, follow the [README quick start](../README.md#quick-start),
 including its `PATH` step, before running the CLI examples on this page.
 
@@ -45,8 +48,9 @@ destination after startup. Pass `--log-file PATH` to choose another file, or
 At startup the gateway parses `host:port` into a `SocketAddr` and binds a TCP
 listener to it (`startup.rs`). If `host` is not a valid IP address or the port
 is already in use, the gateway exits with a diagnostic. The runtime-metadata
-file written for CLI discovery records the actual bound address, which may
-differ from the configured one when port `0` (OS-assigned) is used.
+file written for CLI discovery records the address clients should use. It substitutes
+loopback for a wildcard bind and uses the actual port, including one
+assigned by the OS when configured with port `0`.
 
 ### Pairing beyond loopback
 
@@ -206,6 +210,31 @@ The "context" link appears as soon as a streamed message finishes — the
 streaming store exposes the turn ID when the turn completes, so there is
 no need to reload the surface for the link to appear.
 
+## Recent sessions
+
+The recent-sessions list covers topics and the general scope, newest
+message first. It omits memory-curation sessions with no attended session.
+Each preview shows the latest user or assistant message. Automated sessions
+are grouped by their source conversation, schedule or workflow run.
+
+Use the searchable topic filter to narrow **All sessions**, or switch to
+**Archived** to find sessions hidden after inactivity. Select an entry to
+reopen it with its surfaces. **All sessions** in the top bar returns here.
+
+Sessions nobody has spoken in for seven days leave the recent list. The
+delay is set under **Settings → Automation → Session archiving**. Only a
+session with a turn executing stays regardless of age; a new turn on an
+archived session brings it back, and archiving cancels nothing and blocks no
+scheduled continuation.
+
+### Session scratch
+
+Under the data root, general sessions use
+`scratch/general/sessions/<session_id>` and topic sessions use
+`scratch/topics/<topic>/sessions/<session_id>`. A session in a trusted
+active or default workspace can run there while retaining its own scratch
+directory.
+
 ## Conversation branching
 
 Any message in a conversation can be branched from, creating a sibling thread
@@ -273,8 +302,8 @@ material to work from. A PNG or JPEG image (chosen, or pasted into the message
 field) goes with the next message as an [image attachment](#image-attachments).
 A text file, and each text file of a chosen folder, is registered at once as
 the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. The composer skips
-files with any path segment starting with a dot. It rejects the whole folder
+name or, for a folder, by its path within the folder. When attaching a folder,
+the composer skips files with any path segment starting with a dot. It rejects the whole folder
 if more than 500 files remain, before checking their size or content. For
 an accepted folder it skips empty files, files over 1 MiB and decoded files
 containing a NUL character. The list under the message field shows the
@@ -550,8 +579,8 @@ entry is deleted from the library.
 The web UI shows the catalogue on the **Library** page, reachable from the
 top bar of any session, from the front door, and from the surfaces pane.
 From a session the page adds an entry as one of that session's surfaces and
-opens it; from the front door it is read-only until a session is in view.
-Entries can be removed there. A save or removal — from any session, by the
+opens it. The front-door library can also remove entries. Open a session
+to add an entry as a surface. A save or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
 
 ### Annotations
@@ -583,8 +612,9 @@ screen refetches when an entry is saved or removed anywhere.
 
 ## Workspace relinking
 
-When a workspace directory moves on disk, the attachment can be relinked to
-its new path without detaching and re-attaching. Relinking updates only the
+In the topic's settings, open **Workspaces**. On a row marked **Missing
+folder**, enter the replacement path on the gateway host and click
+**Relink**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
@@ -802,8 +832,9 @@ Completed tool calls replay with their recorded results. A tool call that
 was interrupted or whose result could not be recorded replays with an
 explicit unknown-outcome text rather than replaying as though it returned
 successfully. A tool call stopped with its turn settles as cancelled. When a
-tool-call result cannot be recorded (the settlement write fails), the turn
-ends as failed — the result is not silently dropped.
+tool-call result cannot be recorded, Swage reports the incomplete record
+and marks the turn as failed where storage permits. A turn already
+cancelled keeps its cancelled state.
 
 Later turns receive long completed results as an opening preview with a hash
 and a reference to the stored result. A note explains that the earlier turn
@@ -846,7 +877,7 @@ rows, both live and after reload.
 
 `swage gateway status` reports the running gateway's state — PID, address,
 uptime, and health. When no runtime metadata file exists and no running
-gateway can be recovered at the configured address, it prints "Gateway is not
+gateway can be recovered at the recovery address, it prints "Gateway is not
 running" and exits successfully (exit 0). When stale metadata points to a
 dead PID, it removes the stale file and exits with an error (non-zero).
 
@@ -856,8 +887,13 @@ dead PID, it removes the stale file and exits with an error (non-zero).
 gateway's process has terminated but its metadata file remains, the stale
 file is removed and a fresh start proceeds. If a running gateway has lost
 its metadata (for example after a metadata directory was cleaned), the
-start command probes the configured address, recovers the metadata, and
-reports the gateway as already running rather than starting a duplicate.
+start command probes for it. Recovery uses `--host` and `--port` if given,
+then saved lifecycle defaults in `service.json`, then `127.0.0.1:3000`.
+Status uses the saved lifecycle defaults or the same built-in address.
+Recovery does not read the `[server]` binding in `config.toml`. Use the
+gateway's host and port flags with `start` if only that file sets a custom
+binding. A successful probe recovers the metadata and reports the existing
+gateway.
 
 Turns the previous gateway left in flight are interrupted at startup. When
 a top-level turn was waiting on a delegated agent, recovery sends each
@@ -925,72 +961,26 @@ describes a subset of the client API, including `GET /api/secrets`. See the
 hosting, device and channel contracts. HTTP failures follow the
 [API error contract](#api-error-contract).
 
-## Verification gate
+## Build and test commands
 
-Development's fast, pre-test static gate is `just check-gate`; the full gate
-is `just verify` (aliased as `just ci`). The Justfile dispatches into `xtask`,
-a workspace crate that orchestrates the gate. Most logic is Rust, but `xtask`
-shells out for some checks — for example, the tracked-local-state check runs
-`scripts/check-tracked-local-state.sh`.
+From the repository root, run `just test` to check the Rust workspace, web
+frontend and desktop shell. Install [just](https://just.systems/) in addition
+to the [source build prerequisites](../README.md#quick-start). The default
+Rust runner requires [cargo-nextest](https://nexte.st/docs/installation/).
+With Cargo alone, run `SWAGE_TEST_RUNNER=cargo just test`. The Electron
+smoke checks need Electron's Linux libraries and a graphical session.
+They can skip without a display server. To require browser journeys,
+use a Chromium binary available to the tests and set
+`SWAGE_BROWSER_TESTS=required`, as CI does. Local runs can skip those
+journeys if Chromium is unavailable.
 
-The gate runs nine stages in order. The first seven abort immediately on
-failure — a formatting problem or a type error is not worth running the
-full test suite against. The last two always run, and their results are
-combined:
+`SWAGE_TEST_SCRATCH_DIR` selects the parent directory for browser and
+desktop test state and for gateway integration tests using the shared
+scratch helper. Other integration tests can still use the system temporary
+directory directly.
 
-1. **Tracked-local-state check** — catches runtime state directories that were
-   accidentally committed.
-2. **Tracker-tag check** — rejects bracketed tracker tags in tracked text files,
-   excluding paths covered by the repository’s ignore rules.
-3. **Format check** — Rust formatting and Justfile formatting.
-4. **Type check** — `cargo check` across the workspace plus the frontend's
-   type checker.
-5. **Frontend design-token check** — rejects literal visual values in
-   components where a semantic design token is required.
-6. **Shipped-workflow parse check** — verifies that every shipped workflow
-   script parses without error.
-7. **Clippy** — with warnings treated as errors.
-8. **Test suite** — Rust tests, frontend tests, and the desktop smoke test.
-   Individual failures are collected rather than aborting on the first. The
-   Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
-   variable, which the Justfile defaults to `nextest`. Under `nextest`
-   (the default), tests run under `cargo nextest run` with a `ci` profile
-   (which retries flaky tests) plus a separate doctest stage; setting
-   `SWAGE_TEST_RUNNER=cargo` runs `cargo test --workspace --no-fail-fast`
-   instead.
-9. **Projection freshness** — verifies the committed TypeScript bindings and
-   JSON Schemas match what the tests just regenerated. It fails on any
-   unstaged change to a tracked file, not only a projection, and on any
-   untracked file in the projection directories; a change already staged is
-   not seen.
-
-When both the test suite and the projection check fail, the gate reports both
-sets of errors in a single message. CI runs the same `just verify` recipe, so
-a green local run means CI will pass.
-
-The gateway integration tests and the browser end-to-end runs create their
-disposable state under the system temporary directory. Set
-`SWAGE_TEST_SCRATCH_DIR` to another directory when the temporary filesystem
-is too small for that state.
-
-Every recipe that compiles the workspace first runs `just fetch-v8`, which
-downloads the prebuilt V8 static library the embedded JavaScript engine
-links and verifies it against the version and checksum pinned in
-`v8-archive.toml` before placing it where `.cargo/config.toml` points the
-`v8` crate's build script. The pin must match the `v8` package Cargo.lock
-resolves, so a dependency upgrade that moves V8 fails the fetch until the
-pin is updated on purpose. The prebuilt archive is pinned for x86-64 Linux
-with glibc.
-
-Other useful recipes:
-
-- `just fetch-v8` — the V8 archive fetch and check alone.
-- `just check-gate` — the static stages above, before any tests.
-- `just check` — the narrower Rust and frontend type check only.
-- `just test` — the test suite alone, with the same failure-aggregation
-  behaviour as the verify gate.
-- `just build-dev-embedded` — a debug build with the current frontend baked
-  into the gateway binary.
+`just fetch-v8` downloads and checks the pinned archive. `just
+build-dev-embedded` builds the gateway with the web frontend embedded.
 
 ### Building V8 from source
 
@@ -1258,10 +1248,9 @@ the tool.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
-startup through the same path an operator's package takes, once per
-shipped version — a newer shipped version installs a new revision, an
-enablement choice already made stands, and a revision you install over a
-shipped one stays the one serving. A shipped plugin is governed,
+startup once per shipped version. Startup keeps a custom active revision
+when that shipped version is already installed. Installing a new shipped
+version makes it active and preserves the existing enablement choice. A shipped plugin is governed,
 presented and invoked exactly as an installed one; its `provenance`
 (`shipped` rather than `installed`, on the plugin and on each revision) is
 the one thing that tells them apart in Settings → Plugins. Two ship now:
@@ -1496,30 +1485,36 @@ drawn per session through the experimentation location
 `turn_graph.<branch>`, so experimentation off for that location keeps the
 path single.
 
-Revision 0 is the shipped graph: the context-program step filled by the
-shipped `context-program` plugin and the succession step by the shipped
-`succession-summariser` plugin, every other slot the kernel's own. `POST
-/api/turn-graph/revisions` proposes
-a new one: it is validated against what is installed now — known slots,
-each once on the live path and every one present but `succession` (a
-revision without the succession step runs no succession pass, and the
-turn's record says the step was removed), a filler of a kind the slot's kernel point
-runs (`context_program` takes a plugin; `succession` a plugin or a
-workflow; `tool_dispatch`, `curator` and `judge` are the kernel's own
-until their points take one), a plugin that provides the slot, a saved
-workflow by name, a hook mode within what the plugin declares, each
-plugin attached once at a point, a branch of exactly one step from the
-live `succession` step — recorded either way, and activated when it
-validates. A revision that fails validation is recorded as `failed` with
-why, and the revision that served before keeps serving. `GET
-/api/turn-graph` lists the active revision and every one recorded, `GET
-/api/turn-graph/revisions/{n}` one of them, `GET
-/api/turn-graph/diff/{from}/{to}` what changed (a step is the same step
-when its id and slot match; hooks reordered is a change), and `POST
-/api/turn-graph/revisions/{n}/activate` makes an earlier good one serve
-again, re-validated — a refusal there is recorded as a failed revision of
-its own, naming the candidate and why. Settings → Turn graph shows the
-same.
+Revision 0 uses the shipped `context-program` and `succession-summariser`
+plugins. The other slots use the gateway's built-in implementations.
+The live path must use unique step IDs and include each required slot once.
+
+| Slot | Required | Permitted fillers |
+|---|---|---|
+| `context_program` | Yes | Built-in or plugin |
+| `succession` | No | Built-in, plugin or saved workflow |
+| `tool_dispatch`, `curator`, `judge` | Yes | Built-in |
+
+A named plugin must be serving and provide the slot. A named workflow must
+be saved in the general scope. Omitting `succession` removes that graph step.
+
+- Hooks must use an installed, serving plugin that provides the hook at
+  that point. Attach each plugin at most once per point and use its
+  declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
+- Branches must have unique IDs. Each branch points to the live succession
+  step and contains exactly one succession step that follows the same
+  filler rules. Its step ID must be unique across the graph.
+
+**Settings → Turn graph** shows the active revision and revision history.
+The API offers these operations:
+
+| Request | Operation |
+|---|---|
+| `GET /api/turn-graph` | List the active revision and revision history. |
+| `GET /api/turn-graph/revisions/{n}` | Read one revision. |
+| `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
+| `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
+| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. A refusal creates a failed revision and leaves the current revision active. |
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

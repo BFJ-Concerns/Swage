@@ -20,50 +20,20 @@ handover, wake loop).
 States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 `parked`.
 
-Creation paths (all converge on the internal `start_run`):
+| Request | Body | Result |
+|---|---|---|
+| `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
+| `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
+| `GET /api/workflow-runs/{id}` | None | Current `WorkflowRun`, including `state` and, when recorded, `final_output`, `error_message`, `handover` and `terminal_account`. |
 
-- `start_inline_run` — HTTP, inline source and args.
-- `start_saved_run` — HTTP, resolves a saved script's head version.
-- `GatewayWorkflowLauncher::start_by_name` — programmatic, from agent
-  dispatch. Carries `dispatch_bound_agent_ids`.
-- `run_saved_workflow_for_slot` — starts a saved general-scope workflow by
-  name for the turn graph's succession slot.
+For an argument-free script send `"args": {}`. The `workflow_run` tool
+starts a workflow by name. A saved workflow can also fill the turn graph's
+succession slot. New top-level starts check a soft cap of four active
+runs. Composition and resumption bypass that check.
 
-The `start_run` path checks an active-run cap of 4 and rejects new
-runs when the cap is reached. Child runs created via
-`complete_workflow_call_entry` and resumed runs bypass this check, and
-concurrent `start_run` calls race the async mutex without
-serialisation, so the cap is a soft admission gate on `start_run`
-callers rather than a hard gateway-wide limit.
-
-`start_run` validates the budget, creates a `NewWorkflowRun` record
-(with `source_hash` as SHA-256 of source and `engine_version` as the
-`v8-<version>` returned by `swage_workflow::engine_version()`), then calls
-`launch_existing_run`.
-
-`launch_existing_run` is the shared path for new and resumed runs:
-
-1. Loads the journal replay from storage.
-2. Computes `initial_spent_tokens` from settled accounting and
-   `initial_agent_calls` from every positional `agent_call` entry except
-   those whose error starts `BudgetExceededError:` or
-   `BudgetUsageUnavailableError:` (`engine_supervision.rs`).
-3. Spawns the host-command loop (`run_host_commands`).
-4. Creates a `ChannelWorkflowHost` wrapping the command channel.
-5. Determines `ScriptCapabilities` — `composition` is disabled for child
-   runs (`parent_run_id.is_some()`).
-6. Spawns a dedicated OS thread with a single-threaded Tokio runtime
-   running `WorkflowEngine::execute_hosted`.
-7. Spawns a Tokio task awaiting the engine result, then resolves the
-   terminal state.
-
-Terminal state resolution:
-
-- Park token cancelled (cancellation token not cancelled) → run is
-  **parked** (state already set by storage call).
-- `Ok(json)` → `completed` with `final_output`.
-- `WorkflowEngineError::Cancelled` → `cancelled`.
-- Any other error → `failed` with `error_message` and a handover record.
+A returned script produces `completed` with `final_output`. Failure
+produces `failed` with an error and handover. A parked or interrupted run
+can replay its journal when it resumes.
 
 ## Scripts
 
@@ -85,10 +55,9 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). Saved and carried workflows check
-their arguments against it at start; inline starts (`start_inline_run`,
-`WorkflowLauncher::start_inline`) pass no schema, so a script run from
-source is not checked. The header is parsed at save time and
+governing the workflow's arguments). Named starts of saved or carried workflows and the succession slot
+validate against the schema. Inline starts and children started by
+`workflow(name, args)` skip schema validation. The header is parsed at save time and
 never exposed to the caged runtime.
 
 ### Defaults header
@@ -164,8 +133,10 @@ is unavailable or the provider refuses or fails it before any output; schema
 exhaustion and failures after output do not fall back. A completed `agent_call`
 result records `served_model`, the catalogue model that actually served the
 call. Continuation calls ignore `fallbackModel` and never make a fallback
-attempt; they use the worker's persisted model selection, including a fallback
-selected at creation.
+attempt. Continuations use a persisted selection, including a selected
+fallback, when present. An ordinary `agentStart()` worker with neither
+can follow a changed configured default. Held workers resolve their model
+when opened.
 
 ### Effort floor
 
@@ -228,12 +199,16 @@ if (reading.stale !== true) {
 await close(reviewer);
 ```
 
-`session()` fixes `agent`, `task`, `tools`, `skills`, `model`, `effort`,
+`session()` fixes `agent`, `tools`, `skills`, `model`, `effort`,
 `cwd`, and `isolation` at creation. The host resolves an omitted model and
 effort at that point, so later configuration changes do not move the worker to
 a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
 `session()` fail.
+
+Leave `task` unset for repeated sends. The first send can use it. Once a
+send returns a continuation token, the next send forwards the same task
+and the gateway rejects it with `AgentCallError`.
 
 `send()` accepts only `schema`, `maxAttempts`, `timeoutMs`, and `label` for the
 new turn. A worker takes one turn at a time; a concurrent `send()` is refused
@@ -256,8 +231,8 @@ not a run-ending path: a parked run retains its workers for replay and resume.
 ### Identified fan-in
 
 Setting `identity: true` on an `agent()` or `agentStart()` call opts it
-into an envelope that preserves the call's identity through fan-in. Every
-outcome resolves to the same four fields; `failure` is the discriminant:
+into an envelope that preserves the call's identity through fan-in. The
+envelope has four fields, with `failure` distinguishing its two forms:
 
 ```js
 { label, phase, output, failure }
@@ -267,8 +242,9 @@ outcome resolves to the same four fields; `failure` is the discriminant:
 ```
 
 A call that exhausts its schema validation attempts resolves to the failure
-form rather than collapsing to `null`. Inside `parallel()` and `pipeline()`,
-an identified call that throws an operational failure also becomes the
+form. A standalone `agent()` or `agentStart().result` rejects on an
+operational failure. Inside `parallel()` and `pipeline()`, an admitted
+identified call that throws an operational failure becomes the
 failure form (a pre-spawn author error still propagates), and `pipeline()`
 stops that item at the failing stage and returns the envelope:
 
@@ -331,8 +307,8 @@ Journal entries store `args_hash` — SHA-256 of the canonical JSON
 serialisation of the request (computed by `journal_args_hash`). On
 replay, the current request's hash is compared against the recorded
 entry's hash. A mismatch produces `NondeterministicReplayError`, which
-the script sees as `NondeterministicCallError` (the host-error name map in
-`swage-workflow` `engine.rs`).
+the script sees as `NondeterministicCallError`. `log()` and `phase()` skip
+an occupied sequence without checking its kind or hash.
 
 ### Replay behaviour by status
 
@@ -362,6 +338,10 @@ rank, preserving the original interleaving for deterministic scripts.
 | `workflow_call` | `workflow()` | Child runs found by `(parent_run_id, parent_seq)` to avoid duplicates. |
 | `timer` | `wait()` | Three-state lifecycle: started → completed (timer won via `confirm_timer`) or stays started (timer lost via `abandon_timer`). |
 | `event` | `postEvent()` / `deliverEvents()` | Event posts and delivery stamps. |
+| `await_event` | `awaitEvent()` | Records the matching event returned to the script. |
+| `hold` | `hold()` | Records a decision hold and its resolved verdict. |
+| `worker` | `session()`, `staleness()`, `close()` | Held-worker operations and readings. |
+| `terminal_budget` | Run finalisation | Records the run's final budget reading. |
 | `gate` | `gate()` | Wake-gate evaluations. Model calls run outside agent-call accounting. |
 | `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
 | `captured_sources` | `capturedSources()` | Records the source-list reading. |
@@ -413,12 +393,13 @@ and a closing reserve is configured, it records `wind_down`, latches
 `closing_limit`. `budgetSnapshot()` reports explicit route balances without
 latching their wind-down.
 
-When usage is unavailable for a call (the provider reported no token counts),
-no tokens are charged. The governing ledger's `usage_unavailable_calls`
-counter (the route's, or the top-level one) increments, its balances read
-as unknown, and every later fresh call against that ledger is refused with
-`BudgetUsageUnavailableError`. Exhausting a ledger with no closing allowance
-left refuses new calls on that ledger with `BudgetExceededError`.
+When a provider reports no usage, the ledger adds no tokens,
+increments `usage_unavailable_calls` and reports unknown balances.
+Explicit route ledgers and a capped top-level ledger refuse later new
+calls. An uncapped top-level ledger can still admit them. The refusal
+throws `AgentCallError` with a message starting
+`BudgetUsageUnavailableError:`. Exhausting a ledger with no closing allowance left
+refuses new calls with `BudgetExceededError`.
 
 `budgetSnapshot()` reports balances for explicit routes in its `per_route`
 map. Each entry reports `{spent, remaining,
@@ -672,7 +653,9 @@ The isolate checks the cancellation token while waiting on a host call.
 Its watchdog checks the same token to stop running JavaScript, including a
 loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
-`cancel_run` signals the engine for an active run. For a run that is still
+Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns
+a `WorkflowRun`; refetch the run to observe active cancellation settle.
+The gateway signals the engine for an active run. For a run that is still
 parked, `try_cancel_parked_workflow_run` writes the terminal account, settles
 open entries and sets `cancelled` in one transaction. An `interrupted` run
 must resume before it can be cancelled (HTTP 409).
@@ -771,7 +754,7 @@ a worker that dies mid-run still leaves evidence of the call it was serving.
 | `requested_model` | `Option<String>` | The model the call named, before the turn resolved it. |
 | `requested_effort` | `Option<Effort>` | The effort the call named, before the turn resolved it. |
 | `placement` | `Option<WorkflowWorkerPlacementRecord>` | Where the worker runs (`path`, `can_write`), once provisioned. |
-| `grants` | `Option<Vec<String>>` | Call-scoped tool grants after intersection with the dispatching context's authority. `None` means the call narrowed nothing. |
+| `grants` | `Option<Vec<String>>` | Requested tool names intersected with any inherited workflow tool list. `None` means neither supplied a list. Turn permission checks run separately. |
 | `attempts` | `Vec<WorkflowAgentCallResolution>` | Opened attempts, oldest first, with cause and opening time. The `model`, `effort`, `session_id`, `thread_id` and `turn_id` fields are optional and can be empty on an unresolved attempt. Re-dispatch after interruption opens another attempt. |
 
 The dispatch record is written (`record_workflow_call_dispatch`) once the
@@ -859,7 +842,7 @@ journal result:
 | `changed` | `bool` | Whether the worktree differs from `base_commit`: HEAD moved, or `git status --porcelain --untracked-files=all` reports uncommitted or untracked files. A changed worktree is kept. |
 | `removed` | `bool` | Whether the worktree was cleaned up after settlement. |
 
-The worktree completion is resolved after the worker settles: the host
+Only a successful isolated call records worktree completion: the host
 calls `worktree_host.finish()` to read the final Git state, then records
 it in the journal result.
 
@@ -910,8 +893,14 @@ Each `WorkflowWorkerAccount` entry carries:
 | `label` | `Option<String>` | The call's label, when one was given. |
 | `agent_definition_id` | `Option<String>` | The agent definition used. |
 | `placement` | `Option<String>` | The directory the worker ran in — kept on disk when the run did not return, so its work is still there. |
-| `worktree` | `Option<WorkflowWorktreeCompletion>` | The final Git state recorded when an isolated worker settled. |
+| `worktree` | `Option<WorkflowWorktreeCompletion>` | Final Git state, present for a successful isolated call with a recorded completion. |
 | `termination` | `Option<WorkflowWorkerTermination>` | How the worker stopped. Absent for a worker that settled on its own account. |
+| `redispatch_causes` | `Vec<WorkflowAttemptCause>` | Interruption and recorded-provider-failure redispatches. |
+
+Each cause object uses the `cause` tag. `after_interruption` marks replay
+after an interrupted attempt. `after_provider_failure` carries `failure`.
+The dispatch record's `attempts` also includes `first` and
+`provider_fallback` (with `primary_failure`).
 
 ### Partial results
 

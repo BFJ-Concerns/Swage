@@ -28,9 +28,9 @@ no text material leaves no session behind; one abandoned after attaching
 text material leaves that session, holding the material. **+ New
 topic** creates a topic (`POST /api/topics`) without starting a session.
 
-Beneath it is the recent-sessions list (`GET /api/sessions`): every
-scope's sessions ordered by their latest user or assistant message, with
-each entry's preview showing the latest user or assistant message (tool and
+`GET /api/sessions` lists recent sessions across scopes by their latest
+user or assistant message. It excludes `memory_curation` sessions without
+an `attended_session_id`. Each preview shows the latest user or assistant message (tool and
 system messages never replace the preview). Automated sessions are grouped
 beneath their source (`entries[].automated` under a `conversation`,
 `schedule` or `workflow_run` source). `?topic_id=`
@@ -53,9 +53,7 @@ and it cannot be opened or deleted. Schedules can run in the general scope:
 a schedule created without a topic resolves to the general scope.
 
 A session without a topic sees a built-in orientation element at every
-turn, describing its environment: no topic is selected, general memory and
-the general knowledge base are in scope, and tool paths resolve at a
-scratch directory for the session
+turn. It identifies the general scope and the session's scratch directory
 (`scratch/general/sessions/<session_id>` under the data root). A session
 in a topic sees a workspace's working directory instead only when an
 attached workspace is trusted, grants read or write, and is the session's
@@ -65,47 +63,32 @@ otherwise it works in scratch, attached workspaces or not;
 the scratch layout for topic sessions is
 `scratch/topics/<topic>/sessions/<session_id>`.
 
-The top bar names the session's scope; a topic's name links to its settings
-page (`/settings/topic/{slug}/{overview|workspaces|surfaces|sessions}`),
-where its description, workspaces, default surfaces, tags and sessions are
-managed. Every topic is also listed in the settings section navigation.
+## Attach, trust or detach a workspace
 
-## Attach a workspace
+Use the topic UUID and the attachment UUID returned in `id`. Requests
+with a body send JSON.
 
-Open the topic's settings page and select its **Workspaces** tab.
+| Request | Body | Result |
+|---|---|---|
+| `GET /api/topics/{topic_id}/workspaces` | None | `{workspaces: [...]}` |
+| `POST /api/topics/{topic_id}/workspaces` | `{"path":"/path/to/workspace"}` | 201 and the new attachment |
+| `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/trust` | `{"is_trusted":true}` to trust, `{"is_trusted":false}` to revoke | Updated attachment |
+| `DELETE /api/topics/{topic_id}/workspaces/{workspace_id}` | None | 204. Removes the attachment; the files stay on disk. |
 
-The workspace form takes a filesystem path that exists; the gateway checks
-only that it exists and canonicalises (`canonical_workspace_path`), not that
-it is a directory or a repository. The gateway canonicalises whatever it receives, so a relative
-path resolves against the gateway process's working directory — use an
-absolute path to avoid ambiguity. **Allow file changes** defaults on;
-**Trust this workspace** defaults off. Select the access and trust choices,
-then **Attach workspace**. The first attachment becomes the default working
-folder once trusted, for conversations without an explicit workspace selection.
+The path must exist on the gateway host and is canonicalised. Use an
+absolute path. The attach request also accepts `label`, `set_as_default`
+(default false), `active_session_id` (a session in the same topic),
+`permissions` (default `["read"]`; use `["read","write"]` to allow writes),
+and `is_trusted` (default false). Set `set_as_default: true` to make the
+attachment the topic's default.
 
-The attachment appears with its trust state and configured access mode:
-read and write access by default, with trust disabled unless selected.
-The access mode describes the permissions that take effect once trusted.
-While untrusted, the attachment grants no file access and does not
-load its `AGENTS.md`.
-
-## Trust the workspace
-
-Unless trusted during attachment, a newly attached workspace is untrusted.
-An untrusted workspace contributes no file access grants and no guidance:
-its `AGENTS.md` is not read into agent context until it is trusted. Its
-read-only restriction still applies (`FilesystemAuthority`): a read-only
-attachment refuses writes, including through a remembered location answer,
-and is mounted read-only inside any writable root.
-
-Select **Trust workspace** on an untrusted attachment. Its configured file
-permissions become active, and the workspace's `AGENTS.md` feeds the agent context for sessions in this
-topic.
-
-See [Agents and permissions — Operator guidance](agents-and-permissions.md#operator-guidance-agentsmd)
-for how trusted workspace guidance layers into the instruction chain
-(configuration instructions → agent-definition instructions → global
-`AGENTS.md` → workspace `AGENTS.md`).
+Trust enables the configured grants and workspace guidance for later
+turns. An untrusted attachment grants no file access and contributes no
+`AGENTS.md`. Its read-only restriction still applies. Revocation keeps the
+access mode and attachment. Detach clears active references to it. Later
+turns use the remaining default attachment if eligible, or session scratch
+if none is eligible. A running turn whose working attachment is revoked or
+detached has its next sandboxed command refused.
 
 ## Start a conversation with a chosen agent
 
@@ -124,14 +107,3 @@ default. Every conversation read (`ConversationResponse`,
 session runs under. See
 [Agents and permissions — Effective agent registry](agents-and-permissions.md#effective-agent-registry)
 for what the registry contains and how definitions shadow.
-
-## Revoke trust and detach
-
-**Revoke trust** marks the workspace untrusted — its file grants and
-guidance are removed from future turns without changing its configured access mode. **Detach** removes the attachment
-row (the directory is untouched); `active_workspace_attachment_id` references
-to it become `NULL`, and later turns use the topic's remaining default
-attachment or session scratch — no other attachment is promoted. Detaching or
-untrusting the workspace a running turn works in makes its next sandboxed
-command fail (`no current workspace grant for the turn's working
-directory`), since the turn keeps its working directory.

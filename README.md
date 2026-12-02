@@ -96,6 +96,15 @@ The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using
 `./target/debug/swage` also assume the repository root.
 
+To test the source build from the repository root, run:
+
+```bash
+just test
+```
+
+See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
+for just, Rust runner, desktop and browser prerequisites.
+
 Start the gateway; it can run before a provider is configured:
 
 ```bash

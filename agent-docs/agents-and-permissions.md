@@ -144,9 +144,12 @@ Effort resolves through a three-step fallback:
 
 When none of these supplies a value, the turn sends no effort control.
 
-The web UI's Settings → Providers panel exposes a **Default effort**
-dropdown on each model entry, with all seven levels plus "No effort".
-This sets `default_effort` on the model's config entry.
+When direct conversation creation omits `effort`, it stores the model's
+current `default_effort` in session metadata if set. The saved value takes
+precedence over later changes to the model default.
+
+Settings → Providers exposes **Default effort** on each model entry, with
+all seven levels plus "No effort". It sets the catalogue's `default_effort`.
 
 Config example:
 
@@ -282,16 +285,6 @@ simply contributes nothing. A path that exists but is not a regular file
 unreadable or non-UTF-8 file is logged as a warning and skipped — guidance
 never fails a turn.
 
-### Code path
-
-Both foreground and delegated turns call `operator_guidance_rules`
-(in `turn/operator_guidance.rs`), which reads the config root's guidance
-file then each trusted, readable workspace root's, and returns the ordered rule vec.
-The reading itself is in `swage_config::agent_guidance::read_agent_guidance`.
-The rules are passed to `build_assembly_elements` (in `turn/context.rs`),
-which appends them after the resolved-instructions rule so the
-`PromptsElement` emits them in the correct order.
-
 ### Visibility in the context inspector
 
 The turn context inspector's prompts element shows the provenance of each
@@ -313,13 +306,13 @@ changes apply to new turns.
 
 ### Permission bypass
 
-`dangerously_skip_permissions = true` is a top-level escape hatch from this
-permission model, not another layer within it. If either the session-resolved
-configuration or the gateway's startup configuration enables it,
-`build_permission_config` returns wildcard allow with no denies or approval
-requirements. The turn also pre-approves all remaining tool, location, and
-hook gates, including out-of-workspace location prompts. The resolution rules
-below apply only while this setting is false in both configurations.
+If `dangerously_skip_permissions` is true in either the gateway's startup
+configuration or the resolved turn configuration, the dispatcher allows
+all tools and clears its deny and approval rules. Location and hook gates
+are bypassed only when the resolved turn configuration has the flag set.
+If a topic or agent sets it to false while it is true at gateway startup,
+the dispatcher remains open and location and hook gates follow the
+turn's normal rules.
 
 ### Resolution order
 
@@ -581,9 +574,8 @@ To turn sandboxing off for a topic, add this to its `config.toml`:
 enabled = false
 ```
 
-When `enabled` is true and sandbox setup fails at runtime — most often
-because `bwrap` is not installed — the recovery path depends on the turn's
-attendance:
+If `sandbox.enabled` is true and setup fails, for example because `bwrap`
+is missing, recovery depends on the turn's attendance.
 
 - **Attended turns** (interactive client connected) — the turn pauses with an
   approval prompt asking whether to proceed unsandboxed. The client may
@@ -698,15 +690,6 @@ any timer; its settlement follows as a `state_transition`. The conversation
 card and the Operator view's pending decisions both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
-
-Adding a kind of question touches: a `QuestionSubject` variant with its arms
-in `kind`, `offered_scopes` and `covers`, and a `QuestionKind` variant with
-its `as_str` arm (`swage-protocol/src/client/question.rs`); the per-kind
-timer field on `HitlConfig` in `swage-config/src/model.rs` (with
-`timer_for`), `swage-config/src/merge.rs` and
-`swage-protocol/src/client/settings.rs`; the accepted `hitl` keys in
-`swage-config/src/validation.rs`; and the question's wording in
-`frontend/src/lib/question-words.ts`.
 
 ### Timeout and rejection
 
@@ -879,6 +862,10 @@ round after tool rounds returns none; sets
 result, a platform notice — drawn once per session). Constants:
 `LOCATION_*` in `swage-gateway/src/experimentation.rs`.
 
+The request judge is configured at install scope. Set
+`prompts.request_judge` in the install's experimentation settings. Topic
+and agent settings do not affect this location.
+
 ### Alternatives
 
 What can be forced or drawn at a location depends on the alternatives
@@ -951,17 +938,11 @@ default) and `family-fallback`.
 
 ### How the effect shows in operator history
 
-Every variant decision — drawn, forced, disabled, or default-only — is
-recorded in the audit trail. The operator history pane
-(`GET /api/operator/history`) lists each selection with the location, the
-variant that served, the reason (`drawn`, `forced`, `disabled`, or
-`default_only`), and the session and turn that produced it.
-
-When selection recording fails (for example because the audit store is
-temporarily unavailable), the turn falls back to the default variant
-without writing a record. The absence of a record for a turn is how a
-later reader identifies that recording failed — there is no
-`record_unavailable` entry in history.
+Operator history lists recorded selections with the location, variant,
+reason, session and turn that made the selection. Later turns reuse the
+session's recorded selection without adding another event. If the gateway
+cannot read or write a selection record, it uses the default. A missing
+event for a particular turn does not identify a recording failure.
 
 ### Configuration cascade
 

@@ -147,7 +147,11 @@ Effort can be set in three places, checked in this order:
    Stored in the session's metadata and used for every turn in that session
    unless overridden.
 3. **Model default** — the `default_effort` field on a model's catalogue
-   entry. When set, every session using that model inherits the default.
+   entry. Used at turn time when neither the call nor the session supplies effort.
+
+Direct conversation creation stores the selected model's current default
+in session metadata if the request omits effort and the model has a default.
+Later changes to that default leave the stored session effort in place.
 
 When none of these supplies a value, no effort control is sent.
 
@@ -293,14 +297,13 @@ turns.
 
 ### Permission bypass
 
-The top-level `dangerously_skip_permissions = true` setting bypasses this
-permission model rather than participating in its resolution rules. If it is
-enabled in either the session-resolved configuration or the gateway's startup
-configuration, the effective tool policy becomes wildcard allow with no
-denies or approval requirements. The turn also auto-approves the remaining
-tool, location, and hook gates, including prompts for out-of-workspace
-locations. The deny, allow, and approval guarantees below apply only while
-this setting is false in both configurations.
+If `dangerously_skip_permissions` is true in either the gateway's startup
+configuration or the resolved turn configuration, the dispatcher allows
+all tools and clears its deny and approval rules. Location and hook gates
+are bypassed only when the resolved turn configuration has the flag set.
+If a topic or agent sets it to false while it is true at gateway startup,
+the dispatcher remains open and location and hook gates follow the
+turn's normal rules.
 
 ### Default grants
 
@@ -600,7 +603,10 @@ saved under **Settings → Security** is recorded when it is saved. A
 recorded by the first turn that runs after the edit applies: at once for a
 topic's or an agent's file, and after the gateway restarts for the
 install's, since that is when the gateway reads it again. The turns
-themselves add no record of a switched-off sandbox.
+store their boundary separately. A turn whose dispatcher settles with
+sandboxing disabled has `execution_isolation = sandbox_disabled` in its
+turn record. It does not add a new `configuration_change` audit event just
+by running under that setting.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -609,9 +615,8 @@ To turn sandboxing off for a topic, add this to its `config.toml`:
 enabled = false
 ```
 
-When sandboxing is enabled and sandbox setup fails at runtime — most often
-because `bwrap` is not installed — the recovery path depends on whether the
-turn is attended:
+If sandbox setup fails, for example because `bwrap` is missing, recovery
+depends on whether the turn is attended.
 
 - **Attended turns** (interactive client connected) receive an approval
   prompt asking whether to proceed without sandbox isolation. The client can
@@ -889,6 +894,10 @@ account when the model's last round after tool rounds returns none) and
 conversation wrote, such as a delegated agent's result, when it reaches the
 model).
 
+The request judge is configured at install scope. Set
+`prompts.request_judge` in the install's experimentation settings. Topic
+and agent settings do not affect this location.
+
 ### Alternatives
 
 What can be forced or drawn at a location depends on the alternatives
@@ -957,15 +966,11 @@ through configuration.
 
 ### Operator history
 
-Every variant decision — whether drawn randomly, forced, or recorded as
-disabled — appears in the operator history pane. Each entry names the
-location, the variant that served, the reason (such as `drawn`, `forced`, or
-`disabled`), and the session and turn that produced it.
-
-When the selection cannot be recorded (for example because the audit store
-is temporarily unavailable), the turn falls back to the default variant
-without writing a record. The gap in the history is how a later reader
-identifies that recording failed.
+Operator history lists recorded selections with the location, variant,
+reason, session and turn that made the selection. Later turns reuse the
+session's recorded selection without adding another event. If the gateway
+cannot read or write a selection record, it uses the default. A missing
+event for a particular turn does not identify a recording failure.
 
 ### Cascading
 
