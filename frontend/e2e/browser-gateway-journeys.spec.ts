@@ -1,6 +1,7 @@
 // The provider is controlled; Chromium, the rendered Svelte app, HTTP/WebSocket
 // transport, gateway turn loop, storage, cancellation and approvals are live.
-import { access, readFile, rm } from "node:fs/promises";
+import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -495,6 +496,7 @@ function isConversationSocket(url: URL): boolean {
 async function holdReconnect(
   page: Page,
   firstSocket: (socket: WebSocketRoute, gateway: WebSocketRoute) => void,
+  replacementSocket?: (socket: WebSocketRoute, gateway: WebSocketRoute) => void,
 ): Promise<() => Promise<void>> {
   const { promise, resolve } = Promise.withResolvers<void>();
   page.once("close", () => resolve());
@@ -505,7 +507,10 @@ async function holdReconnect(
       firstSocket(socket, socket.connectToServer());
     } else {
       await promise;
-      if (!page.isClosed()) socket.connectToServer();
+      if (!page.isClosed()) {
+        const gateway = socket.connectToServer();
+        replacementSocket?.(socket, gateway);
+      }
     }
   });
   return async () => {
@@ -518,20 +523,43 @@ async function holdReconnect(
 }
 
 test("reconnects mid-stream and restores the completed conversation", async ({ page }) => {
+  const gateId = randomUUID();
+  const root = process.env.SWAGE_E2E_INVOCATION_DIR;
+  if (!root) throw new Error("The E2E invocation directory was not provided");
+  // Exercise recovery initiated by the conversation socket's completion.
+  await page.routeWebSocket((url) => url.pathname === "/api/work-surface/ws", (socket) => {
+    const gateway = socket.connectToServer();
+    gateway.onMessage((message) => {
+      if (JSON.parse(String(message)).type !== "session_updated") socket.send(message);
+    });
+  });
   let openingSocket: WebSocketRoute | undefined;
   const reconnect = await holdReconnect(page, (socket) => {
     openingSocket = socket;
+  }, (socket, gateway) => {
+    // The replacement receives the terminal event even when it misses the tail.
+    gateway.onMessage((message) => {
+      if (JSON.parse(String(message)).type !== "token") socket.send(message);
+    });
   });
-  await send(page, "reconnect this turn");
-  await expect(page.getByLabel("Assistant message")).toContainText(
-    "First half before disconnect.",
-  );
+
+  const prompt = `reconnect this turn ${gateId}`;
+  await send(page, prompt);
+  const reply = page.getByLabel("Assistant message");
+  await expect(reply).toContainText("First half before disconnect.");
+  const detailPath = `/api${new URL(page.url()).pathname}`;
+  const recovery = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === detailPath && response.request().method() === "GET");
   await openingSocket!.close({ code: 4000, reason: "E2E connection interruption" });
   await reconnect();
   await expect(page.getByText("Reconnecting")).not.toBeVisible();
-  await expect(page.getByLabel("Assistant message")).toContainText(
-    "First half before disconnect. Second half after reconnect.",
-  );
+  const snapshot = await (await recovery).json();
+  expect(snapshot.messages).toEqual(expect.arrayContaining([
+    expect.objectContaining({ content: prompt, turn_state: "processing" }),
+  ]));
+
+  await writeFile(join(root, `reconnect-${gateId}`), "");
+  await expect(reply).toContainText("First half before disconnect. Second half after reconnect.");
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
 });
 

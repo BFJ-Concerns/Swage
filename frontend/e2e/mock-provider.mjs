@@ -1,4 +1,5 @@
-import { appendFile } from "node:fs/promises";
+import { access, appendFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { createServer } from "node:http";
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -18,10 +19,40 @@ async function textResponse(response, chunks, pause = 30, stopReason = "end_turn
     event(response, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
     await delay(pause);
   }
+  finishTextResponse(response, chunks.length, stopReason);
+}
+
+function finishTextResponse(response, outputTokens, stopReason = "end_turn") {
   event(response, "content_block_stop", { type: "content_block_stop", index: 0 });
-  event(response, "message_delta", { type: "message_delta", delta: { stop_reason: stopReason }, usage: { output_tokens: chunks.length } });
+  event(response, "message_delta", { type: "message_delta", delta: { stop_reason: stopReason }, usage: { output_tokens: outputTokens } });
   event(response, "message_stop", { type: "message_stop" });
   response.end();
+}
+
+async function reconnectResponse(response, gateId) {
+  const gate = join(dirname(process.env.SWAGE_E2E_PROVIDER_REQUESTS), `reconnect-${gateId}`);
+  const delta = (text) => event(response, "content_block_delta", {
+    type: "content_block_delta", index: 0, delta: { type: "text_delta", text },
+  });
+  startTextResponse(response);
+  delta("First half before disconnect. ");
+  const deadline = performance.now() + 25_000;
+  while (!response.destroyed) {
+    try {
+      await access(gate);
+    } catch (error) {
+      if (error.code !== "ENOENT" || performance.now() >= deadline) {
+        response.destroy();
+        console.error("Could not open the reconnect fixture gate", error);
+        return;
+      }
+      await delay(20);
+      continue;
+    }
+    delta("Second half after reconnect.");
+    finishTextResponse(response, 2);
+    return;
+  }
 }
 
 function hasSuccessfulApprovalResult(messages) {
@@ -140,8 +171,10 @@ async function handle(request, response) {
     response.flushHeaders();
   } else if (serialised.includes("cancel this turn")) {
     await textResponse(response, ["Partial response before cancellation. ", "This tail must never render."], 8_000);
-  } else if (serialised.includes("reconnect this turn")) {
-    await textResponse(response, ["First half before disconnect. ", "Second half after reconnect."], 700);
+  } else if (lastText?.startsWith("reconnect this turn ")) {
+    const gateId = /^reconnect this turn ([a-f0-9-]+)$/.exec(lastText)?.[1];
+    if (gateId) await reconnectResponse(response, gateId);
+    else response.destroy();
   } else if (serialised.includes("stream this turn")) {
     await textResponse(response, ["Streamed ", "response reached the browser."], 1_000);
   } else {

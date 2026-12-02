@@ -117,7 +117,9 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
   );
 }
 
-export function createConversationStore(): ConversationStore {
+export function createConversationStore(): ConversationStore & {
+  adoptRecordedReply(conversationId: string, threadId: string | null, reply: MessageView): void;
+} {
   const drainedQueueIds = new Map<string, Set<string>>();
 
   // Back the custom API with real Svelte stores so async updates re-render
@@ -481,6 +483,28 @@ export function createConversationStore(): ConversationStore {
           ? {}
           : { tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }),
       }, conversationId, queuedSource);
+    },
+
+    adoptRecordedReply(conversationId, threadId, reply) {
+      const active = get(activeConversationStore);
+      if (active?.id !== conversationId || get(activeThreadIdStore) !== threadId ||
+          reply.id === undefined || reply.turn_id == null) return;
+
+      const messages = [...active.messages];
+      const recordedIndex = messages.findIndex((message) => message.id === reply.id);
+      const liveIndex = messages.findIndex((message) =>
+        message.id === undefined && message.role === "assistant" && message.turn_id === reply.turn_id);
+      if (recordedIndex >= 0) {
+        messages[recordedIndex] = reply;
+        if (liveIndex >= 0) messages.splice(liveIndex, 1);
+      } else if (liveIndex >= 0) {
+        messages[liveIndex] = reply;
+      } else {
+        const repliedAt = Date.parse(reply.timestamp);
+        const laterMessage = messages.findIndex((message) => Date.parse(message.timestamp) > repliedAt);
+        messages.splice(laterMessage < 0 ? messages.length : laterMessage, 0, reply);
+      }
+      activeConversationStore.set({ ...active, messages });
     },
 
     replaceActiveConversationIfCurrent(conversation) {

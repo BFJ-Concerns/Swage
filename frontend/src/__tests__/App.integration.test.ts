@@ -2105,6 +2105,92 @@ describe("App", () => {
     expect(websocketHarness.client.connect).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { sequence: "the processing read returns before completion", lateProcessing: false, nextTurn: false },
+    { sequence: "the processing read returns after completion", lateProcessing: true, nextTurn: false },
+    { sequence: "the completed reply arrives during a newer turn", lateProcessing: false, nextTurn: true },
+  ])("recovers the full reply when $sequence", async ({ lateProcessing, nextTurn }) => {
+    const id = "conv-reconnect";
+    const turnId = "interrupted-stream";
+    const request = {
+      id: "request-1",
+      role: "user" as const,
+      content: "Recover the whole reply",
+      timestamp: "2026-04-07T12:00:01Z",
+      turn_id: turnId,
+    };
+    const processing = makeConversationDetail({
+      id, messages: [{ ...request, turn_state: "processing" }],
+    });
+    const completed = makeConversationDetail({
+      id, messages: [
+        { ...request, turn_state: "completed" },
+        {
+          id: "reply-1", role: "assistant", content: "First half. Second half.",
+          timestamp: "2026-04-07T12:00:02Z", turn_id: turnId, turn_state: "completed",
+        },
+      ],
+    });
+
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
+      makeConversationSummary({ id }),
+    ]);
+    const { promise: read, resolve: finishRead } = Promise.withResolvers<ConversationDetail>();
+    const { promise: recorded, resolve: finishRecordingRead } = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation)
+      .mockResolvedValueOnce(makeConversationDetail({ id }))
+      .mockReturnValueOnce(read)
+      .mockReturnValueOnce(recorded);
+    setPath(`/conversations/${id}`);
+    component = mount(App, { target: document.body });
+    await settleUi();
+    websocketHarness.fireStatus("connected");
+
+    function submit(text: string) {
+      const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        textarea.value = text;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+    }
+    submit(request.content);
+    websocketHarness.fireEvent({ type: "token", content: "First half. " });
+    await settleUi();
+    expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("First half.");
+
+    websocketHarness.fireStatus("reconnecting");
+    websocketHarness.fireStatus("connected");
+    expect(conversationsApi.getConversation).toHaveBeenCalledTimes(2);
+    if (!lateProcessing) {
+      finishRead(processing);
+      await settleUi();
+    }
+    websocketHarness.fireEvent({ type: "turn_complete", turn_id: turnId });
+    await settleUi();
+    if (nextTurn) {
+      submit("A newer request");
+      websocketHarness.fireEvent({ type: "token", content: "A newer reply is streaming" });
+    }
+    finishRecordingRead(completed);
+    await settleUi();
+    if (lateProcessing) {
+      finishRead(processing);
+      await settleUi();
+    }
+
+    const replies = document.querySelectorAll('[aria-label="Assistant message"]');
+    expect(replies).toHaveLength(nextTurn ? 2 : 1);
+    expect(replies[0].textContent).toContain("First half. Second half.");
+    if (nextTurn) {
+      expect(replies[1].textContent).toContain("A newer reply is streaming");
+      expect(document.querySelector(".action.stop")).not.toBeNull();
+    } else {
+      expect(document.querySelector(".action.stop")).toBeNull();
+    }
+  });
+
   it("keeps a newer stream live when reconnect refresh completes late", async () => {
     const defaultTopic = makeTopic();
     let resolveReconnectRefresh!: (conversation: ConversationDetail) => void;

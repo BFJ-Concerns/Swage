@@ -80,7 +80,9 @@
     const conversationId = conversationStore.activeConversation?.id;
     if (!conversationId) return;
     const recovery = recoveringTurn(conversationId);
-    await conversationStore.refreshActiveConversation();
+    await conversationStore.refreshActiveConversation(
+      () => !recovery || recoveringTurn(conversationId) === recovery,
+    );
     const refreshed = conversationStore.activeConversation;
     if (recovery && recoveringTurn(conversationId) === recovery && refreshed?.id === conversationId &&
         streamIsInView(refreshed, streamingStore.streamFor?.(conversationId).threadId)) {
@@ -159,11 +161,29 @@
     connectionStore,
   });
 
-  // Route all server events from the WebSocket through the streaming store.
-  // The connection store is a pure relay — interpretation belongs to streaming.
-  connectionStore.onServerEvent((event, conversationId) =>
-    streamingStore.handleServerEvent(event, conversationId),
-  );
+  async function recoverCompletedReply(conversationId: string, threadId: string | null, turnId: string): Promise<void> {
+    try {
+      const conversation = await getConversation(conversationId);
+      const branchId = threadId === conversation.root_thread_id ? null : threadId;
+      const transcript = branchId === null ? conversation : await getThread(branchId);
+      const reply = transcript.messages.find((message) =>
+        message.role === "assistant" && message.turn_id === turnId);
+      if (reply) conversationStore.adoptRecordedReply(conversationId, branchId, reply);
+    } catch {
+      // Keep the stream's visible reply if the transcript is unavailable.
+    }
+  }
+
+  connectionStore.onServerEvent((event, conversationId) => {
+    if (event.type === "turn_complete" && recoveringTurn(conversationId)) {
+      // A replacement socket can report completion after missing some tokens.
+      // Invalidate earlier snapshots and read the reply the gateway saved.
+      const threadId = streamingStore.streamFor?.(conversationId).threadId ?? null;
+      recoveringTurns.delete(conversationId);
+      void recoverCompletedReply(conversationId, threadId, event.turn_id);
+    }
+    streamingStore.handleServerEvent(event, conversationId);
+  });
 
   // Surfaces and session lists share the gateway’s page-wide signal channel.
   const surfacesStore = createSurfacesStore();
