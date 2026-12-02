@@ -16,11 +16,12 @@
 use std::collections::BTreeMap;
 
 use swage_config::model::ExperimentationConfig;
-use swage_plugin::{HostGrant, PluginManifest};
+use swage_plugin::{HostGrant, PluginManifest, PluginRuntime};
+use swage_protocol::client::turn_graph::{HookAttachment, HookPoint};
 use uuid::Uuid;
 
 use super::{Execution, PluginService, PluginServiceError, tool::PluginTool};
-use crate::experimentation::select_stored_session_variant;
+use crate::experimentation::{SelectionReason, select_stored_session_variant};
 use swage_storage::store::Storage;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -280,11 +281,170 @@ impl PluginService {
     }
 }
 
+/// A hook's location names the point and the function it implements there.
+fn hook_variant(manifest: &PluginManifest) -> Option<(&str, &str)> {
+    manifest
+        .variant_of
+        .as_deref()?
+        .strip_prefix("hooks.")?
+        .split_once('.')
+}
+
+pub(crate) fn valid_hook_function(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn hook_declaration<'a>(
+    manifest: &'a PluginManifest,
+    point: HookPoint,
+    location: Option<&str>,
+) -> Option<&'a str> {
+    let matches_attachment = match location {
+        Some(location) => manifest.variant_of.as_deref() == Some(location),
+        None => hook_variant(manifest).is_none_or(|(declared, _)| declared != point.as_str()),
+    };
+    matches_attachment.then_some(())?;
+    manifest
+        .provides
+        .hooks
+        .iter()
+        .find(|hook| hook.point == point.as_str())
+        .map(|hook| hook.mode.as_str())
+}
+
+pub(super) struct HookBinding {
+    pub(super) owner: String,
+    pub(super) revision: u32,
+    pub(super) runtime: std::sync::Arc<PluginRuntime>,
+}
+
+impl PluginService {
+    pub(crate) fn attached_hook_mode(&self, attachment: &HookAttachment) -> Option<String> {
+        let installed = self.read();
+        let plugin = installed.get(&attachment.plugin)?;
+        let Ok(Execution::Isolate(_)) = &plugin.execution else {
+            return None;
+        };
+        hook_declaration(
+            &plugin.manifest,
+            attachment.point,
+            attachment.variant_location().as_deref(),
+        )
+        .map(str::to_owned)
+    }
+
+    pub(super) fn resolve_hook(
+        &self,
+        attachment: &HookAttachment,
+        topic_id: Option<Uuid>,
+        owner: &str,
+        revision: Option<u32>,
+    ) -> Option<HookBinding> {
+        let installed = self.read();
+        let plugin = installed.get(owner)?;
+        let Execution::Isolate(runtime) = plugin.eligible_execution(topic_id)? else {
+            return None;
+        };
+        let declared = hook_declaration(
+            &plugin.manifest,
+            attachment.point,
+            attachment.variant_location().as_deref(),
+        )?;
+        if !attachment.mode.accepts_declaration(declared)
+            || revision.is_some_and(|revision| revision != plugin.active.revision)
+        {
+            return None;
+        }
+        Some(HookBinding {
+            owner: owner.to_owned(),
+            revision: plugin.active.revision,
+            runtime: std::sync::Arc::clone(runtime),
+        })
+    }
+
+    pub(super) async fn select_hook(
+        &self,
+        storage: &dyn Storage,
+        config: &ExperimentationConfig,
+        attachment: &HookAttachment,
+        location: &str,
+        topic_id: Option<Uuid>,
+        attribution: Option<swage_provider::attribution::CompletionAttribution>,
+    ) -> Option<HookBinding> {
+        let Some(attribution) = attribution else {
+            return self.resolve_hook(attachment, topic_id, &attachment.plugin, None);
+        };
+        let candidates: BTreeMap<_, _> = self
+            .read()
+            .iter()
+            .filter_map(|(owner, plugin)| {
+                let Execution::Isolate(_) = plugin.eligible_execution(topic_id)? else {
+                    return None;
+                };
+                let declared =
+                    hook_declaration(&plugin.manifest, attachment.point, Some(location))?;
+                attachment
+                    .mode
+                    .accepts_declaration(declared)
+                    .then(|| (owner.clone(), plugin.active.revision))
+            })
+            .collect();
+        let names: Vec<_> = candidates.keys().map(String::as_str).collect();
+        // The graph's default is authoritative with experimentation off.
+        // A live draw may only include eligible implementations.
+        let default =
+            if config.is_enabled_for(location) && !candidates.contains_key(&attachment.plugin) {
+                *names.first()?
+            } else {
+                &attachment.plugin
+            };
+        let _drawing = self.function_selection.lock().await;
+        let chosen = select_stored_session_variant(
+            storage,
+            config,
+            location,
+            &names,
+            default,
+            attribution.session_id,
+            attribution.turn_id,
+        )
+        .await
+        .map_err(|error| tracing::warn!(%error, "hook function selection refused"))
+        .ok()?;
+        let owner = if chosen.reason == SelectionReason::RecordUnavailable {
+            &attachment.plugin
+        } else {
+            &chosen.variant
+        };
+        let revision = *candidates.get(owner)?;
+        self.resolve_hook(attachment, topic_id, owner, Some(revision))
+    }
+}
+
 pub(super) fn validate_functions(
     manifest: &PluginManifest,
     installed: &BTreeMap<String, super::InstalledPlugin>,
     reserved_tool_names: &[String],
 ) -> Result<(), PluginServiceError> {
+    if let Some(location) = manifest
+        .variant_of
+        .as_deref()
+        .filter(|value| value.starts_with("hooks."))
+        && !hook_variant(manifest).is_some_and(|(point, function)| {
+            valid_hook_function(function)
+                && manifest
+                    .provides
+                    .hooks
+                    .iter()
+                    .any(|hook| hook.point == point)
+        })
+    {
+        return Err(PluginServiceError::Refused(format!(
+            "variant location '{location}' must name a hook as 'hooks.<point>.<function>' at a point the plugin provides"
+        )));
+    }
     let functions: Vec<_> = Function::provided_by(manifest).collect();
     if let Some(location) = manifest.variant_of.as_deref()
         && [

@@ -1854,6 +1854,42 @@ pub(crate) fn turn_offered_tools(
     registry.offered(names)
 }
 
+/// Delegated dispatchers can be built before the child session exists.
+struct DelegatedCallHooks {
+    state: AppState,
+    graph: Arc<crate::turn_graph::ActiveGraph>,
+    experimentation: swage_config::model::ExperimentationConfig,
+    topic_id: Option<Uuid>,
+}
+
+#[async_trait::async_trait]
+impl swage_tool::dispatch::ToolCallHook for DelegatedCallHooks {
+    async fn before_dispatch(
+        &self,
+        tool_name: &str,
+        params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> swage_tool::dispatch::CallHookDecision {
+        let session_id = ctx.session_id().parse().ok();
+        let context =
+            crate::plugin::slot::slot_context(session_id, ctx.agent_id(), ctx.working_directory());
+        let hooks = crate::plugin::slot::hooks_for_turn(
+            &self.state,
+            &self.graph,
+            swage_protocol::client::turn_graph::HookPoint::ToolCall,
+            &context,
+            self.topic_id,
+            &self.experimentation,
+            ctx.turn_id(),
+        )
+        .await;
+        match call_hook_for(&self.state, hooks.attached, session_id) {
+            Some(hook) => hook.before_dispatch(tool_name, params, ctx).await,
+            None => swage_tool::dispatch::CallHookDecision::Continue(params),
+        }
+    }
+}
+
 pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     state: &AppState,
     request: GatewayDispatcherRequest<'_>,
@@ -1868,20 +1904,41 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     let request = match request.call_hook {
         Some(_) => request,
         None => {
-            let hooks = crate::plugin::slot::hooks_for_turn(
-                state,
-                &state.turn_graph.active().graph,
-                swage_protocol::client::turn_graph::HookPoint::ToolCall,
-                &crate::plugin::slot::slot_context(
-                    session_id,
-                    &request.agent_config.agent_id,
-                    &request.agent_config.working_directory,
-                ),
-                request.topic_id,
-            );
-            GatewayDispatcherRequest {
-                call_hook: call_hook_for(state, hooks.attached, session_id),
-                ..request
+            let graph = state.turn_graph.active();
+            if session_id.is_none()
+                && graph.graph.hooks.iter().any(|hook| {
+                    hook.point == swage_protocol::client::turn_graph::HookPoint::ToolCall
+                        && hook.function.is_some()
+                })
+            {
+                GatewayDispatcherRequest {
+                    call_hook: Some(Arc::new(DelegatedCallHooks {
+                        state: state.clone(),
+                        graph,
+                        experimentation: request.config.experimentation.clone(),
+                        topic_id,
+                    })),
+                    ..request
+                }
+            } else {
+                let hooks = crate::plugin::slot::hooks_for_turn(
+                    state,
+                    &graph,
+                    swage_protocol::client::turn_graph::HookPoint::ToolCall,
+                    &crate::plugin::slot::slot_context(
+                        session_id,
+                        &request.agent_config.agent_id,
+                        &request.agent_config.working_directory,
+                    ),
+                    request.topic_id,
+                    &request.config.experimentation,
+                    turn_id,
+                )
+                .await;
+                GatewayDispatcherRequest {
+                    call_hook: call_hook_for(state, hooks.attached, session_id),
+                    ..request
+                }
             }
         }
     };

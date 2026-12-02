@@ -421,24 +421,28 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let active_graph = state.turn_graph.active();
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
-    let mut turn_hooks = TurnHookAccount::default();
-    let mut hooks_at = |point: swage_protocol::client::turn_graph::HookPoint| {
-        let hooks = crate::plugin::slot::hooks_for_turn(
+    let hooks_at = |point| {
+        crate::plugin::slot::hooks_for_turn(
             state,
-            &active_graph.graph,
+            &active_graph,
             point,
             &slot_context,
             Some(topic_id),
-        );
+            &config.experimentation,
+            Some(prepared_turn_id),
+        )
+    };
+    use swage_protocol::client::turn_graph::HookPoint;
+    let mut turn_hooks = TurnHookAccount::default();
+    let mut note = |hooks: crate::plugin::slot::TurnHooks| {
         turn_hooks.attached.extend(hooks.serving);
         turn_hooks.skipped.extend(hooks.skipped);
         hooks.attached
     };
-    let inbound_plugin_hooks =
-        hooks_at(swage_protocol::client::turn_graph::HookPoint::MessageInbound);
-    let turn_start_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::TurnStart);
-    let call_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::ToolCall);
-    let turn_end_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::TurnEnd);
+    let inbound_plugin_hooks = note(Box::pin(hooks_at(HookPoint::MessageInbound)).await);
+    let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
+    let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
+    let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
     let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
 
     // Step 6: Canonicalise inbound content before persisting any thread message.

@@ -334,19 +334,39 @@ impl TurnGraphService {
         }
         let mut attachments = std::collections::HashSet::new();
         for hook in &graph.hooks {
-            if !attachments.insert((hook.plugin.as_str(), hook.point)) {
+            if let Some(function) = &hook.function
+                && !crate::plugin::function::valid_hook_function(function)
+            {
                 return Err(format!(
-                    "hook at '{}': plugin '{}' is attached there twice",
+                    "invalid hook function name '{function}' at '{}'",
+                    hook.point.as_str()
+                ));
+            }
+            let (kind, name) = hook
+                .function
+                .as_deref()
+                .map_or(("plugin", hook.plugin.as_str()), |name| ("function", name));
+            if !attachments.insert((kind, name, hook.point)) {
+                return Err(format!(
+                    "hook at '{}': {kind} '{name}' is attached there twice",
                     hook.point.as_str(),
-                    hook.plugin
+                ));
+            }
+            if hook.function.is_some()
+                && matches!(hook.point, HookPoint::TurnStart | HookPoint::TurnEnd)
+                && hook.mode != HookMode::Observe
+            {
+                return Err(format!(
+                    "hook at '{}' supports observe mode",
+                    hook.point.as_str()
                 ));
             }
             let declared = self
                 .plugins
-                .hook_mode(&hook.plugin, hook.point.as_str())
+                .attached_hook_mode(hook)
                 .ok_or_else(|| {
                     format!(
-                        "hook at '{}': plugin '{}' is not installed and serving with a hook there",
+                        "hook at '{}': plugin '{}' is not installed and serving with a declaration for this attachment",
                         hook.point.as_str(),
                         hook.plugin
                     )

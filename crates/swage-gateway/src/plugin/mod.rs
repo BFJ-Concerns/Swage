@@ -1015,23 +1015,6 @@ impl PluginService {
         })
     }
 
-    /// The mode `plugin` declares for its hook at `point`, when it is
-    /// installed, serving, and attaches one there.
-    pub fn hook_mode(&self, plugin: &str, point: &str) -> Option<String> {
-        self.read().get(plugin).and_then(|installed| {
-            if installed.execution.is_err() {
-                return None;
-            }
-            installed
-                .manifest
-                .provides
-                .hooks
-                .iter()
-                .find(|declared| declared.point == point)
-                .map(|declared| declared.mode.clone())
-        })
-    }
-
     /// How `plugin` runs for a session in `topic_id` (none: the general
     /// scope), when it is installed, serving, and enabled for that scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
