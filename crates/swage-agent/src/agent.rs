@@ -1419,6 +1419,8 @@ mod compaction_caller_tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         }
 

@@ -1754,6 +1754,8 @@ impl LlmProvider for TranscriptSummarisingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
     async fn complete_with_tools(
@@ -2121,6 +2123,8 @@ impl LlmProvider for SummarisingCapturingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
 
@@ -2368,6 +2372,8 @@ impl LlmProvider for MockProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
 

@@ -353,6 +353,9 @@ async fn a_completion_without_streaming_reads_text_tool_calls_and_usage() {
     let (_, sent) = server.join().unwrap();
 
     assert_eq!(sent["engine"], "engine-b");
+    let recorded = response.sent_request.expect("the body sent is stated");
+    assert_eq!(recorded["body"], sent, "the stated body is the one sent");
+    assert_eq!(recorded["stream"], false);
     assert_eq!(response.content, "Checking.");
     assert_eq!(response.tool_calls[0].call_id, "t-1");
     assert_eq!(response.finish_reason, FinishReason::ToolUse);
@@ -371,8 +374,9 @@ async fn a_completion_without_streaming_keeps_absent_usage_absent() {
     );
 
     let response = provider.complete(request()).await.unwrap();
-    server.join().unwrap();
+    let (_, sent) = server.join().unwrap();
 
+    assert_eq!(response.sent_request.unwrap()["body"], sent);
     assert_eq!(response.content, "Checking.");
     assert!(
         !response.usage_reported,

@@ -1397,6 +1397,8 @@ impl LlmProvider for AnthropicProvider {
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
 
@@ -1436,6 +1438,8 @@ impl LlmProvider for AnthropicProvider {
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             cost: None,
             tool_calls,
+            model: None,
+            sent_request: None,
         })
     }
 

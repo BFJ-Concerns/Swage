@@ -9,8 +9,11 @@
 //! the output limit asked for, why generation stopped (a response cut off at
 //! its length limit included), the tokens and cost reported, and what came
 //! back — text, reasoning and the tool calls asked for — or the error that
-//! ended it. Returned text is masked of every registered secret value before
-//! it is written.
+//! ended it, with the body sent where the adapter prepares it as it sends
+//! and no request snapshot can reproduce it. Recorded text is masked of every
+//! registered secret value before it is written. A completion that does not
+//! stream comes back naming the model that served it, so a caller behind
+//! failover can tell which candidate answered.
 //!
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
@@ -99,6 +102,8 @@ struct CompletionAccount {
     /// The provider's own account of the response: its raw stop reason,
     /// usage and the size of each kind of content block.
     provider_witness: Option<swage_core::ProviderResponseWitness>,
+    /// The body an adapter that prepares it as it sends stated it sent.
+    sent_request: Option<Value>,
 }
 
 impl CompletionAccount {
@@ -125,6 +130,7 @@ impl CompletionAccount {
             error: None,
             interrupted: false,
             provider_witness: None,
+            sent_request: None,
         }
     }
 
@@ -172,8 +178,10 @@ impl CompletionAccount {
             StreamChunk::ProviderResponseWitness(witness) => {
                 self.provider_witness = Some(witness.clone());
             }
+            StreamChunk::ProviderRequestSent { request } => {
+                self.sent_request = Some(request.clone());
+            }
             StreamChunk::ProviderAttempt(_)
-            | StreamChunk::ProviderRequestSent { .. }
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. } => {}
         }
@@ -186,6 +194,7 @@ impl CompletionAccount {
         self.input_tokens = response.usage_reported.then_some(response.input_tokens);
         self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
+        self.sent_request = response.sent_request.clone();
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
@@ -194,6 +203,7 @@ impl CompletionAccount {
         self.input_tokens = response.usage_reported.then_some(response.input_tokens);
         self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
+        self.sent_request = response.sent_request.clone();
         self.tool_calls = response
             .tool_calls
             .iter()
@@ -222,6 +232,7 @@ impl CompletionAccount {
             output_tokens = output_tokens.max(Some(usage.output_tokens));
         }
         let mut returned = json!({
+            "request": self.sent_request,
             "provider_stop_reason": self.provider_stop_reason,
             "provider_witness": self.provider_witness,
             "content": self.content,
@@ -414,10 +425,13 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         ));
-        let result = self.inner.complete(request).await;
+        let mut result = self.inner.complete(request).await;
         if let Some(account) = pending.account() {
-            match &result {
-                Ok(response) => account.take_response(response),
+            match &mut result {
+                Ok(response) => {
+                    account.take_response(response);
+                    response.model.get_or_insert_with(|| account.model.clone());
+                }
                 Err(error) => account.error = Some(error.to_string()),
             }
         }
@@ -435,10 +449,13 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         ));
-        let result = self.inner.complete_with_tools(request).await;
+        let mut result = self.inner.complete_with_tools(request).await;
         if let Some(account) = pending.account() {
-            match &result {
-                Ok(response) => account.take_tool_response(response),
+            match &mut result {
+                Ok(response) => {
+                    account.take_tool_response(response);
+                    response.model.get_or_insert_with(|| account.model.clone());
+                }
                 Err(error) => account.error = Some(error.to_string()),
             }
         }
@@ -507,6 +524,8 @@ mod tests {
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         }
 
@@ -612,6 +631,62 @@ mod tests {
         assert_eq!(event.metadata["content"], "a summary that stops mid-");
         assert_eq!(event.metadata["output_tokens"], 8);
         assert_eq!(event.metadata["streamed"], false);
+    }
+
+    /// A candidate whose endpoint cannot be reached, so failover moves on.
+    struct UnreachableProvider;
+
+    #[async_trait]
+    impl LlmProvider for UnreachableProvider {
+        fn model_id(&self) -> &str {
+            "primary-model"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Network {
+                provider: "primary".into(),
+                message: "connection refused".into(),
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("not asked for in these tests")
+        }
+
+        fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            unreachable!("not asked for in these tests")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completion_behind_failover_names_the_candidate_that_served_it() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let primary = {
+            let storage = Arc::clone(&storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(UnreachableProvider),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+        let chain = swage_provider::failover::FailoverProvider::new(
+            vec![Arc::new(primary), Arc::new(recording(&storage))],
+            swage_provider::failover::FailoverConfig::default(),
+        );
+        assert_eq!(chain.model_id(), "primary-model");
+
+        let response = chain.complete(request(None)).await.unwrap();
+
+        assert_eq!(response.model.as_deref(), Some("fixture-model"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

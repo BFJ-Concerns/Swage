@@ -135,6 +135,8 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         };
 
@@ -162,6 +164,8 @@ mod tests {
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: Some(0.002),
+                model: None,
+                sent_request: None,
             })
         };
 
@@ -187,6 +191,8 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         };
 
@@ -209,6 +215,8 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         };
 
@@ -266,6 +274,8 @@ mod tests {
                     finish_reason: FinishReason::Stop,
                     provider_stop_reason: None,
                     cost: None,
+                    model: None,
+                    sent_request: None,
                 })
             }
         };

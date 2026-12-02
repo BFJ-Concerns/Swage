@@ -59,6 +59,8 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         }
 

@@ -588,6 +588,8 @@ mod tests {
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         }
 

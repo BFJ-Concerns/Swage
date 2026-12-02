@@ -624,6 +624,8 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         }
 
@@ -643,6 +645,8 @@ mod tests {
                     name: "test_tool".into(),
                     arguments: serde_json::json!({}),
                 }],
+                model: None,
+                sent_request: None,
             })
         }
 

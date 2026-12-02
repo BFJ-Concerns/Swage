@@ -17,6 +17,8 @@ fn test_llm_handler() -> HostLlmHandler {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     })
 }

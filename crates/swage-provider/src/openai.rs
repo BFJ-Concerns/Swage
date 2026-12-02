@@ -925,6 +925,8 @@ impl LlmProvider for OpenAiProvider {
             finish_reason,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
 
@@ -966,6 +968,8 @@ impl LlmProvider for OpenAiProvider {
             finish_reason,
             cost: None,
             tool_calls,
+            model: None,
+            sent_request: None,
         })
     }
 

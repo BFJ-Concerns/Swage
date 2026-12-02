@@ -1836,6 +1836,8 @@ mod tests {
                 },
                 provider_stop_reason: None,
                 cost: Some(0.25),
+                model: None,
+                sent_request: None,
             })
         }
 

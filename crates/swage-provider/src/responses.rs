@@ -773,6 +773,8 @@ impl LlmProvider for ResponsesProvider {
             content: output.text,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
 
@@ -812,6 +814,8 @@ impl LlmProvider for ResponsesProvider {
             cost: None,
             content: output.text,
             tool_calls: output.calls,
+            model: None,
+            sent_request: None,
         })
     }
 

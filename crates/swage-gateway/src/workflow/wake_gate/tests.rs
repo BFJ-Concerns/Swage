@@ -58,6 +58,8 @@ impl swage_provider::LlmProvider for RecordingGateProvider {
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         })
     }
 

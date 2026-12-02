@@ -619,6 +619,8 @@ mod tests {
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: self.stop_reason.map(str::to_owned),
                 cost: None,
+                model: None,
+                sent_request: None,
             })
         }
 

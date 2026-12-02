@@ -245,6 +245,16 @@ pub struct CompletionResponse {
     /// Estimated cost in USD, if the provider reports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// The model that answered, as named by the layer that sent the
+    /// request; absent when nothing below the caller said. A caller behind
+    /// failover reads the serving model here rather than the chain's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The provider-native body the adapter sent, when it prepares the body
+    /// as it sends and no request snapshot can reproduce it; absent for an
+    /// adapter whose snapshot is exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_request: Option<serde_json::Value>,
 }
 
 /// A completion request that includes tool definitions for function calling.
@@ -290,6 +300,16 @@ pub struct ToolCompletionResponse {
     pub cost: Option<f64>,
     /// Tool calls requested by the model.
     pub tool_calls: Vec<ToolCall>,
+    /// The model that answered, as named by the layer that sent the
+    /// request; absent when nothing below the caller said. A caller behind
+    /// failover reads the serving model here rather than the chain's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The provider-native body the adapter sent, when it prepares the body
+    /// as it sends and no request snapshot can reproduce it; absent for an
+    /// adapter whose snapshot is exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_request: Option<serde_json::Value>,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.
@@ -537,6 +557,8 @@ mod tests {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
+            model: None,
+            sent_request: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -559,6 +581,8 @@ mod tests {
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
+            model: None,
+            sent_request: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -614,6 +638,8 @@ mod tests {
                 name: "get_weather".into(),
                 arguments: serde_json::json!({"location": "London"}),
             }],
+            model: None,
+            sent_request: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();

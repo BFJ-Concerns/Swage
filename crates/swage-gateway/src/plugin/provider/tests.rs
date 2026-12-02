@@ -551,7 +551,7 @@ async fn recorded(
 async fn host_call_under(
     answers: Answers,
     counts: bool,
-) -> (Result<Value, String>, usize, AppState, Uuid) {
+) -> (Result<Value, String>, Vec<Value>, AppState, Uuid) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_endpoint(Arc::clone(&seen), counts, "echo").await;
     let (state, storage, session_id) = gateway_with_plugin_provider(&base_url).await;
@@ -582,7 +582,7 @@ async fn host_call_under(
     )
     .await
     .map_err(|failure| failure.message);
-    let requests = seen.lock().unwrap().bodies.len();
+    let requests = seen.lock().unwrap().bodies.clone();
     (reply, requests, state, session_id)
 }
 
@@ -601,7 +601,7 @@ async fn a_host_completion_for_a_session_is_refused_where_its_topic_disables_the
         refusal.contains("enabled for this session's topic"),
         "{refusal}"
     );
-    assert_eq!(requests, 0);
+    assert!(requests.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -615,7 +615,7 @@ async fn a_host_completion_for_a_session_is_served_where_its_topic_enables_the_p
     )
     .await;
     let reply = reply.unwrap();
-    assert_eq!(requests, 1);
+    assert_eq!(requests.len(), 1);
     assert_eq!(
         (
             reply["input_tokens"].clone(),
@@ -629,6 +629,11 @@ async fn a_host_completion_for_a_session_is_served_where_its_topic_enables_the_p
         1,
         "the call is recorded as the session's completion"
     );
+    assert_eq!(
+        completions[0].metadata["request"]["body"], requests[0],
+        "the record holds the body the endpoint received"
+    );
+    assert_eq!(reply["model"], completions[0].metadata["model"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -642,7 +647,7 @@ async fn a_host_completion_the_endpoint_gave_no_counts_for_says_so() {
     )
     .await;
     let reply = reply.unwrap();
-    assert_eq!(requests, 1);
+    assert_eq!(requests.len(), 1);
     assert_eq!(reply["input_tokens"], Value::Null, "{reply}");
     assert_eq!(reply["output_tokens"], Value::Null, "{reply}");
     let plugin = &recorded(&state, session_id, "plugin_completion").await[0];

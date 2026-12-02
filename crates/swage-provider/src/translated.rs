@@ -137,12 +137,18 @@ impl TranslatedProvider {
         })
     }
 
-    /// One whole completion, for the callers that do not stream.
-    async fn complete_once(&self, request: CompletionRequest) -> Result<Exchange, ProviderError> {
+    /// One whole completion, for the callers that do not stream, with the
+    /// record's account of the body sent.
+    async fn complete_once(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<(Exchange, Value), ProviderError> {
         let url = self.completion_url()?;
         let model = self.model_for(&request);
         let body = self.translator.prepare(&model, &request).await?;
-        Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await
+        let exchange = Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await?;
+        let sent = request_document(self.translator.label(), &model, body);
+        Ok((exchange, sent))
     }
 }
 
@@ -305,7 +311,7 @@ impl LlmProvider for TranslatedProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let Exchange { reply, .. } = self.complete_once(request).await?;
+        let (Exchange { reply, .. }, sent) = self.complete_once(request).await?;
         reject_empty_reply(&reply)?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.unwrap_or_default();
@@ -317,6 +323,8 @@ impl LlmProvider for TranslatedProvider {
             finish_reason: reply.finish_reason,
             provider_stop_reason: reply.provider_stop_reason,
             cost: None,
+            model: None,
+            sent_request: Some(sent),
         })
     }
 
@@ -324,7 +332,7 @@ impl LlmProvider for TranslatedProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let Exchange { reply, .. } = self
+        let (Exchange { reply, .. }, sent) = self
             .complete_once(CompletionRequest {
                 messages: request.messages,
                 model: request.model,
@@ -356,6 +364,8 @@ impl LlmProvider for TranslatedProvider {
             finish_reason: reply.finish_reason,
             cost: None,
             tool_calls,
+            model: None,
+            sent_request: Some(sent),
         })
     }
 

@@ -97,6 +97,8 @@ async fn llm_proxy_completion_through_ipc() {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
+            model: None,
+            sent_request: None,
         })
     });
 
