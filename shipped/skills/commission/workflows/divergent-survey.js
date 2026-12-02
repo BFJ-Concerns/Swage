@@ -6,6 +6,14 @@
 // with the opposite family, then surface a RANKED comparison (never a single
 // winner) for the human and main agent to decide together.
 
+export const meta = {
+  modelRoles: [
+    "workflow.divergent-survey.worker.gpt",
+    "workflow.divergent-survey.worker.claude",
+    "workflow.divergent-survey.proposer.claude"
+  ],
+};
+
 // Worker policy — declared once per family; every agent() call spreads its
 // family's pins. Critique and
 // synthesis work over a decided table, so they hold the resting level, with
@@ -21,8 +29,8 @@ if (typeof run_dir !== "string" || !run_dir.startsWith("/"))
   );
 
 const FAMILY = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium", cwd: run_dir },
-  claude: { model: "claude-opus-5-5", effort: "high", cwd: run_dir },
+  gpt: () => ({ model: workerModel("workflow.divergent-survey.worker.gpt"), effort: "medium", cwd: run_dir }),
+  claude: () => ({ model: workerModel("workflow.divergent-survey.worker.claude"), effort: "high", cwd: run_dir }),
 };
 
 // Run this when an important part's option space has not been walked, or when the
@@ -97,8 +105,8 @@ const opposite = (family) => (family === "gpt" ? "claude" : "gpt");
 // defaults deliberately, not as an economy: a reviewer below the drafting tier
 // previews the weakest reader who will execute the finished text.
 const PROPOSE_OPTS = {
-  gpt: { effort: "high" },
-  claude: { model: "claude-fable-5-1", effort: "high" },
+  gpt: () => ({ ...FAMILY.gpt(), effort: "high" }),
+  claude: () => ({ model: workerModel("workflow.divergent-survey.proposer.claude"), effort: "high", cwd: run_dir }),
 };
 
 // Stage 0 surveys the published theory of the OUTCOME — how outcomes of this kind
@@ -455,7 +463,7 @@ const research = (
     RESEARCH_QUESTIONS.map(({ kind, question }) => () => {
       dispatching(`research:${kind}`, "re-briefed", "each survey question is bounded retrieval on its own; the two questions deliberately look in opposite directions");
       return agent(researchPrompt(question), {
-        ...FAMILY.gpt,
+        ...FAMILY.gpt(),
         schema: researchSchema,
         label: `research:${kind}`,
       }).then((r) => (r ? r.findings.map((f) => ({ kind, ...f })) : []));
@@ -498,8 +506,7 @@ const pairs = await pipeline(
   (item) => {
     dispatching(`propose:${item.family}:${item.i}`, "re-briefed", "every proposer is an independent angle by design — a research-seeded or blank-slate worker that shares no other proposer's context, so the pool diverges");
     return agent(proposePrompt(item.angle, item.findings), {
-      ...FAMILY[item.family],
-      ...PROPOSE_OPTS[item.family],
+      ...PROPOSE_OPTS[item.family](),
       schema: approachSchema,
       label: `propose:${item.family}:${item.i}`,
     });
@@ -511,7 +518,7 @@ const pairs = await pipeline(
     // The critic sees the same findings slice the proposer had, so research-backed
     // evidence is checkable rather than waved through on the citation's say-so.
     return agent(critiquePrompt(approach, item.findings), {
-      ...FAMILY[critic],
+      ...FAMILY[critic](),
       schema: critiqueSchema,
       label: `critique:${critic}:${item.i}`,
     }).then((critique) => ({
@@ -553,7 +560,7 @@ if (JSON.stringify(valid).length > SYNTHESIS_INPUT_BOUND) {
         // Distillation is compression of a single decided pair, not judgement over
         // the table — but alternate the family per pair so neither family's
         // compression is the only view the rankers ever see.
-        ...FAMILY[k % 2 === 0 ? "gpt" : "claude"],
+        ...FAMILY[k % 2 === 0 ? "gpt" : "claude"](),
         schema: synopsisSchema,
         label: `distil:${k}`,
       });
@@ -588,7 +595,7 @@ const syntheses = (
     ["gpt", "claude"].map((family) => () => {
       dispatching(`synthesise:${family}`, "re-briefed", "both families rank the whole table fresh, so the ranking is not one proposer's or critic's read of its own entries");
       return agent(synthesisPrompt(table), {
-        ...FAMILY[family],
+        ...FAMILY[family](),
         schema: synthesisSchema,
         label: `synthesise:${family}`,
       }).then((s) => (s ? { family, ...s } : null));

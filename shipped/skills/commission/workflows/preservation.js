@@ -9,6 +9,13 @@
 // collisions — and run even on a clean scan, sweeping for losses the blind
 // pass missed.
 
+export const meta = {
+  modelRoles: [
+    "workflow.preservation.worker.gpt",
+    "workflow.preservation.worker.claude"
+  ],
+};
+
 // Worker policy — declared once per family; every agent() call spreads its
 // family's pins. Both passes
 // compare given texts (scan for loss, adjudicate against the record): decided
@@ -20,8 +27,8 @@
 // (references/model-selection.md). Pin model and effort together on every
 // call: an unpinned call has no model to ride.
 const FAMILY = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium" },
-  claude: { model: "claude-opus-5-5", effort: "high" },
+  gpt: () => ({ model: workerModel("workflow.preservation.worker.gpt"), effort: "medium" }),
+  claude: () => ({ model: workerModel("workflow.preservation.worker.claude"), effort: "high" }),
 };
 
 // Run this before the sign-off read whenever a run shed something or materially rewrote
@@ -485,7 +492,7 @@ const blind = (
     ["gpt", "claude"].map((family) => () => {
       dispatching(`blind:${family}`, "re-briefed", "the blind pass sees only baseline and candidate by construction; nothing earlier in the run exists for it to continue");
       return agent(blindPrompt(), {
-        ...FAMILY[family],
+        ...FAMILY[family](),
         schema: blindSchema,
         label: `blind:${family}`,
       }).then((b) => (b ? { family, ...b } : null));
@@ -531,7 +538,7 @@ const adjudicate = async (family) => {
   const runs = concernBatches.map((batch, k) => () => {
     dispatching(`adjudicate:${family}:${k}`, "re-briefed", "the sighted pass adjudicates the union of BOTH families' concerns against the record, so a blind reviewer continuing into it would grade its own concerns with its own reasoning still in context — the story the blind pass was kept from confirming");
     return agent(adjudicationPrompt(batch, singleBatch), {
-      ...FAMILY[family],
+      ...FAMILY[family](),
       schema: adjudicationSchema,
       label: `adjudicate:${family}:${k}`,
     });
@@ -540,7 +547,7 @@ const adjudicate = async (family) => {
     runs.push(() => {
       dispatching(`sweep:${family}`, "re-briefed", "the whole-set sweep reads every concern compactly; it runs beside the batched adjudicators rather than after any of them");
       return agent(sweepPrompt(sweepView), {
-        ...FAMILY[family],
+        ...FAMILY[family](),
         schema: adjudicationSchema,
         label: `sweep:${family}`,
       });
@@ -553,7 +560,7 @@ const adjudicate = async (family) => {
     runs.push(() => {
       dispatching(`claims:${family}`, "re-briefed", "the gains direction reads the full claim union against the record on its own worker; it consumes no other pass's output");
       return agent(claimsPrompt(newClaims), {
-        ...FAMILY[family],
+        ...FAMILY[family](),
         schema: adjudicationSchema,
         label: `claims:${family}`,
       });

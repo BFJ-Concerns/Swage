@@ -69,3 +69,25 @@ pub(super) async fn run_arguments(
     object.insert("workerModels".into(), Value::Object(names));
     Ok(args)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::SHIPPED_MODELS;
+
+    #[test]
+    fn shipped_workflow_roles_match_the_model_defaults() {
+        let mut declared = BTreeSet::new();
+        for skill in ["assembly", "commission", "maestro", "research", "shakedown"] {
+            for file in crate::shipped_skills::workflow_files(skill) {
+                swage_workflow::parse_workflow(file.contents)
+                    .unwrap_or_else(|error| panic!("{}: {error}", file.path));
+                let meta = swage_workflow::script_meta(file.contents)
+                    .unwrap_or_else(|error| panic!("{}: {error}", file.path));
+                declared.extend(meta.model_roles);
+            }
+        }
+        assert_eq!(declared, SHIPPED_MODELS.keys().cloned().collect());
+    }
+}

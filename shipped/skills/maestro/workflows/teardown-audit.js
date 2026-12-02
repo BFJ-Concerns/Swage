@@ -5,11 +5,19 @@
 // writes a durable report. Fails closed when the blind sweep produces
 // nothing usable.
 
+export const meta = {
+  modelRoles: [
+    "workflow.teardown-audit.sweep.gpt",
+    "workflow.teardown-audit.sweep.claude",
+    "workflow.teardown-audit.adjudicator.gpt",
+    "workflow.teardown-audit.adjudicator.claude"
+  ],
+};
+
 export const defaults = {
   // Cheap volume for the blind sweep; adjudication compares finished lists
   // against records, so it rides a mid tier. Pinned because per-model effort
   // defaults are uneven.
-  model: "gpt-6-luna",
   effort: "low",
 };
 
@@ -52,12 +60,7 @@ if (typeof reportPath !== "string" || !reportPath.startsWith("/"))
   throw new Error("teardown-audit: reportPath is required and must be an absolute path for the audit report");
 if (auditFamily !== "gpt" && auditFamily !== "claude")
   throw new Error("teardown-audit: auditFamily is required ('gpt' or 'claude') — pass the model family OPPOSITE the seat running the structural phase");
-const SWEEP_OPTS = auditFamily === "gpt"
-  ? {}                                                     // rides defaults: luna/low
-  : { model: "claude-haiku-4-5", effort: "low" };
-const ADJ_OPTS = auditFamily === "gpt"
-  ? { model: "gpt-6.1-sol", effort: "medium" }
-  : { model: "claude-opus-5-5", effort: "medium" };
+const sweepModel = workerModel(`workflow.teardown-audit.sweep.${auditFamily}`);
 const sweeps = Number(args.sweeps) || 3;
 
 // Every dispatch records on the run journal whether it continued a held
@@ -105,7 +108,7 @@ const sweepsOut = (
     Array.from({ length: sweeps }, (_, i) => () => {
       dispatching(`sweep:${i + 1}`, "re-briefed", "blind by construction: each sweeper reads only the repo and the window, never the records or another sweeper's list");
       return agent(sweepPrompt(i + 1, sweeps), {
-        ...SWEEP_OPTS,
+        model: sweepModel,
         schema: capabilitySchema,
         cwd: repo,
         label: `sweep:${i + 1}`,
@@ -127,7 +130,7 @@ if (sweepsOut.every((s) => s.capabilities.length === 0)) {
   dispatching("empty-probe", "re-briefed", "a one-line mechanical read of the diff summary; nothing a sweeper knows would help it, and a sweeper vouching for its own empty account is what the probe exists to avoid");
   const probe = await agent(
     `Run: git -C ${repo} diff --stat ${baseCommit}..${headCommit} | tail -1 — reply with that summary line only.`,
-    { ...SWEEP_OPTS, label: "empty-probe" }
+    { model: sweepModel, label: "empty-probe" }
   );
   if (!/^\s*$|\b0 files? changed/.test(probe || ""))
     throw new Error(
@@ -212,7 +215,8 @@ Then write the full report as markdown to ${reportPath}: a header naming the aud
 
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show a sample answer; the only JSON value in your reply is your actual answer.`,
   {
-    ...ADJ_OPTS,
+    model: workerModel(`workflow.teardown-audit.adjudicator.${auditFamily}`),
+    effort: "medium",
     schema: adjudicationSchema,
     cwd: repo,
     label: "adjudicate",
@@ -227,7 +231,7 @@ if (!adjudication)
 dispatching("report-check", "re-briefed", "the check exists so the report's existence does not rest on the adjudicator's own word; a fresh cheap worker reads the file");
 const reportCheck = await agent(
   `If the file ${reportPath} exists and contains the exact string "${baseCommit}..${headCommit}", reply with the single word OK. Otherwise reply MISSING.`,
-  { ...SWEEP_OPTS, label: "report-check" }
+  { model: sweepModel, label: "report-check" }
 );
 if (!/\bOK\b/.test(reportCheck || ""))
   throw new Error(`teardown-audit: adjudication returned but ${reportPath} is missing or does not name the window — rerun the adjudication stage`);

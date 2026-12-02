@@ -2104,7 +2104,16 @@ mod tests {
             source,
             r#"{"briefPath":"brief.md","worktree":".","commissionPath":"commission.md",
                 "spinePath":"spine.md","verificationPath":"verification.md","unitDir":"unit",
-                "mergePolicy":"direct-merge","annexeConfigPath":"config.toml","proofMode":"mutation"}"#,
+                "mergePolicy":"direct-merge","annexeConfigPath":"config.toml","proofMode":"mutation",
+                "workerModels":{
+                    "workflow.build-verify.builder.gpt":"builder",
+                    "workflow.build-verify.verifier.claude":"verifier",
+                    "workflow.docs-update.writer.claude":"writer",
+                    "workflow.docs-update.verifier.gpt":"verifier",
+                    "workflow.docs-update.landing.gpt":"land",
+                    "workflow.estate-unit.builder.gpt":"builder",
+                    "workflow.estate-unit.verifier.claude":"verifier"
+                }}"#,
             CancellationToken::new(), Some(Arc::clone(&host) as Arc<dyn WorkflowHost>), ScriptCapabilities::default(),
         ).await.expect("pipeline decision run");
         (serde_json::from_str(&output).unwrap(), host)
@@ -3164,7 +3173,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn shipped_triage_workflow_runs_its_unchanged_agentless_calls() {
+    async fn shipped_triage_workflow_dispatches_its_configured_workers() {
         let host = Arc::new(SurfaceHost::new());
         host.agent_outputs.lock().unwrap().extend([
             Ok(json!({
@@ -3182,14 +3191,18 @@ mod tests {
                     "repo":".","commissionPath":"commission.md","spinePath":"spine.md",
                     "retiredPath":"retired.md","ledgerPath":"ledger.md",
                     "obligationsDir":"obligations","tasksPath":"TASKS.md",
-                    "outPath":"proposal.md","waves":1
+                    "outPath":"proposal.md","waves":1,
+                    "workerModels":{
+                        "workflow.triage-wave.proposer.gpt":"proposal-worker",
+                        "workflow.triage-wave.reducer.gpt":"reducer-worker"
+                    }
                 }"#,
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
             )
             .await
-            .expect("unchanged shipped workflow");
+            .expect("shipped workflow");
         assert_eq!(
             serde_json::from_str::<Value>(&output).expect("workflow output"),
             json!({"proposals": 1, "summary": "proposal written", "document": "proposal.md"})
@@ -3198,16 +3211,51 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].agent, None);
         assert_eq!(requests[0].label.as_deref(), Some("propose:0"));
+        assert_eq!(requests[0].model.as_deref(), Some("proposal-worker"));
         assert_eq!(
             requests[0].effort,
             Some(swage_protocol::client::settings::Effort::Low)
         );
         assert_eq!(requests[1].agent, None);
         assert_eq!(requests[1].label.as_deref(), Some("reduce"));
+        assert_eq!(requests[1].model.as_deref(), Some("reducer-worker"));
         assert_eq!(
             requests[1].effort,
             Some(swage_protocol::client::settings::Effort::Medium)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_uses_opposite_family_and_per_run_override() {
+        let host = Arc::new(SurfaceHost::new());
+        WorkflowEngine::new(EngineLimits::default())
+            .execute_hosted(
+                include_str!("../../../shipped/skills/shakedown/workflows/judgement-wave.js"),
+                r#"{
+                    "driverFamily":"gpt",
+                    "findingsRef":"severity vocabulary",
+                    "deep":{"model":"deep-alias","effort":"high"},
+                    "sessions":[{"id":"session","evidenceDir":"/evidence","charter":"fixture","riskTier":"high","sampleSize":1}],
+                    "workerModels":{
+                        "workflow.judge.claude":"opposite-family",
+                        "deep-alias":"deep-override"
+                    }
+                }"#,
+                CancellationToken::new(),
+                Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+            )
+            .await
+            .expect("shipped judgement wave");
+        let requests = host.agent_requests.lock().unwrap();
+        let model_for = |label| {
+            requests
+                .iter()
+                .find(|request| request.label.as_deref() == Some(label))
+                .and_then(|request| request.model.as_deref())
+        };
+        assert_eq!(model_for("sweep:session"), Some("opposite-family"));
+        assert_eq!(model_for("deep:session"), Some("deep-override"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3245,7 +3293,8 @@ mod tests {
                     "briefPath":"brief.md","worktree":".",
                     "commissionPath":"commission.md","verificationPath":"VERIFICATION.md",
                     "unitDir":"unit","mergePolicy":"direct-merge",
-                    "annexeConfigPath":"config.toml","proofMode":"mutation"
+                    "annexeConfigPath":"config.toml","proofMode":"mutation",
+                    "workerModels":{"workflow.estate-unit.builder.gpt":"estate-builder"}
                 }"#,
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),

@@ -101,3 +101,110 @@ async fn inline_run_returns_detached_and_completes_from_recorded_args() {
         Some(serde_json::json!({ "value": 42 }))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
+    use crate::workflow::resumption::resume_workflow_run_record;
+    use crate::workflow::test_support::wait_for_run_state;
+    use serde_json::json;
+    use swage_config::{ModelEndpointConfig, ResolvedConfig};
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let make_state = |installed_id: &str| {
+        let mut config = ResolvedConfig::default();
+        for (key, aliases) in [
+            ("gpt-6.1-sol", vec![]),
+            ("claude-opus-5-5", vec![]),
+            (installed_id, vec!["workflow.judge.claude".to_owned()]),
+            ("one-run", vec!["requested-alias".to_owned()]),
+        ] {
+            config.models.entries.insert(
+                key.into(),
+                ModelEndpointConfig {
+                    provider_id: config.providers.default.clone(),
+                    model_id: key.into(),
+                    aliases,
+                    ..Default::default()
+                },
+            );
+        }
+        AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        )
+    };
+    let (script, _) = storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "test-staffing".into(),
+            description: String::new(),
+            source: r#"
+                export const meta = {
+                    modelRoles: ["workflow.judge.claude", "workflow.judge.gpt"],
+                    argumentSchema: {"type":"object","additionalProperties":false,"properties":{"model":{"type":"string"}}}
+                };
+                return {
+                    installed: workerModel("workflow.judge.claude"),
+                    shipped: workerModel("workflow.judge.gpt"),
+                    requested: workerModel(args.model)
+                };
+            "#
+            .into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+
+    let start = |state| {
+        start_saved_run(
+            State(state),
+            Path(script.id),
+            Json(StartWorkflowRunRequest {
+                args: json!({"model":"requested-alias"}),
+                budget: None,
+            }),
+        )
+    };
+    let completed = |id| {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_run_state(&storage, id, "completed"),
+        )
+    };
+    let Json(first) = start(make_state("installed-first")).await.expect("start");
+    let first = completed(first.id).await.expect("complete");
+    assert_eq!(
+        first.args["workerModels"]["workflow.judge.claude"],
+        "installed-first"
+    );
+    assert_eq!(
+        first.final_output,
+        Some(json!({"installed":"installed-first","shipped":"gpt-6.1-sol","requested":"one-run"}))
+    );
+
+    let changed = make_state("installed-second");
+    let Json(new) = start(changed.clone())
+        .await
+        .expect("start after config change");
+    let new = completed(new.id).await.expect("complete");
+    assert_eq!(new.final_output.unwrap()["installed"], "installed-second");
+
+    storage
+        .update_workflow_run_state(first.id, "interrupted", None, None, None)
+        .await
+        .expect("interrupted state");
+    let interrupted = storage.get_workflow_run(first.id).await.unwrap().unwrap();
+    resume_workflow_run_record(changed, interrupted)
+        .await
+        .expect("resume");
+    let resumed = completed(first.id).await.expect("complete after resume");
+    assert_eq!(resumed.final_output, first.final_output);
+    assert_eq!(resumed.args, first.args);
+}

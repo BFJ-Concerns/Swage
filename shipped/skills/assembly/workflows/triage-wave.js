@@ -4,8 +4,15 @@
 // one document for the orchestrator's judgement. Proposes only — never
 // writes the ledger header or the obligation records.
 
+export const meta = {
+  modelRoles: [
+    "workflow.triage-wave.proposer.gpt",
+    "workflow.triage-wave.reducer.gpt"
+  ],
+};
+
 export const defaults = {
-  model: "gpt-6-luna",
+  model: workerModel("workflow.triage-wave.proposer.gpt"),
   effort: "low",
 };
 
@@ -102,7 +109,7 @@ Write the merged document to ${outPath} as markdown:
 
 Do not write to ${ledgerPath} — the proposal is judged and landed by the orchestrator, never by this workflow. Reply with a three-line summary of the document you wrote.`,
   {
-    model: "gpt-6.1-sol",
+    model: workerModel("workflow.triage-wave.reducer.gpt"),
     effort: "medium",
     cwd: repo,
     label: "reduce",

@@ -5,6 +5,13 @@
 // session's reconciliation beat: material findings, reopen-prompts for
 // challenged decisions, traceability gaps, and a held-findings count.
 
+export const meta = {
+  modelRoles: [
+    "workflow.draft-review.worker.gpt",
+    "workflow.draft-review.worker.claude"
+  ],
+};
+
 // Worker policy — declared once per family; every agent() call spreads its
 // family's pins. The lens,
 // the draft, and the settled decisions decide most of the attack's path, and
@@ -15,8 +22,8 @@
 // flagship (references/model-selection.md). Pin model and effort together on
 // every call: an unpinned call has no model to ride.
 const FAMILY = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium" },
-  claude: { model: "claude-opus-5-5", effort: "high" },
+  gpt: () => ({ model: workerModel("workflow.draft-review.worker.gpt"), effort: "medium" }),
+  claude: () => ({ model: workerModel("workflow.draft-review.worker.claude"), effort: "high" }),
 };
 
 // Run this shortly before the sign-off read, scaled by the size of the change.
@@ -264,7 +271,7 @@ const raw = (
     lensRuns.map((r) => () => {
       dispatching(`attack:${r.family}:${r.i}`, "re-briefed", "one fresh attacker per lens and family: an attacker sharing another lens's context would attack through that lens too, and the per-lens performance the reconciliation reads would blur");
       return agent(attackPrompt(r.lens), {
-        ...FAMILY[r.family],
+        ...FAMILY[r.family](),
         schema: findingSchema,
         label: `attack:${r.family}:${r.i}`,
       }).then((res) => (res ? { family: r.family, lens: r.lens, ...res } : null));
@@ -306,7 +313,7 @@ const treeMerge = async (family) => {
       batches.map((batch, k) => () => {
         dispatching(`merge:${family}:${k}`, "re-briefed", "the merge consolidates a given finding set on a fresh worker: an attacker curating its own findings would keep them");
         return agent(mergePrompt(batch), {
-          ...FAMILY[family],
+          ...FAMILY[family](),
           schema: mergeSchema,
           label: `merge:${family}:${k}`,
         });
@@ -326,7 +333,7 @@ const treeMerge = async (family) => {
           if (group.length === 1) return Promise.resolve(group[0]);
           dispatching(`remerge:${family}:${round}:${k}`, "re-briefed", "a re-merge combines partials each of which a different worker produced; no single merger holds more than its own batch");
           return agent(remergePrompt(group), {
-            ...FAMILY[family],
+            ...FAMILY[family](),
             schema: mergeSchema,
             label: `remerge:${family}:${round}:${k}`,
           });

@@ -5,6 +5,13 @@
 // with severe findings converged by autonomous fix rounds before the
 // triage hold. Acceptance is inverted: the tests are the deliverable.
 
+export const meta = {
+  modelRoles: [
+    "workflow.estate-unit.builder.gpt",
+    "workflow.estate-unit.verifier.claude"
+  ],
+};
+
 export const defaults = {
   // Builders ride the flagship GPT tier at low effort. The builder is one
   // held worker — restatement, build, fix rounds and a warm landing are
@@ -15,7 +22,7 @@ export const defaults = {
   // are the cross-family verifiers, pinned per call; the verifier is held
   // too, so every re-verification returns to the reader that ran the
   // estate demonstration.
-  model: "gpt-6.1-sol",
+  model: workerModel("workflow.estate-unit.builder.gpt"),
   effort: "low",
 };
 
@@ -227,7 +234,7 @@ Reply with a single JSON value conforming to the schema. Reason first if you nee
 // builder's session, then continued for every re-verification, so the
 // estate demonstration it ran is what it re-runs against the fix delta.
 const verifier = await session({
-  model: "claude-opus-5-5", effort: "medium", cwd: worktree, label: "verifier",
+  model: workerModel("workflow.estate-unit.verifier.claude"), effort: "medium", cwd: worktree, label: "verifier",
 });
 dispatching("verify", "re-briefed", "cross-family verification is independent by design: a fresh reader of the opposite family, sharing nothing with the builder's session; its re-verifications continue this worker");
 let verdict = await send(verifier, verifyPrompt(null, null), { schema: findingsSchema, label: "verify" });
