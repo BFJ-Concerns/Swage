@@ -70,9 +70,10 @@ pub async fn save_security_settings(
     let _config_update = state.config_updates.lock().await;
     let prior = resolved.reading(state).await?;
 
-    let mut partial = read_partial(resolved.config_path()).await?;
+    let level = scope_level(&resolved.scope);
+    let mut partial = read_partial(resolved.config_path(), &level).await?;
     apply_overrides(&mut partial, &request);
-    write_partial(resolved.config_path(), &partial).await?;
+    write_partial(resolved.config_path(), &level, &partial).await?;
 
     if resolved.scope == SettingsScope::Install {
         apply_to_active_config(state, &partial);
@@ -410,7 +411,7 @@ impl ResolvedScope {
         let mut layers = Vec::with_capacity(self.files.len());
         let mut overlays = Vec::new();
         for (index, (scope, path)) in self.files.iter().enumerate() {
-            let partial = read_partial(path).await?;
+            let partial = read_partial(path, &scope_level(scope)).await?;
             layers.push((scope.clone(), overrides_from_partial(&partial)));
             if index > 0 {
                 overlays.push(partial);
@@ -794,18 +795,42 @@ fn snapshot_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::validation(format!("invalid security settings: {error}"))
 }
 
-async fn read_partial(path: &Path) -> Result<swage_config::PartialConfig, ApiError> {
+/// The configuration level a scope's own file is read at.
+fn scope_level(scope: &SettingsScope) -> swage_config::HierarchyLevel {
+    match scope {
+        SettingsScope::Install => swage_config::HierarchyLevel::Global,
+        SettingsScope::Topic { .. } => swage_config::HierarchyLevel::Topic,
+        SettingsScope::Agent { .. } => swage_config::HierarchyLevel::Agent,
+    }
+}
+
+/// A scope's own file, read as the configuration loader reads it. A file
+/// the loader would refuse is refused here as well, so a save never
+/// rewrites it without the parts it does not know.
+async fn read_partial(
+    path: &Path,
+    level: &swage_config::HierarchyLevel,
+) -> Result<swage_config::PartialConfig, ApiError> {
     if !path.exists() {
         return Ok(swage_config::PartialConfig::default());
     }
     let body = tokio::fs::read_to_string(path)
         .await
         .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?;
-    toml::from_str(&body)
-        .map_err(|error| ApiError::validation(format!("failed to parse config: {error}")))
+    swage_config::validation::parse_and_validate_at_level(&body, path, level).map_err(invalid_file)
 }
 
-async fn write_partial(path: &Path, partial: &swage_config::PartialConfig) -> Result<(), ApiError> {
+fn invalid_file(problems: Vec<swage_config::ConfigProblem>) -> ApiError {
+    let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    ApiError::validation(format!("invalid settings: {}", problems.join("; ")))
+}
+
+/// Write a scope's own file once the loader would read it back.
+async fn write_partial(
+    path: &Path,
+    level: &swage_config::HierarchyLevel,
+    partial: &swage_config::PartialConfig,
+) -> Result<(), ApiError> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
             ApiError::validation(format!("failed to create config directory: {error}"))
@@ -813,6 +838,8 @@ async fn write_partial(path: &Path, partial: &swage_config::PartialConfig) -> Re
     }
     let body = toml::to_string_pretty(partial)
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
+    swage_config::validation::parse_and_validate_at_level(&body, path, level)
+        .map_err(invalid_file)?;
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         swage_client::runtime::write_atomically(&path, body.as_bytes())
@@ -849,6 +876,27 @@ mod tests {
             root.path().to_path_buf(),
         );
         (state, storage, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_the_loader_refuses_is_neither_saved_over_nor_trimmed() {
+        let (state, _, root) = fixture().await;
+        let path = root.path().join("config.toml");
+        let body = "[misspelt_section]\nmember = 1\n";
+        std::fs::write(&path, body).unwrap();
+        let error = save_security_settings(
+            &state,
+            SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"require_approval": []})).unwrap(),
+        )
+        .await
+        .expect_err("the loader refuses the unknown section, so the save does too");
+        assert!(
+            error.message().contains("misspelt_section"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -978,7 +1026,9 @@ mod tests {
             Ok(result) => result.unwrap(),
             Err(_) => security_save.await.unwrap(),
         }
-        let partial = read_partial(&path).await.unwrap();
+        let partial = read_partial(&path, &swage_config::HierarchyLevel::Global)
+            .await
+            .unwrap();
         assert_eq!(
             partial.runtime.tools.as_ref().unwrap().max_output_bytes,
             Some(123_456),
