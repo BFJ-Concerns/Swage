@@ -130,23 +130,21 @@ command refused.
 
 ## Start a conversation
 
-The agent picker appears on the front door's **New session** control and,
-in the draft composer's toolbar before the first message is sent. It lists the
-scope's effective agent definitions, including the shipped default
-(**Swage default**) and any operator-authored definitions visible to the
-topic. A session without a topic lists the global definitions.
-Select an agent, type a message, and submit: the gateway creates the
-conversation bound to that agent definition and navigates to it immediately.
-The agent a session runs under is part of every conversation read, so the
-governing definition is visible before the first message.
+The agent picker appears on the front door's **New session** control and
+in the draft composer's toolbar. It lists **Swage default** and the authored
+definitions visible in the selected scope. In a session without a topic,
+general-scope definitions hide global definitions with the same id.
+
+Choose the agent before you send the first message or attach a text file or
+folder. Either action creates the conversation with the selected agent and
+opens it. The conversation shows which agent it runs under.
 
 If only the shipped default is available (a fresh install with no
 operator-authored definitions), the picker has one entry and the choice is
 automatic.
 
 **+ New** in the conversation list or the channel's session bar opens a draft
-in the same scope. Choose the agent in the draft before sending the first
-message.
+in the same scope.
 
 [Agents and permissions](agents-and-permissions.md#what-agents-are-available)
 covers what the registry contains and how topic-scoped definitions shadow

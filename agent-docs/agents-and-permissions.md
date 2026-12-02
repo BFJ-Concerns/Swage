@@ -32,8 +32,9 @@ and replaced by Settings saves — then overlays the agent definition on top:
 
 1. Instructions are appended to the configuration's `instructions`
    (`apply_agent_definition` in `turn/configuration.rs`).
-2. Tool permissions are intersected — allow sets are intersected, deny sets are
-   unioned. A malformed overlay is logged and ignored (the config's own grants
+2. `allow` lists intersect by literal entries before bundle expansion.
+   A wildcard list defers to the other list. `deny` lists are unioned.
+   A malformed overlay is logged and ignored (the config's own grants
    stand).
 3. `declared_skills` is replaced by the definition's skills; `output.schema`
    and `output.max_retries` are replaced only when the definition sets them.
@@ -101,10 +102,11 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. `bundles` maps bundle
-names to tool-name arrays — it must be present (use `{}` when no custom
-bundles are needed). The overlay intersects with the config cascade's
-grants, so it can only narrow what the config allows. Fields not shown
+`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
+in the configuration cascade, which supplies the bundle definitions used
+to check tool permissions.
+
+Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`) are
 optional.
 
@@ -222,9 +224,10 @@ When the request was honoured as-is, `clamped_to` and `note` are `null`.
 A fresh installation includes **Swage default** (`gateway`) and **Memory
 curator** (`memory-curator`). The curator is visible in agent settings but
 is not selectable for a new session. The new-session picker offers the default
-and authored definitions visible in the selected scope. Global definitions
-are visible without a topic; a topic also sees its own definitions, which
-shadow global ones with the same id.
+and authored definitions visible in the selected scope. Topic definitions
+shadow global definitions with the same id in that topic. General-scope
+definitions shadow global definitions with the same id in sessions without a
+topic.
 
 `GET /api/agent-definitions` lists the general scope;
 `GET /api/topics/{topicId}/agent-definitions` lists a topic's effective
@@ -329,10 +332,10 @@ order:
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
-   pauses for the operator's decision. Unattended turns (scheduled, channel,
-   workflow-worker, delegated) run with `approval_prompts_enabled = false`
-   (`swage-agent/src/config.rs`), which pre-approves every gate, so they
-   proceed on grants alone.
+   pauses for the operator's decision. Turns with
+   `approval_prompts_enabled = false` pass tool and hook review automatically.
+   Out-of-grant location requests go to the request judge and are refused if
+   no judge is configured.
 4. **Allow.** Return `Allowed`.
 
 `require_approval` entries never grant access — they only gate tools already
@@ -388,9 +391,9 @@ preventing a shared bundle label from smuggling a wider definition):
    through their respective bundles. Set-intersection produces the effective
    allow. Wildcard on either side defers to the other.
 2. **Deny union.** The bound's denies are appended.
-3. **Worker approval pruning.** The worker's own `require_approval` entries
-   are explicitly filtered to only tools in the effective allow set — unlike
-   the agent-definition overlay, where inert entries simply remain.
+3. **Worker approval pruning.** A restricted bound keeps only the worker's
+   `require_approval` entries for tools in the resulting allow set. A wildcard
+   bound leaves the worker's existing entries in place.
 4. **Bound approval carry-forward.** The bound's `require_approval` entries
    are expanded through the bound's own bundles and carried onto the worker
    for any tool that is (a) in the effective allow set and (b) not already
@@ -507,7 +510,8 @@ are not confined by the bubblewrap and Landlock layers described here.
 The bubblewrap child's environment is cleared and rebuilt from a named
 list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings, git's configuration-file selectors) plus what the
-policy adds; no provider credential crosses. The child's agent loop
+policy adds. Explicit names in `sandbox.environment_passthrough` are copied
+when present, including provider credential variables. The child's agent loop
 (`swage-sandbox/src/agent_loop.rs`) serves tool calls only and sends no
 completion request. The sandbox IPC defines one (`LlmRequest`/`LlmResponse`,
 the `sandbox` schema), which the host answers through `HostLlmHandler`, but
@@ -800,8 +804,9 @@ recorded in the audit trail.
 
 ### Selection lifetime
 
-A session draws its variant the first time it reaches a location, records
-that decision, and keeps it for the rest of its life. Configuration changes
+On first use, the gateway selects and records the session's variant for
+that location. It reuses the recorded choice on later turns. If the record
+cannot be read or written, the default serves. Configuration changes
 — the global switch, a location's `enabled` flag, a `forced_variant` — bind
 only for sessions that reach the location after the change; a session that
 already recorded a selection keeps serving it.
@@ -976,8 +981,8 @@ prompts, briefings, skills — is rendered afresh from its sources.
 ### Wall-triggered succession
 
 A session that keeps hitting walls continues on a successor built from a blind
-diagnosis, regardless of the context's size. Two triggers are checked within the
-6 most recent finished turns:
+diagnosis, regardless of the context's size. Swage checks two triggers across the six most recent turns in
+`TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state.
 
 - 3 failures of the identical tool call (same tool, same arguments) anywhere in
   that window, or
@@ -989,14 +994,13 @@ signal is reported.
 The successor replaces the older history with the ordinary conversation
 summary (written fresh each time under the selected
 `prompts.succession_summary` instructions, so work unrelated to the walls is
-kept) followed by the diagnosis synthesis (`turn/succession.rs`). Each
-turn runs on such a successor while the walls remain among its recent turns:
+kept) followed by the diagnosis synthesis (`turn/succession.rs`).
 
 - **Reuse:** a turn whose recent walls match the set its predecessor's
   diagnosis answered carries that diagnosis again rather than writing a new
   one.
-- **Restoration:** a turn with no wall left in the recent window gets its full
-  history back.
+- **Restoration:** once the checks find no wall, the turn uses full history
+  unless the ordinary compaction threshold is exceeded.
 
 The diagnosis readers and the synthesis are selected by model catalogue entry
 or alias, resolved as ordinary turns resolve a model. When unset, the session's
@@ -1008,7 +1012,8 @@ exceeds the threshold.
 
 Transient provider failures — rate limits, timeouts, HTTP 5xx responses,
 malformed streams, and connection errors — do not trigger wall succession.
-Provider refusals of the agent's request count as walls.
+A provider refusal sets the turn state to `Refused` and leaves the window
+unchanged.
 
 The compaction record carries strategy `succession-degradation` and includes a
 diagnosis record with the walls answered and each model call's stage, model,

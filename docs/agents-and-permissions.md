@@ -16,9 +16,9 @@ character — its instructions, model preference, tool permissions,
 skills, and optional output schema. Each definition carries a stable `id`
 that sessions reference.
 
-Definitions can be **global** or **topic-scoped**. A topic-scoped definition
-with the same id as a global one shadows it within that topic, so the same
-agent id can behave differently per topic without requiring separate ids.
+Definitions can be **global** or limited to a topic or the general scope.
+Within a scope, a definition with the same id takes precedence over the
+global definition.
 
 ### How the overlay works
 
@@ -30,9 +30,11 @@ The overlay:
 
 - **Instructions** are appended after the configuration's own instructions
   (the merged `instructions/` content), extending them.
-- **Tool permissions** are intersected with the config's grants. This can
-  only narrow what the config allows, never widen it: the effective allow set
-  is the intersection of both sides, and denies from either side stand.
+- **Tool permissions** can only narrow the config's grants. A wildcard
+  allow list defers to the other list. Otherwise Swage keeps the names
+  that appear in both lists before expanding bundles. For example,
+  `browsing` on one list and `browser_navigate` on the other have no name
+  in common. Denies from either side stand.
 - **Skills** are set directly from the definition. **Output schema** and
   **output retry limit** replace the configuration's only when the
   definition sets them; left empty, the configuration's stand.
@@ -119,10 +121,9 @@ A complete creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. The `tool_permissions` object carries
-`allow`, `deny`, and `bundles`. `bundles` maps bundle
-names to tool-name arrays — it must be present (use `{}` when no custom
-bundles are needed). The overlay intersects with the config cascade's
-grants, so it can only narrow what the config allows, never widen it.
+`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
+in the configuration cascade, which supplies the bundle definitions used
+to check tool permissions.
 An explicit `require_approval` field is refused before saving, including
 an empty list. Set approval requirements in the config files.
 Optional fields not shown above include `model_id`, `skills`,
@@ -222,9 +223,11 @@ cannot be selected for a new session. A shipped workflow's internal roles
 are not standalone agent definitions.
 
 After a reload, the new-session picker lists the default plus authored
-definitions visible in the selected scope. Without a topic, it offers global
-definitions; a topic also sees its own definitions, which hide global ones
-with the same id. The `agent_id` field when creating a conversation selects
+definitions visible in the selected scope. Topic sessions use their topic's
+definitions alongside global ones. Sessions without a topic use general-scope
+definitions alongside global ones. In either case, a definition in the
+selected scope hides a global definition with the same id.
+The `agent_id` field when creating a conversation selects
 the default or a visible authored definition; other choices are refused.
 
 ## Operator guidance (`AGENTS.md`)
@@ -327,8 +330,9 @@ permission config in a fixed order:
    If no match is found, the call is rejected.
 3. **Approval check.** In an attended session, if the tool matches a
    `require_approval` entry, the call pauses for human approval before
-   proceeding. Unattended scheduled, channel, workflow-worker, and delegated
-   turns auto-approve gates for calls that passed the deny and allow checks.
+   proceeding. Unattended turns pass tool and hook review automatically.
+   A request beyond the turn's location grants needs approval from the
+   request judge. If no judge is configured, Swage refuses the request.
 4. **Allowed.** The call proceeds.
 
 Because the allow gate precedes the approval check, `require_approval`
@@ -372,13 +376,14 @@ two that both sides agree on survive.
 
 Dispatch-bound intersection also handles approval requirements:
 
-- The worker's own `require_approval` entries are pruned to only tools in the
-  effective allow set — an explicit filtering step, unlike the agent-definition
-  overlay, which refuses an explicit approval field before saving.
-- The dispatcher's approval demands carry forward onto the worker for any
-  tool that is in the effective allow set and not already approval-gated.
-  A tool the dispatcher could only use with approval cannot run approval-free
-  in a worker it dispatched.
+- If the dispatcher's allow list is restricted, Swage keeps only the worker's
+  `require_approval` entries for tools in the resulting allow set. A wildcard
+  dispatcher leaves the worker's existing entries in place, including any for
+  tools the worker cannot call.
+- The dispatcher adds approval requirements for tools in the resulting allow
+  set that the worker's policy does not already require approval for. An
+  attended worker pauses for a decision. An unattended worker passes tool
+  review automatically.
 
 ### Audit record
 
@@ -805,15 +810,15 @@ model ids). A save applies without restarting the gateway.
 
 ## Experimentation controls
 
-Swage can run alternative implementations behind a stable surface — a
-different context assembly, a different working-norms text — selecting one
-per session and recording every decision in the audit trail. The
-`[experimentation]` section of `config.toml` governs this.
+Swage can select alternative implementations per session, such as a
+different context assembly or working-norms text. The `[experimentation]`
+section of `config.toml` governs the selection.
 
 ### Selection lifetime
 
-A session draws its variant the first time it reaches a location, records
-that decision, and keeps it for the rest of its life. Configuration changes
+On first use, the gateway selects and records the session's variant for
+that location. It reuses the recorded choice on later turns. If the record
+cannot be read or written, the default serves. Configuration changes
 — the global switch, a location's `enabled` flag, a `forced_variant` — bind
 only for sessions that reach the location after the change; a session that
 already recorded a selection keeps serving it.
@@ -981,8 +986,9 @@ established rather than restating what the context already says.
 ### Wall-triggered succession
 
 A session that keeps hitting walls continues on a successor built from a
-blind diagnosis, regardless of how large the context is. Two triggers are
-checked within the six most recent finished turns:
+blind diagnosis, regardless of how large the context is. Swage checks two
+triggers across the six most recent completed, incomplete, failed or
+interrupted turns.
 
 - Three failures of the identical tool call (same tool, same arguments)
   anywhere in that window, or
@@ -993,12 +999,12 @@ The first trigger takes precedence when both are present.
 When walls trigger succession, separate readers each examine part of the
 history to locate what went wrong, and a synthesis combines their reports.
 The successor carries the ordinary summary of the older conversation, so what
-it established is kept, followed by that diagnosis. While the walls remain in the recent window:
+it established is kept, followed by that diagnosis.
 
 - A turn whose walls match the set the previous diagnosis answered carries
   that same diagnosis again, without repeating the model calls.
-- A turn whose recent window no longer shows any wall gets its full history
-  back.
+- Once the checks find no wall, the turn uses full history unless the
+  ordinary compaction threshold is exceeded.
 
 The diagnosis models are selected by model catalogue entry or alias, resolved
 the same way as ordinary turns resolve a model. When neither key is set, the
@@ -1011,4 +1017,4 @@ context record.
 
 Transient provider failures (rate limits, timeouts, HTTP 5xx responses,
 malformed streams, and connection errors) do not trigger wall succession.
-Provider refusals of the agent's request do count.
+A refused turn also leaves the window unchanged.

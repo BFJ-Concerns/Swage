@@ -29,12 +29,12 @@ A run progresses through these states:
 | `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
 | `parked` | A long timer tore the engine down. The wake loop relaunches it when the timer is due. |
 
-Three entry points create runs — an HTTP endpoint with inline source
-(`POST /api/topics/{id}/workflow-runs`), an HTTP endpoint referencing a saved
-script (`POST /api/workflow-scripts/{id}/runs`), and a programmatic launcher
-used by agent dispatch — and all converge on a shared `start_run` path that validates the
-budget, checks an active-run cap of four, and persists the
-run record before launching. The cap is a soft admission gate on `start_run`
+Start a run over HTTP with inline source
+(`POST /api/topics/{id}/workflow-runs`) or a saved script
+(`POST /api/workflow-scripts/{id}/runs`). Agent dispatch and a saved workflow
+configured for the turn graph's succession slot also start runs. These paths
+share `start_run`, which validates the budget, checks an active-run cap of
+four, and persists the run record before launching. The cap is a soft admission gate on `start_run`
 callers: child runs created through composition and resumed runs bypass it,
 and concurrent `start_run` calls race the async mutex without serialisation.
 
@@ -97,16 +97,14 @@ the default.
 
 ### Agent calls
 
-`agent(prompt, options)` makes a synchronous (awaited) call and returns the
-agent's output. When a call supplies `schema` and every validation attempt is
-exhausted, it returns `null`; provider, turn, budget, and other call failures
-still throw. `agentStart(prompt, options)` dispatches a call and returns a
-handle immediately — the handle's `.done`, `.session`, `.result`, and
-`.workingDirectory` fields update on completion, with the same `null` result
-for schema exhaustion. `workingDirectory` is the host-resolved directory where
-the child ran, including a provisioned isolated worktree. `wait({ watches,
-timerMs })` races a set of handles against a journalled timer: the first handle
-to complete or the timer to fire wins, and the result says which.
+Await `agent(prompt, options)` to get the agent's output. `agentStart(prompt, options)` dispatches a call
+and returns a handle immediately. Await its `.result` promise to get the same
+result as `agent()`. On success the handle sets `.done` and updates
+`.session` and `.workingDirectory` from the response. The latter is the
+host-resolved directory where the child ran, including a provisioned isolated
+worktree. `wait({ watches, timerMs })` races a set of handles against a
+journalled timer and reports the first handle to complete or the timer
+when it fires first.
 
 The optional `tools` array narrows a fresh worker call to the named tools. It
 is intersected with the worker's effective grants and therefore cannot grant
@@ -161,8 +159,10 @@ in source order, and the final schema-valid value wins. A model may reason
 through provisional values before delivering its result, so the extractor
 tolerates surrounding text and intermediate candidates rather than requiring
 the response to be pure JSON. When no value passes validation after the
-configured attempts (`maxAttempts`, counting the first), the call returns `null` for `agent()`, or
-the handle's `.result` is `null` for `agentStart()`.
+configured attempts (`maxAttempts`, counting the first), `await agent(...)`
+and `await handle.result` both yield `null` by default. With `identity: true`,
+they yield an envelope with `output: null` and a `failure` message. Provider,
+turn, budget and other call failures reject the promise.
 
 ### Model fallback
 
@@ -193,8 +193,9 @@ checked against the floor.
 ### Composition
 
 `workflow(name, args)` calls a child workflow. It is only available when the
-run's `composition` capability is enabled, and child runs always have
-composition disabled — bounding nesting to one level.
+run's `composition` capability is enabled. Child runs have composition
+disabled, so nesting stops after one level. Each child receives a copy of
+the parent's budget settings and spends against its own ledger.
 
 ### Utilities
 
@@ -215,13 +216,11 @@ broken call is never reported as a failed worker slot.
 
 ## Journal and replay
 
-The journal is the mechanism that makes runs durable. Every host call follows
-a write-ahead pattern: an intent row is created in status `started` before the
-work begins, and the row is settled to `completed`, `failed`, or `cut_short`
-when the work finishes. `cut_short` means the run's own end stopped the
-entry's work — distinct from `failed`, which is the work's own failure. If
-the gateway crashes between intent and settlement, the row is still `started`
-on resume and the work is re-executed.
+The gateway stores a `started` intent before a journalled host call begins.
+It settles the row as `completed` or `failed`. When cancellation
+settles an open entry, the gateway stores it as `failed` with termination
+metadata and shows it as `cut_short` in the run detail. If the gateway crashes
+before settlement, replay re-executes work whose row is still `started`.
 
 ### Sequence numbering
 
@@ -285,9 +284,16 @@ to 4).
 Token budgets can be partitioned by provider route. The `per_route` map on
 `WorkflowBudget` assigns each named provider entry its own ceiling
 (`max_total_tokens`) and optional closing reserve (`reserved_closing_tokens`).
-Every agent call is admitted against the ledger for its resolved provider
-route: calls on one entry never consume another entry's allowance. Routes
-without a `per_route` entry fall back to the top-level `max_total_tokens`.
+An agent call uses the ledger for its resolved provider route when one is
+configured. Routes without a `per_route` entry share the top-level ledger.
+
+For an explicit route entry, admission checks settled spend against the
+working limit (`max_total_tokens - reserved_closing_tokens`). If a call
+finds the working limit reached and a closing reserve is configured, Swage
+records wind-down and refuses that call with `BudgetWindDownError`. Later
+calls on the route are checked against the closing limit.
+`budgetSnapshot()` reports these route balances. Only an agent call can
+start wind-down on an explicit route.
 
 Declared fallback models that resolve to a routed provider entry are admitted
 against that entry's ledger, not the primary model's. A call whose usage is
@@ -296,8 +302,8 @@ unavailable adds no tokens; it counts in its ledger's
 every later new call against that ledger is refused with
 `BudgetUsageUnavailableError`.
 
-`budgetSnapshot()` returns per-route balances in its `per_route` map when
-per-route budgets are configured. Each entry reports `spent`, `remaining`,
+`budgetSnapshot()` returns balances for configured routes in its
+`per_route` map. Each entry reports `spent`, `remaining`,
 `closing_remaining`, and `usage_unavailable_calls`. The terminal budget record
 at run completion carries the same per-route breakdown.
 
@@ -309,9 +315,9 @@ call's route.
 
 ### Wind-down
 
-Each new working-partition agent call reserves one equal share of the working
-partition per declared `max_agent_calls`, or per `max_concurrent_agent_calls`
-slot when no total call count is declared. The reservation is an admission
+On the top-level ledger, each new working-partition agent call reserves one
+equal share of the working partition per declared `max_agent_calls`, or per
+`max_concurrent_agent_calls` slot when no total call count is declared. The reservation is an admission
 estimate; the call's actual token usage replaces it at settlement. After
 wind-down, closing-partition calls use a larger estimate computed from the full
 `max_total_tokens` ceiling rather than the working partition's share — shrinking
@@ -351,7 +357,7 @@ accumulated replay credit.
 `{spent, remaining, working_remaining, closing_remaining, winding_down,
 per_route, usage_unavailable_calls}` — and is the only budget function safe
 for branching, because replay returns the recorded reading. The `per_route`
-field appears when per-route budgets are configured. The synchronous
+map is empty when there are no explicit route budgets. The synchronous
 `budget.spent()` and `budget.remaining()` read live counters that reflect
 end-state values during replay, so branching on them would produce
 non-deterministic results.
@@ -418,7 +424,8 @@ script's criteria to decide whether a parked or waiting lead should wake:
 
 The pending events ride along in the response, so a waking script can ground
 its next decision without a second read. Gate evaluations are journalled — a
-replayed gate returns its recorded verdict.
+replayed gate returns its recorded verdict. The gate's model call runs
+outside the workflow's agent-call budget.
 
 After acting on a wake, `deliverEvents(upToSeq)` stamps the consumed events as
 delivered up to a sequence number, preventing them from triggering future gates.
@@ -460,11 +467,11 @@ hash would change and replay would fail with a non-deterministic-call error.
 
 ## Cancellation
 
-Cancelling a workflow stops the script while it runs or waits for a host
-call. The workflow record moves to `cancelled`.
-
-For parked runs, which have no engine to signal, `cancel_run` directly sets
-the state to `cancelled` in storage.
+Cancelling a running workflow stops the script while it runs or waits for a
+host call. Finalisation records the ending and settles open journal entries
+as cut short. If the run is still parked, the gateway writes the account,
+settles open entries and changes the state to `cancelled` in one transaction.
+An interrupted run needs to resume before it can be cancelled.
 
 ## Failure attribution and handover records
 
@@ -520,13 +527,13 @@ tell the story of one worker from dispatch to settlement.
 
 ### Dispatch record
 
-Every agent call records a dispatch before any provider work begins. The
-dispatch captures the prompt, the agent definition, the requested model and
-effort (before the turn resolves them), the provisioned placement (directory
-and write access), the call-scoped tool grants after intersection with the
-dispatching context's authority, and the resolved attempts — one per attempt
-the call ran, each stamped with the model, effort, session, thread, and turn
-the attempt actually used. A call interrupted by a crash and re-dispatched
+Swage records a dispatch before provider work begins for an admitted agent
+call. A call refused before dispatch, for example by the effort floor,
+has no dispatch record. The dispatch captures the prompt, agent definition,
+requested model and effort, working directory and write access, and
+call-scoped tool grants after applying the dispatcher's permissions. It also
+shows each attempt that opened. The model, effort, session, thread and turn are filled
+in as the attempt resolves. A call interrupted by a crash and re-dispatched
 on replay records both attempts, so the record keeps the interrupted work
 rather than only the attempt that settled.
 
@@ -567,9 +574,8 @@ A call's termination records how the worker ended:
 - **`unsettled`** — nothing ever recorded an outcome for this worker — the
   run's end left no process alive to settle it.
 
-The `cut_short` status also appears on the journal entry itself — the entry
-settles as `cut_short` rather than `failed`, keeping the run's own end
-distinct from a worker failure.
+The run detail projects the journal status as `cut_short` when the entry
+carries that termination.
 
 ### Liveness stamps
 
@@ -595,8 +601,8 @@ reading the worktree's state through the worktree host.
 
 When a run ends, the gateway assembles a terminal account — a single record
 of what ended it, where every worker stood at that moment, and what completed
-work survived. The account is absent while the run is still going; it appears
-the moment the run reaches a terminal state.
+work survived. The gateway writes the account before updating the run state,
+so it can appear before the terminal state does.
 
 ### How a run ended
 
@@ -650,8 +656,9 @@ Three places expose the terminal account:
 When a run ends without returning, the worker directories its account names
 are retained: the gateway claims them from the worktree host before recording
 the account, so from the moment a reader can find them nothing takes them
-away — not the gateway's shutdown, not the next one's startup sweep. A run
-that returned reclaims its workers' directories normally.
+away — not the gateway's shutdown, not the next one's startup sweep.
+When a run returns successfully, the gateway cleans up its remaining managed
+worktrees. A completed worker's changed isolated worktree stays on disk.
 
 A stale cancellation — a parked cancellation that loses to a resumed run —
 withdraws only its own retention claim. If the resumed run returned, the

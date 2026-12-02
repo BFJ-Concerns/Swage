@@ -26,6 +26,8 @@ Creation paths (all converge on the internal `start_run`):
 - `start_saved_run` — HTTP, resolves a saved script's head version.
 - `GatewayWorkflowLauncher::start_by_name` — programmatic, from agent
   dispatch. Carries `dispatch_bound_agent_ids`.
+- `run_saved_workflow_for_slot` — starts a saved general-scope workflow by
+  name for the turn graph's succession slot.
 
 The `start_run` path checks an active-run cap of 4 and rejects new
 runs when the cap is reached. Child runs created via
@@ -99,8 +101,8 @@ override, but `undefined` at the call site falls back to the default.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `agent(prompt, options?)` | `Promise<Value>` | Synchronous (awaited) agent call. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
-| `agentStart(prompt, options?)` | Handle | Fire-and-forget dispatch. Handle has `.done`, `.session`, `.result`, `.label`, and `.workingDirectory` after completion; the latter is the host-resolved child directory, including a provisioned isolated worktree. Accepts the same options as `agent()`. |
+| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
+| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory` and a `.result` promise. On success it sets `.done` and updates the continuation token and host-resolved working directory from the response. Accepts the same options as `agent()`. |
 | `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
@@ -115,7 +117,9 @@ override, but `undefined` at the call site falls back to the default.
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. Per-route balances appear when `per_route` budgets are configured. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The `per_route` map is empty without explicit route budgets. |
+| `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
+| `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
 | `budget.remaining()` | `number \| undefined` | Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
@@ -135,7 +139,7 @@ wrong shape throws `InvalidAgentOptionError` before a worker spawns.
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
 | `model` | catalogue id or alias | the resolved default | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
-| `effort` | `none` `minimal` `low` `medium` `high` `xhigh` `max` | the model's default | Requested effort, mapped to what the model serves. |
+| `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
 | `timeoutMs` | number | none | Per-call deadline. |
 | `cwd` | path string | none (no placement; the worker resolves its own working directory) | Worker directory; must lie within the dispatching context's granted roots. |
@@ -200,8 +204,9 @@ non-overlapping JSON value is validated against the schema in source order;
 the final schema-valid value wins. A model may reason through provisional
 values before delivering its result, so extraction tolerates surrounding
 text and intermediate candidates. When no value passes validation after
-`maxAttempts` attempts (the first plus `maxAttempts - 1` retries), the call returns `null` (for `agent()`) or the
-handle's `.result` is `null` (for `agentStart()`).
+`maxAttempts` attempts (including the first), `await agent(...)` and
+`await handle.result` yield `null` by default. With `identity: true`, they
+yield the identified envelope with `output: null` and `failure.message`.
 
 ### Held workers
 
@@ -288,9 +293,10 @@ out and fails the run — it is never swallowed as a `null` worker slot.
 
 ### Composition bounds
 
-`ScriptCapabilities { delivery: bool, composition: bool }`. Child runs
-have `composition: false`, bounding nesting to one level. `delivery`
-defaults to `false`; controlled by the script's delivery grant.
+`ScriptCapabilities { delivery: bool, composition: bool, captured_sources: bool }`.
+Child runs have `composition: false` and receive separate copies of the
+parent's budget settings. `delivery` and `captured_sources` default to
+`false` and are controlled by their respective workflow grants.
 
 ## Journal and replay
 
@@ -334,8 +340,10 @@ the script sees as `NondeterministicCallError` (the host-error name map in
 |---|---|
 | `completed` | Return the recorded result without re-executing. Concurrent calls wait for completion-order release. |
 | `failed` | Return the recorded error without re-executing. |
-| `cut_short` | The run's own end stopped this entry's work (distinct from `failed`, which is the work's own failure). Treated as a terminal record on replay. |
-| `started` | The original run crashed between intent and settlement. Re-execute the work and settle the existing entry. |
+| `started` | Work remains unsettled, for example after a crash between intent and settlement. Re-execute the work and settle the existing entry. |
+
+The wire projection shows `cut_short` for entries with `CutShort` termination
+metadata. Cancellation writes that metadata on a row stored as `failed`.
 
 ### Completion-order preservation
 
@@ -348,13 +356,15 @@ rank, preserving the original interleaving for deterministic scripts.
 
 | Kind | Source | Notes |
 |---|---|---|
-| `agent_call` | `agent()` / `agentStart()` | Spawned on semaphore. Cancellation errors are NOT settled (re-executed on resume). |
+| `agent_call` | `agent()` / `agentStart()` | Spawned on semaphore. Interruption can leave the entry `started` for replay. Explicit cancellation finalisation attempts to settle every still-started entry as failed with `run_cancelled` termination, projected as `cut_short`. |
 | `effect` | `deliver()` | Carries `idempotency_key` and `effect_kind`. Recovery uses `recover_started_effect`. |
 | `log` / `phase` | `log()` / `phase()` | Fire-and-forget. Immediately completed with `null`. |
 | `workflow_call` | `workflow()` | Child runs found by `(parent_run_id, parent_seq)` to avoid duplicates. |
 | `timer` | `wait()` | Three-state lifecycle: started → completed (timer won via `confirm_timer`) or stays started (timer lost via `abandon_timer`). |
 | `event` | `postEvent()` / `deliverEvents()` | Event posts and delivery stamps. |
-| `gate` | `gate()` | Wake-gate evaluations, spawned like agent calls. |
+| `gate` | `gate()` | Wake-gate evaluations. Model calls run outside agent-call accounting. |
+| `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
+| `captured_sources` | `capturedSources()` | Records the source-list reading. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
 | `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
@@ -392,20 +402,26 @@ Each entry in `per_route` names a provider entry and carries its own
 | `reserved_closing_tokens` | `Option<u64>` | Closing reserve for this route. Requires `max_total_tokens` on the same entry and cannot exceed it. |
 
 Every agent call is admitted against the ledger governing its resolved
-provider route. When a route has a `per_route` entry, calls on that route —
-including declared fallbacks that resolve to it — are admitted against
-that entry's ceiling. Routes without a `per_route` entry fall back to the
-top-level `max_total_tokens`.
+provider route. Routes without a `per_route` entry share the top-level
+ledger. Declared fallbacks are checked against the ledger for their route.
+
+An explicit route ledger checks settled spend without reserving tokens per
+call. If admission finds `spent >= max_total_tokens - reserved_closing_tokens`
+and a closing reserve is configured, it records `wind_down`, latches
+`closing_limit = spent + reserved_closing_tokens` and refuses that call with
+`BudgetWindDownError`. Subsequent admissions check settled spend against
+`closing_limit`. `budgetSnapshot()` reports explicit route balances without
+latching their wind-down.
 
 When usage is unavailable for a call (the provider reported no token counts),
 no tokens are charged. The governing ledger's `usage_unavailable_calls`
 counter (the route's, or the top-level one) increments, its balances read
 as unknown, and every later fresh call against that ledger is refused with
-`BudgetUsageUnavailableError`. Route exhaustion refuses new calls on that route with `BudgetExceededError`
-without affecting other routes.
+`BudgetUsageUnavailableError`. Exhausting a ledger with no closing allowance
+left refuses new calls on that ledger with `BudgetExceededError`.
 
-`budgetSnapshot()` returns per-route balances in a `per_route` map when
-per-route budgets are configured. Each entry reports `{spent, remaining,
+`budgetSnapshot()` reports balances for explicit routes in its `per_route`
+map. Each entry reports `{spent, remaining,
 closing_remaining, usage_unavailable_calls}`. The terminal budget record
 written at run completion carries the same per-route shape.
 
@@ -417,18 +433,17 @@ matches a call.
 
 ### Two partitions
 
-The budget is carved from `max_total_tokens`:
+The working partition funds ordinary agent calls. The closing partition
+funds calls after wind-down. The limits for each ledger are:
 
-- **Working partition**: `max_total_tokens - reserved_closing_tokens`.
-  Funds ordinary agent calls.
-- **Closing partition**: `reserved_closing_tokens`. Funds agent calls
-  after wind-down.
+- Working allowance of `max_total_tokens - reserved_closing_tokens`
+- Closing allowance of `reserved_closing_tokens`
 
 ### Wind-down trigger
 
-Wind-down latches when a new agent call or a `budgetSnapshot()` finds
-the working partition's remaining capacity has dropped below one
-per-call reservation estimate. The trigger:
+On the top-level ledger, wind-down latches when a new agent call or a
+`budgetSnapshot()` finds that the working partition's remaining capacity
+has dropped below one per-call reservation estimate. The trigger:
 
 1. Computes `working_limit = limit - reserve`.
 2. Computes `committed = spent + working_reserved + closing_reserved`.
@@ -480,7 +495,8 @@ Per-call reservation estimate: `token_reservation_per_call(limit, budget)`
 computes `(limit / calls).max(1)` where `calls` is `max_agent_calls`
 when set **and non-zero**, otherwise
 `max(max_concurrent_agent_calls.unwrap_or(4), 1)`. The final `.max(1)`
-clamp ensures every admitted call reserves at least one token.
+clamp gives calls on the capped top-level ledger a reservation of at least
+one token.
 
 Working-partition calls pass `limit = max_total_tokens - reserved_closing_tokens`
 (the working partition's share). After wind-down, closing-partition calls
@@ -504,7 +520,7 @@ A timer parks the run when all four hold:
 3. No host work is outstanding (`in_flight == 0`).
 4. No host command is queued or deferred (`ParkRefusal::QueuedCommand`).
 
-Conditions 2–4 are the park guard (`Parking::try_park`), which `hold()`
+Conditions 2–4 are the park guard (`RunParking::try_park`), which `hold()`
 and `awaitEvent()` also pass through; a hold additionally refuses to park
 while an answered concurrent sibling hold has not yet reached the script.
 When the guard refuses, the engine stays up and watches the wait in
@@ -619,8 +635,8 @@ script's criteria:
 The events ride along in the response so a waking script can ground the
 lead without a second read.
 
-Gate evaluations are journalled — a replayed gate returns its recorded
-verdict.
+Gate evaluations are journalled. Replay returns the recorded verdict. Gate
+model calls run outside workflow agent-call accounting.
 
 ### Event delivery
 
@@ -656,8 +672,10 @@ The isolate checks the cancellation token while waiting on a host call.
 Its watchdog checks the same token to stop running JavaScript, including a
 loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
-`cancel_run` cancels the token. For parked runs (no engine to signal),
-it directly sets state to `cancelled` in storage.
+`cancel_run` signals the engine for an active run. For a run that is still
+parked, `try_cancel_parked_workflow_run` writes the terminal account, settles
+open entries and sets `cancelled` in one transaction. An `interrupted` run
+must resume before it can be cancelled (HTTP 409).
 
 ## Failure attribution and handover records
 
@@ -754,7 +772,7 @@ a worker that dies mid-run still leaves evidence of the call it was serving.
 | `requested_effort` | `Option<Effort>` | The effort the call named, before the turn resolved it. |
 | `placement` | `Option<WorkflowWorkerPlacementRecord>` | Where the worker runs (`path`, `can_write`), once provisioned. |
 | `grants` | `Option<Vec<String>>` | Call-scoped tool grants after intersection with the dispatching context's authority. `None` means the call narrowed nothing. |
-| `attempts` | `Vec<WorkflowAgentCallResolution>` | Every attempt the call ran, oldest first. Each records the resolved `model`, `effort`, `session_id`, `thread_id`, and `turn_id`. A call interrupted and re-dispatched by replay has more than one attempt. Empty until the first turn resolves. |
+| `attempts` | `Vec<WorkflowAgentCallResolution>` | Opened attempts, oldest first, with cause and opening time. The `model`, `effort`, `session_id`, `thread_id` and `turn_id` fields are optional and can be empty on an unresolved attempt. Re-dispatch after interruption opens another attempt. |
 
 The dispatch record is written (`record_workflow_call_dispatch`) once the
 call has been resolved and admitted, before its worker starts. A call
@@ -849,8 +867,8 @@ it in the journal result.
 
 When a run ends, the gateway assembles a `WorkflowRunTerminalAccount` —
 a single record of what ended it, where every worker stood, and what
-work survived. It is absent while the run is still going and present
-from the moment the run reaches a terminal state.
+work survived. The engine supervisor persists the account before updating
+the run state. Readers can observe an account with a non-terminal state.
 
 Primary source: `crates/swage-protocol/src/client/workflow.rs`
 (`WorkflowRunTerminalAccount` and its children);
@@ -940,9 +958,10 @@ recording the account, so from the moment a reader can find them nothing
 takes them away — not this gateway's shutdown, not the next one's
 startup sweep.
 
-A run that returned reclaims its workers' directories with the rest of
-its scaffolding. The `retained_placements` function returns an empty
-list for a `returned` ending and every named placement otherwise.
+After a successful return, cleanup reclaims remaining managed worktrees.
+`WorktreeHost::finish` deregisters a changed isolated worktree and leaves it
+on disk. `retained_placements` returns an empty list for a `returned` ending
+and every named placement otherwise.
 
 A stale cancellation — a parked cancellation that loses to a resumed
 run — withdraws only its own retention claim. When the resumed run

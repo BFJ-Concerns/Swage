@@ -109,13 +109,12 @@ for how trusted workspace guidance layers into the instruction chain
 
 ## Start a conversation with a chosen agent
 
-The agent picker — on the front door's **New session** control, and in the
-composer until the first message — lists the scope's effective agent
-definitions: the shipped default (`"gateway"`, display name **Swage
-default**) plus any operator-authored definitions visible to the topic, or
-the global ones for the general scope. Selecting an agent and submitting the
-first message creates a conversation bound to that definition and navigates
-to it immediately.
+The front door's **New session** control and the draft composer offer the
+shipped default (`gateway`, **Swage default**) and authored definitions visible
+in the selected scope. General-scope definitions shadow global definitions
+with the same id in sessions without a topic. Choose the agent before sending
+the first message or attaching a text file or folder. Either action creates
+the conversation with the selected `agent_id` and opens it.
 
 The picker queries `GET /api/topics/{topicId}/agent-definitions`, or
 `GET /api/agent-definitions` for the general scope. The `agent_id` field of

@@ -64,26 +64,21 @@ unpaired so the page can ask to pair. A device's link
 itself with its registered shared token, and the gateway refuses the link
 without it.
 
-Whatever the binding, a page on another site cannot drive the gateway. A
-WebSocket, or a request that changes anything, that a browser marks as
-made by another site's page is refused. Where the browser sends
-`Sec-Fetch-Site`, that header decides, and no page can set it. Browsers send
-it only to an `https` or loopback address, never on a WebSocket, and not to
-a page loaded over plain HTTP by another machine's name or address. Without
-it, a request is judged by its `Origin` against the address the request was
-sent to (`Host`, or a proxy's `X-Forwarded-Host`). So that a proxy which
-rewrites `Host` cannot make that comparison refuse the gateway's own page,
-the page marks its requests as its own. It presents a token on each socket
-it opens, read from the gateway (`/api/page-token`); the gateway makes the
-token anew at each start, and another site's page cannot read it. On every
-other request that can change something, the page sets the
-`x-swage-page-request` header, which another site's page cannot send. The
-gateway's own page is served however it was reached: directly, by another
-machine's name, through a proxy, in the desktop app, or from the frontend's
-development server. A proxy must pass `Origin`, `Sec-Fetch-Site`, the
-socket's `page_token` query and the `x-swage-page-request` header on
-unchanged. The command line, devices and channels send no `Origin` and are
-served as before.
+On any binding, the same-origin check applies to WebSocket upgrades and
+requests other than `GET`, `HEAD` and `OPTIONS` that carry an `Origin`.
+The gateway accepts the web UI's `page_token` on a socket or
+`x-swage-page-request` header on other changing requests. The UI reads the
+socket token from `/api/page-token`, and the gateway generates a new one
+at each start. Without a recognised page marker, the gateway accepts
+`Sec-Fetch-Site` values of `same-origin` or `none`. If that header is absent,
+it compares the host and port in `Origin` with `Host` or
+`X-Forwarded-Host`. A request that fails the check receives a 403.
+
+A proxy must pass `Origin`, `Sec-Fetch-Site`, the socket's `page_token`
+query and the `x-swage-page-request` header through unchanged. If the proxy
+connects to Swage over loopback or from the gateway's bound address, pairing
+does not protect clients behind that proxy. Restrict access at the proxy
+itself.
 
 The gateway generates the token on its first start, in `gateway-token` in
 the data root, readable only by its owner. A client gets it by pairing
@@ -147,15 +142,14 @@ is no direct page-editing interface — every change runs through the curator.
 
 ## Operator history
 
-The operator history pane shows a timeline of configuration changes,
-variant selections, and assembly decisions, all read from the gateway's
-local audit trail, above the audit record itself: every event the trail
-holds, filterable by session, entity and event kind. Among them is each
-tool call that ran (`tool_call`), with its arguments and result, and each
-completion the gateway asked a model provider for (`completion`), with the
-model, why it stopped — a response cut off at its length limit included —
-the tokens used and what it returned. Both name the session they ran in, and
-an entry that returned something shows it as text under "What it returned".
+The operator history pane shows the local **Audit record** first, with
+filters for session, entity and event kind. Recorded tool calls
+(`tool_call`) show their arguments and result. Recorded model completions
+(`completion`) show the model, stop reason, token usage and returned content,
+including responses that hit the output limit. Both name the session they
+ran in. An entry with returned content shows it under **What it returned**.
+The configuration, variant selection and assembly sections follow the audit
+record.
 
 Each configuration change entry names the changed fields with their prior
 and new values. Nested settings appear by their path — for example,
@@ -173,9 +167,9 @@ omitted or warned about. A turn that never reached context assembly has no
 report, and the panel says so.
 
 The inspector fetches its data from `GET /api/turns/{id}/context`. The
-gateway stores each turn's assembly report as a JSON snapshot in the
-database when the turn runs, so the report reflects what the agent actually
-saw, not a reconstruction.
+gateway writes the assembly report as a JSON snapshot while the turn runs.
+The inspector shows the saved report and refreshes it while the turn is
+running.
 
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
@@ -263,6 +257,7 @@ Which protocols accept images, and which URL forms they accept:
 | Anthropic | Yes | Any `https` or `data:` URL |
 | Google | Yes | `data:` URLs (carried inline) and Google File API URIs; ordinary web URLs are refused |
 | Codex | No | — |
+| Plugin | No | — |
 
 When an image is present, each adapter converts it to the provider's native
 wire format — a typed content array for Chat Completions, an `input_image`
@@ -278,11 +273,12 @@ material to work from. A PNG or JPEG image (chosen, or pasted into the message
 field) goes with the next message as an [image attachment](#image-attachments).
 A text file, and each text file of a chosen folder, is registered at once as
 the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. A folder brings in at
-most 500 files; files in hidden directories, empty files, files over 1 MB and
-files that are not text are skipped, and the composer says how many. The list
-under the message field shows the session's active material, and **Remove**
-archives one.
+name or, for a folder, by its path within the folder. The composer skips
+files with any path segment starting with a dot. It rejects the whole folder
+if more than 500 files remain, before checking their size or content. For
+an accepted folder it skips empty files, files over 1 MiB and decoded files
+containing a NUL character. The list under the message field shows the
+session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
@@ -563,9 +559,9 @@ user or an agent — reaches every open catalogue live, without a reload.
 Annotations are notes attached to individual modules of a surface. Each note
 carries a body and optional tags. Updating an annotation replaces its body
 and tags together; the prior text is preserved in the surface's provenance
-trail. Deleting an annotation removes it permanently. The surfaces pane
-offers all three: **Add note** on a module, and **Edit** and **Remove** on
-each note.
+trail. **Remove** deletes the live annotation. The audit event for the
+deletion retains its prior body and tags. The surfaces pane has **Add note**
+on each module and **Edit** and **Remove** on each note.
 
 ### Surface addresses
 
@@ -780,8 +776,9 @@ An operator can also close a device's connection from the gateway side with
 `DELETE /api/presence/devices/{id}`, which disconnects the device
 immediately.
 
-Every connect, disconnect, invocation, and settlement lands in the audit
-trail under the device's ID.
+The gateway records device connections, disconnections, invocations and
+settlements under the device's ID on a best-effort basis. A failed audit
+write can leave a gap.
 
 ### Cancellation
 
@@ -879,15 +876,13 @@ thread as a delegation notice.
 
 ## API error contract
 
-Every failed HTTP response from a client-surface route carries the same
-shape: a JSON object with `code` (a machine-readable identifier) and
-`message` (a human-readable explanation). A path under `/api/` that matches
-no route is one exception: it returns a bare `404 Not Found` with no body.
-A query string the route cannot parse — `GET /api/sessions?archived=maybe`,
-say — is the other: it is refused with a `400 Bad Request` and a plain-text
-message, before the route's own error handling runs. The code is the contract a client branches on;
-the HTTP status is a mechanical projection of the code, never an independent
-decision.
+Gateway API errors use a JSON object with a machine-readable `code` and
+a human-readable `message`. For these errors, the code determines the HTTP
+status. Clients also need a fallback for an error response without this
+object. An unmatched `/api/` path returns an empty 404. An invalid query
+such as `GET /api/sessions?archived=maybe` can return a plain-text 400.
+If the masking middleware fails to read a response body, it returns an
+empty 500.
 
 The code vocabulary is defined as an enum in the protocol crate. Each code
 names exactly one HTTP status:
@@ -915,8 +910,7 @@ This contract is exhaustive: every gateway error variant maps to a code, so a
 new kind of failure chooses its code at the point it is defined. Body-parsing
 rejections — malformed JSON, wrong content type, unrecognised fields — answer
 in the same shape, with the message naming the rejected field where
-applicable. A client that reads only the JSON body loses nothing the HTTP
-status would have told it.
+applicable.
 
 The Rust client parses the body into a typed error variant; the frontend has
 an `ApiError` class that extracts the code. The generated TypeScript client
@@ -925,8 +919,8 @@ raises `ApiError` on any non-ok response.
 ## API reference
 
 The [OpenAPI document](../crates/swage-protocol/schema/client-openapi.json)
-describes a subset of the client API. It does not include secret operations;
-use the [credential reference](#provider-credentials) for those requests. The
+describes a subset of the client API, including `GET /api/secrets`. See the
+[credential reference](#provider-credentials) for registration requests. The
 [JSON Schemas](../crates/swage-protocol/schema/) describe the client,
 hosting, device and channel contracts. HTTP failures follow the
 [API error contract](#api-error-contract).
@@ -1002,9 +996,9 @@ Other useful recipes:
 
 The experimental source build uses Cargo directly. After installing the
 [rusty_v8 build prerequisites](https://github.com/denoland/rusty_v8#building-from-source),
-run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. No source build
-has been verified to complete on any target, so expect to work through build
-failures of your own; the prebuilt archive is the supported path.
+run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
+`v8` crate to compile V8 from source. The prebuilt archive is pinned for
+`x86_64-unknown-linux-gnu`.
 
 ## Client-side route handling
 
@@ -1014,16 +1008,18 @@ library, workflow runs and settings.
 
 When the browser navigates to a conversation URL that is already the active
 conversation — the common case for back/forward navigation — the router skips
-the full conversation load. Instead, it runs a lightweight existence check to
-confirm the conversation has not been deleted. If it has, the router clears
-the active conversation and shows a "not found" notice. If the check fails
+replacing the conversation in view. It fetches the conversation to check
+that it still exists and discards the result. If the conversation
+is missing, the router clears it and shows a "not found" notice. If the check fails
 transiently (a network error, a momentary 503), the router keeps the
 conversation in place rather than evicting working state.
 
 For a conversation URL that is not the currently active one, the router loads
-it normally. A 404 falls back to the root with a notice; other errors
-propagate. When a scope was in view, the composer stays open in it so the
-next message starts a fresh session there; otherwise the front door serves.
+it normally. A missing conversation reached through a stale link opens
+the front door with a notice. If an in-page selection returns 404 while a
+conversation is open, the UI displays the error and restores the open
+conversation's URL. Other load errors also display a message and restore
+the open conversation's URL, or the front door if none was open.
 
 ## Hosted documentation
 
@@ -1074,11 +1070,11 @@ for the configuration keys.
 
 ## Gateway tools
 
-The gateway ships a set of built-in tools that agents call during turns. Most
-tools execute directly in the gateway process, bypassing the bubblewrap sandbox
-(`requires_device_execution: true` in the `Tool` trait). The exception is
-`shell`, which runs through the sandbox when one is available;
-`python_execute` runs its programs under the turn's sandbox itself.
+For a session on the local device, most built-in tools execute in the gateway
+process. `shell` uses the turn's sandbox when available. `python_execute`
+starts in the gateway and runs the program under the turn's sandbox.
+For a session targeting a paired device, the gateway dispatches tool calls
+to that device.
 
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `file_list`,
 `file_search`, `shell`, and `python_execute`.
@@ -1185,17 +1181,18 @@ working directory at `.swage/tool-output/` and reports relative paths.
 
 ### Plugins
 
-A plugin is a package — a directory holding a `plugin.toml` manifest and the
-script it names — installed from Settings → Plugins by its path on the
-gateway's host, or through `POST /api/plugins`. The manifest declares the
+A plugin is a package directory with a `plugin.toml` manifest and either a
+script or a process command. Install it by its path on the gateway host
+under **Settings → Plugins** or through `POST /api/plugins`. The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
-`swage.complete`; `context`, to compose a turn's context), the secrets it holds and, optionally, the function it is a
-variant of. Each install is a new revision under the data root's `plugins/`
+`swage.complete`; `context`, to compose a turn's context), the secrets it
+holds and, optionally, the function it is a variant of. The host for slot
+and hook handlers refuses `swage.callTool` even with the `tools` grant. Each install is a new revision under the data root's `plugins/`
 directory; the revision serving now, every earlier one, and the install and
 enablement events are in the audit trail.
 
-The plugin's script runs in a V8 isolate of its own inside the gateway,
+A script plugin runs in a V8 isolate of its own inside the gateway,
 with its own heap and execution-time limits and no ambient access: it
 registers a handler per tool with `swage.provide.tool(name, handler)`, and
 reaches the session only through the host API — `swage.callTool(name,
@@ -1284,9 +1281,9 @@ installed variant over the shipped part —
 forced_variant = "my-summariser"
 ```
 
-— experimentation off keeps the named filler, and every draw is recorded
-like any other variant decision. A session's recorded choice serves while
-it is still the named filler or a candidate for the scope; a choice that is
+Experimentation off keeps the named filler. It also serves if the
+selection record cannot be read or written. A session's recorded choice
+serves while it is still the named filler or a candidate for the scope; a choice that is
 neither — the variant disabled since, the revision's filler changed — gives
 way to the named filler, and the turn's record says why.
 
@@ -1483,10 +1480,11 @@ failure.
 
 ### The turn graph
 
-The turn pipeline is a versioned graph the gateway's kernel executes. Its
-declaration names the turn's steps in order — `context_program`,
-`succession`, `tool_dispatch`, `curator`, `judge` — and what fills each:
-`builtin` (the kernel's own implementation), `plugin` (an installed plugin
+The turn graph is a versioned declaration of which implementation fills each
+slot in the turn pipeline. The gateway looks up `context_program`,
+`succession`, `tool_dispatch`, `curator` and `judge` at fixed points in the
+pipeline. Changing the order of the declared slots has no effect on when
+they run. A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
 that provides the slot with `swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
 input as its arguments and its return value as the step's output). It also

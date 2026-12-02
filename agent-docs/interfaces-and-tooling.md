@@ -53,15 +53,12 @@ settings save, the security save and that per-turn comparison hold
 
 ## Requests from another site's page
 
-`crates/swage-gateway/src/same_origin.rs` refuses, with 403 and whatever the
-binding, a WebSocket upgrade or any request but `GET`, `HEAD` and `OPTIONS`
-that another site's page made. A request with no `Origin` (the CLI, devices,
-channels, scripts) is never refused. The browser's `Sec-Fetch-Site` decides
-where present (`same-origin` and `none` served). Browsers send it only to an
-`https` or loopback address, so a page loaded over plain HTTP by another
-machine's name or address has none, and a WebSocket handshake never has it.
-Without it, `Origin` must match `Host` or `X-Forwarded-Host`, unless the
-gateway's page marks the request as its own:
+`crates/swage-gateway/src/same_origin.rs` checks a request with `Origin` if
+it upgrades to WebSocket or uses a method other than `GET`, `HEAD` or
+`OPTIONS`. It first accepts the gateway page's markers below. Otherwise it
+accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`. If
+`Sec-Fetch-Site` is absent, the authority of `Origin` must match `Host` (or
+the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 
 - A socket presents this run's page token as `page_token` in its query. The
   token is made at each gateway start, kept in memory (`page_token.rs`), and
@@ -77,7 +74,10 @@ gateway's page marks the request as its own:
   on every method but `GET`.
 
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
-`page_token` query and the header on unchanged.
+`page_token` query and the header through unchanged. Pairing admission uses
+the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
+from loopback or the gateway's bound address is exempt from pairing on every
+forwarded request. Enforce downstream access at that proxy.
 
 ## Settings memory view
 
@@ -151,8 +151,11 @@ opens `TurnContextInspector.svelte`, which fetches
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
 `report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
-`{ "turn_id": ..., "report": ... }`. 404 means no snapshot exists for that
-turn.
+`{ "turn_id": ..., "report": ..., "running": ... }`. A 404 means no snapshot
+exists for that turn. The handler reads turn state before the snapshot.
+When `running` is true, the inspector refetches after two seconds. It fetches
+once more after a turn first seen running reports `running: false`, to pick
+up final record writes.
 
 The inspector panel displays:
 
@@ -297,6 +300,7 @@ accepts:
 | `Anthropic` | Yes | `AnyUrl` | `{"type":"image","source":{"type":"url","url":"…"}}` for URLs; `{"type":"image","source":{"type":"base64","media_type":"…","data":"…"}}` for `data:` URLs |
 | `Google` | Yes | `InlineOrHostedFile` — `data:` URLs (carried as `inlineData`) and Google File API URIs (`https://generativelanguage.googleapis.com/…`, carried as `fileData.fileUri`); arbitrary web URLs are refused at intake | `inlineData` blob or `fileData` reference |
 | `Codex` | No | — | App Server integration; assembled text only |
+| `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
 `ContentPart::ImageUrl` to the wire body. Turn admission resolves the
@@ -320,11 +324,12 @@ material to work from. A PNG or JPEG image (chosen, or pasted into the message
 field) goes with the next message as an [image attachment](#image-attachments).
 A text file, and each text file of a chosen folder, is registered at once as
 the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. A folder brings in at
-most 500 files; files in hidden directories, empty files, files over 1 MB and
-files that are not text are skipped, and the composer says how many. The list
-under the message field shows the session's active material, and **Remove**
-archives one.
+name or, for a folder, by its path within the folder. The composer skips
+files with any path segment starting with a dot. It rejects the whole folder
+if more than 500 files remain, before checking their size or content. For
+an accepted folder it skips empty files, files over 1 MiB and decoded files
+containing a NUL character. The list under the message field shows the
+session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
@@ -619,8 +624,9 @@ module grain — there is no per-surface or intra-module positioning.
 displaced text survives in the surface's provenance trail.
 
 Deleting an annotation returns `DeleteSurfaceAnnotationResponse { deleted:
-true }`. The delete is permanent — there is no soft-delete or archive. The
-surfaces pane (`SurfacesPane.svelte`) exposes create, update
+true }` and removes the live annotation. The `surface_annotation_deleted`
+audit event retains `prior_body` and `prior_tags`. The surfaces pane
+(`SurfacesPane.svelte`) exposes create, update
 (`store.updateAnnotation` → `PUT /api/surface-annotations/{id}`) and delete.
 
 ### Surface addresses
@@ -859,8 +865,9 @@ The operator can close a device's connection from the gateway side with
 `DELETE /api/presence/devices/{id}`, which disconnects the device and marks
 it disconnected.
 
-Every connect, disconnect, invocation, and settlement lands in the audit
-trail under the device's id.
+The gateway records device connections, disconnections, invocations and
+settlements under the device's ID on a best-effort basis. A failed audit
+write can leave a gap.
 
 ## Gateway lifecycle
 
@@ -884,15 +891,12 @@ found, writes recovery metadata and reports it as already running.
 
 ## Wire error contract
 
-Every failed HTTP response from a client-surface route carries
-`{"code":"<snake_case>","message":"…"}` — the `ApiErrorBody` type
-(`swage-protocol::client::error`). An `/api/` path that matches no route
-returns a bare `404` with no body (the frontend fallback in
-`swage-gateway/src/assets.rs`). Query strings are the other exception:
-handlers extract them with axum's own `Query` extractor, not the
-error-mapping `Json` and `Path` wrappers in `swage-gateway/src/error.rs`, so
-an unparseable query (`GET /api/sessions?archived=maybe`) is refused with
-axum's `400` and a plain-text body rather than an `ApiErrorBody`.
+A gateway `ApiError` returns `{"code":"<snake_case>","message":"…"}`
+(`ApiErrorBody` in `swage-protocol::client::error`). Handle non-JSON and
+empty error bodies as well. The frontend fallback returns an empty 404 for
+an unmatched `/api/` path. Axum's `Query` extractor can return a plain-text
+400 for an invalid query such as `GET /api/sessions?archived=maybe`. Response
+masking returns an empty 500 if it cannot read the body.
 
 ### ErrorCode enum
 
@@ -940,8 +944,8 @@ Handlers construct refusals through `ApiError` rather than hand-built bodies.
 
 The published client OpenAPI reference is
 [`client-openapi.json`](../crates/swage-protocol/schema/client-openapi.json).
-It covers a subset of client routes; secret operations are not included.
-See [Provider credentials](#provider-credentials) for those requests.
+It covers a subset of client routes, including `GET /api/secrets`.
+See [Provider credentials](#provider-credentials) for registration requests.
 JSON Schema contracts for the client, hosting, device and channel surfaces
 are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
 HTTP failures use the [wire error contract](#wire-error-contract).
@@ -958,7 +962,7 @@ Most logic is Rust, but `xtask` shells out for some checks (e.g.
 | Recipe | What it runs |
 |---|---|
 | `just check-gate` | The seven static stages below; no tests |
-| `just check` | `cargo check --workspace` + frontend type check (`npm run check`) |
+| `just check` | `cargo check --workspace --all-targets` + frontend type check (`npm run check`) |
 | `just test` | Full test suite with failure aggregation (see below) |
 | `just verify` (alias: `just ci`) | `check-gate`, then the test and projection stages below; the gate CI runs |
 
@@ -972,7 +976,7 @@ Stages 8–9 run regardless; their results are combined.
 | 1 | Tracked-local-state check (`scripts/check-tracked-local-state.sh`) | Yes |
 | 2 | Tracker-tag check (`xtask/src/tracker_tags.rs`, `check_tracker_tags`) | Yes |
 | 3 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
-| 4 | Type check (`cargo check --workspace` + frontend) | Yes |
+| 4 | Type check (`cargo check --workspace --all-targets` + frontend) | Yes |
 | 5 | Frontend design-token check | Yes |
 | 6 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
 | 7 | Clippy (`-D warnings`) | Yes |
@@ -1015,7 +1019,11 @@ to a conversation behaves as follows:
   notice. On transient failure (non-404), the conversation is kept and the
   error is swallowed.
 - **Different conversation:** calls `selectConversation`, which fully loads
-  it. On 404, falls back to root. On other errors, the error propagates.
+  it. A stale link that returns 404 falls back to root with a not-found
+  notice. A 404 from in-page selection while a conversation is open, or
+  another load error, calls `onNavigationError`. In the web app this
+  displays the error and restores the open conversation's URL, or root
+  if none is open.
 
 Route changes propagate `notFound` state to the UI, so the "conversation not
 found" notice appears for `popstate`-triggered navigations and initial surface
@@ -1047,6 +1055,14 @@ successfully:
 - A call stopped with its turn: status `"cancelled"`.
 - A call that ran but whose result could not be recorded: `"tool call ran,
   but its result could not be recorded"` with status `"result_unavailable"`.
+
+Long completed results replay as a preview with `bytes`, `sha256` and an
+optional `full_result_ref`. When the reference is present and the current
+turn offers `tool_result_read`, the replay note gives the retrieval call.
+Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
+note says the preview is the extent available in the turn. The replay note
+depends on the reading turn's tool set and is generated when history is
+assembled.
 
 When a tool-call result cannot be recorded (the settlement write fails),
 the turn ends as `Failed` — the result is not silently dropped.
@@ -1090,6 +1106,24 @@ visible. A failed turn offers **Retry** in the web UI.
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
 
+## Turn graph
+
+The active revision specifies the fillers for fixed kernel slots. Declaration
+order leaves slot execution order unchanged. The `succession` slot can use a
+saved workflow from the general scope. Hook attachments have their own order.
+
+| Request | Response and behaviour |
+|---|---|
+| `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number and all recorded revisions. |
+| `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph}`). The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
+| `GET /api/turn-graph/revisions/{revision}` | Read one `TurnGraphRevision`. |
+| `POST /api/turn-graph/revisions/{revision}/activate` | Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
+| `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments and branches. |
+
+Revision numbers are unsigned 32-bit integers. A malformed revision number
+returns 422 and an unknown revision returns 404. Wire types are defined in
+`swage_protocol::client::turn_graph`.
+
 ## Hosted documentation
 
 The gateway compiles the agent-facing documentation set (`agent-docs/`) into
@@ -1107,8 +1141,9 @@ Both routes are in the client route manifest (`swage-protocol::client::docs`).
 The `docs_read` tool (`tool/docs_read.rs`) exposes this to agents: call with
 no arguments to list the documents with descriptions; call with a `name` to
 read one. A document longer than the tool's output limit pages by byte offset
-(`offset_bytes`), the same continuation shape `url_fetch` uses. The tool
-executes in the gateway process (`requires_device_execution: true`).
+(`offset_bytes`), the same continuation shape `url_fetch` uses. On the
+local device, the tool executes in the gateway process
+(`requires_device_execution: true`).
 
 The `catalogue_embeds_every_document_byte_for_byte` test
 (`swage-gateway::shipped_docs`) proves each compiled document is
@@ -1127,18 +1162,14 @@ metadata the listing returns.
 | `synthesis` | bool | Whether text-to-speech is available |
 | `default_voice` | string or null | The default synthesis voice (e.g. `"alloy"`) |
 | `supported_voices` | string[] | Available synthesis voices |
-| `unavailable_reason` | string or null | What to configure to enable a missing capability; absent when both are available |
+| `unavailable_reason` | optional string | A configuration gap or recorded failure; omitted when no reason is available |
 
-The `unavailable_reason` names what to address. Three cases:
-
-- No OpenAI-protocol default provider is configured.
-- The default provider's credentials are unavailable.
-- The default provider uses a non-OpenAI protocol (Anthropic, Google, Codex)
-  that serves no audio API.
-
-When the provider is available but a `[voice]` model id is unset, the reason
-names the missing key — e.g. "set `transcription_model` in the [voice]
-settings to a model the default provider serves". See
+`unavailable_reason` can identify missing default provider configuration,
+unavailable credentials, an incompatible provider protocol, or an unset
+`[voice]` model id. For a configured speech model, an unchecked status gives
+a reason directing the operator to check the model in Voice settings. A
+recorded speech failure returns its reason. Synthesis is advertised once
+the configured speech model's status is `Available`. See
 [Agents and permissions — Voice configuration](agents-and-permissions.md#voice-configuration)
 for the configuration keys.
 
@@ -1153,15 +1184,14 @@ after a failure; a provider failure maps to 502 `provider_error`
 
 ## Gateway tools
 
-The gateway ships these built-in tools
-(`crates/swage-gateway/src/tool/`). A tool's `requires_device_execution`
-flag (`swage-tool::Tool` trait) determines whether it executes in the
-gateway process or can run through the bubblewrap sandbox: `true` means
-the tool must execute in the gateway process (bypassing the sandbox);
-`false` (the trait default) means it is eligible for sandboxed execution.
-All built-in tools set `true` except `shell`, the one sandbox-eligible tool.
-`python_execute` sets `true` and runs its program under the turn's sandbox
-itself.
+Built-in tools are in `crates/swage-gateway/src/tool/`. The executor
+dispatches to a non-local device before consulting
+`Tool::requires_device_execution`. In the local path, `true` executes
+the tool in the gateway process. The default `false` permits the sandbox
+execution strategy. A tool with secret parameters also stays in the
+gateway locally. `shell` is the sandbox-eligible built-in tool.
+`python_execute` runs in the gateway and starts its program under the
+turn's sandbox.
 
 ### Filesystem
 
@@ -1298,9 +1328,10 @@ Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
 Installing (`POST /api/plugins`, Settings → Plugins) copies the package under
-`<data root>/plugins/<name>/<revision>/`, records the revision, loads the
-script in a V8 isolate of its own and rebuilds the tool dispatcher. A
-plugin's tools register beside the built-ins; a scope that does not enable
+`<data root>/plugins/<name>/<revision>/`, records the revision and
+registers the tools beside the built-ins. A script plugin loads in a V8
+isolate during installation. A process plugin initialises a broker and
+starts its process on each session's first call. A scope that does not enable
 the plugin (`PUT /api/plugins/{name}/enablement`, per install or topic) has
 them withheld at the turn. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same
@@ -1327,6 +1358,9 @@ whose grant is absent is not defined:
 | `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
 | `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
+
+Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
+when the plugin has the `tools` grant.
 
 Always present: `swage.log(message)` and the registration functions. Every
 declared item needs its handler, or loading fails naming it:
