@@ -263,6 +263,13 @@ impl DelegationExecutor {
                         active_workspace_attachment_id: None,
                     })
                     .await?;
+                let session = self
+                    .storage
+                    .initialise_session_permission_preset(
+                        session.id,
+                        target_config.permission_preset,
+                    )
+                    .await?;
                 let thread = ThreadStore::create(
                     self.storage.as_ref(),
                     NewThread {

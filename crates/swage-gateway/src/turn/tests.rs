@@ -25705,6 +25705,99 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
     }
 }
 
+/// A named child continued after its session was switched runs under the
+/// preset it was switched to: switched to read-only, its next acting call
+/// is refused, not run under the configuration's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
+    let _home = SwageHomeGuard::isolate();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+    let DelegationBoundsFixture {
+        state,
+        storage,
+        topic,
+        parent_turn,
+        ..
+    } = delegation_bounds_state(
+        vec![
+            delegation_answer(),
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "acting".into(),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({"agent_id": "b", "message": "go"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            delegation_answer(),
+        ],
+        config,
+    )
+    .await;
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let delegate = |message: &'static str| {
+        handler.handle_delegation(
+            "a",
+            message,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            message,
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+    };
+    delegate("first").await.unwrap();
+    let child = storage
+        .list_sessions_by_agent_id("a")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the named child's session");
+    assert_eq!(
+        child.permission_preset,
+        Some(swage_protocol::client::permission::PermissionPreset::Unrestricted),
+        "the child stores the preset used by its first turn"
+    );
+    storage
+        .set_session_permission_preset(
+            child.id,
+            swage_protocol::client::permission::PermissionPreset::ReadOnly,
+        )
+        .await
+        .unwrap();
+    delegate("second").await.unwrap();
+
+    let thread = storage.list_by_session(child.id).await.unwrap()[0].id;
+    let turns = storage.list_turns_by_thread(thread).await.unwrap();
+    assert_eq!(turns.len(), 2);
+    let calls = storage.list_tool_calls_by_turn(turns[1].id).await.unwrap();
+    let acting = calls
+        .iter()
+        .find(|call| call.call_id == "acting")
+        .expect("the continued child's acting call is recorded");
+    assert_eq!(acting.status.as_deref(), Some("error"), "{acting:?}");
+    assert!(
+        acting
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains("read-only")),
+        "{acting:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_retains_model_and_effort_after_configuration_changes() {
     continue_child_after_selection_change(false).await;

@@ -43,9 +43,9 @@ struct DelegatedSelection {
 }
 
 struct ResolvedNamedChild {
-    session_id: Uuid,
     thread_id: Uuid,
     metadata: serde_json::Value,
+    session: swage_storage::Session,
 }
 
 /// Look up a child this session has delegated to under `name`, validate its
@@ -109,11 +109,12 @@ async fn resolve_named_child(
         )));
     }
     Ok(Some(ResolvedNamedChild {
-        session_id,
         thread_id,
         metadata: child_session
             .metadata
+            .clone()
             .unwrap_or_else(|| serde_json::json!({})),
+        session: child_session,
     }))
 }
 
@@ -1057,6 +1058,18 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
+        // A continued child runs under its own session's preset, as every
+        // session does: the one it started with, or the one it was switched
+        // to since. Its configuration and its dispatcher both follow.
+        if let Some(existing) = existing_named_child.as_ref() {
+            target_resolved.permission_preset = crate::permission_preset::settle(
+                self.state.storage.as_ref(),
+                &existing.session,
+                target_resolved.permission_preset,
+            )
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let retain_effort = fixed_selection.is_some();
         let mut selection = match fixed_selection {
             Some(selection) => selection,
@@ -1335,7 +1348,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 }
             };
             Some(DelegatedChildContinuation {
-                session_id: existing.session_id,
+                session_id: existing.session.id,
                 thread_id: existing.thread_id,
                 history,
             })
