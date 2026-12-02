@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use swage_isolate::IsolateLimits;
+use swage_protocol::client::plugin::{PluginReplyControl, PluginSettingsSection};
 
 /// The manifest's file name at a package's root.
 pub const MANIFEST_FILE: &str = "plugin.toml";
@@ -76,6 +77,17 @@ pub struct ToolDeclaration {
     pub parameters: serde_json::Value,
 }
 
+/// A model endpoint adapter. Route paths extend the configured base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDeclaration {
+    pub name: String,
+    /// GET this path and pass its JSON document to `models`.
+    pub models_path: String,
+    /// POST the JSON returned by `request` here and pass the reply to `reply`.
+    pub completion_path: String,
+}
+
 /// A named step of the turn the plugin fills: the embedder names the
 /// slots it has, and refuses a plugin that fills one it does not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,16 +112,19 @@ pub struct HookDeclaration {
 #[serde(deny_unknown_fields, default)]
 pub struct Provides {
     pub tools: Vec<ToolDeclaration>,
+    pub providers: Vec<ProviderDeclaration>,
     /// Turn slots the script fills with `swage.provide.slot(name, handler)`.
     pub slots: Vec<SlotDeclaration>,
     /// Hook points the script attaches to with
     /// `swage.provide.hook(point, handler)`.
     pub hooks: Vec<HookDeclaration>,
+    pub reply_controls: Vec<PluginReplyControl>,
+    pub settings_sections: Vec<PluginSettingsSection>,
 }
 
 impl Provides {
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.slots.is_empty() && self.hooks.is_empty()
+        self == &Self::default()
     }
 }
 
@@ -282,16 +297,43 @@ impl PluginManifest {
         }
         if self.provides.is_empty() {
             return Err(ManifestError::Invalid(
-                "the plugin provides nothing: declare a tool, a slot or a hook under [provides]"
+                "the plugin provides nothing: declare at least one provision under [provides]"
                     .into(),
             ));
         }
         if self.process.is_some()
-            && !(self.provides.slots.is_empty() && self.provides.hooks.is_empty())
+            && !(self.provides.providers.is_empty()
+                && self.provides.slots.is_empty()
+                && self.provides.hooks.is_empty()
+                && self.provides.reply_controls.is_empty()
+                && self.provides.settings_sections.is_empty())
         {
             return Err(ManifestError::Invalid(
-                "a process plugin provides tools only; slots and hooks run in an isolate".into(),
+                "a process plugin provides tools only; providers, slots, hooks, reply controls and settings sections run in an isolate".into(),
             ));
+        }
+        let mut providers = std::collections::HashSet::new();
+        for provider in &self.provides.providers {
+            validate_plugin_name(&provider.name)?;
+            if !providers.insert(&provider.name) {
+                return Err(ManifestError::Invalid(format!(
+                    "provider '{}' is declared twice",
+                    provider.name
+                )));
+            }
+            for path in [&provider.models_path, &provider.completion_path] {
+                if !path.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                }) {
+                    return Err(ManifestError::Invalid(format!(
+                        "provider '{}' requires a relative endpoint path of URL-unreserved segments, got '{path}'",
+                        provider.name
+                    )));
+                }
+            }
         }
         let mut seen_slots = std::collections::HashSet::new();
         for slot in &self.provides.slots {
@@ -328,6 +370,47 @@ impl PluginManifest {
                     hook.point
                 )));
             }
+        }
+        validate_named_labels(
+            "reply control",
+            self.provides
+                .reply_controls
+                .iter()
+                .map(|control| (control.name.as_str(), control.label.as_str())),
+        )?;
+        for control in &self.provides.reply_controls {
+            if control
+                .text_label
+                .as_ref()
+                .is_some_and(|label| label.trim().is_empty())
+            {
+                return Err(ManifestError::Invalid(format!(
+                    "reply control '{}' has an empty text label",
+                    control.name
+                )));
+            }
+        }
+        validate_named_labels(
+            "settings section",
+            self.provides
+                .settings_sections
+                .iter()
+                .map(|section| (section.name.as_str(), section.label.as_str())),
+        )?;
+        for section in &self.provides.settings_sections {
+            if section.fields.is_empty() {
+                return Err(ManifestError::Invalid(format!(
+                    "settings section '{}' has no fields",
+                    section.name
+                )));
+            }
+            validate_named_labels(
+                "settings field",
+                section
+                    .fields
+                    .iter()
+                    .map(|(name, field)| (name.as_str(), field.label.as_str())),
+            )?;
         }
         let mut seen = std::collections::HashSet::new();
         for grant in &self.grants {
@@ -449,6 +532,29 @@ fn validate_tool_name(name: &str) -> Result<(), ManifestError> {
         return Err(ManifestError::Invalid(format!(
             "tool name '{name}' must match [a-z][a-z0-9_]*"
         )));
+    }
+    Ok(())
+}
+
+fn validate_named_labels<'a>(
+    kind: &str,
+    items: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), ManifestError> {
+    let mut names = std::collections::HashSet::new();
+    for (name, label) in items {
+        validate_tool_name(name).map_err(|_| {
+            ManifestError::Invalid(format!("{kind} name '{name}' must match [a-z][a-z0-9_]*"))
+        })?;
+        if !names.insert(name) {
+            return Err(ManifestError::Invalid(format!(
+                "{kind} '{name}' is declared twice"
+            )));
+        }
+        if label.trim().is_empty() {
+            return Err(ManifestError::Invalid(format!(
+                "{kind} '{name}' needs a label"
+            )));
+        }
     }
     Ok(())
 }

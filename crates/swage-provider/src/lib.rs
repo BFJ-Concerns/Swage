@@ -13,6 +13,7 @@ pub mod http;
 pub mod openai;
 pub mod provider;
 pub mod responses;
+pub mod translated;
 pub mod voice;
 
 // Reliability decorators
@@ -30,8 +31,9 @@ mod tool_schema;
 pub(crate) mod test_support;
 
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
-pub use provider::{LlmProvider, ProviderConfig, UnsupportedLlmProvider};
+pub use provider::{CallReport, LlmProvider, ProviderConfig, UnsupportedLlmProvider};
 pub use registry::{Registry, RegistryError, ResolvedModel};
+pub use translated::{EndpointTranslator, TranslatedProvider};
 pub use voice::{
     OpenAiVoiceProvider, SpeechRequest, SpeechResponse, TranscriptionRequest,
     TranscriptionResponse, UnsupportedVoiceProvider, VoiceCapabilities, VoiceModelRoutes,
@@ -52,6 +54,6 @@ pub fn documented_effort_capability(
             openai::model_effort_capability(model)
         }
         Protocol::Google => google::google_effort_capability(model),
-        Protocol::Codex => None,
+        Protocol::Codex | Protocol::Plugin => None,
     }
 }

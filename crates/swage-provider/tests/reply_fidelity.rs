@@ -109,6 +109,232 @@ async fn chat_completions_keeps_usage_after_the_finish_choice() {
     );
 }
 
+/// The usage a caller that sums what it is sent arrives at.
+fn summed_usage(chunks: &[StreamChunk]) -> TokenUsage {
+    chunks
+        .iter()
+        .fold(TokenUsage::default(), |total, chunk| match chunk {
+            StreamChunk::Usage(usage) => TokenUsage {
+                input_tokens: total.input_tokens + usage.input_tokens,
+                output_tokens: total.output_tokens + usage.output_tokens,
+            },
+            _ => total,
+        })
+}
+
+/// A server that sends `frames` and then holds the stream open, as a reply
+/// still being written does, until the returned sender releases it.
+fn held_open_server(
+    frames: String,
+) -> (
+    ProviderConfig,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        drop(reader);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{frames}"
+        )
+        .unwrap();
+        socket.flush().unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(10));
+    });
+    (
+        ProviderConfig::new("test-key", "test-model", format!("http://{address}")),
+        release,
+        server,
+    )
+}
+
+/// The first `count` usage reports a held-open stream delivers; usage that
+/// waited for the stream's end would never come, and fails the read.
+async fn usage_while_open<P: LlmProvider>(
+    provider: fn(ProviderConfig) -> P,
+    frames: String,
+    count: usize,
+) -> Vec<TokenUsage> {
+    let (config, release, server) = held_open_server(frames);
+    let mut stream = provider(config).stream(request());
+    let mut usage = Vec::new();
+    while usage.len() < count {
+        match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+            Ok(Some(StreamChunk::Usage(reported))) => usage.push(reported),
+            Ok(Some(_)) => {}
+            outcome => panic!("usage did not arrive while the stream was open: {outcome:?}"),
+        }
+    }
+    drop(stream);
+    release.send(()).unwrap();
+    server.join().unwrap();
+    usage
+}
+
+#[tokio::test]
+async fn chat_completions_delivers_usage_as_it_is_reported() {
+    let frames = events(
+        &[
+            json!({"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ],
+        false,
+    );
+    let usage = usage_while_open(OpenAiProvider::from_config, frames, 2).await;
+    // The second report repeats the first's totals; only its growth is sent.
+    assert_eq!(
+        usage,
+        [
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 2
+            },
+            TokenUsage {
+                input_tokens: 0,
+                output_tokens: 3
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_delivers_usage_as_it_is_reported() {
+    let frames = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":4}}),
+        ],
+        true,
+    );
+    let usage = usage_while_open(AnthropicProvider::from_config, frames, 2).await;
+    assert_eq!(
+        usage,
+        [
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 1
+            },
+            TokenUsage {
+                input_tokens: 0,
+                output_tokens: 3
+            },
+        ]
+    );
+}
+
+/// An error event ends the stream after the provider reported its counts;
+/// the counts still reach the caller.
+#[tokio::test]
+async fn anthropic_keeps_reported_usage_when_the_stream_fails() {
+    let body = events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = AnthropicProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+    let usage: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::Usage(usage) => Some(usage.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        [TokenUsage {
+            input_tokens: 12,
+            output_tokens: 1
+        }]
+    );
+}
+
+/// A failed Responses reply reports what it spent before the failure; the
+/// counts reach the caller ahead of the error.
+#[tokio::test]
+async fn responses_keeps_reported_usage_when_the_response_fails() {
+    let body = events(
+        &[
+            json!({"type":"response.output_text.delta","delta":"hel"}),
+            json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"The server had an error"},"usage":{"input_tokens":21,"output_tokens":2}}}),
+        ],
+        true,
+    );
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = ResponsesProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    let error = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Error { .. }))
+        .unwrap_or_else(|| panic!("no error in {chunks:?}"));
+    assert_eq!(
+        summed_usage(&chunks[..error]),
+        TokenUsage {
+            input_tokens: 21,
+            output_tokens: 2
+        },
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_delivers_usage_as_it_is_reported() {
+    let frames = events(
+        &[
+            json!({
+                "candidates":[{"content":{"parts":[{"text":"hel"}]}}],
+                "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":1}
+            }),
+            json!({
+                "candidates":[{"content":{"parts":[{"text":"lo"}]}}],
+                "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}
+            }),
+        ],
+        false,
+    );
+    let usage = usage_while_open(GoogleProvider::from_config, frames, 2).await;
+    assert_eq!(
+        usage,
+        [
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 1
+            },
+            TokenUsage {
+                input_tokens: 0,
+                output_tokens: 2
+            },
+        ]
+    );
+}
+
 #[tokio::test]
 async fn chat_completions_delivers_a_tool_call_with_empty_arguments() {
     let body = events(
@@ -158,19 +384,13 @@ async fn anthropic_reports_both_token_counts_once() {
         .collect()
         .await;
     server.join().unwrap();
-    let usage: Vec<_> = chunks
-        .into_iter()
-        .filter_map(|chunk| match chunk {
-            StreamChunk::Usage(usage) => Some(usage),
-            _ => None,
-        })
-        .collect();
+    // A caller sums the usage it is sent: the totals arrive once.
     assert_eq!(
-        usage,
-        [TokenUsage {
+        summed_usage(&chunks),
+        TokenUsage {
             input_tokens: 12,
             output_tokens: 4
-        }]
+        }
     );
 }
 
@@ -466,6 +686,36 @@ async fn chat_completions_reports_a_tool_call_cut_by_the_output_limit_as_cut_sho
 }
 
 #[tokio::test]
+async fn chat_completions_preserves_the_filter_that_cuts_off_tool_arguments() {
+    let body = events(
+        &[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":75,"completion_tokens":30}}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    let (config, server) = server("text/event-stream", body);
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    server.join().unwrap();
+    assert_eq!(
+        chunks,
+        [
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 75,
+                output_tokens: 30,
+            }),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ContentFilter),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
 async fn responses_reports_a_tool_call_cut_by_the_output_limit_as_cut_short() {
     let cut_call = json!({"type":"function_call","status":"incomplete","call_id":"call_1","name":"write_file","arguments":"{\"path\":\"story.md\",\"content\":\"The lamp"});
     let body = events(
@@ -525,11 +775,12 @@ async fn anthropic_counts_the_cached_prompt_among_the_input_tokens() {
         .collect()
         .await;
     server.join().unwrap();
-    assert!(
-        chunks.contains(&StreamChunk::Usage(TokenUsage {
+    assert_eq!(
+        summed_usage(&chunks),
+        TokenUsage {
             input_tokens: 2 + 543 + 27121,
             output_tokens: 9
-        })),
+        },
         "{chunks:?}"
     );
 }

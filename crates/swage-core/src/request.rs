@@ -9,6 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use swage_protocol::provider::{
+    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenUsage,
+};
+
 use crate::message::ChatMessage;
 use crate::tool::{ToolCall, ToolDefinition};
 
@@ -99,36 +103,6 @@ impl LlmRequestBuilder {
     }
 }
 
-/// Token usage statistics.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
-
-/// Content-free evidence describing one provider streaming response.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ProviderResponseWitness {
-    pub http_status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_event: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_reason: Option<String>,
-    pub usage: Option<TokenUsage>,
-    #[serde(default)]
-    pub content_blocks: Vec<ProviderContentBlockWitness>,
-}
-
-/// Shape and size of provider content blocks without retaining their content.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderContentBlockWitness {
-    pub block_type: String,
-    pub count: u32,
-    pub bytes: u64,
-}
-
 /// Complete response from an LLM provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmResponse {
@@ -152,7 +126,13 @@ pub enum StreamChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
-    /// Token usage for the request (sent with or after Done).
+    /// Tokens the provider has reported for the request. A stream may send
+    /// several; each adds to the ones before, so their sum is the request's
+    /// total. They come before the terminal chunk (`Done`, `Error` or
+    /// `ProviderAnomaly`), which ends the caller's read. An adapter may send
+    /// them as the provider reports them or only at the end, and a retry or
+    /// failover wrapper holds them until its attempt commits, so a caller
+    /// that stops reading early may not have every count reported.
     Usage(TokenUsage),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
@@ -164,6 +144,11 @@ pub enum StreamChunk {
     },
     /// The durable state of an actual provider stream attempt.
     ProviderAttempt(swage_protocol::client::context::ProviderAttemptRecord),
+    /// The provider-visible request the current attempt sent, from an
+    /// adapter that prepares its body as the attempt starts and so cannot
+    /// state it through `provider_request_snapshot`. The attempt's record
+    /// takes it as its request.
+    ProviderRequestSent { request: serde_json::Value },
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.
@@ -248,6 +233,9 @@ pub struct CompletionResponse {
     pub input_tokens: u32,
     /// Number of tokens in the generated output.
     pub output_tokens: u32,
+    /// Whether the provider reported token counts. When it did not, the two
+    /// counts above are zero placeholders, not zero spend.
+    pub usage_reported: bool,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// The provider's own explanation for stopping, including any reported
@@ -257,6 +245,11 @@ pub struct CompletionResponse {
     /// Estimated cost in USD, if the provider reports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// The model that answered, as named by the layer that sent the
+    /// request; absent when nothing below the caller said. A caller behind
+    /// failover reads the serving model here rather than the chain's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// A completion request that includes tool definitions for function calling.
@@ -292,6 +285,9 @@ pub struct ToolCompletionResponse {
     pub input_tokens: u32,
     /// Number of tokens in the generated output.
     pub output_tokens: u32,
+    /// Whether the provider reported token counts. When it did not, the two
+    /// counts above are zero placeholders, not zero spend.
+    pub usage_reported: bool,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// Estimated cost in USD, if the provider reports it.
@@ -299,24 +295,11 @@ pub struct ToolCompletionResponse {
     pub cost: Option<f64>,
     /// Tool calls requested by the model.
     pub tool_calls: Vec<ToolCall>,
-}
-
-/// Reason the model stopped generating tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    /// Natural end of response.
-    Stop,
-    /// Hit the max_tokens limit.
-    Length,
-    /// Model chose to invoke a tool.
-    ToolUse,
-    /// The provider explicitly refused the request.
-    Refusal,
-    /// Content was filtered by safety systems.
-    ContentFilter,
-    /// Reason not recognised or not provided.
-    Unknown,
+    /// The model that answered, as named by the layer that sent the
+    /// request; absent when nothing below the caller said. A caller behind
+    /// failover reads the serving model here rather than the chain's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.
@@ -560,9 +543,11 @@ mod tests {
             content: "Hello back!".into(),
             input_tokens: 10,
             output_tokens: 5,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
+            model: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -581,9 +566,11 @@ mod tests {
             content: "answer".into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -631,6 +618,7 @@ mod tests {
             content: String::new(),
             input_tokens: 50,
             output_tokens: 20,
+            usage_reported: true,
             finish_reason: FinishReason::ToolUse,
             cost: None,
             tool_calls: vec![ToolCall {
@@ -638,6 +626,7 @@ mod tests {
                 name: "get_weather".into(),
                 arguments: serde_json::json!({"location": "London"}),
             }],
+            model: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();

@@ -1714,7 +1714,7 @@ describe("opened delegated view settlement", () => {
 });
 
 describe("approval card", () => {
-  const question = (approval_id: string, tool: string): ServerEvent => ({
+  const question = (approval_id: string, tool: string): Extract<ServerEvent, { type: "approval_required" }> => ({
     type: "approval_required", approval_id, turn_id: "turn", agent_id: "gateway",
     subject: { kind: "tool_call", tool }, offered: ["once"], tool_name: tool,
     prompt: `Approval required to execute tool: ${tool}`, timeout_policy: "reject",
@@ -1729,5 +1729,86 @@ describe("approval card", () => {
     expect(store.pendingApproval?.approval_id).toBe("second");
     store.handleServerEvent({ type: "approval_confirmed", approval_id: "second", decision: "approved" });
     expect(store.pendingApproval).toBeNull();
+  });
+
+  const actionQuestion = (approval_id: string, message_id: string): Extract<ServerEvent, { type: "approval_required" }> => ({
+    type: "approval_required", approval_id,
+    reply_action: { invocation_id: `${approval_id}-action`, message_id },
+    agent_id: "gateway", subject: { kind: "location", path: "/outside", access: "write" },
+    offered: ["once"], tool_name: "file_write",
+    prompt: "Plugin reply-notes asks to write location: /outside", timeout_policy: "reject",
+  });
+
+  it("shows each reply action's question in turn, hiding none behind a later one", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("notes", "first-reply"));
+    store.handleServerEvent(actionQuestion("python", "second-reply"));
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "python", decision: "rejected" });
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "notes", decision: "approved" });
+    expect(store.pendingApproval).toBeNull();
+  });
+
+  it("keeps a reply action's question when a cancelled turn's question goes", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("notes", "reply"));
+    store.handleServerEvent(question("turn-question", "shell"));
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn" });
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.turnAwaitingAnswer).toBe(false);
+  });
+
+  it("holds the running turn only for its own question", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("notes", "reply"));
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.turnAwaitingAnswer).toBe(false);
+    store.handleServerEvent(question("turn-question", "shell"));
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.turnAwaitingAnswer).toBe(true);
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "turn-question", decision: "approved" });
+    expect(store.turnAwaitingAnswer).toBe(false);
+  });
+
+  it.each([
+    ["a reply action's question leaves the send unconfirmed", actionQuestion("notes", "reply"), false],
+    ["an unrelated turn question leaves the send unconfirmed", question("other-question", "shell"), false],
+    ["a turn receipt confirms the send while its question waits", question("turn-question", "shell"), true],
+  ])("%s", (_, asked, received) => {
+    const messages: MessageView[] = [{
+      role: "assistant", content: "Earlier reply", timestamp: "2026-12-02T08:00:00Z",
+      turn_state: "completed", turn_id: "earlier-turn",
+    }];
+    const appendOptimisticUserMessage = vi.fn();
+    const store = createStreamingStore({ conversationStore: {
+      get activeConversation() { return { id: "conv-1", messages }; },
+      appendOptimisticUserMessage, appendAssistantMessage: () => {},
+    } });
+    store.startTurn("A request the socket may have lost");
+    const generation = store.activeTurnGeneration;
+    if (received) {
+      store.handleServerEvent({
+        type: "turn_started", turn_id: "turn", thread_id: "root",
+        client_id: appendOptimisticUserMessage.mock.calls[0][0].client_id,
+      }, "conv-1");
+    }
+    store.handleServerEvent(asked, "conv-1");
+    store.reconcileAfterReconnect(generation, "conv-1", messages, [], true);
+    const flagged = appendOptimisticUserMessage.mock.calls.some(([message]) => Boolean(message.failure_message));
+    expect(flagged).toBe(!received);
+    if (received || ("reply_action" in asked)) {
+      expect(store.pendingApproval?.approval_id).toBe(asked.approval_id);
+    }
+  });
+
+  it("replaces the questions shown with the gateway's offer when a connection opens", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("answered-elsewhere", "reply"), "conv");
+    store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
+    store.awaitQuestionReplay("conv");
+    expect(store.streamFor!("conv").pendingApproval).toBeNull();
+    store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
   });
 });

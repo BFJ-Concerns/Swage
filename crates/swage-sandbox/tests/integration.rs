@@ -93,9 +93,11 @@ async fn llm_proxy_completion_through_ipc() {
             content: "The answer is 42.".to_string(),
             input_tokens: 10,
             output_tokens: 5,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
+            model: None,
         })
     });
 
@@ -205,7 +207,7 @@ async fn bubblewrap_agent_connects_when_socket_lies_under_tmp() {
         let mut sandbox = BubblewrapSandbox::new(
             config,
             HostLlmHandler::new(|_req: CompletionRequest| async {
-                Err(swage_core::SandboxError::IpcError {
+                Err::<swage_core::CompletionResponse, _>(swage_core::SandboxError::IpcError {
                     message: "no LLM in this test".into(),
                 })
             }),

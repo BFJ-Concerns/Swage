@@ -1822,6 +1822,7 @@ mod tests {
                 },
                 input_tokens: 11,
                 output_tokens: 7,
+                usage_reported: true,
                 finish_reason: if (self.truncated_synthesis && index == LOCATOR_COUNT)
                     || (is_summary && self.summary_mode == Some("truncated"))
                 {
@@ -1835,6 +1836,7 @@ mod tests {
                 },
                 provider_stop_reason: None,
                 cost: Some(0.25),
+                model: None,
             })
         }
 

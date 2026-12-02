@@ -149,13 +149,15 @@ pub enum ProviderProtocol {
     Google,
     OpenRouter,
     Codex,
+    /// An endpoint an installed plugin's provider adapter speaks for.
+    Plugin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct ProviderSettings {
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub display_name: Option<String>,
     pub protocol: ProviderProtocol,
     #[serde(default)]
@@ -166,6 +168,10 @@ pub struct ProviderSettings {
     pub api_key_env: Option<String>,
     pub has_credential: bool,
     pub command: Option<String>,
+    /// For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub adapter: Option<String>,
     pub state_dir: Option<PathBuf>,
     /// The provider's plaintext-credential policy; `warn` when unset.
     #[serde(default)]
@@ -177,7 +183,7 @@ pub struct ProviderSettings {
 #[ts(optional_fields = nullable)]
 pub struct SaveProviderSettings {
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub display_name: Option<String>,
     pub protocol: ProviderProtocol,
     #[serde(default)]
@@ -192,6 +198,10 @@ pub struct SaveProviderSettings {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub command: Option<String>,
+    /// For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub adapter: Option<String>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub state_dir: Option<PathBuf>,
@@ -364,16 +374,16 @@ pub struct HitlConfig {
     pub timeout_policy: ApprovalTimeoutPolicy,
     /// One kind of question's timer, in place of the one above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub tool_call: Option<QuestionTimerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub location: Option<QuestionTimerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub site: Option<QuestionTimerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub unsandboxed: Option<QuestionTimerConfig>,
 }
 
@@ -387,7 +397,7 @@ pub struct QuestionTimerConfig {
     #[ts(optional, type = "number | null")]
     pub timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub timeout_policy: Option<ApprovalTimeoutPolicy>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -460,19 +470,19 @@ pub struct ContextConfig {
     /// successor: a message count or a token count. Unset, a turn compacts
     /// once its thread holds more than 100 messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub compaction_threshold: Option<CompactionThresholdConfig>,
     /// The model entry (a catalogue name or alias) that reads the history
     /// for where things went wrong when a session keeps hitting walls.
     /// Unset, the session's own model reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub diagnosis_reader_model: Option<String>,
     /// The model entry (a catalogue name or alias) that writes the diagnosis
     /// a stalled session continues from, out of the readers' reports. Unset,
     /// the session's own model writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub diagnosis_synthesis_model: Option<String>,
 }
 impl Default for ContextConfig {
@@ -685,11 +695,11 @@ settings_section! {
 pub struct VoiceConfig {
     /// Model id sent with speech-to-text requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub transcription_model: Option<String>,
     /// Model id sent with text-to-speech requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub speech_model: Option<String>,
 }
 

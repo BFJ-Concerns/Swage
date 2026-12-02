@@ -20,15 +20,15 @@ use crate::model::{
     NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session,
-    SessionActivity, SessionListing, SessionVariable, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
+    SecretRecord, Session, SessionActivity, SessionListing, SessionVariable, SourceCapture,
+    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
+    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
+    TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -670,7 +670,10 @@ pub trait TurnStore: Send + Sync {
         id: Uuid,
         inbound_audit: &InboundAudit,
     ) -> Result<(), StorageError>;
-    /// Persist token counts after the LLM call completes.
+    /// Replace the turn's token totals with the cumulative counts given.
+    /// When to call it is the caller's: the agent loop calls it each time a
+    /// provider round reports usage, so its turns keep their counts however
+    /// they end.
     async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError>;
     /// Fold a completed delegated child's spend (the child's own tokens plus
     /// its own delegated aggregate, so roll-up is transitive) into this
@@ -1056,6 +1059,19 @@ pub trait PluginStore: Send + Sync {
 
     /// Every enablement row, by plugin name.
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError>;
+
+    /// Replace the saved values of `plugin_name`'s settings section
+    /// `section`, checked against `revision`'s declaration.
+    async fn save_plugin_settings(
+        &self,
+        plugin_name: &str,
+        section: &str,
+        revision: u32,
+        values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError>;
+
+    /// Every saved settings section of every plugin, by plugin then section.
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError>;
 }
 
 /// The turn graph's revisions: recorded in order, one active at a time.
@@ -3153,6 +3169,18 @@ mod tests {
         async fn list_plugin_enablement(
             &self,
         ) -> Result<Vec<PluginEnablementRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn save_plugin_settings(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: serde_json::Value,
+        ) -> Result<PluginSettingsRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
             unimplemented!()
         }
     }

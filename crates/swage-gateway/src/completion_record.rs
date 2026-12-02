@@ -9,8 +9,11 @@
 //! the output limit asked for, why generation stopped (a response cut off at
 //! its length limit included), the tokens and cost reported, and what came
 //! back — text, reasoning and the tool calls asked for — or the error that
-//! ended it. Returned text is masked of every registered secret value before
-//! it is written.
+//! ended it, with the body sent where the adapter prepares it as it sends
+//! and no request snapshot can reproduce it. Recorded text is masked of every
+//! registered secret value before it is written. A completion that does not
+//! stream comes back naming the model that served it, so a caller behind
+//! failover can tell which candidate answered.
 //!
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
@@ -99,6 +102,8 @@ struct CompletionAccount {
     /// The provider's own account of the response: its raw stop reason,
     /// usage and the size of each kind of content block.
     provider_witness: Option<swage_core::ProviderResponseWitness>,
+    /// The body an adapter that prepares it as it sends stated it sent.
+    sent_request: Option<Value>,
 }
 
 impl CompletionAccount {
@@ -125,6 +130,7 @@ impl CompletionAccount {
             error: None,
             interrupted: false,
             provider_witness: None,
+            sent_request: None,
         }
     }
 
@@ -172,6 +178,9 @@ impl CompletionAccount {
             StreamChunk::ProviderResponseWitness(witness) => {
                 self.provider_witness = Some(witness.clone());
             }
+            StreamChunk::ProviderRequestSent { request } => {
+                self.sent_request = Some(request.clone());
+            }
             StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. } => {}
@@ -182,16 +191,16 @@ impl CompletionAccount {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.provider_stop_reason = response.provider_stop_reason.clone();
-        self.input_tokens = Some(response.input_tokens);
-        self.output_tokens = Some(response.output_tokens);
+        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
+        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
-        self.input_tokens = Some(response.input_tokens);
-        self.output_tokens = Some(response.output_tokens);
+        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
+        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
         self.tool_calls = response
             .tool_calls
@@ -221,6 +230,7 @@ impl CompletionAccount {
             output_tokens = output_tokens.max(Some(usage.output_tokens));
         }
         let mut returned = json!({
+            "request": self.sent_request,
             "provider_stop_reason": self.provider_stop_reason,
             "provider_witness": self.provider_witness,
             "content": self.content,
@@ -407,16 +417,27 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let mut pending = self.pending(CompletionAccount::new(
+        // What the call reports lands in the record as it arrives, so a
+        // caller that stops waiting still leaves the record what was sent.
+        let pending = std::sync::Mutex::new(self.pending(CompletionAccount::new(
             self.inner.as_ref(),
             request.model.as_deref(),
             request.max_tokens,
             false,
-        ));
-        let result = self.inner.complete(request).await;
+        )));
+        let report = |chunk: StreamChunk| {
+            if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
+                account.take_chunk(&chunk);
+            }
+        };
+        let mut result = self.inner.complete_reporting(request, &report).await;
+        let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
-            match &result {
-                Ok(response) => account.take_response(response),
+            match &mut result {
+                Ok(response) => {
+                    account.take_response(response);
+                    response.model.get_or_insert_with(|| account.model.clone());
+                }
                 Err(error) => account.error = Some(error.to_string()),
             }
         }
@@ -428,16 +449,30 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let mut pending = self.pending(CompletionAccount::new(
+        // What the call reports lands in the record as it arrives, so a
+        // caller that stops waiting still leaves the record what was sent.
+        let pending = std::sync::Mutex::new(self.pending(CompletionAccount::new(
             self.inner.as_ref(),
             request.model.as_deref(),
             request.max_tokens,
             false,
-        ));
-        let result = self.inner.complete_with_tools(request).await;
+        )));
+        let report = |chunk: StreamChunk| {
+            if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
+                account.take_chunk(&chunk);
+            }
+        };
+        let mut result = self
+            .inner
+            .complete_with_tools_reporting(request, &report)
+            .await;
+        let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
-            match &result {
-                Ok(response) => account.take_tool_response(response),
+            match &mut result {
+                Ok(response) => {
+                    account.take_tool_response(response);
+                    response.model.get_or_insert_with(|| account.model.clone());
+                }
                 Err(error) => account.error = Some(error.to_string()),
             }
         }
@@ -466,6 +501,7 @@ impl LlmProvider for RecordingProvider {
 mod tests {
     use super::*;
     use futures::StreamExt;
+    use swage_provider::CallReport;
     use swage_provider::attribution::COMPLETION_ATTRIBUTION;
     use swage_storage::{
         AuditEventFilter, AuditStore, NewTopic, SessionStore, SqliteStorage, TopicStore,
@@ -502,17 +538,51 @@ mod tests {
                 content: self.content.clone(),
                 input_tokens: 40,
                 output_tokens: 8,
+                usage_reported: true,
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         }
 
         async fn complete_with_tools(
             &self,
-            _request: ToolCompletionRequest,
+            request: ToolCompletionRequest,
         ) -> Result<ToolCompletionResponse, ProviderError> {
-            unreachable!("not asked for in these tests")
+            self.complete_with_tools_reporting(request, &|_| {}).await
+        }
+
+        async fn complete_reporting(
+            &self,
+            request: CompletionRequest,
+            report: &CallReport<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            report(StreamChunk::ProviderRequestSent {
+                request: json!({ "body": { "marker": "already-sent" } }),
+            });
+            self.complete(request).await
+        }
+
+        async fn complete_with_tools_reporting(
+            &self,
+            _request: ToolCompletionRequest,
+            report: &CallReport<'_>,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            report(StreamChunk::ProviderRequestSent {
+                request: json!({ "body": { "marker": "already-sent" } }),
+            });
+            tokio::time::sleep(self.delay).await;
+            Ok(ToolCompletionResponse {
+                content: self.content.clone(),
+                input_tokens: 40,
+                output_tokens: 8,
+                usage_reported: true,
+                finish_reason: FinishReason::Length,
+                cost: None,
+                tool_calls: Vec::new(),
+                model: None,
+            })
         }
 
         fn stream(
@@ -610,6 +680,62 @@ mod tests {
         assert_eq!(event.metadata["content"], "a summary that stops mid-");
         assert_eq!(event.metadata["output_tokens"], 8);
         assert_eq!(event.metadata["streamed"], false);
+    }
+
+    /// A candidate whose endpoint cannot be reached, so failover moves on.
+    struct UnreachableProvider;
+
+    #[async_trait]
+    impl LlmProvider for UnreachableProvider {
+        fn model_id(&self) -> &str {
+            "primary-model"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Network {
+                provider: "primary".into(),
+                message: "connection refused".into(),
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("not asked for in these tests")
+        }
+
+        fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            unreachable!("not asked for in these tests")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completion_behind_failover_names_the_candidate_that_served_it() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let primary = {
+            let storage = Arc::clone(&storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(UnreachableProvider),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+        let chain = swage_provider::failover::FailoverProvider::new(
+            vec![Arc::new(primary), Arc::new(recording(&storage))],
+            swage_provider::failover::FailoverConfig::default(),
+        );
+        assert_eq!(chain.model_id(), "primary-model");
+
+        let response = chain.complete(request(None)).await.unwrap();
+
+        assert_eq!(response.model.as_deref(), Some("fixture-model"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -713,24 +839,47 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_completion_its_caller_stops_waiting_for_is_recorded_as_interrupted() {
-        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-        let provider = recording_with(
-            &storage,
-            CutOffProvider {
-                delay: std::time::Duration::from_secs(30),
-                ..Default::default()
-            },
-        );
-        let waited = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            provider.complete(request(Some(8))),
-        )
-        .await;
-        assert!(waited.is_err(), "the caller stopped waiting");
+        for tools in [false, true] {
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let provider = recording_with(
+                &storage,
+                CutOffProvider {
+                    delay: std::time::Duration::from_secs(30),
+                    ..Default::default()
+                },
+            );
+            let limit = std::time::Duration::from_millis(50);
+            let stopped = if tools {
+                let request = ToolCompletionRequest {
+                    messages: vec![],
+                    model: None,
+                    max_tokens: Some(8),
+                    temperature: None,
+                    stop_sequences: None,
+                    metadata: None,
+                    tool_definitions: vec![],
+                };
+                tokio::time::timeout(limit, provider.complete_with_tools(request))
+                    .await
+                    .is_err()
+            } else {
+                tokio::time::timeout(limit, provider.complete(request(Some(8))))
+                    .await
+                    .is_err()
+            };
+            assert!(stopped, "tools={tools}: the caller stopped waiting");
 
-        let events = completions(&storage, 1).await;
-        assert_eq!(events[0].metadata["outcome"], "interrupted");
-        assert_eq!(events[0].metadata["max_tokens"], 8);
+            let events = completions(&storage, 1).await;
+            assert_eq!(
+                events[0].metadata["outcome"], "interrupted",
+                "tools={tools}"
+            );
+            assert_eq!(events[0].metadata["max_tokens"], 8, "tools={tools}");
+            assert_eq!(
+                events[0].metadata["request"]["body"]["marker"], "already-sent",
+                "tools={tools}: the record keeps the request already sent"
+            );
+        }
     }
 
     #[test]
@@ -846,6 +995,57 @@ mod tests {
         assert!(metadata["usage_unavailable_reason"].is_string());
         assert!(metadata["duration_ms"].as_u64().unwrap() < wait_ms);
         drop(stream);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_streams_that_end_early_record_usage_and_distinguish_partial_output() {
+        use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+
+        for (content, expected_error) in [
+            ("Visible text", "the reply was cut off"),
+            ("", "returned no Chat Completions model output"),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                json!({"choices": [{"delta": {"content": content}}]}),
+                json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 2}}),
+                json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4}}),
+            );
+            let router = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || async move {
+                    ([("content-type", "text/event-stream")], body)
+                }),
+            );
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+            let provider = RecordingProvider::new(
+                Arc::new(OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "fixture-model",
+                    format!("http://{address}/v1"),
+                ))),
+                Arc::clone(&backend),
+                SecretManager::new(backend),
+            );
+            let chunks: Vec<_> = provider.stream(request(None)).collect().await;
+            server.abort();
+
+            let events = completions(&storage, 1).await;
+            let metadata = &events[0].metadata;
+            assert_eq!(metadata["outcome"], "failed");
+            assert_eq!(metadata["content"], content);
+            assert!(
+                metadata["error"].as_str().unwrap().contains(expected_error),
+                "{chunks:?}"
+            );
+            assert_eq!(metadata["input_tokens"], 12);
+            assert_eq!(metadata["output_tokens"], 4);
+            assert!(metadata.get("usage_unavailable_reason").is_none());
+        }
     }
 
     #[test]

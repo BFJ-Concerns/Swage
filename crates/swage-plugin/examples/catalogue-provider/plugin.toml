@@ -1,0 +1,9 @@
+name = "catalogue-provider"
+version = "1"
+description = "Models served by a JSON catalogue and generation endpoint."
+script = "plugin.js"
+
+[[provides.providers]]
+name = "catalogue"
+models_path = "catalogue"
+completion_path = "generate"

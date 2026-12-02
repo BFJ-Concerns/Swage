@@ -61,6 +61,66 @@ pub enum StepFiller {
     Workflow { name: String },
 }
 
+/// The revision, slot implementations, hooks and branches recorded for a turn.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct TurnGraphAccount {
+    pub revision: u32,
+    pub context_program: ContextProgramAccount,
+    pub succession: SuccessionAccount,
+    pub hooks: TurnHookAccount,
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ContextProgramAccount {
+    pub filler: StepFiller,
+    pub served: String,
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub enum SuccessionAccount {
+    Removed {
+        #[schemars(with = "bool", extend("const" = true))]
+        #[ts(type = "true")]
+        removed: RemovedStep,
+    },
+    Configured {
+        filler: StepFiller,
+        summariser: String,
+        served: Option<String>,
+        fallback: Option<String>,
+    },
+}
+
+/// The literal true in a revision's `{"removed": true}` record.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "bool", into = "bool")]
+pub struct RemovedStep;
+
+impl TryFrom<bool> for RemovedStep {
+    type Error = &'static str;
+
+    fn try_from(value: bool) -> Result<Self, Self::Error> {
+        value.then_some(Self).ok_or("removed must be true")
+    }
+}
+
+impl From<RemovedStep> for bool {
+    fn from(_: RemovedStep) -> Self {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+pub struct TurnHookAccount {
+    pub attached: Vec<HookAttachment>,
+    pub skipped: Vec<HookAttachment>,
+}
+
 /// One step of the graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]

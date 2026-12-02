@@ -11,6 +11,8 @@
 //! name and payload the plugin isolate's door takes, and is answered under
 //! the same grants.
 
+pub mod provider;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -122,7 +124,7 @@ pub struct PluginHostCallError {
 pub struct PluginHostReply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub value: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<PluginHostCallError>,

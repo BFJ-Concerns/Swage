@@ -1,5 +1,7 @@
 //! Installed plugins as the settings surface lists and manages them.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -12,10 +14,131 @@ pub struct ProvidedTool {
     pub description: String,
 }
 
+/// A control the client can draw on an assistant reply. Its name identifies
+/// the handler within this plugin revision. Labels are plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct PluginReplyControl {
+    pub name: String,
+    pub label: String,
+    /// When present, draw a text field with this accessible label.
+    pub text_label: Option<String>,
+}
+
+/// The default determines the field's editor and the type accepted on save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(untagged)]
+pub enum PluginSettingValue {
+    Text(String),
+    Boolean(bool),
+    Integer(i32),
+}
+
+impl PluginSettingValue {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "text",
+            Self::Boolean(_) => "boolean",
+            Self::Integer(_) => "integer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingField {
+    pub label: String,
+    pub default: PluginSettingValue,
+}
+
+/// A section in this plugin's settings, with fields keyed by stable name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingsSection {
+    pub name: String,
+    pub label: String,
+    pub fields: BTreeMap<String, PluginSettingField>,
+}
+
+impl PluginSettingsSection {
+    /// Each declared field takes its matching saved value or its current default.
+    pub fn resolved_values(
+        &self,
+        saved: Option<&BTreeMap<String, PluginSettingValue>>,
+    ) -> BTreeMap<String, PluginSettingValue> {
+        self.fields
+            .iter()
+            .map(|(name, field)| {
+                let value = saved
+                    .and_then(|saved| saved.get(name))
+                    .filter(|value| value.kind() == field.default.kind())
+                    .unwrap_or(&field.default);
+                (name.clone(), value.clone())
+            })
+            .collect()
+    }
+
+    /// Check a whole section before saving it. A missing saved section uses
+    /// the declared defaults.
+    pub fn validate_values(
+        &self,
+        values: &BTreeMap<String, PluginSettingValue>,
+    ) -> Result<(), String> {
+        for (name, field) in &self.fields {
+            let value = values
+                .get(name)
+                .ok_or_else(|| format!("missing setting '{}.{name}'", self.name))?;
+            if value.kind() != field.default.kind() {
+                return Err(format!(
+                    "setting '{}.{name}' expects {}, got {}",
+                    self.name,
+                    field.default.kind(),
+                    value.kind()
+                ));
+            }
+        }
+        if let Some(name) = values.keys().find(|name| !self.fields.contains_key(*name)) {
+            return Err(format!("unknown setting '{}.{name}'", self.name));
+        }
+        Ok(())
+    }
+}
+
+/// The complete values read or written for a named section. Writes apply to
+/// the revision the person edited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingsSectionValues {
+    pub revision: u32,
+    pub values: BTreeMap<String, PluginSettingValue>,
+}
+
+/// Submit the named control on the addressed conversation message. The
+/// gateway resolves the assistant reply, effective settings and host context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct InvokeReplyControlRequest {
+    pub revision: u32,
+    pub text: Option<String>,
+}
+
+/// Plain-text feedback from the control's handler after its action finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyControlResult {
+    pub message: String,
+}
+
 /// What a plugin provides, by kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginProvides {
     pub tools: Vec<ProvidedTool>,
+    /// Model provider adapters, by the name declared in the package.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub providers: Vec<String>,
     /// Turn slots the plugin fills, by the slot's name.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
@@ -24,6 +147,12 @@ pub struct PluginProvides {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub hooks: Vec<ProvidedHook>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub reply_controls: Vec<PluginReplyControl>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub settings_sections: Vec<PluginSettingsSection>,
 }
 
 /// A hook a plugin attaches: where, and what it may do there.

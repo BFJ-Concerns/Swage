@@ -112,7 +112,10 @@ describe("queued input display", () => {
       id: "recorded", thread_id: "root-1", turn_id: "sent-turn", role: "user", origin: "user",
       content: "check the build", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
     };
-    vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({ root_thread_id: "root-1", messages: [{ ...loaded, role: "user", tool_calls: [] }] }));
+    vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({
+      root_thread_id: "root-1",
+      messages: [{ ...loaded, role: "user", client_id: loaded.client_id ?? undefined, tool_calls: [] }],
+    }));
     vi.mocked(api.listBranches).mockResolvedValue([]);
     const conversation = createConversationStore();
     await conversation.selectConversation("conv-1");

@@ -909,7 +909,7 @@ fn server_event_approval_required_serialises() {
     let turn_id = Uuid::new_v4();
     let event = ServerEvent::ApprovalRequired {
         approval_id,
-        turn_id,
+        owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
         agent_id: "gateway".to_string(),
         subject: swage_protocol::client::question::QuestionSubject::ToolCall {
             tool: "shell".to_string(),
@@ -947,7 +947,7 @@ fn server_event_approval_required_serialises() {
 fn server_event_approval_required_omits_optional_fields_when_none() {
     let event = ServerEvent::ApprovalRequired {
         approval_id: Uuid::new_v4(),
-        turn_id: Uuid::new_v4(),
+        owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
         agent_id: "gateway".to_string(),
         subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
         offered: vec![swage_protocol::client::question::AnswerScope::Session],
@@ -1130,7 +1130,7 @@ async fn approval_decision_already_decided_sends_error() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
@@ -1192,7 +1192,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "write_file".to_string(),
@@ -1246,7 +1246,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "deploy".to_string(),

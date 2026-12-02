@@ -2,7 +2,11 @@
 import type { PlaintextCredentialPolicy } from "./PlaintextCredentialPolicy";
 import type { ProviderProtocol } from "./ProviderProtocol";
 
-export type ProviderSettings = { display_name?: string, protocol: ProviderProtocol, worker_staleness_threshold_ms?: bigint | null, base_url?: string | null, api_key_secret_ref?: string | null, api_key_env?: string | null, has_credential: boolean, command?: string | null, state_dir?: string | null,
+export type ProviderSettings = { display_name?: string | null, protocol: ProviderProtocol, worker_staleness_threshold_ms?: bigint | null, base_url?: string | null, api_key_secret_ref?: string | null, api_key_env?: string | null, has_credential: boolean, command?: string | null,
+/**
+ * For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+ */
+adapter?: string | null, state_dir?: string | null,
 /**
  * The provider's plaintext-credential policy; `warn` when unset.
  */

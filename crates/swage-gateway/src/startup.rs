@@ -206,6 +206,16 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     }
     crate::plugin::refresh_tool_dispatcher(&state);
+    // A provider entry an installed plugin serves was built before the
+    // plugins loaded; build the chain again now that its adapter can serve.
+    if config
+        .providers
+        .entries
+        .values()
+        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
+    {
+        state.replace_provider(create_state_provider(&state, &config).await);
+    }
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
@@ -471,10 +481,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 info!("HTTP shutdown endpoint triggered graceful shutdown");
             }
         }
+        state_for_shutdown.plugin_invocations.stop();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
     })
     .await
     .expect("server error");
+    state.plugin_invocations.drained().await;
 
     {
         state.stop_agent_message_expiry();
@@ -576,7 +588,8 @@ pub(crate) async fn create_voice_provider(
         )),
         swage_config::Protocol::Anthropic
         | swage_config::Protocol::Google
-        | swage_config::Protocol::Codex => {
+        | swage_config::Protocol::Codex
+        | swage_config::Protocol::Plugin => {
             Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
                 "voice needs an OpenAI-protocol default provider; provider protocol {:?} serves no audio API",
                 provider_endpoint.protocol
@@ -593,7 +606,7 @@ fn provider_base_url(config: &swage_config::ProviderEndpointConfig) -> &str {
         swage_config::Protocol::Anthropic => "https://api.anthropic.com",
         swage_config::Protocol::Google => "https://generativelanguage.googleapis.com",
         swage_config::Protocol::OpenRouter => "https://openrouter.ai/api/v1",
-        swage_config::Protocol::Codex => "",
+        swage_config::Protocol::Codex | swage_config::Protocol::Plugin => "",
     })
 }
 
@@ -1133,7 +1146,7 @@ pub(crate) async fn selected_model_provider(
     {
         return runtime;
     }
-    create_provider(config, &state.secret_manager, &state.storage).await
+    create_state_provider(state, config).await
 }
 
 /// The completion provider for a conversation. Codex uses the app server
@@ -1227,9 +1240,12 @@ pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> 
     ))
 }
 
-/// Create the LLM provider from resolved configuration. `storage` takes the
-/// audit record of a credential that would travel in plaintext, and of every
-/// completion made through the provider (`completion_record`).
+/// Create the LLM provider from resolved configuration before installed
+/// plugins are loaded: a provider entry a plugin serves answers that its
+/// plugin is not loaded until [`create_state_provider`] rebuilds it.
+/// `storage` takes the audit record of a credential that would travel in
+/// plaintext, and of every completion made through the provider
+/// (`completion_record`).
 pub(crate) async fn create_provider(
     config: &swage_config::ResolvedConfig,
     secret_manager: &crate::secret::SecretManager,
@@ -1239,6 +1255,23 @@ pub(crate) async fn create_provider(
         config,
         secret_manager,
         storage,
+        None,
+        swage_provider::retry::RetryConfig::default(),
+    )
+    .await
+}
+
+/// Create the LLM provider from resolved configuration, with the gateway's
+/// installed plugins serving the provider entries their adapters speak for.
+pub(crate) async fn create_state_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    create_provider_with_retry(
+        config,
+        &state.secret_manager,
+        &state.storage,
+        Some(&state.plugins),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
@@ -1248,6 +1281,7 @@ async fn create_provider_with_retry(
     config: &swage_config::ResolvedConfig,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
+    plugins: Option<&Arc<crate::plugin::PluginService>>,
     retry: swage_provider::retry::RetryConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     use swage_provider::ProviderConfig;
@@ -1330,8 +1364,9 @@ async fn create_provider_with_retry(
             .await
             {
                 Ok(()) => concrete_provider(
-                    provider_endpoint.protocol.clone(),
+                    provider_endpoint,
                     provider_config.with_provider_id(&model_endpoint.provider_id),
+                    plugins.map(|plugins| (plugins, storage)),
                 ),
                 Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
                     reason,
@@ -1380,11 +1415,18 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
     ordered
 }
 
+/// The adapter for `endpoint`'s protocol. A `plugin` entry is served by
+/// the installed plugin its adapter names, which `plugins` holds once
+/// they are loaded.
 fn concrete_provider(
-    protocol: swage_config::Protocol,
+    endpoint: &swage_config::ProviderEndpointConfig,
     provider_config: swage_provider::ProviderConfig,
+    plugins: Option<(
+        &Arc<crate::plugin::PluginService>,
+        &Arc<dyn swage_storage::store::Storage>,
+    )>,
 ) -> Box<dyn swage_provider::LlmProvider> {
-    match protocol {
+    match endpoint.protocol {
         swage_config::Protocol::Anthropic => Box::new(
             swage_provider::anthropic::AnthropicProvider::from_config(provider_config),
         ),
@@ -1400,6 +1442,36 @@ fn concrete_provider(
         swage_config::Protocol::Codex => Box::new(swage_provider::UnsupportedLlmProvider::new(
             CODEX_COMPLETION_UNSUPPORTED_REASON,
         )),
+        swage_config::Protocol::Plugin => {
+            let model = provider_config.model.clone();
+            let Some(adapter) = endpoint
+                .adapter
+                .as_deref()
+                .and_then(crate::plugin::provider::AdapterRef::parse)
+            else {
+                return Box::new(swage_provider::UnsupportedLlmProvider::for_model(
+                    "this provider is served by a plugin but names no adapter as '<plugin>/<provider>'",
+                    model,
+                ));
+            };
+            let Some((plugins, storage)) = plugins else {
+                return Box::new(swage_provider::UnsupportedLlmProvider::for_model(
+                    format!(
+                        "the plugin '{}' that serves this provider is not loaded yet",
+                        adapter.plugin
+                    ),
+                    model,
+                ));
+            };
+            Box::new(swage_provider::TranslatedProvider::new(
+                provider_config,
+                Arc::new(crate::plugin::provider::PluginEndpointTranslator::new(
+                    Arc::clone(plugins),
+                    Arc::clone(storage),
+                    adapter,
+                )),
+            ))
+        }
     }
 }
 
@@ -1935,6 +2007,7 @@ mod tests {
                     (
                         "primary".to_string(),
                         ProviderEndpointConfig {
+                            adapter: None,
                             display_name: None,
                             worker_staleness_threshold_ms: None,
                             protocol: Protocol::OpenAi,
@@ -1949,6 +2022,7 @@ mod tests {
                     (
                         "secondary".to_string(),
                         ProviderEndpointConfig {
+                            adapter: None,
                             display_name: None,
                             worker_staleness_threshold_ms: None,
                             protocol: Protocol::OpenAi,
@@ -1991,6 +2065,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             retry,
         )
         .await;
@@ -2066,6 +2141,7 @@ mod tests {
                 entries: [(
                     "codex".to_string(),
                     ProviderEndpointConfig {
+                        adapter: None,
                         display_name: None,
                         worker_staleness_threshold_ms: None,
                         protocol: Protocol::Codex,
@@ -2187,6 +2263,7 @@ mod tests {
         let events = MessageRecorder::default();
         let captured = Arc::clone(&events.0);
         let provider = ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             worker_staleness_threshold_ms: None,
             protocol: Protocol::OpenAi,
@@ -2265,6 +2342,7 @@ mod tests {
                     (
                         "openai".to_string(),
                         ProviderEndpointConfig {
+                            adapter: None,
                             display_name: None,
                             worker_staleness_threshold_ms: None,
                             protocol: Protocol::OpenAi,
@@ -2279,6 +2357,7 @@ mod tests {
                     (
                         "anthropic".to_string(),
                         ProviderEndpointConfig {
+                            adapter: None,
                             display_name: None,
                             worker_staleness_threshold_ms: None,
                             protocol: Protocol::Anthropic,
@@ -2325,6 +2404,7 @@ mod tests {
 
     fn endpoint(protocol: Protocol, base_url: String) -> ProviderEndpointConfig {
         ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             worker_staleness_threshold_ms: None,
             protocol,
@@ -2419,6 +2499,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             no_retry(),
         )
         .await;
@@ -2450,6 +2531,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             no_retry(),
         )
         .await;
@@ -2487,6 +2569,7 @@ mod tests {
                 &secret_manager,
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                None,
                 no_retry(),
             )
             .await;
@@ -2544,6 +2627,7 @@ mod tests {
                 &secret_manager,
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                None,
                 no_retry(),
             )
             .await;
@@ -2577,6 +2661,7 @@ mod tests {
             &secret_manager,
             &(std::sync::Arc::clone(&allow_storage)
                 as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             no_retry(),
         )
         .await;
@@ -2696,6 +2781,7 @@ mod tests {
             &config,
             &secret_manager,
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            None,
             no_retry(),
         )
         .await;
@@ -2792,6 +2878,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             no_retry(),
         )
         .await;
@@ -2885,6 +2972,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             no_retry(),
         )
         .await;
@@ -3331,6 +3419,7 @@ mod tests {
             .expect("secret should be created");
 
         let provider = swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             worker_staleness_threshold_ms: None,
             protocol: swage_config::Protocol::Anthropic,

@@ -136,6 +136,7 @@ pub struct AppState {
     pub approval_channels: Arc<Mutex<HashMap<Uuid, ApprovalWaiter>>>,
     /// Optional lifecycle hooks honoured by gateway-owned execution paths.
     pub hook_registry: Option<Arc<HookRegistry>>,
+    pub(crate) plugin_invocations: crate::plugin::invocation::PluginInvocations,
     /// The installed plugins: their isolates, tools and enablement.
     pub plugins: Arc<crate::plugin::PluginService>,
     /// The turn graph's revisions and the one that serves.
@@ -363,6 +364,7 @@ impl AppState {
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
+            plugin_invocations: Default::default(),
             plugins,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),
@@ -554,6 +556,16 @@ impl AppState {
             .unwrap_or_else(|error| error.into_inner()) = Arc::new(tool_dispatcher);
         self.reschedule_agent_message_expiry_if_needed(previous_communication, next_communication);
         self.clear_restart_required();
+    }
+
+    /// Swap the live provider alone — once installed plugins have loaded
+    /// and can serve the provider entries they speak for — leaving the
+    /// configuration and tool dispatcher as they are.
+    pub fn replace_provider(&self, provider: Arc<dyn LlmProvider>) {
+        *self
+            .runtime_provider
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = provider;
     }
 
     /// Swap the live tool dispatcher alone — after a plugin install adds

@@ -7,62 +7,29 @@
 //! so a clamp or a substitution happens once and is written into the audit
 //! trail rather than re-derived — and possibly differently — per adapter.
 
-use serde::{Deserialize, Serialize};
-
 pub use swage_protocol::client::settings::{Effort, EffortCapability};
+pub use swage_protocol::provider::{EffortControl, ResolvedEffort};
 
-/// The control a provider adapter puts on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum EffortControl {
-    /// A named level the model accepts natively.
-    Level { level: Effort },
-    /// A numeric thinking budget, for a model whose control is a budget.
-    Budget { tokens: u32 },
-    /// Reasoning switched off through the model's own disable.
-    Disabled,
-    /// No control sent: the model declares none.
-    Omitted,
-}
-
-/// The outcome of resolving an intent against a capability — what was
-/// asked, what is sent, and whether the two differ.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedEffort {
-    /// The intent as chosen.
-    pub requested: Effort,
-    /// The control the adapter sends.
-    pub control: EffortControl,
-    /// When the control expresses a different level from the request —
-    /// a clamp, or `off` on a model that cannot disable — the level the
-    /// control stands for; `None` when the request was honoured as is.
-    pub clamped_to: Option<Effort>,
-    /// A one-line account of any substitution, for the record.
-    pub note: Option<String>,
-}
-
-impl ResolvedEffort {
-    fn honoured(requested: Effort, control: EffortControl) -> Self {
-        Self {
-            requested,
-            control,
-            clamped_to: None,
-            note: None,
-        }
+fn honoured(requested: Effort, control: EffortControl) -> ResolvedEffort {
+    ResolvedEffort {
+        requested,
+        control,
+        clamped_to: None,
+        note: None,
     }
+}
 
-    fn substituted(
-        requested: Effort,
-        control: EffortControl,
-        clamped_to: Effort,
-        note: String,
-    ) -> Self {
-        Self {
-            requested,
-            control,
-            clamped_to: Some(clamped_to),
-            note: Some(note),
-        }
+fn substituted(
+    requested: Effort,
+    control: EffortControl,
+    clamped_to: Effort,
+    note: String,
+) -> ResolvedEffort {
+    ResolvedEffort {
+        requested,
+        control,
+        clamped_to: Some(clamped_to),
+        note: Some(note),
     }
 }
 
@@ -103,9 +70,9 @@ pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> Resol
                 .expect("a validated Levels capability declares at least one level");
             if requested == Effort::Off {
                 return if *can_disable {
-                    ResolvedEffort::honoured(requested, EffortControl::Disabled)
+                    honoured(requested, EffortControl::Disabled)
                 } else {
-                    ResolvedEffort::substituted(
+                    substituted(
                         requested,
                         EffortControl::Level { level: lowest },
                         lowest,
@@ -114,10 +81,7 @@ pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> Resol
                 };
             }
             if supported.contains(&requested) {
-                return ResolvedEffort::honoured(
-                    requested,
-                    EffortControl::Level { level: requested },
-                );
+                return honoured(requested, EffortControl::Level { level: requested });
             }
             let nearest = supported
                 .iter()
@@ -125,7 +89,7 @@ pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> Resol
                 .find(|level| **level < requested)
                 .copied()
                 .unwrap_or(lowest);
-            ResolvedEffort::substituted(
+            substituted(
                 requested,
                 EffortControl::Level { level: nearest },
                 nearest,
@@ -139,9 +103,9 @@ pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> Resol
         } => {
             if requested == Effort::Off {
                 return if *can_disable {
-                    ResolvedEffort::honoured(requested, EffortControl::Disabled)
+                    honoured(requested, EffortControl::Disabled)
                 } else {
-                    ResolvedEffort::substituted(
+                    substituted(
                         requested,
                         EffortControl::Budget {
                             tokens: *min_tokens,
@@ -156,7 +120,7 @@ pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> Resol
             let step = (requested as u32).saturating_sub(1);
             let span = u64::from(max_tokens.saturating_sub(*min_tokens));
             let tokens = min_tokens + u32::try_from(span * u64::from(step) / 5).unwrap_or(u32::MAX);
-            ResolvedEffort::honoured(requested, EffortControl::Budget { tokens })
+            honoured(requested, EffortControl::Budget { tokens })
         }
     }
 }

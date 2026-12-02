@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use futures::{Stream, stream};
+use futures::{Stream, StreamExt, stream};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -96,9 +96,11 @@ impl LlmProvider for CompactionStreamingProvider {
             content: "summary from compacted history".to_string(),
             input_tokens: 10,
             output_tokens: 5,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -188,9 +190,11 @@ impl LlmProvider for NativeCountCompactionProvider {
             content: "brief".to_string(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -1548,6 +1552,135 @@ async fn provider_anomaly_fails_before_output_schema_retry() {
             .iter()
             .any(|event| matches!(event, AgentEvent::OutputSchemaRetry { .. }))
     );
+}
+
+/// Streams its chunks, then holds the reply open as one still being written.
+struct HeldOpenProvider {
+    chunks: Vec<StreamChunk>,
+}
+
+#[async_trait]
+impl LlmProvider for HeldOpenProvider {
+    fn model_id(&self) -> &str {
+        "held-open-mock"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete()")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete_with_tools()")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        Box::pin(stream::iter(self.chunks.clone()).chain(stream::pending()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_keeps_the_usage_already_reported() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(HeldOpenProvider {
+            chunks: vec![
+                StreamChunk::Delta {
+                    content: "Partial".into(),
+                },
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 200,
+                    output_tokens: 20,
+                }),
+            ],
+        }))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Hello", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let running =
+        tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+    let turn_id = loop {
+        match event_rx.recv().await.expect("the turn reports progress") {
+            AgentEvent::TurnStarted { turn_id } => break turn_id,
+            _ => continue,
+        }
+    };
+    while !matches!(event_rx.recv().await, Some(AgentEvent::Token { .. })) {}
+    // The usage chunk follows the token; give the turn a moment to take it.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    cancel.cancel();
+
+    let error = running.await.unwrap().expect_err("Stop ends the turn");
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+    let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(
+        (turn.input_tokens, turn.output_tokens),
+        (Some(200), Some(20))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_round_keeps_the_usage_already_reported() {
+    for failure in [
+        StreamChunk::Error {
+            message: "upstream disconnected".into(),
+        },
+        StreamChunk::ProviderAnomaly {
+            message: "the stream ended before the reply finished".into(),
+        },
+    ] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(StreamingProvider::new(vec![vec![
+                StreamChunk::Delta {
+                    content: "Partial".into(),
+                },
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 300,
+                    output_tokens: 30,
+                }),
+                failure.clone(),
+            ]])))
+            .storage(storage.clone())
+            .build()
+            .expect("agent");
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Hello", None),
+                event_tx,
+            )
+            .await
+            .expect_err("the failed round fails the turn");
+        let turn_id = drain_events(event_rx)
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::TurnStarted { turn_id } => Some(*turn_id),
+                _ => None,
+            })
+            .expect("the turn started");
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Failed, "{failure:?}");
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens),
+            (Some(300), Some(30)),
+            "{failure:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

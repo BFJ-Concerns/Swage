@@ -12,7 +12,7 @@ id: string, thread_id: string, turn_id?: string | null,
 /**
  * Identifies the submitted request on the originating client.
  */
-client_id?: string, role: string,
+client_id?: string | null, role: string,
 /**
  * Who authored it — what the author label is keyed on.
  */
@@ -26,4 +26,4 @@ attachments?: Array<MessageAttachment>, timestamp: string, turn_state?: TurnStat
  * Why the message's turn ended without a reply, as the person was told
  * live; carried on the message that holds the turn's account.
  */
-failure_message?: string, };
+failure_message?: string | null, };

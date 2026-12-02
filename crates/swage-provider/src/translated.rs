@@ -1,0 +1,448 @@
+//! A provider for an endpoint whose request shape no built-in adapter covers.
+//!
+//! The endpoint takes one JSON document per generation round and answers
+//! with one JSON document. A [`EndpointTranslator`] the embedder supplies —
+//! an installed plugin's adapter, in the gateway — turns Swage's request
+//! into the endpoint's body and the endpoint's answer back into ordered
+//! output. This provider owns everything around those two translations:
+//! the address, the credential, the HTTP exchange, cancellation (dropping
+//! the stream drops the request), the record of the body actually sent and
+//! the usage and ending the turn accounts with.
+
+use std::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::Stream;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use serde_json::{Value, json};
+use swage_core::{
+    CompletionRequest, CompletionResponse, ProviderAttemptDestination, ProviderContentBlockWitness,
+    ProviderError, ProviderResponseWitness, StreamChunk, ToolCall, ToolCompletionRequest,
+    ToolCompletionResponse,
+};
+use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
+
+use crate::http::{map_http_error, provider_client_builder, request_destination};
+use crate::provider::{
+    CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder,
+};
+
+/// The two translations an endpoint's adapter supplies.
+#[async_trait]
+pub trait EndpointTranslator: Send + Sync {
+    /// Names the adapter in the provider's records.
+    fn label(&self) -> &str;
+
+    /// The completion route, relative to the configured base URL, while the
+    /// adapter is installed; `None` when it is not.
+    fn completion_path(&self) -> Option<String>;
+
+    /// The endpoint's body for `request`. Prepared once per attempt: the
+    /// body this returns is the one sent and the one recorded. An adapter
+    /// that may not serve this request refuses here, before anything is
+    /// sent.
+    async fn prepare(
+        &self,
+        default_model: &str,
+        request: &CompletionRequest,
+    ) -> Result<Value, ProviderError>;
+
+    /// What the endpoint's answer says: ordered output, the ending, usage.
+    async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError>;
+}
+
+/// A provider whose request and reply an [`EndpointTranslator`] translates.
+pub struct TranslatedProvider {
+    config: ProviderConfig,
+    translator: Arc<dyn EndpointTranslator>,
+}
+
+/// One exchange's answer, read through the translator.
+struct Exchange {
+    reply: ProviderReply,
+    http_status: u16,
+    request_id: Option<String>,
+}
+
+impl TranslatedProvider {
+    pub fn new(config: ProviderConfig, translator: Arc<dyn EndpointTranslator>) -> Self {
+        Self { config, translator }
+    }
+
+    fn model_for(&self, request: &CompletionRequest) -> String {
+        request
+            .model
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone())
+    }
+
+    fn completion_url(&self) -> Result<String, ProviderError> {
+        let path =
+            self.translator
+                .completion_path()
+                .ok_or_else(|| ProviderError::InvalidConfig {
+                    message: format!("the adapter '{}' is not installed", self.translator.label()),
+                })?;
+        Ok(join_route(&self.config.base_url, &path))
+    }
+
+    /// Send `body` and read the answer through the translator.
+    async fn exchange(
+        config: &ProviderConfig,
+        translator: &dyn EndpointTranslator,
+        url: &str,
+        body: &Value,
+    ) -> Result<Exchange, ProviderError> {
+        let client = provider_client_builder(true)
+            .build()
+            .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+        let mut post = client.post(url).json(body);
+        if let Some(key) = &config.api_key
+            && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
+        {
+            post = post.header(AUTHORIZATION, value);
+        }
+        let response = post
+            .send()
+            .await
+            .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+        let http_status = response.status().as_u16();
+        let request_id = response
+            .headers()
+            .get("request-id")
+            .or_else(|| response.headers().get("x-request-id"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        if !response.status().is_success() {
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let text = response.text().await.unwrap_or_default();
+            return Err(map_http_error(
+                config.provider_id_or(translator.label()),
+                http_status,
+                text,
+                retry_after,
+            ));
+        }
+        let answer: Value = response.json().await.map_err(|error| {
+            ProviderError::ProviderAnomaly(format!("the endpoint's answer was not JSON: {error}"))
+        })?;
+        let reply = translator.read_reply(&answer).await?;
+        Ok(Exchange {
+            reply,
+            http_status,
+            request_id,
+        })
+    }
+
+    /// One whole completion, for the callers that do not stream. The body is
+    /// reported as it is sent and the usage as it is read, before the reply
+    /// is judged, so a call that fails still accounts for both.
+    async fn complete_once(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ProviderReply, ProviderError> {
+        let url = self.completion_url()?;
+        let model = self.model_for(&request);
+        let body = self.translator.prepare(&model, &request).await?;
+        report(StreamChunk::ProviderRequestSent {
+            request: request_document(self.translator.label(), &model, body.clone()),
+        });
+        let Exchange { reply, .. } =
+            Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await?;
+        if let Some(usage) = &reply.usage {
+            report(StreamChunk::Usage(usage.clone()));
+        }
+        reject_empty_reply(&reply)?;
+        Ok(reply)
+    }
+}
+
+/// How a stream's failure names this protocol.
+const ADAPTED_ENDPOINT: &str = "adapted endpoint";
+
+/// The record's account of a request: the shape every adapter's snapshot
+/// takes, with `body` the endpoint's own document.
+fn request_document(label: &str, model: &str, body: Value) -> Value {
+    json!({
+        "provider": label,
+        "model_id": model,
+        "stream": false,
+        "body": body,
+    })
+}
+
+/// Join a relative route onto the configured base URL with one slash.
+fn join_route(base_url: &str, path: &str) -> String {
+    format!("{}/{}", base_url.trim_end_matches('/'), path)
+}
+
+/// The ordered chunks a reply streams as: output, then the witness, usage
+/// and ending, with the same refusal of an empty completion every adapter
+/// applies.
+fn reply_chunks(exchange: Exchange) -> Vec<StreamChunk> {
+    let Exchange {
+        reply,
+        http_status,
+        request_id,
+    } = exchange;
+    let mut output = ModelOutputWitness::default();
+    let mut chunks = Vec::new();
+    let mut blocks: Vec<ProviderContentBlockWitness> = Vec::new();
+    let mut count = |block_type: &str, bytes: usize| {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        match blocks
+            .iter_mut()
+            .find(|block| block.block_type == block_type)
+        {
+            Some(block) => {
+                block.count += 1;
+                block.bytes += bytes;
+            }
+            None => blocks.push(ProviderContentBlockWitness {
+                block_type: block_type.to_owned(),
+                count: 1,
+                bytes,
+            }),
+        }
+    };
+    for piece in reply.output {
+        let chunk = match piece {
+            ProviderOutput::Text { content } => {
+                count("text", content.len());
+                StreamChunk::Delta { content }
+            }
+            ProviderOutput::Reasoning { content, details } => {
+                count("reasoning", content.len());
+                StreamChunk::Reasoning { content, details }
+            }
+            ProviderOutput::ToolCall(ToolCall {
+                call_id,
+                name,
+                arguments,
+            }) => {
+                count("tool_call", arguments.to_string().len());
+                StreamChunk::ToolUse {
+                    call_id,
+                    name,
+                    arguments,
+                }
+            }
+        };
+        chunks.extend(output.observe(chunk));
+    }
+    chunks.push(StreamChunk::ProviderResponseWitness(
+        ProviderResponseWitness {
+            http_status,
+            request_id,
+            terminal_event: None,
+            stop_reason: reply.provider_stop_reason,
+            usage: reply.usage.clone(),
+            content_blocks: blocks,
+        },
+    ));
+    if let Some(usage) = reply.usage {
+        chunks.push(StreamChunk::Usage(usage));
+    }
+    chunks.extend(output.observe(StreamChunk::Done {
+        finish_reason: Some(reply.finish_reason),
+    }));
+    if !output.completed {
+        chunks.push(output.anomaly(ADAPTED_ENDPOINT));
+    }
+    chunks
+}
+
+/// Refuse a reply with no model output and no cause for having none, for a
+/// caller that does not stream, as a streamed round classifies it.
+fn reject_empty_reply(reply: &ProviderReply) -> Result<(), ProviderError> {
+    let mut output = ModelOutputWitness::default();
+    for piece in &reply.output {
+        let chunk = match piece {
+            ProviderOutput::Text { content } => StreamChunk::Delta {
+                content: content.clone(),
+            },
+            ProviderOutput::ToolCall(call) => StreamChunk::ToolUse {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: Value::Null,
+            },
+            ProviderOutput::Reasoning { .. } => continue,
+        };
+        output.observe(chunk);
+    }
+    output.observe(StreamChunk::Done {
+        finish_reason: Some(reply.finish_reason.clone()),
+    });
+    output.failure(ADAPTED_ENDPOINT).map_or(Ok(()), Err)
+}
+
+fn text_of(output: &[ProviderOutput]) -> String {
+    output
+        .iter()
+        .filter_map(|piece| match piece {
+            ProviderOutput::Text { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[async_trait]
+impl LlmProvider for TranslatedProvider {
+    fn model_id(&self) -> &str {
+        &self.config.model
+    }
+
+    /// The body is the adapter's to prepare, as the attempt starts; until
+    /// then the record names the adapter and model and holds no body.
+    /// Each attempt states the body it sent with `ProviderRequestSent`.
+    fn provider_request_snapshot(&self, request: &CompletionRequest, _stream: bool) -> Value {
+        request_document(
+            self.translator.label(),
+            &self.model_for(request),
+            Value::Null,
+        )
+    }
+
+    fn provider_request_destination(
+        &self,
+        _request: &CompletionRequest,
+        _stream: bool,
+    ) -> Option<ProviderAttemptDestination> {
+        let url = self.completion_url().ok()?;
+        request_destination(&url, "")
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let reply = self.complete_once(request, report).await?;
+        let usage_reported = reply.usage.is_some();
+        let usage = reply.usage.unwrap_or_default();
+        Ok(CompletionResponse {
+            content: text_of(&reply.output),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            usage_reported,
+            finish_reason: reply.finish_reason,
+            provider_stop_reason: reply.provider_stop_reason,
+            cost: None,
+            model: None,
+        })
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        let reply = self
+            .complete_once(
+                CompletionRequest {
+                    messages: request.messages,
+                    model: request.model,
+                    effort: None,
+                    max_tokens: request.max_tokens,
+                    temperature: request.temperature,
+                    stop_sequences: request.stop_sequences,
+                    metadata: request.metadata,
+                    tool_definitions: request.tool_definitions,
+                },
+                report,
+            )
+            .await?;
+        let usage_reported = reply.usage.is_some();
+        let usage = reply.usage.clone().unwrap_or_default();
+        let content = text_of(&reply.output);
+        let tool_calls = reply
+            .output
+            .into_iter()
+            .filter_map(|piece| match piece {
+                ProviderOutput::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        Ok(ToolCompletionResponse {
+            content,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            usage_reported,
+            finish_reason: reply.finish_reason,
+            cost: None,
+            tool_calls,
+            model: None,
+        })
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        let config = self.config.clone();
+        let translator = Arc::clone(&self.translator);
+        let url = self.completion_url();
+        let model = self.model_for(&request);
+        let label = translator.label().to_owned();
+        spawn_stream_forwarder(move |tx| async move {
+            let fail = |error: ProviderError| {
+                let _ = tx.send(match error {
+                    ProviderError::ProviderAnomaly(message) => {
+                        StreamChunk::ProviderAnomaly { message }
+                    }
+                    error => StreamChunk::Error {
+                        message: error.to_string(),
+                    },
+                });
+            };
+            let url = match url {
+                Ok(url) => url,
+                Err(error) => return fail(error),
+            };
+            let body = match translator.prepare(&model, &request).await {
+                Ok(body) => body,
+                Err(error) => return fail(error),
+            };
+            let sent = request_document(&label, &model, body.clone());
+            if tx
+                .send(StreamChunk::ProviderRequestSent { request: sent })
+                .is_err()
+            {
+                return;
+            }
+            match Self::exchange(&config, translator.as_ref(), &url, &body).await {
+                Ok(exchange) => {
+                    for chunk in reply_chunks(exchange) {
+                        if tx.send(chunk).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => fail(error),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

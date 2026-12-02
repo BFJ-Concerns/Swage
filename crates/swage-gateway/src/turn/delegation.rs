@@ -214,7 +214,7 @@ struct GatewayDelegatedContextAssembler {
     tool_root: ResolvedToolRoot,
     swage_root: std::path::PathBuf,
     context_event_tx: mpsc::UnboundedSender<crate::websocket::ServerEvent>,
-    effective_tool_permissions: serde_json::Value,
+    effective_tool_permissions: swage_protocol::client::context::EffectiveToolPermissions,
     composition: DispatchContextComposition,
     /// The tools the child's own dispatcher offers it, by name: the standing
     /// text follows them.
@@ -228,7 +228,7 @@ pub(crate) fn delegated_context_assembler(
     agent_id: String,
     tool_root: ResolvedToolRoot,
     context_event_tx: mpsc::UnboundedSender<crate::websocket::ServerEvent>,
-    effective_tool_permissions: serde_json::Value,
+    effective_tool_permissions: swage_protocol::client::context::EffectiveToolPermissions,
     composition: DispatchContextComposition,
     offered_tools: swage_tool::registry::OfferedTools,
 ) -> Arc<dyn DelegationContextAssembler> {
@@ -401,9 +401,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         let mut assembly_report = output.report;
         super::redact_report_texts(&self.state, &mut assembly_report).await;
         assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
-        assembly_report.tool_scope = Some(serde_json::json!({
-            "effective_root": self.tool_root.path,
-        }));
+        assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
+            effective_root: self.tool_root.path.clone(),
+        });
         let mut report = serde_json::to_value(&assembly_report).unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
@@ -792,9 +792,9 @@ fn announce_approval_session(state: &AppState, approval_id: Uuid) {
     tokio::spawn(async move {
         let session_id = async {
             let approval = state.storage.get_approval(approval_id).await.ok()??;
-            let turn = state.storage.get_turn(approval.turn_id).await.ok()??;
-            let thread = state.storage.get(turn.thread_id).await.ok()??;
-            Some(thread.session_id)
+            crate::question::owner_session_id(state.storage.as_ref(), &approval.owner)
+                .await
+                .ok()?
         }
         .await;
         match session_id {
@@ -2061,7 +2061,7 @@ mod settlement_tests {
         let approval = state
             .storage
             .create_approval(swage_storage::NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
                 offered: vec![swage_protocol::client::question::AnswerScope::Session],

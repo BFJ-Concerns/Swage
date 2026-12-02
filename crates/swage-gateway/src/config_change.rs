@@ -52,9 +52,17 @@ pub async fn record_config_change(
     state: &AppState,
     change: ConfigChange<'_>,
 ) -> Result<(), GatewayError> {
+    record_config_change_in(state.storage.as_ref(), change).await
+}
+
+/// [`record_config_change`], for a service that holds the store rather than
+/// the gateway's state.
+pub async fn record_config_change_in(
+    storage: &dyn swage_storage::store::Storage,
+    change: ConfigChange<'_>,
+) -> Result<(), GatewayError> {
     let summary = change.summary.to_owned();
-    state
-        .storage
+    storage
         .create_audit_event(config_change_event(change))
         .await
         .map(|_| ())

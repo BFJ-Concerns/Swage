@@ -547,7 +547,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
     state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),
@@ -686,7 +686,7 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),

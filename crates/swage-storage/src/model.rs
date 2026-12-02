@@ -4,7 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
-use swage_protocol::client::question::{AnswerScope, QuestionSubject, RememberedAnswer};
+use swage_protocol::client::question::{
+    AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
+};
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
 
@@ -1876,6 +1878,20 @@ pub struct PluginEnablementRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The values a person saved for one of a plugin's settings sections, and
+/// the plugin revision whose declaration they were checked against. The
+/// values are the section's fields by name, kept as the JSON object the
+/// gateway validated; the gateway reads them back against the revision
+/// serving at the time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSettingsRecord {
+    pub plugin_name: String,
+    pub section: String,
+    pub revision: u32,
+    pub values: serde_json::Value,
+    pub changed_at: DateTime<Utc>,
+}
+
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
 pub use swage_protocol::client::schedule::{
@@ -2017,14 +2033,15 @@ impl FromStr for ApprovalState {
 /// A persisted question to the person — one row in the `approval_requests`
 /// table.
 ///
-/// Created when an agent turn reaches a gate. The turn is suspended in
+/// Created when an agent turn, or a plugin's control acting on a stored
+/// reply, reaches a gate. A turn is suspended in
 /// `TurnState::AwaitingApproval` until this record reaches a terminal state
-/// (Approved / Rejected / Expired).
+/// (Approved / Rejected / Expired); a reply action waits on it without one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: Uuid,
-    /// The turn that is suspended awaiting this approval.
-    pub turn_id: Uuid,
+    /// What is waiting for the answer.
+    pub owner: QuestionOwner,
     /// Agent that triggered the gate.
     pub agent_id: String,
     /// What the person is asked to allow. Its kind, the answers it offers
@@ -2063,7 +2080,7 @@ pub struct ApprovalRequest {
 /// layer — callers supply only the fields they control.
 #[derive(Debug, Clone)]
 pub struct NewApprovalRequest {
-    pub turn_id: Uuid,
+    pub owner: QuestionOwner,
     pub agent_id: String,
     pub subject: QuestionSubject,
     pub offered: Vec<AnswerScope>,

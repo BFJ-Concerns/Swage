@@ -337,6 +337,26 @@ describe("error handling (covers 409 Conflict / duplicate tab)", () => {
   });
 });
 
+describe("connected callback", () => {
+  it("invokes onConnected on every open, before the connection's events", () => {
+    const seen: string[] = [];
+    const mock = createMockWsClient();
+    const store = createConnectionStore({
+      wsClientFactory: () => mock,
+      onConnected: (conversationId) => seen.push(`connected ${conversationId}`),
+    });
+    store.onServerEvent((event) => seen.push(event.type));
+
+    store.connectTo("conv-abc");
+    mock.triggerStatus("connected");
+    mock.triggerEvent({ type: "token", content: "x" });
+    mock.triggerStatus("reconnecting");
+    mock.triggerStatus("connected");
+
+    expect(seen).toEqual(["connected conv-abc", "token", "connected conv-abc"]);
+  });
+});
+
 describe("reconnect callback", () => {
   it("invokes onReconnect when transitioning from reconnecting to connected", () => {
     const onReconnect = vi.fn();

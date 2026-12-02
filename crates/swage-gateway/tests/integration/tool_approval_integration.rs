@@ -201,9 +201,11 @@ impl LlmProvider for MockProvider {
             content: reply.to_owned(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -1336,7 +1338,7 @@ async fn pending_approval_re_emitted_on_connect() {
 
         storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "write_file".to_string(),
@@ -1438,7 +1440,7 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
 
         storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "read_file".to_string(),
@@ -2074,15 +2076,16 @@ async fn native_missing_directory_approval(tool_name: &str) {
         if call_id == "missing" {
             let result = call.result.as_deref().unwrap();
             assert!(!result.contains("requires read approval"), "{result}");
+            assert_eq!(call.status.as_deref(), Some("error"), "{result}");
             if tool_name == "file_list" {
-                assert_eq!(call.status.as_deref(), Some("error"), "{result}");
                 assert!(
                     result.contains("Directory not found: ../not-created-Annexe"),
                     "{result}"
                 );
             } else {
-                assert_eq!(call.status.as_deref(), Some("success"), "{result}");
-                assert!(result.contains("No matches found"), "{result}");
+                assert!(result.contains("Cannot search"), "{result}");
+                assert!(result.contains("not-created-Annexe"), "{result}");
+                assert!(result.contains("No such file or directory"), "{result}");
             }
         } else {
             assert_eq!(call.status.as_deref(), Some("rejected"));

@@ -389,7 +389,7 @@ async fn list_pending_approvals(state: &AppState) -> Result<ApprovalListResponse
         .filter(|approval| approval.state == ApprovalState::Pending)
         .map(|approval| ApprovalSummary {
             id: approval.id,
-            turn_id: approval.turn_id,
+            owner: approval.owner,
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,

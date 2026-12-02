@@ -365,9 +365,11 @@ mod tests {
                 content: self.summary.clone(),
                 input_tokens: 10,
                 output_tokens: 20,
+                usage_reported: true,
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         }
         async fn complete_with_tools(

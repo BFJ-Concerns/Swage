@@ -289,7 +289,7 @@ export function createConversationStore(): ConversationStore {
       ...(message.turn_id === undefined || message.turn_id === null
         ? {}
         : { turn_id: message.turn_id }),
-      ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+      ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
       // The wire tool-call view narrows to the display view the same way
       // the conversation API's fetch does.
       ...(message.tool_calls.length === 0

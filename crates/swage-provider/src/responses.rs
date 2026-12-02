@@ -646,17 +646,10 @@ impl ResponsesProvider {
                     },
                     Err(error) => return vec![Self::parse_error(error)],
                 };
-                if kind == "response.failed" {
-                    let message = response
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("response failed without a message");
-                    return vec![StreamChunk::Error {
-                        message: message.to_string(),
-                    }];
-                }
+                // A failed response still reports what it spent; the counts
+                // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
-                if let Some(usage) = response.get("usage") {
+                if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
                     chunks.push(StreamChunk::Usage(swage_core::TokenUsage {
                         input_tokens: usage
                             .get("input_tokens")
@@ -667,6 +660,16 @@ impl ResponsesProvider {
                             .and_then(Value::as_u64)
                             .unwrap_or(0) as u32,
                     }));
+                }
+                if kind == "response.failed" {
+                    let message = response
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("response failed without a message");
+                    chunks.push(StreamChunk::Error {
+                        message: message.to_string(),
+                    });
+                    return chunks;
                 }
                 let status = response.get("status").and_then(Value::as_str);
                 let incomplete_reason = response
@@ -751,6 +754,7 @@ impl LlmProvider for ResponsesProvider {
 
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        let usage_reported = response.usage.is_some();
         let usage = response.usage.unwrap_or(ResponsesUsage {
             input_tokens: 0,
             output_tokens: 0,
@@ -759,6 +763,7 @@ impl LlmProvider for ResponsesProvider {
         Ok(CompletionResponse {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            usage_reported,
             finish_reason: Self::finish_reason(
                 response.status.as_deref(),
                 response
@@ -771,6 +776,7 @@ impl LlmProvider for ResponsesProvider {
             content: output.text,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -788,6 +794,7 @@ impl LlmProvider for ResponsesProvider {
 
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        let usage_reported = response.usage.is_some();
         let usage = response.usage.unwrap_or(ResponsesUsage {
             input_tokens: 0,
             output_tokens: 0,
@@ -796,6 +803,7 @@ impl LlmProvider for ResponsesProvider {
         Ok(ToolCompletionResponse {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            usage_reported,
             finish_reason: Self::finish_reason(
                 response.status.as_deref(),
                 response
@@ -808,6 +816,7 @@ impl LlmProvider for ResponsesProvider {
             cost: None,
             content: output.text,
             tool_calls: output.calls,
+            model: None,
         })
     }
 
@@ -1424,6 +1433,23 @@ mod tests {
         assert!(matches!(
             chunks.as_slice(),
             [StreamChunk::Error { message }] if message == "quota exhausted"
+        ));
+    }
+
+    #[test]
+    fn parse_stream_failed_keeps_the_usage_it_reports() {
+        let mut saw = false;
+        let chunks = ResponsesProvider::parse_stream_event_chunks(
+            &event(
+                "response.failed",
+                r#"{"response":{"status":"failed","error":{"message":"server error"},"usage":{"input_tokens":17,"output_tokens":3}}}"#,
+            ),
+            &mut saw,
+        );
+        assert!(matches!(
+            chunks.as_slice(),
+            [StreamChunk::Usage(usage), StreamChunk::Error { message }]
+                if usage.input_tokens == 17 && usage.output_tokens == 3 && message == "server error"
         ));
     }
 

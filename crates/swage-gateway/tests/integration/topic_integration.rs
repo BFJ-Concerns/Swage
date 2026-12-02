@@ -1041,6 +1041,78 @@ async fn the_general_scope_lists_the_agent_definitions_a_topicless_session_can_r
     );
 }
 
+/// A session started under a named agent of its topic says so on every
+/// read a client makes before the first message: the create response, the
+/// topic's session list, the session's detail and the recent list.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_conversation_read_names_the_topic_agent_a_session_was_started_with() {
+    let (router, _storage) = make_test_router();
+
+    let (_, topic) = http_json(
+        &router,
+        "POST",
+        "/api/topics",
+        Some(json!({ "name": "Alpha" })),
+    )
+    .await;
+    let topic_id = topic["id"].as_str().expect("topic id");
+    let (status, defined) = http_json(
+        &router,
+        "POST",
+        "/api/operator/agent-definitions",
+        Some(json!({
+            "id": "scout",
+            "topic_id": topic_id,
+            "display_name": "Scout",
+            "description": "Looks ahead",
+            "instructions": "Scout the ground.",
+            "model_id": null,
+            "tool_permissions": null,
+            "output_schema": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{defined}");
+
+    let (status, created) = http_json(
+        &router,
+        "POST",
+        &format!("/api/topics/{topic_id}/sessions"),
+        Some(json!({ "agent_id": "scout" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["agent_id"], "scout", "{created}");
+    assert_eq!(created["agent_display_name"], "Scout", "{created}");
+    let session_id = created["id"].as_str().expect("session id");
+
+    let (_, listed) = http_json(
+        &router,
+        "GET",
+        &format!("/api/topics/{topic_id}/sessions"),
+        None,
+    )
+    .await;
+    assert_eq!(listed["conversations"][0]["id"], session_id, "{listed}");
+    assert_eq!(listed["conversations"][0]["agent_id"], "scout", "{listed}");
+
+    let (_, detail) = http_json(
+        &router,
+        "GET",
+        &format!("/api/conversations/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(detail["agent_id"], "scout", "{detail}");
+    assert_eq!(detail["agent_display_name"], "Scout", "{detail}");
+    assert_eq!(detail["messages"], json!([]), "{detail}");
+
+    let (_, recent) = http_json(&router, "GET", "/api/sessions", None).await;
+    let session = &recent["entries"][0]["source"]["session"];
+    assert_eq!(session["id"], session_id, "{recent}");
+    assert_eq!(session["agent_id"], "scout", "{recent}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_recent_list_spans_topics_and_the_general_scope_and_narrows_by_topic() {
     let (router, _storage) = make_test_router();

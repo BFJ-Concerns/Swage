@@ -696,9 +696,11 @@ mod tests {
             content: content.into(),
             input_tokens: 10,
             output_tokens: 5,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         }
     }
 
@@ -755,9 +757,11 @@ mod tests {
                     content: r.content,
                     input_tokens: r.input_tokens,
                     output_tokens: r.output_tokens,
+                    usage_reported: true,
                     finish_reason: r.finish_reason,
                     cost: r.cost,
                     tool_calls: vec![],
+                    model: None,
                 })
         }
 
