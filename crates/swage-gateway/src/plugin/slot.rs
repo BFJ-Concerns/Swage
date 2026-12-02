@@ -982,11 +982,11 @@ pub struct SlotDraw {
     pub refusal: Option<String>,
 }
 
-/// The plugin that fills `slot` this turn: the revision's named filler, or
+/// The plugin that fills `function` this turn: the revision's named filler, or
 /// an installed variant of the slot's function drawn in its place. A plugin
-/// declaring `variant_of = "slot.<slot>"` is a candidate wherever it is
+/// declaring `variant_of = "slot.<function>"` is a candidate wherever it is
 /// enabled; the draw runs through the experimentation seam at location
-/// `slot.<slot>` with the named filler as the default, so a topic's
+/// `slot.<function>` with the named filler as the default, so a topic's
 /// configuration pins a variant over the shipped part, experimentation off
 /// keeps the named filler, and every draw — a default-only one included —
 /// is recorded. A session's recorded choice serves while it is the named
@@ -997,13 +997,13 @@ pub struct SlotDraw {
 pub async fn slot_variant(
     state: &AppState,
     config: &swage_config::model::ExperimentationConfig,
-    slot: swage_protocol::client::turn_graph::TurnSlot,
+    function: &str,
     named: &str,
     session_id: Uuid,
     turn_id: Option<Uuid>,
     topic_id: Option<Uuid>,
 ) -> SlotDraw {
-    let location = format!("slot.{}", slot.as_str());
+    let location = format!("slot.{function}");
     let candidates = state.plugins.variants_of(&location, topic_id);
     let registered: Vec<&str> = candidates.iter().map(String::as_str).collect();
     match crate::experimentation::select_session_variant(
@@ -1028,7 +1028,7 @@ pub async fn slot_variant(
                 "the session's recorded choice '{}' at {location} is neither the named filler nor a candidate for this scope now",
                 decision.variant
             );
-            tracing::warn!(slot = slot.as_str(), %refusal, "the named filler serves");
+            tracing::warn!(slot = function, %refusal, "the named filler serves");
             SlotDraw {
                 name: named.to_owned(),
                 refusal: Some(refusal),
@@ -1036,7 +1036,7 @@ pub async fn slot_variant(
         }
         Err(error) => {
             let refusal = format!("the slot's variant could not be drawn: {error}");
-            tracing::warn!(slot = slot.as_str(), %refusal, "the named filler serves");
+            tracing::warn!(slot = function, %refusal, "the named filler serves");
             SlotDraw {
                 name: named.to_owned(),
                 refusal: Some(refusal),

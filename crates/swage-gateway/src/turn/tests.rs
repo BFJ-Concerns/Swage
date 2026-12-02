@@ -27818,6 +27818,7 @@ async fn a_shadow_branch_is_absent_where_experimentation_is_off_for_its_location
         from: TurnSlot::Succession.as_str().into(),
         steps: vec![TurnStep {
             id: "trial-succession".into(),
+            position: swage_protocol::client::turn_graph::StepPosition::Body,
             slot: TurnSlot::Succession,
             filler: StepFiller::Builtin,
         }],

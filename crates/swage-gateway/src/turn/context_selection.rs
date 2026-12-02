@@ -43,7 +43,7 @@ impl ContextProgram {
                 let draw = slot_variant(
                     state,
                     &config.experimentation,
-                    TurnSlot::ContextProgram,
+                    TurnSlot::ContextProgram.as_str(),
                     name,
                     attribution.session_id,
                     attribution.turn_id,

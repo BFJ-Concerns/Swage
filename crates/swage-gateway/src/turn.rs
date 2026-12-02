@@ -1333,7 +1333,7 @@ async fn summariser_for(
             let draw = crate::plugin::slot::slot_variant(
                 state,
                 experimentation,
-                TurnSlot::Succession,
+                TurnSlot::Succession.as_str(),
                 name,
                 session_id,
                 turn_id,

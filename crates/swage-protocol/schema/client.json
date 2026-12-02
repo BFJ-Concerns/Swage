@@ -8178,6 +8178,15 @@
         }
       ]
     },
+    "StepPosition": {
+      "description": "Where a step runs when the kernel reaches its slot. Steps on the same side\nrun in declaration order. The body transforms the slot's input into its\noutput. Steps before it transform the input and steps after it transform\nthe output.",
+      "enum": [
+        "before",
+        "body",
+        "after"
+      ],
+      "type": "string"
+    },
     "StepRefilled": {
       "description": "A step whose filler changed between two revisions.",
       "properties": {
@@ -9519,8 +9528,12 @@
           "description": "The step's own name in the graph, unique across the live path and\nits branches.",
           "type": "string"
         },
+        "position": {
+          "$ref": "#/$defs/StepPosition"
+        },
         "slot": {
-          "$ref": "#/$defs/TurnSlot"
+          "$ref": "#/$defs/TurnSlot",
+          "description": "The kernel site at which this step is reached."
         }
       },
       "required": [

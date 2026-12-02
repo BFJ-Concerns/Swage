@@ -13,11 +13,13 @@
 //! each point; enforcement — grants, approvals, the audit at the effect
 //! boundary — never depends on a revision.
 
+pub mod execution;
+
 use std::sync::{Arc, RwLock};
 
 use swage_core::StorageError;
 use swage_protocol::client::turn_graph::{
-    HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnGraphDiff,
+    HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnGraphDiff,
     TurnGraphResponse, TurnGraphRevision, TurnSlot, TurnStep,
 };
 use swage_storage::model::{NewAuditEvent, NewTurnGraphRevision, TurnGraphRevisionRecord};
@@ -315,9 +317,16 @@ impl TurnGraphService {
             if !ids.insert(step.id.as_str()) {
                 return Err(format!("step id '{}' is used twice", step.id));
             }
-            if !slots.insert(step.slot) {
+            if step.position == StepPosition::Body && !slots.insert(step.slot) {
                 return Err(format!(
                     "slot '{}' appears twice on the live path",
+                    step.slot.as_str()
+                ));
+            }
+            if step.position != StepPosition::Body {
+                return Err(format!(
+                    "step '{}': the kernel has no added-step handler at '{}'",
+                    step.id,
                     step.slot.as_str()
                 ));
             }
@@ -335,10 +344,18 @@ impl TurnGraphService {
         let kernel_order = TurnSlot::ALL
             .into_iter()
             .filter(|slot| slots.contains(slot));
-        if kernel_order
-            .clone()
-            .ne(graph.steps.iter().map(|step| step.slot))
-        {
+        // The declaration must read in the order in which kernel visits run.
+        // Every added step needs a body at its site, including optional sites.
+        let ordered = kernel_order.clone().flat_map(|slot| {
+            [
+                StepPosition::Before,
+                StepPosition::Body,
+                StepPosition::After,
+            ]
+            .into_iter()
+            .flat_map(move |position| graph.steps_at(slot, position))
+        });
+        if ordered.ne(&graph.steps) {
             let order = kernel_order
                 .map(TurnSlot::as_str)
                 .collect::<Vec<_>>()
@@ -406,7 +423,7 @@ impl TurnGraphService {
                     branch.id, branch.from
                 ));
             };
-            if !shadowed(from.slot) {
+            if from.position != StepPosition::Body || !shadowed(from.slot) {
                 return Err(format!(
                     "branch '{}' runs from '{}', and the kernel runs no shadow of slot '{}'",
                     branch.id,
@@ -420,6 +437,12 @@ impl TurnGraphService {
                     branch.id, branch.from
                 ));
             };
+            if step.position != StepPosition::Body {
+                return Err(format!(
+                    "branch '{}' can shadow only the body of its live step",
+                    branch.id
+                ));
+            }
             if step.slot != from.slot {
                 return Err(format!(
                     "branch '{}' shadows '{}' with a step of slot '{}', not '{}'",
@@ -452,12 +475,12 @@ impl TurnGraphService {
         match &step.filler {
             StepFiller::Builtin => Ok(()),
             StepFiller::Plugin { name } => {
-                if !self.plugins.provides_slot(name, step.slot.as_str()) {
+                if !self.plugins.provides_slot(name, step.function_name()) {
                     return Err(format!(
                         "step '{}': plugin '{}' is not installed and serving with slot '{}'",
                         step.id,
                         name,
-                        step.slot.as_str()
+                        step.function_name()
                     ));
                 }
                 Ok(())
@@ -675,6 +698,7 @@ mod tests {
     fn step(id: &str, slot: TurnSlot, filler: StepFiller) -> TurnStep {
         TurnStep {
             id: id.into(),
+            position: StepPosition::Body,
             slot,
             filler,
         }
