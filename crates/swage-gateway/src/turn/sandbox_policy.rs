@@ -262,7 +262,11 @@ impl TurnSandbox {
                 })?;
         }
         let grants = source.state.sandbox_grants.clone();
-        if !source.config.sandbox.enabled {
+        // The session's preset decides with the configuration, for every
+        // build a delegated one included: unrestricted runs unsandboxed.
+        let requested = super::workspace::session_policy(&source.config, &source.state.config)
+            .requests_sandbox();
+        if !requested {
             return Ok(Self {
                 source,
                 egress,

@@ -1655,7 +1655,7 @@ pub(crate) async fn build_gateway_dispatcher(
         } else {
             super::TurnAttendance::Unattended
         },
-        sandboxed: isolation == ExecutionIsolation::Isolated,
+        sandboxed: calls_sandboxed(&isolation, device.as_ref()),
     };
     let dispatcher = dispatcher.with_call_policy(call_policy);
 
@@ -1898,6 +1898,17 @@ pub(crate) async fn turn_offered_tools(
     registry.offered(names)
 }
 
+/// Whether a turn's calls run inside the gateway's sandbox: only where it
+/// isolates them and no remote device runs them instead, since a device
+/// runs every call itself, outside that sandbox.
+fn calls_sandboxed(
+    isolation: &ExecutionIsolation,
+    device: Option<&crate::device::RegisteredDevice>,
+) -> bool {
+    *isolation == ExecutionIsolation::Isolated
+        && device.is_none_or(|host| host.kind == crate::device::DeviceKind::Local)
+}
+
 pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     state: &AppState,
     request: GatewayDispatcherRequest<'_>,
@@ -1955,6 +1966,65 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
 mod tests {
     use super::*;
     use crate::turn::tests::{MockStorage, make_state_with_session};
+
+    #[test]
+    fn a_remote_devices_calls_are_never_counted_as_sandboxed() {
+        let device = |kind| crate::device::RegisteredDevice {
+            device_id: "device-a".into(),
+            label: None,
+            kind,
+            shared_token_secret_ref: None,
+            workspace_root: "/work".into(),
+            workspace_roots: vec!["/work".into()],
+            capabilities: vec![],
+            registered_at: chrono::Utc::now(),
+        };
+        let isolated = ExecutionIsolation::Isolated;
+        assert!(calls_sandboxed(&isolated, None));
+        assert!(calls_sandboxed(
+            &isolated,
+            Some(&device(crate::device::DeviceKind::Local))
+        ));
+        assert!(!calls_sandboxed(
+            &isolated,
+            Some(&device(crate::device::DeviceKind::AttachedDevice))
+        ));
+        assert!(!calls_sandboxed(&ExecutionIsolation::SandboxDisabled, None));
+    }
+
+    /// A build made for a delegated or other unattended turn follows the
+    /// session preset as a turn's own does: unrestricted starts no sandbox.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unrestricted_build_starts_no_sandbox_wherever_it_is_made() {
+        let (state, session_id) = make_state_with_session(Vec::new()).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = swage_config::ResolvedConfig::default();
+        config.sandbox.enabled = true;
+        config.permission_preset =
+            swage_protocol::client::permission::PermissionPreset::Unrestricted;
+        let agent_config = AgentConfig::new("gateway")
+            .with_workspace(root.path(), vec![root.path().to_path_buf()]);
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let build = build_gateway_dispatcher_for_unattended_execution(
+            &state,
+            GatewayDispatcherRequest {
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                ws_tx,
+                session_id: Some(session_id),
+                turn_id: Some(Uuid::new_v4()),
+                call_hook: None,
+            },
+            "delegated turn",
+        )
+        .await
+        .expect("an unrestricted build needs no sandbox");
+        assert_eq!(build.isolation, ExecutionIsolation::SandboxDisabled);
+        assert!(!build.dispatcher.call_policy().unwrap().sandboxed);
+    }
 
     // Environment changes are confined to a subprocess, away from other tests.
     fn run_dispatcher_environment_case(name: &str, no_home: bool) -> bool {
