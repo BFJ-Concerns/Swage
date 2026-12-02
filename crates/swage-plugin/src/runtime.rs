@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_isolate::{HostCalls, IsolateError, Program, Termination};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -286,7 +287,7 @@ impl PluginRuntime {
                         let live = program.as_mut().expect("the isolate was just built");
                         live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
-                        let result = invoke(
+                        let mut result = invoke(
                             live,
                             invocation.kind,
                             &invocation.name,
@@ -294,7 +295,13 @@ impl PluginRuntime {
                             &invocation.context_json,
                         )
                         .await;
-                        host_calls.set_serving(None);
+                        let delivered = host_calls.finish();
+                        if !delivered.is_empty() {
+                            mask_invocation_result(&mut result, &delivered);
+                            // Globals and closures can retain delivered material.
+                            // End its lifetime with the invocation that received it.
+                            program = None;
+                        }
                         if let Some(live) = program.as_mut() {
                             live.set_entry_cancellation(None);
                         }
@@ -350,8 +357,14 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> Result<Value, PluginError> {
-        self.invoke(InvocationKind::Tool, tool, params, Some((context, host)))
-            .await
+        self.invoke(
+            InvocationKind::Tool,
+            tool,
+            params,
+            Some(context),
+            Some(host),
+        )
+        .await
     }
 
     /// Run the handler the script registered for the turn slot `slot` with
@@ -363,7 +376,7 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> Result<Value, PluginError> {
-        self.invoke(InvocationKind::Slot, slot, input, Some((context, host)))
+        self.invoke(InvocationKind::Slot, slot, input, Some(context), Some(host))
             .await
     }
 
@@ -376,8 +389,14 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> Result<Value, PluginError> {
-        self.invoke(InvocationKind::Hook, point, event, Some((context, host)))
-            .await
+        self.invoke(
+            InvocationKind::Hook,
+            point,
+            event,
+            Some(context),
+            Some(host),
+        )
+        .await
     }
 
     async fn invoke<T: DeserializeOwned>(
@@ -385,23 +404,24 @@ impl PluginRuntime {
         kind: InvocationKind,
         name: &str,
         input: &impl Serialize,
-        session: Option<(&InvocationContext, Arc<dyn PluginHost>)>,
+        context: Option<&InvocationContext>,
+        host: Option<Arc<dyn PluginHost>>,
     ) -> Result<T, PluginError> {
         let (reply, response) = oneshot::channel();
         let (ready, wait_for_isolate) = oneshot::channel();
         let (handoff, invocation) = oneshot::channel();
-        let stop = session
+        let stop = host
             .as_ref()
-            .and_then(|(_, host)| host.invocation_stop());
+            .and_then(|host| host.invocation_stop())
+            .map(|stop| stop.child_token());
+        let _stop_on_drop = stop.clone().map(CancellationToken::drop_guard);
         let request = Invocation {
             kind,
             name: name.to_owned(),
             params_json: serde_json::to_string(input)
                 .map_err(|error| PluginError::Engine(error.to_string()))?,
-            context_json: self
-                .settings
-                .context_json(session.as_ref().map(|(context, _)| *context)),
-            serving: session.map(|(_, host)| Serving {
+            context_json: self.settings.context_json(context),
+            serving: host.map(|host| Serving {
                 host,
                 caller: tokio::runtime::Handle::current(),
             }),
@@ -689,6 +709,7 @@ struct PluginHostCalls {
     secret_names: Vec<String>,
     grants: Vec<HostGrant>,
     serving: Mutex<Option<Serving>>,
+    delivered: Mutex<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -712,6 +733,7 @@ impl PluginHostCalls {
                 .collect(),
             grants: manifest.grants.clone(),
             serving: Mutex::new(None),
+            delivered: Mutex::new(Vec::new()),
         }
     }
 
@@ -722,11 +744,41 @@ impl PluginHostCalls {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = serving;
     }
 
+    fn delivered(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn finish(&self) -> Vec<String> {
+        self.set_serving(None);
+        std::mem::take(&mut *self.delivered())
+    }
+
     fn serving(&self) -> Option<Serving> {
         self.serving
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+}
+
+fn mask_invocation_result(result: &mut Result<String, PluginError>, values: &[String]) {
+    match result {
+        Ok(result) => {
+            // Decode the value to cover results that are themselves JSON strings.
+            if let Ok(mut document) = serde_json::from_str::<Value>(result) {
+                if mask_json_strings(&mut document, values) {
+                    *result = document.to_string();
+                }
+            } else {
+                mask_record_text(result, values);
+            }
+        }
+        Err(PluginError::Script(message) | PluginError::Engine(message)) => {
+            mask_record_text(message, values);
+        }
+        Err(_) => {}
     }
 }
 
@@ -818,27 +870,46 @@ impl HostCalls for PluginHostCalls {
         // Run on the caller's runtime. Cancelling the isolate's wait also
         // aborts the host task that belongs to it.
         let host = serving.host;
-        let task = if name == "readSecret" {
+        if name == "readSecret" {
             // Only isolates have this door. Process calls use answer_host_call.
             let declared_name = match serde_json::from_str::<String>(&payload) {
                 Ok(name) if self.secret_names.contains(&name) => name,
                 Ok(_) => return ungranted("readSecret"),
                 Err(_) => return failure("TypeError", "readSecret expects a declared name"),
             };
-            serving.caller.spawn(async move {
-                match host.read_secret(&declared_name).await {
-                    Ok(text) => ok(Value::String(text)),
-                    Err(error) => failure(&error.name, error.message),
+            let mut task = AbortOnDrop(
+                serving
+                    .caller
+                    .spawn(async move { host.read_secret(&declared_name).await }),
+            );
+            return match (&mut task.0).await {
+                Ok(Ok(text)) => {
+                    let mut delivered = self.delivered();
+                    if !delivered.contains(&text) {
+                        delivered.push(text.clone());
+                        delivered.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+                    }
+                    ok(Value::String(text))
                 }
-            })
-        } else {
-            let grants = self.grants.clone();
-            let name = name.to_owned();
-            serving.caller.spawn(async move {
+                Ok(Err(error)) => failure(&error.name, error.message),
+                Err(error) => failure("HostUnavailableError", error.to_string()),
+            };
+        }
+
+        let mut payload = payload;
+        if mask_record_text(&mut payload, &self.delivered()) {
+            // Arguments may execute in a sandbox or be sent to a model.
+            return failure(
+                "HostCapabilityError",
+                "A delivered secret cannot be passed to this host call.",
+            );
+        }
+        let grants = self.grants.clone();
+        let name = name.to_owned();
+        let mut task =
+            AbortOnDrop(serving.caller.spawn(async move {
                 answer_host_call(&grants, host.as_ref(), &name, &payload).await
-            })
-        };
-        let mut task = AbortOnDrop(task);
+            }));
         match (&mut task.0).await {
             Ok(reply) => reply,
             Err(error) => failure("HostUnavailableError", error.to_string()),
@@ -851,7 +922,8 @@ impl HostCalls for PluginHostCalls {
         };
         match name {
             "log" => {
-                let message: String = serde_json::from_str(&payload).unwrap_or(payload);
+                let mut message: String = serde_json::from_str(&payload).unwrap_or(payload);
+                mask_record_text(&mut message, &self.delivered());
                 serving.host.log(&message);
                 ok(Value::Null)
             }
@@ -935,6 +1007,88 @@ mod tests {
             .await
             .expect("starts");
         (runtime, Arc::new(RecordingHost::default()))
+    }
+
+    #[tokio::test]
+    async fn delivered_secrets_stay_inside_the_invocation() {
+        const SECRET: &str = "test-only secret with \"quotes\" and a newline\n";
+
+        #[derive(Default)]
+        struct SecretHost(RecordingHost);
+
+        #[async_trait]
+        impl PluginHost for SecretHost {
+            async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+                assert_eq!(name, "held");
+                Ok(SECRET.into())
+            }
+
+            async fn call_tool(
+                &self,
+                name: &str,
+                arguments: Value,
+            ) -> Result<Value, HostCallFailure> {
+                self.0.call_tool(name, arguments).await
+            }
+
+            fn log(&self, message: &str) {
+                self.0.log(message);
+            }
+        }
+
+        let mut manifest = manifest(r#""tools""#, "");
+        manifest.secrets.push(crate::manifest::SecretDeclaration {
+            name: "held".into(),
+            description: "Test credential".into(),
+        });
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"
+            let cached;
+            swage.provide.tool("probe", async ({ mode }) => {
+                if (mode === "checkCache") return cached === undefined;
+                cached = await swage.readSecret("held");
+                swage.log(cached);
+                try {
+                    await swage.callTool("shell", { command: cached });
+                    return "Tool received a credential";
+                } catch (error) {
+                    if (mode === "throw") throw new Error(cached);
+                    return cached;
+                }
+            });
+        "#
+            .into(),
+        )
+        .await
+        .unwrap();
+
+        let host = Arc::new(SecretHost::default());
+        let ctx = context();
+        let result = runtime
+            .invoke_tool("probe", &json!({}), &ctx, host.clone())
+            .await
+            .unwrap();
+        assert_eq!(result, json!("[REDACTED_SECRET]"));
+        let cached = runtime
+            .invoke_tool(
+                "probe",
+                &json!({ "mode": "checkCache" }),
+                &ctx,
+                host.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached, json!(true));
+        let error = runtime
+            .invoke_tool("probe", &json!({ "mode": "throw" }), &ctx, host.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[REDACTED_SECRET]"));
+        assert!(!error.contains("test-only secret"));
+        assert!(host.0.calls.lock().unwrap().is_empty());
+        assert_eq!(*host.0.logged.lock().unwrap(), ["[REDACTED_SECRET]"; 2]);
     }
 
     #[tokio::test]
@@ -1106,7 +1260,7 @@ mod tests {
             )]),
         )]));
         let models = runtime
-            .provider_models("probe", &json!({ "ids": ["m1"] }))
+            .provider_models("probe", &json!({ "ids": ["m1"] }), None)
             .await
             .expect("lists");
         assert_eq!(models[0].name, "m1-saved");
@@ -1152,7 +1306,7 @@ mod tests {
             tool_definitions: Vec::new(),
         };
         let answer = runtime
-            .provider_request("probe", "m1", &request)
+            .provider_request("probe", "m1", &request, None)
             .await
             .unwrap();
         assert_eq!(answer["input"]["messages"], json!(request.messages));

@@ -6177,6 +6177,36 @@ impl PluginStore for MockStorage {
             "plugin enablement is not exercised in turn tests".to_owned(),
         ))
     }
+    async fn list_plugin_secret_grants(
+        &self,
+    ) -> Result<Vec<swage_storage::model::PluginSecretGrant>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn set_plugin_secret_grant(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+    ) -> Result<swage_storage::model::PluginSecretGrantChange, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin secret grants require SQLite".into(),
+        ))
+    }
+    async fn plugin_secret_reference(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(None)
+    }
+    async fn record_plugin_secret_delivery(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: &swage_storage::model::SecretRecord,
+        _: NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     async fn save_plugin_settings(
         &self,
         _plugin_name: &str,

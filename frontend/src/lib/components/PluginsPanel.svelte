@@ -5,8 +5,11 @@
   declares.
 -->
 <script lang="ts">
-  import { installPlugin, listPlugins, setPluginEnablement } from "../api/plugins";
+  import { ApiError } from "../api/error";
+  import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
   import type { PluginSummary } from "../protocol/PluginSummary";
+  import type { SetPluginSecretBinding } from "../protocol/SetPluginSecretBinding";
+  import PluginSecretBindings from "./PluginSecretBindings.svelte";
   import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
@@ -21,6 +24,7 @@
   let sourcePath = $state("");
   let installing = $state(false);
   let changing = $state<string | null>(null);
+  let bindingError = $state<{ plugin: string; message: string } | null>(null);
   let loadGeneration = 0;
 
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
@@ -53,7 +57,7 @@
 
   async function install() {
     const path = sourcePath.trim();
-    if (!path || installing) return;
+    if (!path || installing || changing) return;
     installing = true;
     error = null;
     try {
@@ -81,6 +85,26 @@
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to change the plugin's enablement.";
       input.checked = !enabled;
+    } finally {
+      changing = null;
+    }
+  }
+
+  async function changeSecret(plugin: PluginSummary, binding: SetPluginSecretBinding) {
+    if (installing || changing) return;
+    changing = plugin.name;
+    bindingError = null;
+    try {
+      replace(await setPluginSecretBinding(plugin.name, binding));
+    } catch (err: unknown) {
+      bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Failed to change the secret grant." };
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          plugins = await listPlugins();
+        } catch {
+          bindingError = { plugin: plugin.name, message: "The revision changed and could not be reloaded. Reopen Plugins to try again." };
+        }
+      }
     } finally {
       changing = null;
     }
@@ -146,7 +170,7 @@
         spellcheck="false"
       />
     </label>
-    <button type="submit" class="btn" disabled={installing || !sourcePath.trim()}>
+    <button type="submit" class="btn" disabled={installing || changing !== null || !sourcePath.trim()}>
       {installing ? "Installing…" : "Install"}
     </button>
   </form>
@@ -191,7 +215,7 @@
               <input
                 type="checkbox"
                 checked={selected.enabled_for_install}
-                disabled={changing === selected.name}
+                disabled={installing || changing !== null}
                 onchange={(event) => void setEnabled(selected, null, event.currentTarget as HTMLInputElement)}
               />
               <span>Enabled for the install</span>
@@ -201,7 +225,7 @@
                 <input
                   type="checkbox"
                   checked={enabledInTopic(selected, topicId)}
-                  disabled={changing === selected.name}
+                  disabled={installing || changing !== null}
                   onchange={(event) => void setEnabled(selected, topicId, event.currentTarget as HTMLInputElement)}
                 />
                 <span>Enabled in this topic <em class="meta">({topicAnswer(selected, topicId)})</em></span>
@@ -278,14 +302,19 @@
             <div>
               <dt>Secrets</dt>
               <dd>
+                {#if bindingError?.plugin === selected.name}
+                  <p class="binding-error" role="alert">{bindingError.message}</p>
+                {/if}
                 {#if selected.secrets.length === 0}
                   None
                 {:else}
-                  <ul class="plain">
-                    {#each selected.secrets as secret (secret.name)}
-                      <li><code>{secret.name}</code> — {secret.description}</li>
-                    {/each}
-                  </ul>
+                  {#key `${selected.name}:${selected.revision}`}
+                    <PluginSecretBindings
+                      plugin={selected}
+                      disabled={installing || changing !== null}
+                      onchange={changeSecret}
+                    />
+                  {/key}
                 {/if}
               </dd>
             </div>
@@ -338,6 +367,7 @@
   dl div:last-child { border-bottom: 0; padding-bottom: 0; }
   dt { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
   dd, code { margin: 0; overflow-wrap: anywhere; }
+  .binding-error { margin: 0 0 8px; border-left: 2px solid var(--accent); padding-left: 8px; }
   .plain { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
   .active { border: 1px solid currentColor; padding: 1px 4px; margin: 0 6px; }
   .loading, .empty, .error { margin: 0; padding: 16px; border: 2px solid var(--ink); }

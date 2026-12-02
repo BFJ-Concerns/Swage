@@ -9,7 +9,7 @@ use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
     PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-    ReplyControlOffers, ReplyControlResult,
+    ReplyControlOffers, ReplyControlResult, SetPluginSecretBinding,
 };
 use uuid::Uuid;
 
@@ -21,8 +21,15 @@ use crate::{
 
 /// `GET /api/plugins` — the installed plugins with what each provides,
 /// its grants, secrets, revisions and where it is enabled.
-pub async fn list_plugins(State(state): State<AppState>) -> Json<PluginListResponse> {
-    Json(state.plugins.list())
+pub async fn list_plugins(
+    State(state): State<AppState>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    state
+        .plugins
+        .list()
+        .await
+        .map(Json)
+        .map_err(plugin_service_error)
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as
@@ -64,6 +71,20 @@ pub async fn set_plugin_enablement(
         .await
         .map_err(plugin_service_error)?;
     Ok(Json(summary))
+}
+
+/// Grant or revoke one declared secret on the revision shown in Settings.
+pub async fn set_plugin_secret_binding(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(request): Json<SetPluginSecretBinding>,
+) -> Result<Json<PluginSummary>, ApiError> {
+    state
+        .plugins
+        .set_secret_binding(&name, request)
+        .await
+        .map(Json)
+        .map_err(plugin_service_error)
 }
 
 /// `GET /api/plugins/{name}/settings/{section}` — a settings section's

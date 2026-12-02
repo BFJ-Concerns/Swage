@@ -689,6 +689,10 @@ impl PluginHost for ReplyControlHost {
         .await
     }
 
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.action.lifetime, name).await
+    }
+
     fn log(&self, message: &str) {
         tracing::info!(plugin = %self.action.lifetime.plugin, "{message}");
     }
@@ -698,6 +702,8 @@ impl PluginHost for ReplyControlHost {
     }
 }
 
+#[cfg(test)]
+mod secret_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]

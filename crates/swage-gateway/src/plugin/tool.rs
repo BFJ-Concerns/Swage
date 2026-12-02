@@ -286,6 +286,10 @@ impl PluginHost for GatewayPluginHost {
         .await
     }
 
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.lifetime, name).await
+    }
+
     fn log(&self, message: &str) {
         tracing::info!(plugin = %self.lifetime.plugin, "{message}");
     }

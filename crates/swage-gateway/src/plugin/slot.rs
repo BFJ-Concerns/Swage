@@ -102,6 +102,10 @@ impl PluginHost for CompletionRecorder {
         self.inner.context(request).await
     }
 
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        self.inner.read_secret(name).await
+    }
+
     fn log(&self, message: &str) {
         self.inner.log(message);
     }
@@ -182,6 +186,10 @@ impl PluginHost for SlotHost {
             .clone()
             .unwrap_or_else(|| self.state.active_provider());
         completion::complete(&self.state, &self.lifetime, &self.caller, provider, request).await
+    }
+
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.lifetime, name).await
     }
 
     fn log(&self, message: &str) {

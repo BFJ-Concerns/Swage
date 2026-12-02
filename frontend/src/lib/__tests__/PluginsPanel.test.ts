@@ -69,7 +69,9 @@ describe("PluginsPanel", () => {
       enabled_for_install: true,
       revisions: [{ revision: 1, version: "1.0.0", installed_from: "/data/generated/shipped-plugins/succession-summariser", provenance: "shipped", installed_at: "2026-10-16T17:00:00Z", active: true }],
     });
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [echo, quiet, shipped] }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+      jsonResponse(url === "/api/secrets" ? { secrets: [] } : { plugins: [echo, quiet, shipped] })
+    );
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("echo"));
 
@@ -105,6 +107,83 @@ describe("PluginsPanel", () => {
     const shippedText = shippedDetail.textContent!.replace(/\s+/g, " ");
     expect(shippedText).toContain("Turn steps succession");
     expect(shippedText).toContain("Hooks turn_end — observe");
+  });
+
+  it("grants and revokes a held secret against the revision on screen", async () => {
+    const secret = { name: "catalogue", description: "Catalogue credential." };
+    let current = plugin("echo", { secrets: [secret] });
+    const held = { id: "held", name: "Held key", status: "active", scope_kind: "plugin", scope_id: "echo" };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/api/plugins") return jsonResponse({ plugins: [current] });
+      if (url === "/api/secrets") {
+        return jsonResponse({ secrets: [
+          held,
+          { ...held, id: "global", name: "Global key", scope_kind: "global" },
+          { ...held, id: "other", name: "Other key", scope_id: "other" },
+          { ...held, id: "revoked", name: "Revoked key", status: "revoked" },
+        ] });
+      }
+      if (url === "/api/plugins/echo/secret-bindings") {
+        const binding = JSON.parse(String(init?.body));
+        current = { ...current, secrets: [{ ...secret, secret_id: binding.secret_id ?? null }] };
+        return jsonResponse(current);
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Held secret for catalogue"]')!;
+    await vi.waitFor(() => expect(select()).toBeTruthy());
+    expect(Array.from(select().options, (option) => option.textContent)).toEqual([
+      "Choose a held secret", "Held key", "Global key",
+    ]);
+    expect(document.body.textContent).toContain("No grant");
+
+    flushSync(() => {
+      select().value = "held";
+      select().dispatchEvent(new Event("change"));
+    });
+    document.querySelector<HTMLButtonElement>('[aria-label="Grant catalogue"]')!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Granted Held key"));
+    expect(fetchSpy).toHaveBeenCalledWith("/api/plugins/echo/secret-bindings", expect.objectContaining({
+      method: "PUT", body: JSON.stringify({ action: "grant", name: "catalogue", revision: 1, secret_id: "held" }),
+    }));
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Revoke catalogue"]')!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No grant"));
+    expect(fetchSpy).toHaveBeenCalledWith("/api/plugins/echo/secret-bindings", expect.objectContaining({
+      method: "PUT", body: JSON.stringify({ action: "revoke", name: "catalogue", revision: 1 }),
+    }));
+  });
+
+  it("reloads the current declaration after a stale grant", async () => {
+    const old = plugin("echo", { secrets: [{ name: "catalogue", description: "Old declaration." }] });
+    const current = plugin("echo", {
+      revision: 2, secrets: [{ name: "replacement", description: "Current declaration." }],
+    });
+    let stale = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (url === "/api/plugins") return jsonResponse({ plugins: [stale ? current : old] });
+      if (url === "/api/secrets") {
+        return jsonResponse({ secrets: [{ id: "held", name: "Held key", status: "active", scope_kind: "global" }] });
+      }
+      stale = true;
+      return new Response(JSON.stringify({ code: "conflict", message: "The plugin revision has changed." }), {
+        status: 409, headers: { "Content-Type": "application/json" },
+      });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Held secret for catalogue"]')!;
+    await vi.waitFor(() => expect(select()).toBeTruthy());
+    flushSync(() => {
+      select().value = "held";
+      select().dispatchEvent(new Event("change"));
+    });
+    document.querySelector<HTMLButtonElement>('[aria-label="Grant catalogue"]')!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Current declaration."));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("The plugin revision has changed.");
+    expect(document.querySelector('[aria-label="Held secret for replacement"]')).toBeTruthy();
+    expect(fetchSpy.mock.calls.filter(([url]) => url === "/api/plugins/echo/secret-bindings")).toHaveLength(1);
   });
 
   it("enables a plugin for the selected topic through the enablement route", async () => {

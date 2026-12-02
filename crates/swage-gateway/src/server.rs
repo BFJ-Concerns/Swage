@@ -282,6 +282,10 @@ pub fn build_router(state: AppState) -> Router {
             put(handlers::plugins::set_plugin_enablement),
         )
         .route(
+            "/api/plugins/{name}/secret-bindings",
+            put(handlers::plugins::set_plugin_secret_binding),
+        )
+        .route(
             "/api/plugins/{name}/settings/{section}",
             get(handlers::plugins::get_plugin_settings_section)
                 .put(handlers::plugins::save_plugin_settings_section),

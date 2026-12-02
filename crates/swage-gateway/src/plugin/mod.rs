@@ -22,6 +22,7 @@ pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
 pub mod reply_control;
+mod secrets;
 pub mod slot;
 pub mod tool;
 
@@ -238,6 +239,7 @@ impl InstalledPlugin {
                 .map(|secret| PluginSecret {
                     name: secret.name.clone(),
                     description: secret.description.clone(),
+                    secret_id: None,
                 })
                 .collect(),
             variant_of: self.manifest.variant_of.clone(),
@@ -796,7 +798,7 @@ impl PluginService {
             serde_json::json!({ "topic_id": topic_id, "enabled": enabled }),
         )
         .await?;
-        Ok(summary)
+        self.with_secret_grants(summary).await
     }
 
     /// The values of `name`'s settings section `section` as its serving
@@ -988,13 +990,23 @@ impl PluginService {
         })
     }
 
-    /// Every installed plugin, by name.
-    pub fn list(&self) -> PluginListResponse {
-        PluginListResponse {
-            plugins: self.read().values().map(InstalledPlugin::summary).collect(),
-        }
+    /// Every installed plugin, by name, with the serving revision's grants.
+    pub async fn list(&self) -> Result<PluginListResponse, PluginServiceError> {
+        let _installing = self.install_lock.lock().await;
+        let grants = self.storage.list_plugin_secret_grants().await?;
+        let plugins = self
+            .read()
+            .values()
+            .map(|plugin| {
+                let mut summary = plugin.summary();
+                secrets::populate_grants(&mut summary, &grants);
+                summary
+            })
+            .collect();
+        Ok(PluginListResponse { plugins })
     }
 
+    #[cfg(test)]
     pub fn summary(&self, name: &str) -> Option<PluginSummary> {
         self.read().get(name).map(InstalledPlugin::summary)
     }
@@ -1624,7 +1636,7 @@ mod tests {
         assert!(error.to_string().contains("broken at load"), "{error}");
         assert!(!dir.path().join("plugins/echo/1").exists());
         assert!(storage.list_plugin_revisions().await.unwrap().is_empty());
-        assert!(service.list().plugins.is_empty());
+        assert!(service.list().await.unwrap().plugins.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1732,7 +1744,7 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         second.load().await.expect("loads");
-        let listed = second.list().plugins;
+        let listed = second.list().await.unwrap().plugins;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].service, PluginServiceState::Serving);
         assert!(listed[0].enabled_for_install);
@@ -1744,7 +1756,7 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         third.load().await.expect("loads");
-        let listed = third.list().plugins;
+        let listed = third.list().await.unwrap().plugins;
         assert!(
             matches!(&listed[0].service, PluginServiceState::Failed { reason } if reason.contains("not a directory")),
             "{:?}",
