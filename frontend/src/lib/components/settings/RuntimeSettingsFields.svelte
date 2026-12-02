@@ -1,0 +1,53 @@
+<script lang="ts">
+  import { runtimeControls, type RuntimeRefusals } from "../../runtime-settings";
+  import type { SettingsResponse } from "../../types";
+
+  interface Props {
+    panel: string;
+    settings: SettingsResponse;
+    refusals: RuntimeRefusals;
+  }
+
+  let { panel, settings = $bindable(), refusals }: Props = $props();
+  const id = $props.id();
+  const controls = $derived(runtimeControls.filter((control) =>
+    control.panel === panel && control.schema["x-settings-levels"].includes("Global"),
+  ));
+
+  function change({ section, name }: typeof runtimeControls[number], value: string | number) {
+    settings = { ...settings, [section]: { ...settings[section], [name]: value } };
+  }
+</script>
+
+{#each controls as control (control.path)}
+  {@const schema = control.schema}
+  {@const fieldId = `${id}-${control.path}`}
+  {@const problem = refusals[control.path]}
+  {@const values = settings[control.section] as Record<string, unknown>}
+  {@const value = values[control.name]}
+  {@const describedBy = problem ? `${fieldId}-hint ${fieldId}-error` : `${fieldId}-hint`}
+  <div class="field">
+    <div class="key">
+      <label for={fieldId}>{schema.title}</label>
+      <small id={`${fieldId}-hint`}>{schema.description}</small>
+    </div>
+    <div class="val">
+      {#if schema.type === "integer"}
+        <input id={fieldId} type="number" class="text small"
+          aria-label={schema["x-input-label"] ?? schema.title}
+          aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
+          value={typeof value === "number" ? value : undefined}
+          min={schema.minimum} max={schema.maximum} step="1" placeholder={String(schema.default)}
+          oninput={(event) => change(control, event.currentTarget.valueAsNumber)}
+        />
+      {:else}
+        <select id={fieldId} class="text" aria-label={schema["x-input-label"] ?? schema.title}
+          aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
+          value={value} onchange={(event) => change(control, event.currentTarget.value)}>
+          {#each schema.enum as choice (choice)}<option value={choice}>{choice}</option>{/each}
+        </select>
+      {/if}
+      {#if problem}<small id={`${fieldId}-error`} role="alert">{problem}</small>{/if}
+    </div>
+  </div>
+{/each}

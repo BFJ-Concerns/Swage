@@ -1,17 +1,31 @@
 //! A runtime settings section declared once.
 //!
-//! One `settings_section!` invocation names a section's TOML table, its
-//! fields with their defaults, and the semantic rules its values must meet,
-//! and emits everything the cascade needs from that: the section struct
-//! (the wire type and the resolved config type are one definition), its
-//! file-layer partial with overlay and resolve, the field schema the config
-//! file walker checks unknown fields and wrong types against, and the
-//! semantic check both the file loader and the settings API run. Adding a
-//! section is the declaration plus one line at each registry (the resolved
-//! config, the partial config, the walker's list, the settings response and
-//! request, the hot-apply) — never a restatement of its fields.
+//! The section type crosses the wire and serves as the resolved configuration.
+//! Its partial overlays individual fields. Field rules feed file and save
+//! validation and the JSON Schema consumed by Settings.
 
 use std::fmt;
+
+/// Which level of the hierarchy a value or instruction came from.
+///
+/// Used by instruction assembly to attribute sections to their source level.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HierarchyLevel {
+    Global,
+    Topic,
+    Agent,
+}
+
+impl std::fmt::Display for HierarchyLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::Global => "Global",
+            Self::Topic => "Topic",
+            Self::Agent => "Agent",
+        };
+        write!(f, "{name}")
+    }
+}
 
 /// The TOML kind a declared field holds, checked by the config file walker
 /// before the typed deserialisation runs.
@@ -22,6 +36,7 @@ pub enum SettingsFieldKind {
     String,
     Float,
     Array,
+    Table,
 }
 
 impl SettingsFieldKind {
@@ -33,11 +48,12 @@ impl SettingsFieldKind {
             Self::String => "string",
             Self::Float => "float",
             Self::Array => "array",
+            Self::Table => "table",
         }
     }
 }
 
-/// A Rust field type's TOML kind. Implemented for the scalar and list types a
+/// A Rust field type's TOML kind. Implemented for the scalar and collection types a
 /// declared section may carry; a field of another type is a compile error
 /// at the declaration, which is where it should be caught.
 pub trait SettingsField {
@@ -63,8 +79,16 @@ scalar_settings_fields! {
     f64 => Float,
 }
 
-impl SettingsField for Vec<String> {
+impl<T> SettingsField for Vec<T> {
     const KIND: SettingsFieldKind = SettingsFieldKind::Array;
+}
+
+impl<T> SettingsField for std::collections::BTreeMap<String, T> {
+    const KIND: SettingsFieldKind = SettingsFieldKind::Table;
+}
+
+impl<T> SettingsField for std::collections::HashMap<String, T> {
+    const KIND: SettingsFieldKind = SettingsFieldKind::Table;
 }
 
 /// One declared field, as the config file walker reads it.
@@ -72,6 +96,8 @@ impl SettingsField for Vec<String> {
 pub struct SettingsFieldSchema {
     pub name: &'static str,
     pub kind: SettingsFieldKind,
+    /// File hierarchy levels where an explicit value takes effect.
+    pub levels: &'static [HierarchyLevel],
 }
 
 /// A declared section's table name and fields.
@@ -120,21 +146,11 @@ pub trait SettingsSection: Sized + Default {
 
 /// Declare a runtime settings section once.
 ///
-/// ```ignore
-/// settings_section! {
-///     /// Session list housekeeping.
-///     section "sessions" as SessionsConfig / PartialSessionsConfig {
-///         /// Days without a message before a session leaves the recent list.
-///         #[ts(type = "number")]
-///         archive_after_days: u64 = 7,
-///     }
-///     problems(section) {
-///         let mut problems = Vec::new();
-///         // push a SettingsProblem { field, message } for each refused value
-///         problems
-///     }
-/// }
-/// ```
+/// Editable sections use this declaration inside the collection in
+/// [`runtime_settings`](crate::client::runtime_settings). A labelled field
+/// names the levels that can set it. Its optional inclusive range drives the
+/// schema and the value check. A string can instead name its accepted choices.
+/// Section rules handle semantics specific to the section.
 ///
 /// Field attributes are applied to the section struct only (the partial
 /// derives no projection, so a `#[ts(...)]` attribute has nothing to say
@@ -143,24 +159,37 @@ pub trait SettingsSection: Sized + Default {
 macro_rules! settings_section {
     (
         $(#[$attr:meta])*
-        section $table:literal as $name:ident / $partial:ident {
+        section $table:tt as $name:ident / $partial:ident {
             $(
                 $(#[$fattr:meta])*
                 $field:ident : $ty:ty = $default:expr
+                $(=> { label: $label:literal, levels: [$($level:ident),+]
+                        $(, range: ($min:expr, $max:expr))?
+                        $(, choices: $choices:expr)?
+                        $(, input_label: $input:literal)?
+                        $(, quantity: $quantity:literal)? $(,)? })?
             ),+ $(,)?
         }
-        problems($this:ident) $problems:block
+        $(problems($this:ident) $problems:block)?
     ) => {
-        $(#[$attr])*
         #[derive(
             Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize,
             ::schemars::JsonSchema, ::ts_rs::TS,
         )]
+        $(#[$attr])*
         #[serde(deny_unknown_fields)]
         #[ts(optional_fields = nullable)]
         pub struct $name {
             $(
                 $(#[$fattr])*
+                $(#[schemars(title = $label, extend(
+                    "default" = ($name::default().$field),
+                    "x-settings-levels" = [$(stringify!($level)),+]
+                    $(, "x-input-label" = $input)?
+                    $(, "x-quantity" = $quantity)?
+                ))]
+                $(#[schemars(range(min = $min, max = $max))])?
+                $(#[schemars(extend("enum" = $choices))])?)?
                 pub $field: $ty,
             )+
         }
@@ -215,6 +244,7 @@ macro_rules! settings_section {
                             $crate::client::settings_section::SettingsFieldSchema {
                                 name: stringify!($field),
                                 kind: <$ty as $crate::client::settings_section::SettingsField>::KIND,
+                                levels: $crate::settings_section!(@levels $($($level),+)?),
                             },
                         )+
                     ],
@@ -225,10 +255,43 @@ macro_rules! settings_section {
             }
 
             fn problems(&self) -> Vec<$crate::client::settings_section::SettingsProblem> {
-                let $this = self;
-                $problems
+                #[allow(unused_mut)]
+                let mut problems = Vec::new();
+                $(
+                    let $this = self;
+                    problems.append(&mut $problems);
+                )?
+                $(
+                    $crate::settings_section!(@check problems, self.$field, $field;
+                        $($(range($min, $max))? $(choices($choices))?)?
+                    );
+                )+
+                problems
             }
         }
+    };
+    (@check $problems:ident, $value:expr, $field:ident;) => {};
+    (@check $problems:ident, $value:expr, $field:ident; range($min:expr, $max:expr)) => {
+        if !($min..=$max).contains(&$value) {
+            $problems.push($crate::client::settings_section::SettingsProblem {
+                field: stringify!($field),
+                message: format!("must be between {} and {}, got {}", $min, $max, $value),
+            });
+        }
+    };
+    (@check $problems:ident, $value:expr, $field:ident; choices($choices:expr)) => {
+        if !$choices.contains(&$value.as_str()) {
+            $problems.push($crate::client::settings_section::SettingsProblem {
+                field: stringify!($field),
+                message: format!("must be one of {}", $choices.join(", ")),
+            });
+        }
+    };
+    (@levels) => {
+        $crate::settings_section!(@levels Global, Topic, Agent)
+    };
+    (@levels $($level:ident),+) => {
+        &[$($crate::client::settings_section::HierarchyLevel::$level),+]
     };
 }
 
@@ -245,7 +308,9 @@ mod tests {
             /// Whether.
             enabled: bool = true,
             /// A name.
-            label: String = String::from("probe"),
+            label: String = String::from("probe") => {
+                label: "Name", levels: [Global, Topic], choices: ["probe", "x"]
+            },
         }
         problems(section) {
             let mut problems = Vec::new();
@@ -328,6 +393,16 @@ mod tests {
         .problems();
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].field, "count");
+        let refused = ProbeConfig {
+            label: "other".into(),
+            ..ProbeConfig::default()
+        };
+        assert_eq!(refused.problems()[0].field, "label");
+        let schema = schemars::schema_for!(ProbeConfig).to_value();
+        assert_eq!(
+            schema["properties"]["label"]["enum"],
+            serde_json::json!(["probe", "x"])
+        );
         assert!(ProbeConfig::default().problems().is_empty());
     }
 

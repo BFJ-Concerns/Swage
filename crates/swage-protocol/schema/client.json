@@ -2805,19 +2805,28 @@
     },
     "MemoryConfig": {
       "additionalProperties": false,
-      "description": "Memory curation: when the platform's curator reads an attended\nconversation into the operator's memory.",
+      "description": "Memory curation for attended conversations.",
       "properties": {
         "curator_idle_minutes": {
-          "description": "Minutes a conversation the operator is in must have been idle before\nthe curator passes over what was said since its last pass.",
+          "default": 10,
+          "description": "Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "maximum": 10080,
+          "minimum": 1,
+          "title": "Memory curation",
+          "type": "integer",
+          "x-input-label": "Curate memory after idle minutes",
+          "x-quantity": "Memory curation idle minutes",
+          "x-settings-levels": [
+            "Global"
+          ]
         }
       },
       "required": [
         "curator_idle_minutes"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation"
     },
     "MemoryInstructionRequest": {
       "additionalProperties": false,

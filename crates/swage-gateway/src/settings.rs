@@ -151,7 +151,7 @@ fn settings_from_config(
         observability: config.observability.clone(),
         communication: try_wire_from_config(config.communication)?,
         sessions: config.sessions,
-        memory: config.memory,
+        runtime: config.runtime,
         attachments: config.attachments,
         judge: config.judge,
         voice: try_wire_from_config(config.voice)?,
@@ -232,7 +232,7 @@ pub async fn save_settings(
         observability,
         communication,
         sessions,
-        memory,
+        runtime,
         attachments,
         judge,
         voice,
@@ -308,6 +308,7 @@ pub async fn save_settings(
             presets: Some(generation_presets.clone()),
         })
     };
+    runtime.write_to(&mut partial.runtime);
     apply_runtime_settings_to_partial(
         &mut partial,
         RuntimeSectionUpdates {
@@ -319,7 +320,6 @@ pub async fn save_settings(
             observability: observability.clone(),
             communication: communication.clone(),
             sessions: sessions.clone(),
-            memory: memory.clone(),
             attachments: attachments.clone(),
             judge: judge.clone(),
             voice: voice.clone(),
@@ -406,7 +406,7 @@ pub async fn save_settings(
     runtime_config.communication =
         communication.unwrap_or_else(|| runtime_config.communication.clone());
     runtime_config.sessions = sessions.unwrap_or_else(|| runtime_config.sessions.clone());
-    runtime_config.memory = memory.unwrap_or_else(|| runtime_config.memory.clone());
+    runtime.apply(&mut runtime_config.runtime);
     runtime_config.attachments = attachments.unwrap_or_else(|| runtime_config.attachments.clone());
     runtime_config.judge = judge.unwrap_or_else(|| runtime_config.judge.clone());
     runtime_config.voice = voice.unwrap_or_else(|| runtime_config.voice.clone());
@@ -712,7 +712,7 @@ fn settings_response_from_saved_config(
         observability: wire_from_config(active_config.observability),
         communication: wire_from_config(active_config.communication),
         sessions: active_config.sessions,
-        memory: active_config.memory,
+        runtime: active_config.runtime,
         attachments: active_config.attachments,
         judge: active_config.judge,
         voice: wire_from_config(active_config.voice),
@@ -916,7 +916,10 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     // config file loader applies, so the API never admits what a file would
     // refuse.
     refuse_declared_section_problems(request.sessions.as_ref())?;
-    refuse_declared_section_problems(request.memory.as_ref())?;
+    let problems = request.runtime.problems();
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems.join("; ")));
+    }
     refuse_declared_section_problems(request.attachments.as_ref())?;
     refuse_declared_section_problems(request.judge.as_ref())?;
     if let Some(voice) = &request.voice
@@ -953,10 +956,8 @@ where
     Err(ApiError::validation(problems.join("; ")))
 }
 
-/// The runtime sections a settings save may carry, each absent when the
-/// request leaves it unchanged. One struct, so adding a section is a field
-/// here and the assignments in `apply_runtime_settings_to_partial` and the
-/// hot-apply — never a positional signature every caller restates.
+/// Sections with individual conversions between the general save and the file layer.
+/// Collected sections use `RuntimeSettingsUpdate::write_to`.
 #[derive(Debug, Clone, Default)]
 struct RuntimeSectionUpdates {
     tool_runtime: Option<ToolRuntimeSettings>,
@@ -967,7 +968,6 @@ struct RuntimeSectionUpdates {
     observability: Option<swage_config::ObservabilityConfig>,
     communication: Option<swage_config::CommunicationConfig>,
     sessions: Option<swage_config::SessionsConfig>,
-    memory: Option<swage_config::MemoryConfig>,
     attachments: Option<swage_config::AttachmentsConfig>,
     judge: Option<swage_config::JudgeConfig>,
     voice: Option<swage_config::VoiceConfig>,
@@ -986,7 +986,6 @@ fn apply_runtime_settings_to_partial(
         observability,
         communication,
         sessions,
-        memory,
         attachments,
         judge,
         voice,
@@ -997,9 +996,6 @@ fn apply_runtime_settings_to_partial(
     }
     if let Some(attachments) = attachments {
         partial.attachments = Some(attachments.into());
-    }
-    if let Some(memory) = memory {
-        partial.memory = Some(memory.into());
     }
     if let Some(judge) = judge {
         partial.judge = Some(judge.into());
@@ -1280,8 +1276,8 @@ async fn read_partial_config(
     let body = tokio::fs::read_to_string(path)
         .await
         .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?;
-    toml::from_str(&body)
-        .map_err(|error| ApiError::validation(format!("failed to parse config: {error}")))
+    swage_config::validation::parse_and_validate(&body, path)
+        .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))
 }
 
 fn known_models(ids: &[&str]) -> Vec<DiscoveredModel> {
@@ -2607,7 +2603,7 @@ mod tests {
             observability: None,
             communication: None,
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice: None,
@@ -2823,7 +2819,7 @@ mod tests {
             observability: None,
             communication: None,
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice,
@@ -2846,15 +2842,15 @@ mod tests {
         );
 
         let mut request = voice_settings_request(None);
-        request.memory = Some(swage_config::MemoryConfig {
+        request.runtime.memory = Some(swage_config::MemoryConfig {
             curator_idle_minutes: 45,
         });
         let response = save_settings(&state, request.clone())
             .await
             .expect("a declared section saves");
-        assert_eq!(response.memory.curator_idle_minutes, 45);
+        assert_eq!(response.runtime.memory.curator_idle_minutes, 45);
         assert_eq!(
-            state.active_config().memory.curator_idle_minutes,
+            state.active_config().runtime.memory.curator_idle_minutes,
             45,
             "the running gateway reads the new value without a restart"
         );
@@ -2866,11 +2862,11 @@ mod tests {
             "default",
         )
         .expect("the saved section reloads through the file loader");
-        assert_eq!(reloaded.memory.curator_idle_minutes, 45);
+        assert_eq!(reloaded.runtime.memory.curator_idle_minutes, 45);
 
         // The API refuses what the file would refuse, by the declaration's
         // rule — and leaves the applied value standing.
-        request.memory = Some(swage_config::MemoryConfig {
+        request.runtime.memory = Some(swage_config::MemoryConfig {
             curator_idle_minutes: 0,
         });
         let error = save_settings(&state, request)
@@ -2880,7 +2876,10 @@ mod tests {
             error.to_string().contains("memory.curator_idle_minutes"),
             "{error}"
         );
-        assert_eq!(state.active_config().memory.curator_idle_minutes, 45);
+        assert_eq!(
+            state.active_config().runtime.memory.curator_idle_minutes,
+            45
+        );
     }
 
     #[tokio::test]
@@ -3104,7 +3103,7 @@ mod tests {
             observability: None,
             communication: None,
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice: None,
@@ -3224,7 +3223,7 @@ mod tests {
             observability: None,
             communication: None,
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice: None,
@@ -3388,7 +3387,7 @@ mod tests {
             observability: Some(wire_from_config(observability)),
             communication: Some(wire_from_config(communication.clone())),
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice: None,
@@ -3435,7 +3434,7 @@ mod tests {
             observability: None,
             communication: None,
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice: None,
@@ -3537,7 +3536,7 @@ mod tests {
             observability: None,
             communication: None,
             sessions: None,
-            memory: None,
+            runtime: Default::default(),
             attachments: None,
             judge: None,
             voice: None,
@@ -3572,6 +3571,9 @@ mod tests {
             bundles: bundles.into_iter().collect(),
         };
 
+        let runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
+            serde_json::from_value(json!({"memory": {"curator_idle_minutes": 25}})).unwrap();
+        runtime.write_to(&mut partial.runtime);
         apply_runtime_settings_to_partial(
             &mut partial,
             RuntimeSectionUpdates {
@@ -3589,9 +3591,6 @@ mod tests {
                     compaction_threshold: None,
                     diagnosis_reader_model: None,
                     diagnosis_synthesis_model: None,
-                }),
-                memory: Some(swage_config::MemoryConfig {
-                    curator_idle_minutes: 25,
                 }),
                 ..RuntimeSectionUpdates::default()
             },

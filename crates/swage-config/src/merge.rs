@@ -17,6 +17,8 @@ pub use swage_protocol::client::settings::{
     PartialAttachmentsConfig, PartialJudgeConfig, PartialMemoryConfig, PartialSessionsConfig,
 };
 
+use swage_protocol::client::runtime_settings::PartialRuntimeSettings;
+
 // ---------------------------------------------------------------------------
 // Partial section types — mirror of model types, all fields Option<T>
 // ---------------------------------------------------------------------------
@@ -272,7 +274,8 @@ pub struct PartialConfig {
     pub communication: Option<PartialCommunicationConfig>,
     pub scheduling: Option<PartialSchedulingConfig>,
     pub sessions: Option<PartialSessionsConfig>,
-    pub memory: Option<PartialMemoryConfig>,
+    #[serde(flatten)]
+    pub runtime: PartialRuntimeSettings,
     pub judge: Option<PartialJudgeConfig>,
     pub attachments: Option<PartialAttachmentsConfig>,
     pub voice: Option<PartialVoiceConfig>,
@@ -313,7 +316,7 @@ impl From<ResolvedConfig> for PartialConfig {
             communication,
             scheduling,
             sessions,
-            memory,
+            runtime,
             judge,
             attachments,
             voice,
@@ -477,7 +480,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 run_history_max_per_schedule: Some(scheduling.run_history_max_per_schedule),
             }),
             sessions: Some(sessions.into()),
-            memory: Some(memory.into()),
+            runtime: runtime.into(),
             judge: Some(judge.into()),
             attachments: Some(attachments.into()),
             voice: Some(PartialVoiceConfig {
@@ -763,7 +766,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             overlay.sessions,
             PartialSessionsConfig::overlay,
         ),
-        memory: merge_section(base.memory, overlay.memory, PartialMemoryConfig::overlay),
+        runtime: base.runtime.overlay(overlay.runtime),
         judge: merge_section(base.judge, overlay.judge, PartialJudgeConfig::overlay),
         attachments: merge_section(
             base.attachments,
@@ -1066,7 +1069,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             }
         },
         sessions: partial.sessions.unwrap_or_default().resolve(),
-        memory: partial.memory.unwrap_or_default().resolve(),
+        runtime: partial.runtime.resolve(),
         judge: partial.judge.unwrap_or_default().resolve(),
         attachments: partial.attachments.unwrap_or_default().resolve(),
         voice: {
@@ -2158,29 +2161,20 @@ mod tests {
     fn a_declared_section_defaults_overlays_and_round_trips() {
         assert_eq!(
             resolve(PartialConfig::default())
+                .runtime
                 .memory
                 .curator_idle_minutes,
             10
         );
 
-        let base = PartialConfig {
-            memory: Some(PartialMemoryConfig {
-                curator_idle_minutes: Some(30),
-            }),
-            ..Default::default()
-        };
-        let overlay = PartialConfig {
-            memory: Some(PartialMemoryConfig {
-                curator_idle_minutes: Some(5),
-            }),
-            ..Default::default()
-        };
+        let base = toml::from_str("[memory]\ncurator_idle_minutes = 30").unwrap();
+        let overlay = toml::from_str("[memory]\ncurator_idle_minutes = 5").unwrap();
         let resolved = resolve(merge_partial(base, overlay));
-        assert_eq!(resolved.memory.curator_idle_minutes, 5);
+        assert_eq!(resolved.runtime.memory.curator_idle_minutes, 5);
 
         // Resolved → partial → resolved keeps the declared section whole.
         let again = resolve(PartialConfig::from(resolved.clone()));
-        assert_eq!(again.memory, resolved.memory);
+        assert_eq!(again.runtime.memory, resolved.runtime.memory);
         assert_eq!(again.sessions, resolved.sessions);
     }
 

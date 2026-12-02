@@ -14,7 +14,8 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -176,10 +177,9 @@
   // field. A refused field is sent as it was last saved, so it never blocks
   // a save of anything else.
   function fieldRefusals(current: SettingsResponse, last: SettingsResponse): Partial<Record<RefusedField, string>> {
-    const found: Partial<Record<RefusedField, string>> = {};
+    const found: Partial<Record<RefusedField, string>> = runtimeFieldRefusals(current);
     if (!wholeNumberAtLeastOne(current.sessions.archive_after_days, MAX_ARCHIVE_AFTER_DAYS)) found.archive_after_days = `Archive delay must be a whole number of days from 1 to ${MAX_ARCHIVE_AFTER_DAYS}.`;
     if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
-    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes, MAX_CURATOR_IDLE_MINUTES)) found.curator_idle_minutes = `Memory curation idle minutes must be a whole number from 1 to ${MAX_CURATOR_IDLE_MINUTES}.`;
     // A refused preset the gateway holds is sent as it holds it; one it does
     // not hold yet is left out of the save altogether.
     const held = (id: string) => Boolean(last.generation_presets[id]);
@@ -287,7 +287,7 @@
         archive_after_days: refused.archive_after_days ? last.sessions.archive_after_days : current.sessions.archive_after_days,
         max_delegation_depth: refused.max_delegation_depth ? last.sessions.max_delegation_depth : current.sessions.max_delegation_depth,
       },
-      memory: { ...current.memory, curator_idle_minutes: refused.curator_idle_minutes ? last.memory.curator_idle_minutes : current.memory.curator_idle_minutes },
+      ...runtimeSettingsForSave(current, last, refused),
       judge: current.judge,
       attachments: current.attachments,
       voice: current.voice,
