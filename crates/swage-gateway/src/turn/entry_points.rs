@@ -70,7 +70,7 @@ pub(crate) async fn process_person_turn(
     let turn = match create_person_turn(state, session_id, target_thread_id, &input).await {
         Ok(turn) => turn,
         Err(error) => {
-            crate::turn_queue::announce_turn_error(state, session_id, &error).await;
+            crate::turn_queue::announce_turn_error(state, session_id, None, &error).await;
             return Err(error);
         }
     };
@@ -92,6 +92,25 @@ pub(crate) async fn process_person_turn(
     .await;
     crate::turn_queue::hand_off_session(state, session_id, turn.id, &result).await;
     result
+}
+
+/// Reserve the session across creation of the pending row. The returned
+/// owner is already addressable by Stop before admission examines the input.
+pub(crate) async fn claim_person_turn(
+    state: &AppState,
+    session_id: Uuid,
+    target_thread_id: Option<Uuid>,
+    input: &TurnInput,
+) -> Result<(swage_storage::Turn, super::ownership::OwnedTurn), GatewayError> {
+    let claim = state
+        .turn_ownership
+        .session(session_id)
+        .claim()
+        .await
+        .ok_or(GatewayError::TurnInProgress { session_id })?;
+    let turn = create_person_turn(state, claim.session_id(), target_thread_id, input).await?;
+    let owner = claim.start(turn.id, CancellationToken::new());
+    Ok((turn, owner))
 }
 
 /// The pending turn a person's message runs as, on the thread it names or

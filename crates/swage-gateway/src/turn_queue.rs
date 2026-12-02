@@ -257,7 +257,7 @@ pub(crate) async fn hand_off_session(
         tracing::error!(%session_id, %turn_id, %error, "a turn its coordinator left open could not be failed");
     }
     if let Err(error) = result {
-        announce_turn_error(state, session_id, error).await;
+        announce_turn_error(state, session_id, Some(turn_id), error).await;
     }
     state.turn_event_deliveries.lock().await.remove(&turn_id);
     state.active_turns.lock().await.remove(&session_id);
@@ -280,14 +280,25 @@ pub(crate) async fn hand_off_session(
 
 /// Tell the views on the session that its turn ended on `error`. A turn
 /// refused because another holds the session is not that turn's ending.
-pub(crate) async fn announce_turn_error(state: &AppState, session_id: Uuid, error: &GatewayError) {
+pub(crate) async fn announce_turn_error(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    error: &GatewayError,
+) {
     if matches!(error, GatewayError::TurnInProgress { .. }) {
         return;
     }
     let (code, message) = crate::websocket::classify_gateway_error(error);
-    state
-        .send_to_session(session_id, &ServerEvent::Error { code, message })
-        .await;
+    let event = match turn_id {
+        Some(turn_id) => ServerEvent::TurnFailed {
+            turn_id,
+            code,
+            message,
+        },
+        None => ServerEvent::Error { code, message },
+    };
+    state.send_to_session(session_id, &event).await;
 }
 
 /// Run the queue's drain on its own task, so the ending turn's own path is

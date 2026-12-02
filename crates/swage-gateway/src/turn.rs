@@ -58,6 +58,7 @@ mod entry_points;
 mod history;
 mod inbound_hooks;
 mod operator_guidance;
+pub(crate) mod ownership;
 mod projection;
 mod provider_record;
 mod runtime_launch;
@@ -1521,15 +1522,18 @@ impl SlotService {
 ///
 /// Returns an error if there is no active turn to cancel.
 pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), GatewayError> {
-    let turns = state.active_turns.lock().await;
-    match turns.get(&session_id) {
-        Some(token) => {
-            token.cancel();
-            Ok(())
-        }
-        None => Err(GatewayError::WebSocketError(format!(
+    if state
+        .turn_ownership
+        .session(session_id)
+        .stop()
+        .await
+        .is_some()
+    {
+        Ok(())
+    } else {
+        Err(GatewayError::WebSocketError(format!(
             "no active turn for session {session_id}"
-        ))),
+        )))
     }
 }
 

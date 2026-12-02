@@ -318,10 +318,17 @@ pub enum ServerEvent {
     WorkflowRunCompleted {
         event: super::workflow::WorkflowRunCompletedEvent,
     },
-    /// An error occurred during or before turn processing.
+    /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
-    /// A pending turn was successfully cancelled.
-    Cancelled {},
+    /// The identified turn ended on this error. Its recorded requests name
+    /// the same turn, including requests announced after a view reconnects.
+    TurnFailed {
+        turn_id: Uuid,
+        code: String,
+        message: String,
+    },
+    /// The identified turn was cancelled.
+    Cancelled { turn_id: Uuid },
     /// The server is shutting down. Clients should clean up and disconnect.
     ///
     /// Always delivered regardless of subscription state — a client that

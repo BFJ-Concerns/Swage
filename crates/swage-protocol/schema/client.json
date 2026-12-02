@@ -6621,7 +6621,7 @@
           "type": "object"
         },
         {
-          "description": "An error occurred during or before turn processing.",
+          "description": "A request or connection error. Carries no turn settlement.",
           "properties": {
             "code": {
               "type": "string"
@@ -6642,15 +6642,46 @@
           "type": "object"
         },
         {
-          "description": "A pending turn was successfully cancelled.",
+          "description": "The identified turn ended on this error. Its recorded requests name\nthe same turn, including requests announced after a view reconnects.",
           "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The identified turn was cancelled.",
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
             "type": {
               "const": "cancelled",
               "type": "string"
             }
           },
           "required": [
-            "type"
+            "type",
+            "turn_id"
           ],
           "type": "object"
         },

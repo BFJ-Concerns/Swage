@@ -66,8 +66,6 @@ pub(crate) struct SessionListeners {
 /// Shared application state available to all route handlers via axum's `State` extractor.
 ///
 /// All fields are wrapped in `Arc` so that cloning the state is cheap.
-/// The `active_turns` and `active_connections` fields use `Mutex` to allow
-/// concurrent modification from multiple handler tasks.
 #[derive(Clone)]
 pub struct AppState {
     #[cfg(feature = "test-fixtures")]
@@ -90,9 +88,8 @@ pub struct AppState {
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
-    /// Maps session_id → CancellationToken for turns currently being processed.
-    /// Used by `cancel_turn` and by graceful shutdown to interrupt active work.
-    pub active_turns: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    /// The session claim held from the pending turn's creation through terminal delivery.
+    pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
     /// In-memory liveness evidence for workflow workers which have not yet
@@ -354,7 +351,7 @@ impl AppState {
             )))),
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
-            active_turns: Arc::new(AsyncMutex::new(HashMap::new())),
+            turn_ownership: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),

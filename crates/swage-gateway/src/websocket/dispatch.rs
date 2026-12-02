@@ -94,7 +94,7 @@ fn spawn_person_turn(
                 turn::process_person_turn(&state, session_id, thread_id, input, subscription).await
             }
             Err(error) => {
-                crate::turn_queue::announce_turn_error(&state, session_id, &error).await;
+                crate::turn_queue::announce_turn_error(&state, session_id, None, &error).await;
                 return;
             }
         };
