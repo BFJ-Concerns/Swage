@@ -343,6 +343,29 @@ describe("recorded turn endings", () => {
     timestamp, turn_state: "awaiting_approval", tool_calls: [],
   } satisfies MessageView;
 
+  it.each([false, true])("keeps the platform failure notice when adopting the request (already recorded: %s)", async (alreadyRecorded) => {
+    const { conversation, streaming, connection } = await openConversation();
+    streaming.startTurn(request.content);
+    const clientId = connection.sendMessage.mock.calls[0][5];
+    const recorded = { ...request, client_id: clientId, turn_state: "failed" } satisfies MessageView;
+    const notice = {
+      ...recorded, id: "failure-notice", origin: "platform",
+      content: "The provider could not complete this response.",
+    } satisfies MessageView;
+    const reconcile = () => streaming.handleServerEvent({
+      type: "request_recorded", session_id: "conv-1", client_id: clientId, message: recorded,
+    }, "conv-1");
+    flushSync(() => {
+      if (alreadyRecorded) reconcile();
+      streaming.handleServerEvent({ type: "message_appended", session_id: "conv-1", message: notice }, "conv-1");
+      reconcile();
+    });
+
+    expect(conversation.activeConversation?.messages.map(({ id }) => id)).toEqual([recorded.id, notice.id]);
+    expect(document.querySelectorAll('[aria-label="Your message"]')).toHaveLength(1);
+    expect(document.body.textContent).toContain(notice.content);
+  });
+
   it("replaces a reopened view's live Stop state with the stored partial reply and tools", async () => {
     const { conversation, streaming } = await openConversation([{ ...request, role: "user" }]);
     const tool = {

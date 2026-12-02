@@ -9,7 +9,8 @@ use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
     model::{
-        NewAuditEvent, NewSession, NewThread, SessionOrigin, ThreadBranch, ThreadState, TurnState,
+        MessageOrigin, NewAuditEvent, NewSession, NewThread, SessionOrigin, ThreadBranch,
+        ThreadState, TurnState,
     },
     store::{Storage, TopicStore},
 };
@@ -63,7 +64,7 @@ pub(crate) async fn recorded_message_view(
     let Some(turn_id) = message.turn_id else {
         return message_view(message, None, Vec::new());
     };
-    let turns = storage.get_turn(turn_id).await?.into_iter().collect();
+    let turns = storage.get_turn(turn_id).await?;
     let messages = storage.list_messages_by_thread(message.thread_id).await?;
     TurnAccounts::load(storage, turns, &messages)
         .await?
@@ -77,7 +78,7 @@ pub(crate) async fn recorded_turn_message_views(
     turn: swage_storage::Turn,
     messages: Vec<swage_storage::Message>,
 ) -> Result<Vec<MessageView>, GatewayError> {
-    let accounts = TurnAccounts::load(storage, vec![turn], &messages).await?;
+    let accounts = TurnAccounts::load(storage, std::iter::once(turn), &messages).await?;
     messages
         .into_iter()
         .map(|message| accounts.view(message))
@@ -105,7 +106,7 @@ struct TurnAccounts {
 impl TurnAccounts {
     async fn load(
         storage: &dyn swage_storage::Storage,
-        turns: Vec<swage_storage::model::Turn>,
+        turns: impl IntoIterator<Item = swage_storage::model::Turn>,
         messages: &[swage_storage::model::Message],
     ) -> Result<Self, GatewayError> {
         let mut accounts = Self::default();
@@ -162,7 +163,7 @@ impl TurnAccounts {
         let failure_message = turn_id
             .filter(|_| is_last)
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
-        let client_id = if message.role == Role::User {
+        let client_id = if message.role == Role::User && message.origin == MessageOrigin::User {
             self.queued_clients
                 .get(&message.id)
                 .copied()

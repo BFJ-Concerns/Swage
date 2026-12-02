@@ -14,6 +14,7 @@ import type {
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
 import * as api from "../api/conversations";
+import { isPersonsMessage } from "../message-authorship";
 
 type QueuedSource = { id: string; clientId?: string | null };
 
@@ -499,14 +500,13 @@ export function createConversationStore(): ConversationStore {
     adoptRecordedRequest(message, clientId, conversationId) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || activeConversation.id !== conversationId) return;
-      // A copy this view sent carries the client id; one it loaded — the
-      // conversation reopened since — carries the recorded id.
-      const byClientId = clientId
-        ? activeConversation.messages.findLastIndex((shown) => shown.client_id === clientId)
-        : -1;
-      const index = byClientId >= 0
-        ? byClientId
-        : activeConversation.messages.findLastIndex((shown) => shown.id === message.id);
+      // A saved row keeps its own identity. The client ID only replaces
+      // an optimistic request that has yet to receive a recorded ID.
+      const byId = activeConversation.messages.findIndex((shown) => shown.id === message.id);
+      const index = byId >= 0 || !clientId
+        ? byId
+        : activeConversation.messages.findIndex((shown) =>
+          shown.id === undefined && shown.client_id === clientId && isPersonsMessage(shown));
       if (index < 0) {
         // A request this view never showed — another client's, or one
         // whose copy a reload dropped — joins its thread as recorded,
