@@ -745,16 +745,17 @@ fn expanded_approval_entries(
 
 pub(crate) fn effective_tool_permissions_record(
     config: &swage_config::ResolvedConfig,
-) -> serde_json::Value {
+) -> swage_protocol::client::context::EffectiveToolPermissions {
     let permissions = &config.runtime.tools.permissions;
     let allow = expanded_allow(permissions)
         .map(|tools| tools.into_iter().collect::<Vec<_>>())
         .unwrap_or_else(|| vec!["*".to_string()]);
-    serde_json::json!({
-        "allow": allow,
-        "deny": permissions.deny,
-        "require_approval": expanded_approval_entries(permissions),
-    })
+    let require_approval = expanded_approval_entries(permissions);
+    swage_protocol::client::context::EffectiveToolPermissions {
+        allow,
+        deny: permissions.deny.clone(),
+        require_approval,
+    }
 }
 
 /// Confine a worker's resolved config to its dispatching context's grants.
@@ -1341,7 +1342,7 @@ mod tests {
 
         let confined = apply_dispatch_bound(worker, &bound);
         assert_eq!(
-            effective_tool_permissions_record(&confined),
+            serde_json::to_value(effective_tool_permissions_record(&confined)).unwrap(),
             serde_json::json!({
                 "allow": ["file_read"],
                 "deny": ["file_read"],
@@ -1376,7 +1377,7 @@ mod tests {
             )];
 
         assert_eq!(
-            effective_tool_permissions_record(&confined),
+            serde_json::to_value(effective_tool_permissions_record(&confined)).unwrap(),
             serde_json::json!({
                 "allow": ["file_read", "knowledge_search"],
                 "deny": ["shell"],

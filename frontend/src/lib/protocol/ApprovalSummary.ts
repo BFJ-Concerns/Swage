@@ -14,4 +14,4 @@ offered: Array<AnswerScope>, tool_name?: string | null,
 /**
  * That call's parsed arguments, shown with the question.
  */
-tool_arguments: Record<string, unknown> | null, prompt: string, timeout_at?: string | null, };
+tool_arguments?: unknown, prompt: string, timeout_at?: string | null, };

@@ -11,6 +11,7 @@ use swage_core::{
 };
 use tokio::sync::Mutex;
 
+use crate::completion::{completion_response, tool_completion_response};
 use crate::ipc::agent::AgentConnection;
 
 // ---------------------------------------------------------------------------
@@ -37,81 +38,48 @@ impl IpcCompletionProvider {
         }
     }
 
-    /// Request a text-only LLM completion through the host.
-    ///
-    /// Converts `CompletionRequest` to an IPC `LlmRequest`, sends it via the
-    /// agent connection, waits for the matching `LlmResponse`, and maps it
-    /// back to a `CompletionResponse`.
-    ///
-    /// `stop_sequences` and `metadata` are provider-specific fields that are
-    /// not represented in the IPC protocol — they are silently dropped.
+    /// Request an LLM completion through the host. Every request field
+    /// crosses; the reply names the model that served it when the host
+    /// knows, and leaves usage the provider did not report unreported.
     pub async fn complete(
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, SandboxError> {
-        let mut conn = self.connection.lock().await;
-
-        let response = conn
-            .send_llm_request(
-                request.messages,
-                request.model,
-                request.max_tokens,
-                request.temperature,
-                None, // no tool definitions for a plain completion
-            )
+        let response = self
+            .connection
+            .lock()
+            .await
+            .send_llm_request(request)
             .await?;
-
-        Ok(CompletionResponse {
-            content: response.content,
-            input_tokens: response.token_usage.prompt_tokens,
-            output_tokens: response.token_usage.completion_tokens,
-            usage_reported: true,
-            finish_reason: response.finish_reason,
-            provider_stop_reason: None,
-            cost: None, // cost information is not forwarded over IPC
-        })
+        Ok(completion_response(response))
     }
 
     /// Request an LLM completion with tool definitions through the host.
     ///
-    /// Works identically to `complete` but forwards the tool schema so the
-    /// model can issue tool calls. Any `ToolCall`s in the response are
-    /// collected into `ToolCompletionResponse::tool_calls`; if the model
-    /// responded with text only, the vec is empty.
+    /// Works as `complete` does, and collects the model's tool calls into
+    /// `ToolCompletionResponse::tool_calls`; empty when it answered with
+    /// text only.
     pub async fn complete_with_tools(
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, SandboxError> {
-        let mut conn = self.connection.lock().await;
-
-        // Forward tool definitions even if the vec is empty — the host needs
-        // to know that tool-use mode was requested.
-        let tool_defs = if request.tool_definitions.is_empty() {
-            None
-        } else {
-            Some(request.tool_definitions)
+        let request = CompletionRequest {
+            messages: request.messages,
+            model: request.model,
+            effort: None,
+            max_tokens: request.max_tokens,
+            temperature: request.temperature,
+            stop_sequences: request.stop_sequences,
+            metadata: request.metadata,
+            tool_definitions: request.tool_definitions,
         };
-
-        let response = conn
-            .send_llm_request(
-                request.messages,
-                request.model,
-                request.max_tokens,
-                request.temperature,
-                tool_defs,
-            )
+        let response = self
+            .connection
+            .lock()
+            .await
+            .send_llm_request(request)
             .await?;
-
-        Ok(ToolCompletionResponse {
-            content: response.content,
-            input_tokens: response.token_usage.prompt_tokens,
-            output_tokens: response.token_usage.completion_tokens,
-            usage_reported: true,
-            finish_reason: response.finish_reason,
-            cost: None,
-            // tool_calls is None when the model responded with text only.
-            tool_calls: response.tool_calls.unwrap_or_default(),
-        })
+        Ok(tool_completion_response(response))
     }
 }
 
@@ -128,8 +96,31 @@ mod tests {
 
     use super::IpcCompletionProvider;
     use crate::ipc::agent::AgentConnection;
-    use crate::ipc::message::{IpcMessage, TokenUsage};
+    use crate::ipc::message::{IpcMessage, LlmRequest, LlmResponse};
     use crate::ipc::transport::IpcTransport;
+
+    /// The host's reply under `request_id`, as the handler writes it.
+    fn reply(
+        request_id: String,
+        content: &str,
+        usage: Option<(u32, u32)>,
+        finish_reason: FinishReason,
+        tool_calls: Vec<ToolCall>,
+    ) -> IpcMessage {
+        IpcMessage::LlmResponse(LlmResponse {
+            request_id,
+            model: None,
+            content: content.into(),
+            tool_calls,
+            finish_reason,
+            provider_stop_reason: None,
+            usage: usage.map(|(input_tokens, output_tokens)| swage_core::TokenUsage {
+                input_tokens,
+                output_tokens,
+            }),
+            cost: None,
+        })
+    }
 
     fn make_pair() -> (AgentConnection, IpcTransport) {
         let (agent_stream, host_stream) = UnixStream::pair().unwrap();
@@ -149,19 +140,15 @@ mod tests {
         let host_handle = tokio::spawn(async move {
             let msg = host_transport.receive().await.unwrap();
             match msg {
-                IpcMessage::LlmRequest { request_id, .. } => {
+                IpcMessage::LlmRequest(LlmRequest { request_id, .. }) => {
                     host_transport
-                        .send(&IpcMessage::LlmResponse {
+                        .send(&reply(
                             request_id,
-                            content: "Hello, world!".into(),
-                            token_usage: TokenUsage {
-                                prompt_tokens: 8,
-                                completion_tokens: 3,
-                                total_tokens: 11,
-                            },
-                            finish_reason: FinishReason::Stop,
-                            tool_calls: None,
-                        })
+                            "Hello, world!",
+                            Some((8, 3)),
+                            FinishReason::Stop,
+                            vec![],
+                        ))
                         .await
                         .unwrap();
                 }
@@ -191,6 +178,69 @@ mod tests {
         assert_eq!(response.finish_reason, FinishReason::Stop);
     }
 
+    /// The host sends no counts when its provider reported none; both
+    /// completion forms keep that apart from a measured zero.
+    #[tokio::test]
+    async fn absent_host_usage_reads_as_unreported() {
+        for tools in [false, true] {
+            let (agent_conn, mut host_transport) = make_pair();
+            let provider = IpcCompletionProvider::new(agent_conn);
+
+            let host_handle = tokio::spawn(async move {
+                let IpcMessage::LlmRequest(LlmRequest { request_id, .. }) =
+                    host_transport.receive().await.unwrap()
+                else {
+                    panic!("expected LlmRequest");
+                };
+                host_transport
+                    .send(&reply(
+                        request_id,
+                        "answer",
+                        None,
+                        FinishReason::Stop,
+                        vec![],
+                    ))
+                    .await
+                    .unwrap();
+            });
+
+            let messages = vec![ChatMessage::new(Role::User, "Hi")];
+            let usage_reported = if tools {
+                provider
+                    .complete_with_tools(ToolCompletionRequest {
+                        messages,
+                        model: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .usage_reported
+            } else {
+                provider
+                    .complete(CompletionRequest {
+                        effort: None,
+                        messages,
+                        model: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .usage_reported
+            };
+            host_handle.await.unwrap();
+
+            assert!(!usage_reported, "tools={tools}");
+        }
+    }
+
     #[tokio::test]
     async fn complete_maps_request_fields_to_ipc_message() {
         let (agent_conn, mut host_transport) = make_pair();
@@ -213,14 +263,14 @@ mod tests {
 
         let received = host_transport.receive().await.unwrap();
         match received {
-            IpcMessage::LlmRequest {
+            IpcMessage::LlmRequest(LlmRequest {
                 request_id,
                 model,
                 max_tokens,
                 temperature,
                 messages,
                 ..
-            } => {
+            }) => {
                 assert!(!request_id.is_empty());
                 assert_eq!(model, Some("claude-3-opus".into()));
                 assert_eq!(max_tokens, Some(512));
@@ -228,17 +278,13 @@ mod tests {
                 assert_eq!(messages.len(), 1);
 
                 host_transport
-                    .send(&IpcMessage::LlmResponse {
+                    .send(&reply(
                         request_id,
-                        content: "done".into(),
-                        token_usage: TokenUsage {
-                            prompt_tokens: 1,
-                            completion_tokens: 1,
-                            total_tokens: 2,
-                        },
-                        finish_reason: FinishReason::Stop,
-                        tool_calls: None,
-                    })
+                        "done",
+                        Some((1, 1)),
+                        FinishReason::Stop,
+                        vec![],
+                    ))
                     .await
                     .unwrap();
             }
@@ -287,19 +333,15 @@ mod tests {
         );
 
         match msg {
-            IpcMessage::LlmRequest { request_id, .. } => {
+            IpcMessage::LlmRequest(LlmRequest { request_id, .. }) => {
                 host_transport
-                    .send(&IpcMessage::LlmResponse {
+                    .send(&reply(
                         request_id,
-                        content: "clean".into(),
-                        token_usage: TokenUsage {
-                            prompt_tokens: 1,
-                            completion_tokens: 1,
-                            total_tokens: 2,
-                        },
-                        finish_reason: FinishReason::Stop,
-                        tool_calls: None,
-                    })
+                        "clean",
+                        Some((1, 1)),
+                        FinishReason::Stop,
+                        vec![],
+                    ))
                     .await
                     .unwrap();
             }
@@ -307,6 +349,87 @@ mod tests {
         }
 
         agent_handle.await.unwrap().unwrap();
+    }
+
+    // -- round trip through the host's handler -------------------------------
+
+    /// A completion asked for inside the sandbox reaches the host's provider
+    /// with every request field and comes back naming the model that served
+    /// it, with its usage, stop reason and cost — through the host
+    /// connection and handler the sandboxes use.
+    #[tokio::test]
+    async fn a_completion_round_trips_through_the_host_handler() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use swage_core::CompletionResponse;
+
+        use crate::config::SandboxConfig;
+        use crate::ipc::host::HostConnection;
+        use crate::llm_handler::HostLlmHandler;
+
+        let (agent_stream, host_stream) = UnixStream::pair().unwrap();
+        let provider =
+            IpcCompletionProvider::new(AgentConnection::new(IpcTransport::new(agent_stream)));
+        let config = SandboxConfig::builder()
+            .working_directory(std::env::temp_dir())
+            .llm_request_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
+        let received = Arc::new(Mutex::new(None::<CompletionRequest>));
+        let seen = Arc::clone(&received);
+        let handler = HostLlmHandler::new(move |request: CompletionRequest| {
+            *seen.lock().unwrap() = Some(request);
+            async {
+                Ok::<_, swage_core::SandboxError>(CompletionResponse {
+                    content: "filtered".into(),
+                    input_tokens: 9,
+                    output_tokens: 0,
+                    usage_reported: true,
+                    finish_reason: FinishReason::ContentFilter,
+                    provider_stop_reason: Some("SAFETY".into()),
+                    cost: Some(0.001),
+                    model: Some("second-candidate".into()),
+                })
+            }
+        });
+        let host_side = tokio::spawn(async move {
+            let request = host.receive_llm_request().await.unwrap();
+            let response = handler.handle_request(request).await.unwrap();
+            host.send_llm_response(response).await.unwrap();
+        });
+
+        let response = provider
+            .complete(CompletionRequest {
+                effort: None,
+                messages: vec![ChatMessage::new(Role::User, "Hi")],
+                model: Some("first-candidate".into()),
+                max_tokens: Some(64),
+                temperature: Some(0.2),
+                stop_sequences: Some(vec!["END".into()]),
+                metadata: Some(json!({"user": "u-1"})),
+                tool_definitions: vec![json!({"name": "read_file"})],
+            })
+            .await
+            .unwrap();
+        host_side.await.unwrap();
+
+        let sent = received.lock().unwrap().take().unwrap();
+        assert_eq!(sent.messages.len(), 1);
+        assert_eq!(sent.model.as_deref(), Some("first-candidate"));
+        assert_eq!(sent.max_tokens, Some(64));
+        assert_eq!(sent.temperature, Some(0.2));
+        assert_eq!(sent.stop_sequences, Some(vec!["END".to_owned()]));
+        assert_eq!(sent.metadata, Some(json!({"user": "u-1"})));
+        assert_eq!(sent.tool_definitions, vec![json!({"name": "read_file"})]);
+
+        assert_eq!(response.model.as_deref(), Some("second-candidate"));
+        assert!(response.usage_reported);
+        assert_eq!((response.input_tokens, response.output_tokens), (9, 0));
+        assert_eq!(response.finish_reason, FinishReason::ContentFilter);
+        assert_eq!(response.provider_stop_reason.as_deref(), Some("SAFETY"));
+        assert_eq!(response.cost, Some(0.001));
     }
 
     // -- complete_with_tools --------------------------------------------------
@@ -342,34 +465,26 @@ mod tests {
 
         let received = host_transport.receive().await.unwrap();
         match received {
-            IpcMessage::LlmRequest {
+            IpcMessage::LlmRequest(LlmRequest {
                 request_id,
                 tool_definitions,
                 ..
-            } => {
+            }) => {
                 // Tool definitions must be forwarded to the host.
-                assert!(
-                    tool_definitions.is_some(),
-                    "tool_definitions should be present"
-                );
-                assert_eq!(tool_definitions.unwrap().len(), 1);
+                assert_eq!(tool_definitions.len(), 1);
 
                 host_transport
-                    .send(&IpcMessage::LlmResponse {
+                    .send(&reply(
                         request_id,
-                        content: String::new(),
-                        token_usage: TokenUsage {
-                            prompt_tokens: 5,
-                            completion_tokens: 2,
-                            total_tokens: 7,
-                        },
-                        finish_reason: FinishReason::ToolUse,
-                        tool_calls: Some(vec![ToolCall {
+                        "",
+                        Some((5, 2)),
+                        FinishReason::ToolUse,
+                        vec![ToolCall {
                             call_id: "call_1".into(),
                             name: "bash".into(),
                             arguments: json!({"command": "ls"}),
-                        }]),
-                    })
+                        }],
+                    ))
                     .await
                     .unwrap();
             }
@@ -406,19 +521,15 @@ mod tests {
 
         let received = host_transport.receive().await.unwrap();
         match received {
-            IpcMessage::LlmRequest { request_id, .. } => {
+            IpcMessage::LlmRequest(LlmRequest { request_id, .. }) => {
                 host_transport
-                    .send(&IpcMessage::LlmResponse {
+                    .send(&reply(
                         request_id,
-                        content: "Hi!".into(),
-                        token_usage: TokenUsage {
-                            prompt_tokens: 2,
-                            completion_tokens: 2,
-                            total_tokens: 4,
-                        },
-                        finish_reason: FinishReason::Stop,
-                        tool_calls: None, // model responded with text, no tool calls
-                    })
+                        "Hi!",
+                        Some((2, 2)),
+                        FinishReason::Stop,
+                        vec![],
+                    ))
                     .await
                     .unwrap();
             }

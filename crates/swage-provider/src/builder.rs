@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use crate::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerProvider};
 use crate::failover::{FailoverConfig, FailoverProvider};
-use crate::provider::LlmProvider;
+use crate::provider::{CallReport, LlmProvider};
 use crate::retry::{RetryConfig, RetryProvider};
 
 // ---------------------------------------------------------------------------
@@ -300,6 +300,22 @@ impl LlmProvider for ArcProvider {
         self.0.complete_with_tools(request).await
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.0.complete_reporting(request, report).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.0.complete_with_tools_reporting(request, report).await
+    }
+
     fn stream(
         &self,
         request: CompletionRequest,
@@ -350,6 +366,7 @@ mod tests {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         }
     }
 

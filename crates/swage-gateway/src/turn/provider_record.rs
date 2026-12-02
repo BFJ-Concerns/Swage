@@ -15,26 +15,35 @@ use super::{
     AgentEvent, AppState, GatewayError, Uuid, WorkflowProviderRoundOutcome, record_durability,
 };
 use swage_core::secret_masking::{mask_json_strings, mask_text};
+use swage_protocol::client::provider_account::{
+    EffectiveModel, ProviderCaptureError, ProviderCaptureErrorKind, ProviderReasoningCapture,
+    ProviderRequestCapture, ProviderResponseCapture, ProviderVisibleSummary,
+};
 
 pub(crate) fn append_provider_visible_request(
     report_json: &mut serde_json::Value,
     round: usize,
     request: serde_json::Value,
 ) {
-    provider_visible_array(report_json, "requests").push(serde_json::json!({
-        "round": round,
-        "request": request,
-    }));
+    with_provider_visible(report_json, |summary| {
+        summary.requests.push(ProviderRequestCapture {
+            round,
+            attempt_id: None,
+            request,
+        })
+    });
 }
 
 pub(crate) fn append_provider_visible_capture_error(
     report_json: &mut serde_json::Value,
     round: usize,
 ) {
-    provider_visible_array(report_json, "capture_errors").push(serde_json::json!({
-        "round": round,
-        "kind": "secret_redaction_unavailable",
-    }));
+    with_provider_visible(report_json, |summary| {
+        summary.capture_errors.push(ProviderCaptureError {
+            round,
+            kind: ProviderCaptureErrorKind::SecretRedactionUnavailable,
+        })
+    });
 }
 
 pub(crate) fn append_provider_visible_response(
@@ -42,10 +51,11 @@ pub(crate) fn append_provider_visible_response(
     round: usize,
     witness: swage_core::ProviderResponseWitness,
 ) {
-    provider_visible_array(report_json, "responses").push(serde_json::json!({
-        "round": round,
-        "witness": witness,
-    }));
+    with_provider_visible(report_json, |summary| {
+        summary
+            .responses
+            .push(ProviderResponseCapture { round, witness })
+    });
 }
 
 pub(crate) async fn redact_provider_visible_request(
@@ -111,26 +121,27 @@ pub(crate) async fn apply_provider_snapshot_event(
                     // with: what was redacted when it left still stands.
                     None => recorded_attempt_request(report_json, &record.id),
                 };
-                let requests = provider_visible_array(report_json, "requests");
-                // Replace the provisional pre-stream snapshot with concrete
-                // attempts. Settlements update the same entry, preserving the
-                // order in which attempts ran, even if capture failed.
-                requests.retain(|entry| {
-                    entry["round"] != record.round || !entry["attempt_id"].is_null()
+                let capture = ProviderRequestCapture {
+                    round: record.round,
+                    attempt_id: Some(record.id.clone()),
+                    request: record.request.clone().unwrap_or_default(),
+                };
+                with_provider_visible(report_json, |summary| {
+                    let requests = &mut summary.requests;
+                    // Replace the provisional pre-stream snapshot with concrete
+                    // attempts. Settlements update the same entry, preserving the
+                    // order in which attempts ran, even if capture failed.
+                    requests
+                        .retain(|entry| entry.round != record.round || entry.attempt_id.is_some());
+                    if let Some(previous) = requests
+                        .iter_mut()
+                        .find(|entry| entry.attempt_id.as_deref() == Some(record.id.as_str()))
+                    {
+                        *previous = capture;
+                    } else {
+                        requests.push(capture);
+                    }
                 });
-                let value = serde_json::json!({
-                    "round": record.round,
-                    "attempt_id": record.id,
-                    "request": record.request,
-                });
-                if let Some(previous) = requests
-                    .iter_mut()
-                    .find(|entry| entry["attempt_id"] == record.id)
-                {
-                    *previous = value;
-                } else {
-                    requests.push(value);
-                }
             }
             if let Some(error) = &mut record.error {
                 match &secrets {
@@ -247,11 +258,13 @@ pub(crate) fn append_provider_visible_reasoning(
     content: String,
     details: Option<serde_json::Value>,
 ) {
-    provider_visible_array(report_json, "reasoning").push(serde_json::json!({
-        "round": round,
-        "content": content,
-        "details": details,
-    }));
+    with_provider_visible(report_json, |summary| {
+        summary.reasoning.push(ProviderReasoningCapture {
+            round,
+            content,
+            details,
+        })
+    });
 }
 
 fn normalise_report_object(report_json: &mut serde_json::Value) {
@@ -261,34 +274,29 @@ fn normalise_report_object(report_json: &mut serde_json::Value) {
     }
 }
 
-fn provider_visible_array<'a>(
-    report_json: &'a mut serde_json::Value,
-    key: &str,
-) -> &'a mut Vec<serde_json::Value> {
+/// Change the turn's provider-visible summary in its context report. The
+/// summary is read and written as its protocol type, so every writer here
+/// produces the shape the inspector's projection declares.
+fn with_provider_visible(
+    report_json: &mut serde_json::Value,
+    change: impl FnOnce(&mut ProviderVisibleSummary),
+) {
     normalise_report_object(report_json);
-
     let object = report_json
         .as_object_mut()
         .expect("report_json was normalised to an object");
-    let provider_visible = object
-        .entry("provider_visible".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !provider_visible.is_object() {
-        *provider_visible = serde_json::json!({});
-    }
-
-    let provider_visible = provider_visible
-        .as_object_mut()
-        .expect("provider_visible was normalised to an object");
-    let values = provider_visible
-        .entry(key.to_string())
-        .or_insert_with(|| serde_json::json!([]));
-    if !values.is_array() {
-        *values = serde_json::json!([]);
-    }
-    values
-        .as_array_mut()
-        .expect("provider-visible value was normalised to an array")
+    let mut summary = match object.remove("provider_visible") {
+        None | Some(serde_json::Value::Null) => ProviderVisibleSummary::default(),
+        Some(value) => serde_json::from_value(value).unwrap_or_else(|error| {
+            tracing::warn!(%error, "provider-visible summary was unreadable and starts afresh");
+            ProviderVisibleSummary::default()
+        }),
+    };
+    change(&mut summary);
+    object.insert(
+        "provider_visible".to_owned(),
+        serde_json::to_value(&summary).expect("provider-visible summary serialises"),
+    );
 }
 
 /// Open the record for a provider request that has just gone out.
@@ -385,12 +393,9 @@ pub(super) fn record_effort_snapshot(
     report_json: &mut serde_json::Value,
     resolved: &swage_core::ResolvedEffort,
 ) {
-    normalise_report_object(report_json);
-    if !report_json["provider_visible"].is_object() {
-        report_json["provider_visible"] = serde_json::json!({});
-    }
-    report_json["provider_visible"]["effort"] =
-        serde_json::to_value(resolved).expect("resolved effort serialises");
+    with_provider_visible(report_json, |summary| {
+        summary.effort = Some(resolved.clone())
+    });
 }
 
 /// Record the output limit the turn's request carries beside the effort:
@@ -401,12 +406,7 @@ pub(super) fn record_output_limit_snapshot(
     report_json: &mut serde_json::Value,
     resolved: swage_core::ResolvedOutputLimit,
 ) {
-    normalise_report_object(report_json);
-    if !report_json["provider_visible"].is_object() {
-        report_json["provider_visible"] = serde_json::json!({});
-    }
-    report_json["provider_visible"]["output_limit"] =
-        serde_json::to_value(resolved).expect("resolved output limit serialises");
+    with_provider_visible(report_json, |summary| summary.output_limit = Some(resolved));
 }
 
 pub(super) fn record_effective_model_snapshot(
@@ -415,16 +415,13 @@ pub(super) fn record_effective_model_snapshot(
     model: &swage_config::ModelEndpointConfig,
     source: &str,
 ) {
-    normalise_report_object(report_json);
-
-    if !report_json["provider_visible"].is_object() {
-        report_json["provider_visible"] = serde_json::json!({});
-    }
-    report_json["provider_visible"]["effective_model"] = serde_json::json!({
-        "catalogue_entry": catalogue_entry,
-        "model_id": model.model_id,
-        "provider_id": model.provider_id,
-        "source": source,
+    with_provider_visible(report_json, |summary| {
+        summary.effective_model = Some(EffectiveModel {
+            catalogue_entry: catalogue_entry.to_owned(),
+            model_id: model.model_id.clone(),
+            provider_id: model.provider_id.clone(),
+            source: source.to_owned(),
+        })
     });
 }
 

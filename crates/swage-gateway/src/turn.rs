@@ -14,6 +14,9 @@ use swage_core::{
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
 use swage_protocol::client::turn::MessageAttachment;
+use swage_protocol::client::turn_graph::{
+    ContextProgramAccount, RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount,
+};
 use swage_protocol::client::workflow::{WorkflowAttemptResolution, WorkflowProviderRoundOutcome};
 use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
 use swage_storage::model::{
@@ -418,7 +421,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let active_graph = state.turn_graph.active();
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
-    let mut turn_hooks = crate::plugin::slot::TurnHookAccount::default();
+    let mut turn_hooks = TurnHookAccount::default();
     let mut hooks_at = |point: swage_protocol::client::turn_graph::HookPoint| {
         let hooks = crate::plugin::slot::hooks_for_turn(
             state,
@@ -427,7 +430,8 @@ pub(super) async fn process_turn_with_composition_and_focus(
             &slot_context,
             Some(topic_id),
         );
-        turn_hooks.note(&hooks);
+        turn_hooks.attached.extend(hooks.serving);
+        turn_hooks.skipped.extend(hooks.skipped);
         hooks.attached
     };
     let inbound_plugin_hooks =
@@ -823,7 +827,12 @@ pub(super) async fn process_turn_with_composition_and_focus(
         .live_step(swage_protocol::client::turn_graph::TurnSlot::Succession)
         .cloned();
     let (output, succession_record) = match succession_step {
-        None => (output, serde_json::json!({ "removed": true })),
+        None => (
+            output,
+            SuccessionAccount::Removed {
+                removed: RemovedStep,
+            },
+        ),
         Some(succession_step) => {
             let succession_filler = succession_step.filler;
             let succession_provider =
@@ -909,17 +918,24 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 ),
             ))
             .await;
+            let served = succession_ran(&output.report.compaction_applied)
+                .then(|| succession_summariser.clone());
             (
                 output,
-                serde_json::json!({ "summariser": succession_summariser, "filler": succession_filler, "fallback": succession_fallback }),
+                SuccessionAccount::Configured {
+                    filler: succession_filler,
+                    summariser: succession_summariser,
+                    served,
+                    fallback: succession_fallback,
+                },
             )
         }
     };
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
     redact_report_texts(state, &mut assembly_report).await;
-    assembly_report.tool_scope = Some(serde_json::json!({
-        "effective_root": tool_root.path,
-    }));
+    assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
+        effective_root: tool_root.path.clone(),
+    });
     assembly_report.effective_tool_permissions = Some(effective_tool_permissions_record(&config));
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
@@ -927,20 +943,22 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let context_program_served = context_program_served
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
-    assembly_report.turn_graph = Some(serde_json::json!({
-        "revision": active_graph.revision,
-        "context_program": {
-            "filler": context_program_filler,
-            "served": context_program_served.served,
-            "fallback": context_program_served.fallback,
+    assembly_report.turn_graph = Some(TurnGraphAccount {
+        revision: active_graph.revision,
+        context_program: ContextProgramAccount {
+            filler: context_program_filler,
+            served: context_program_served.served,
+            fallback: context_program_served.fallback,
         },
-        "succession": succession_report(succession_record, &assembly_report.compaction_applied),
-        "hooks": {
-            "attached": turn_hooks.attached,
-            "skipped": turn_hooks.skipped,
-        },
-        "branches": active_graph.graph.branches.iter().map(|branch| &branch.id).collect::<Vec<_>>(),
-    }));
+        succession: succession_record,
+        hooks: turn_hooks,
+        branches: active_graph
+            .graph
+            .branches
+            .iter()
+            .map(|branch| branch.id.clone())
+            .collect(),
+    });
 
     tracing::debug!(
         total_tokens = assembly_report.total_tokens,
@@ -1339,31 +1357,18 @@ pub(crate) mod tests;
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Whether the succession step's summariser ran this turn: a compaction
-/// record the step requested as its own. A degradation diagnosis answers
-/// the same successor shape without the summariser, and a turn under the
-/// threshold ran no summariser at all; neither is the summariser serving.
+/// Whether the succession step's summariser served this turn: a compaction
+/// the step requested as its own that built a successor. A degradation
+/// diagnosis answers the same successor shape without the summariser, a
+/// turn under the threshold ran no summariser at all, and a succession that
+/// failed left the agent runtime to compact the turn; none of them is the
+/// summariser serving.
 fn succession_ran(records: &[swage_protocol::client::context::CompactionRecord]) -> bool {
-    records
-        .iter()
-        .any(|record| record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY)
-}
-
-/// The succession step's part of the turn's record: what the revision
-/// names and, on a turn the step ran, what served it; a revision without
-/// the step says it was removed.
-fn succession_report(
-    mut record: serde_json::Value,
-    compactions: &[swage_protocol::client::context::CompactionRecord],
-) -> serde_json::Value {
-    if record.get("removed").is_none() {
-        record["served"] = if succession_ran(compactions) {
-            record["summariser"].clone()
-        } else {
-            serde_json::Value::Null
-        };
-    }
-    record
+    use swage_context::succession::THRESHOLD_STRATEGY;
+    records.iter().any(|record| {
+        record.requested_strategy == THRESHOLD_STRATEGY
+            && record.actual_strategy == THRESHOLD_STRATEGY
+    })
 }
 
 /// A reason a slot is not served as chosen, after an earlier one where

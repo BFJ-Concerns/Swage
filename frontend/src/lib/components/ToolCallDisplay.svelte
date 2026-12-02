@@ -176,9 +176,16 @@
     if (typeof call.summary === "string" && call.summary.length > 0) {
       return call.summary;
     }
-    const firstKey = Object.keys(call.arguments)[0];
-    if (firstKey !== undefined) {
-      const value = call.arguments[firstKey];
+    const args = call.arguments;
+    if (Array.isArray(args)) {
+      return args.length > 0 ? `[${args.length} items]` : "";
+    }
+    if (args === null || typeof args !== "object") {
+      return args == null ? "" : JSON.stringify(args);
+    }
+    const [first] = Object.entries(args);
+    if (first !== undefined) {
+      const [firstKey, value] = first;
       let summary: string;
       if (Array.isArray(value)) {
         summary = `[${value.length} items]`;

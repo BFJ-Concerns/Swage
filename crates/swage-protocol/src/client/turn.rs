@@ -30,7 +30,7 @@ pub struct SubmitTurnRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub attachments: Vec<MessageAttachment>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
@@ -64,7 +64,7 @@ pub struct TurnPollResponse {
     pub turn_id: Uuid,
     pub state: String,
     pub assistant_response: Option<String>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub structured_output: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub input_tokens: Option<i64>,
@@ -81,6 +81,20 @@ pub struct TurnPollResponse {
     /// The execution boundary the turn ran inside, once its dispatcher
     /// settled. Null until then.
     pub execution_isolation: Option<TurnIsolationView>,
+}
+
+/// Filters for the turns listed in a conversation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct TurnListQuery {
+    pub thread_id: Option<Uuid>,
+    pub state: Option<String>,
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TurnListResponse {
+    pub turns: Vec<TurnPollResponse>,
 }
 
 /// A turn's execution isolation: sandboxed on the host, unsandboxed because

@@ -1754,6 +1754,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
     async fn complete_with_tools(
@@ -2121,6 +2122,7 @@ impl LlmProvider for SummarisingCapturingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -2368,6 +2370,7 @@ impl LlmProvider for MockProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -19850,7 +19853,11 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
             source: ToolRootSource::AttachedWorkspace,
         },
         context_event_tx,
-        serde_json::json!({}),
+        swage_protocol::client::context::EffectiveToolPermissions {
+            allow: vec![],
+            deny: vec![],
+            require_approval: vec![],
+        },
         DispatchContextComposition {
             elements: Some(vec!["current-work".into()]),
             variables: Some(std::collections::BTreeMap::from([(
@@ -20545,8 +20552,8 @@ async fn context_assembled_precedes_first_token() {
                 report
                     .tool_scope
                     .as_ref()
-                    .and_then(|scope| scope.get("effective_root")),
-                Some(&serde_json::json!(expected)),
+                    .map(|scope| &scope.effective_root),
+                Some(&expected),
                 "live turn diagnostics must report the root passed to tools"
             );
         }
@@ -20622,7 +20629,10 @@ async fn assembly_report_persisted_as_context_snapshot() {
     );
     assert_eq!(
         parsed["effective_tool_permissions"],
-        crate::turn::effective_tool_permissions_record(&state.active_config()),
+        serde_json::to_value(crate::turn::effective_tool_permissions_record(
+            &state.active_config()
+        ))
+        .unwrap(),
         "an ordinary turn's diagnostics must record what its tools may do"
     );
     let provider_request = &parsed["provider_visible"]["requests"][0];
@@ -27873,6 +27883,25 @@ fn the_summariser_served_only_where_the_succession_step_requested_the_compaction
     assert!(super::succession_ran(&[record(
         swage_context::succession::THRESHOLD_STRATEGY
     )]));
+}
+
+/// A threshold succession that could not build a successor — a history too
+/// short to split, or a summariser that failed — leaves the agent runtime to
+/// compact the turn; the summariser is not named as having served it.
+#[test]
+fn the_summariser_is_not_named_as_serving_a_succession_that_failed() {
+    let history = vec![swage_core::ChatMessage::new(
+        swage_core::Role::User,
+        "hello",
+    )];
+    let failed = swage_context::succession::failure_record(
+        &history,
+        &swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o"),
+        None,
+        swage_context::succession::THRESHOLD_STRATEGY,
+        &swage_context::succession::SuccessionError::Summariser("endpoint refused".into()),
+    );
+    assert!(!super::succession_ran(&[failed]));
 }
 
 /// The real coordinator resolves the shipped part and its topic variant,

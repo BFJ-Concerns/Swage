@@ -154,7 +154,7 @@ pub enum ProviderProtocol {
 #[ts(optional_fields = nullable)]
 pub struct ProviderSettings {
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub display_name: Option<String>,
     pub protocol: ProviderProtocol,
     #[serde(default)]
@@ -180,7 +180,7 @@ pub struct ProviderSettings {
 #[ts(optional_fields = nullable)]
 pub struct SaveProviderSettings {
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub display_name: Option<String>,
     pub protocol: ProviderProtocol,
     #[serde(default)]

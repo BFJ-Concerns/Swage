@@ -251,6 +251,7 @@ impl swage_provider::LlmProvider for ScriptedGateProvider {
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
