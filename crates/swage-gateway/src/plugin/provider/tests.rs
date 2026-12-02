@@ -603,7 +603,7 @@ async fn host_call_against(
 
     let lifetime = state
         .plugin_invocations
-        .begin("note-taker", Some(session_id))
+        .begin("note-taker", 1, Some(session_id))
         .unwrap();
     let reply = crate::plugin::completion::complete(
         &state,

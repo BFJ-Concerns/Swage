@@ -73,6 +73,21 @@ pub trait PluginHost: Send + Sync {
             message: "this host answers no context operations".into(),
         })
     }
+    /// Deliver a held secret as text to the calling isolate. The gateway
+    /// supplies the plugin identity, revision and invocation from admission.
+    ///
+    /// Delivery requires a live grant to that declaration on that revision,
+    /// resolution through the governed secret manager, masking coverage for
+    /// the resolved value and a successful delivery record before return.
+    /// The host keeps the material out of sandbox inputs and masks it in
+    /// plugin logs, errors and results written to the local record.
+    async fn read_secret(&self, _declared_name: &str) -> Result<String, HostCallFailure> {
+        Err(HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message: "Secret delivery is unavailable for this invocation.".into(),
+        })
+    }
+
     /// A line the plugin wants in the host's log.
     fn log(&self, message: &str);
     /// The stop of the invocation this host serves, where it has one. When
@@ -569,6 +584,10 @@ fn host_shim(manifest: &PluginManifest) -> String {
             unwrap(door.callSync("log", JSON.stringify(String(message))));
         },
     };
+    if (__DECLARES_SECRETS__) {
+        swage.readSecret = async (name) =>
+            unwrap(await door.call("readSecret", JSON.stringify(name)));
+    }
     if (__GRANT_TOOLS__) {
         swage.callTool = async (name, args) =>
             unwrap(await door.call("callTool", JSON.stringify({ name, arguments: args === undefined ? {} : args })));
@@ -623,6 +642,14 @@ fn host_shim(manifest: &PluginManifest) -> String {
 })();
 "#;
     SHIM.replace(
+        "__DECLARES_SECRETS__",
+        if manifest.secrets.is_empty() {
+            "false"
+        } else {
+            "true"
+        },
+    )
+    .replace(
         "__GRANT_TOOLS__",
         if manifest.grants(HostGrant::Tools) {
             "true"
@@ -659,6 +686,7 @@ struct Serving {
 /// is decided here and in the shim: a name the manifest does not grant is
 /// refused even if a script reaches it.
 struct PluginHostCalls {
+    secret_names: Vec<String>,
     grants: Vec<HostGrant>,
     serving: Mutex<Option<Serving>>,
 }
@@ -677,6 +705,11 @@ fn empty_object() -> Value {
 impl PluginHostCalls {
     fn new(manifest: &PluginManifest) -> Self {
         Self {
+            secret_names: manifest
+                .secrets
+                .iter()
+                .map(|secret| secret.name.clone())
+                .collect(),
             grants: manifest.grants.clone(),
             serving: Mutex::new(None),
         }
@@ -782,16 +815,30 @@ impl HostCalls for PluginHostCalls {
         let Some(serving) = self.serving() else {
             return failure("HostUnavailableError", "no call is being served");
         };
-        let grants = self.grants.clone();
+        // Run on the caller's runtime. Cancelling the isolate's wait also
+        // aborts the host task that belongs to it.
         let host = serving.host;
-        let name = name.to_owned();
-        // The host's work runs on the caller's runtime; the isolate's
-        // thread only waits for it, and stops waiting if the program is
-        // cancelled — the task goes with the wait.
-        let mut task =
-            AbortOnDrop(serving.caller.spawn(async move {
+        let task = if name == "readSecret" {
+            // Only isolates have this door. Process calls use answer_host_call.
+            let declared_name = match serde_json::from_str::<String>(&payload) {
+                Ok(name) if self.secret_names.contains(&name) => name,
+                Ok(_) => return ungranted("readSecret"),
+                Err(_) => return failure("TypeError", "readSecret expects a declared name"),
+            };
+            serving.caller.spawn(async move {
+                match host.read_secret(&declared_name).await {
+                    Ok(text) => ok(Value::String(text)),
+                    Err(error) => failure(&error.name, error.message),
+                }
+            })
+        } else {
+            let grants = self.grants.clone();
+            let name = name.to_owned();
+            serving.caller.spawn(async move {
                 answer_host_call(&grants, host.as_ref(), &name, &payload).await
-            }));
+            })
+        };
+        let mut task = AbortOnDrop(task);
         match (&mut task.0).await {
             Ok(reply) => reply,
             Err(error) => failure("HostUnavailableError", error.to_string()),

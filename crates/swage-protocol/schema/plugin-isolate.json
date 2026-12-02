@@ -265,6 +265,14 @@
     "handler_context": {
       "$ref": "#/$defs/PluginHandlerContext"
     },
+    "read_secret_reply": {
+      "description": "Successful result of swage.readSecret, delivered as text to this isolate.",
+      "type": "string"
+    },
+    "read_secret_request": {
+      "description": "Argument to swage.readSecret(name), the name declared in plugin.toml.",
+      "type": "string"
+    },
     "reply_control_input": {
       "$ref": "#/$defs/ReplyControlInput"
     },
@@ -276,6 +284,8 @@
     "handler_context",
     "reply_control_input",
     "reply_control_result",
+    "read_secret_request",
+    "read_secret_reply",
     "completion_request",
     "completion_reply"
   ],

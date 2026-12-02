@@ -1020,6 +1020,7 @@ impl PluginService {
                     .map(move |declaration| {
                         Arc::new(tool::PluginTool::new(
                             plugin.manifest.name.clone(),
+                            plugin.active.revision,
                             declaration.clone(),
                             plugin.manifest.grants(HostGrant::Tools),
                             execution.clone(),
@@ -1046,11 +1047,13 @@ impl PluginService {
     /// scope), when it is installed, serving, and enabled for that scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
-    pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<Execution> {
-        self.read()
-            .get(plugin)?
-            .eligible_execution(topic_id)
-            .cloned()
+    pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<(u32, Execution)> {
+        let installed = self.read();
+        let plugin = installed.get(plugin)?;
+        Some((
+            plugin.active.revision,
+            plugin.eligible_execution(topic_id)?.clone(),
+        ))
     }
 
     /// Whether `tool_name` is provided by an installed plugin.

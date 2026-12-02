@@ -302,7 +302,7 @@ async fn invoke_control(
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
-            .begin(&plugin, Some(session.id))
+            .begin(&plugin, target.revision, Some(session.id))
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,

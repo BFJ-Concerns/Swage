@@ -29,6 +29,7 @@ use crate::tool::nested_tool_runtime::NestedToolRuntime;
 
 pub struct PluginTool {
     plugin: String,
+    revision: u32,
     declaration: ToolDeclaration,
     /// Whether the plugin holds the `tools` grant, so a call needs the
     /// turn's dispatcher to answer it.
@@ -39,12 +40,14 @@ pub struct PluginTool {
 impl PluginTool {
     pub fn new(
         plugin: String,
+        revision: u32,
         declaration: ToolDeclaration,
         calls_tools: bool,
         execution: super::Execution,
     ) -> Self {
         Self {
             plugin,
+            revision,
             declaration,
             calls_tools,
             execution,
@@ -173,7 +176,7 @@ impl Tool for PluginTool {
         let lifetime = Arc::new(
             state
                 .plugin_invocations
-                .begin(&self.plugin, ctx.session_id().parse().ok())
+                .begin(&self.plugin, self.revision, ctx.session_id().parse().ok())
                 .map_err(|error| failed(error.message))?,
         );
         let _stop_on_drop = lifetime.cancel_on_drop();
@@ -433,6 +436,7 @@ mod tests {
         .expect("starts");
         let probe = PluginTool::new(
             "probe".into(),
+            1,
             manifest.provides.tools[0].clone(),
             true,
             super::super::Execution::Isolate(runtime),
@@ -550,6 +554,7 @@ mod tests {
         .unwrap();
         let tool = PluginTool::new(
             "probe".into(),
+            1,
             manifest.provides.tools[0].clone(),
             false,
             super::super::Execution::Isolate(runtime),
@@ -674,6 +679,7 @@ mod tests {
         .expect("starts");
         let probe = PluginTool::new(
             "probe".into(),
+            1,
             manifest.provides.tools[0].clone(),
             true,
             super::super::Execution::Isolate(runtime),

@@ -197,6 +197,7 @@ impl PluginHost for SlotHost {
 #[derive(Clone)]
 pub struct PluginSlot {
     pub plugin: String,
+    revision: u32,
     pub(super) runtime: Arc<PluginRuntime>,
     host: SlotHostSource,
     pub(super) context: InvocationContext,
@@ -212,7 +213,6 @@ struct SharedHook {
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
     graph_revision: u32,
-    revision: u32,
 }
 
 #[derive(Clone)]
@@ -248,6 +248,7 @@ impl PluginSlot {
         Self {
             plugin,
             runtime,
+            revision: 1,
             host: SlotHostSource::Test(host),
             context,
             terminations: None,
@@ -273,7 +274,7 @@ impl PluginSlot {
                 let session_id = self.context.session_id.parse().ok();
                 let lifetime = state
                     .plugin_invocations
-                    .begin(&self.plugin, session_id)
+                    .begin(&self.plugin, self.revision, session_id)
                     .map_err(|error| PluginError::Script(error.message))?;
                 Ok(Arc::new(SlotHost {
                     state: state.clone(),
@@ -591,7 +592,7 @@ impl PluginSlot {
                     &hook.attachment,
                     hook.topic_id,
                     &self.plugin,
-                    Some(hook.revision),
+                    Some(self.revision),
                 )
                 .is_some();
             record_hook_admission(
@@ -600,7 +601,7 @@ impl PluginSlot {
                 self.context.session_id.parse().ok(),
                 hook.turn_id,
                 hook.graph_revision,
-                serving.then_some((&self.plugin, hook.revision)),
+                serving.then_some((&self.plugin, self.revision)),
             )
             .await;
             if !serving {
@@ -906,7 +907,13 @@ pub(crate) async fn hooks_for_turn(
                 .resolve_hook(&attachment, topic_id, &attachment.plugin, None),
         };
         if let Some(binding) = binding {
-            let mut slot = isolate_slot(state, &binding.owner, context, binding.runtime);
+            let mut slot = isolate_slot(
+                state,
+                &binding.owner,
+                binding.revision,
+                context,
+                binding.runtime,
+            );
             if let Some(location) = location {
                 slot.shared_hook = Some(Arc::new(SharedHook {
                     attachment: attachment.clone(),
@@ -914,7 +921,6 @@ pub(crate) async fn hooks_for_turn(
                     topic_id,
                     turn_id,
                     graph_revision: graph.revision,
-                    revision: binding.revision,
                 }));
             }
             hooks.attached.push((attachment.mode, slot));
@@ -1055,10 +1061,10 @@ pub fn slot_for_plugin(
     topic_id: Option<Uuid>,
 ) -> Result<PluginSlot, String> {
     match state.plugins.execution_of(plugin, topic_id) {
-        Some(crate::plugin::Execution::Isolate(runtime)) => {
-            Ok(isolate_slot(state, plugin, context, runtime))
+        Some((revision, crate::plugin::Execution::Isolate(runtime))) => {
+            Ok(isolate_slot(state, plugin, revision, context, runtime))
         }
-        Some(crate::plugin::Execution::Process(_)) => {
+        Some((_, crate::plugin::Execution::Process(_))) => {
             let reason =
                 format!("plugin '{plugin}' runs as a process, which cannot fill a slot or hook");
             tracing::warn!(plugin, %reason, "skipped");
@@ -1075,6 +1081,7 @@ pub fn slot_for_plugin(
 fn isolate_slot(
     state: &AppState,
     plugin: &str,
+    revision: u32,
     context: &InvocationContext,
     runtime: Arc<PluginRuntime>,
 ) -> PluginSlot {
@@ -1104,6 +1111,7 @@ fn isolate_slot(
     });
     PluginSlot {
         plugin: plugin.to_owned(),
+        revision,
         runtime,
         host: SlotHostSource::Gateway {
             state: Arc::new(state.clone()),
