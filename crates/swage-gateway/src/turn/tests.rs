@@ -20152,6 +20152,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
             skills: None,
         },
         session_value_dispatcher.offered(),
+        None,
     );
 
     let output = assembler

@@ -268,7 +268,9 @@ impl PluginService {
         turn_id: Option<Uuid>,
     ) {
         let scoped = self.scoped_functions(topic_id);
-        for function in scoped.functions().filter(|f| f.kind == FunctionKind::Tool) {
+        for function in scoped.functions().filter(|f| {
+            f.kind == FunctionKind::Tool && (session_id.is_some() || f.private_to.is_some())
+        }) {
             if let Ok(Some(binding)) = scoped
                 .select(self, storage, config, function, session_id, turn_id)
                 .await

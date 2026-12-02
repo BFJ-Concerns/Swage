@@ -221,6 +221,7 @@ async fn execute_external_delegate_message(
             crate::turn::effective_tool_permissions_record(&effective_target_resolved),
             composition,
             dispatcher_build.dispatcher.offered(),
+            dispatcher_build.delegated_tools,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
@@ -235,7 +236,7 @@ async fn execute_external_delegate_message(
             topic_id,
             target_agent_config,
             target_context_transfer_config,
-            Some(dispatcher_build.dispatcher),
+            None,
             session_metadata,
             tokio_util::sync::CancellationToken::new(),
             None,
