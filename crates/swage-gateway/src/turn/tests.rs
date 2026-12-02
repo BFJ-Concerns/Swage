@@ -9211,6 +9211,69 @@ async fn session_variable_read_failure_clears_active_turn() {
 }
 
 #[tokio::test]
+async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    state
+        .storage
+        .set_session_permission_preset(session_id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![]);
+    state.replace_provider(Arc::new(provider));
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "Read the workspace".to_owned(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        ),
+    )
+    .await
+    .expect("the read-only turn must settle without waiting for an answer")
+    .expect_err("the failed sandbox must block execution");
+    assert!(
+        error
+            .to_string()
+            .contains("injected dispatcher build failure")
+    );
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ServerEvent::Error { code, .. } if code == "sandbox_unavailable"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::ApprovalRequired { .. }))
+    );
+    assert!(state.storage.list_all_pending().await.unwrap().is_empty());
+    assert!(captured.lock().unwrap().is_empty());
+    assert!(!state.active_turns.lock().await.contains_key(&session_id));
+
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
+}
+
+#[tokio::test]
 async fn approved_sandbox_fallback_build_failure_clears_active_turn() {
     let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
     state.fail_next_dispatcher_builds(2);

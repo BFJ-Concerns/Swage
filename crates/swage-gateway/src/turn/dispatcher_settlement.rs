@@ -4,12 +4,11 @@
 //! Placed here because it has one responsibility a reader can hold without
 //! the coordinator: the turn runs at a known isolation or not at all. The
 //! dispatcher is built sandboxed when the configuration asks for it; when
-//! the sandbox cannot be built, an unattended turn is blocked and an
-//! attended one asks the person (turn/sandbox_approval.rs) before it is
-//! rebuilt unsandboxed. Every degradation is audited before the dispatcher
-//! is handed back, and a failed audit fails the turn — the degraded-execution
-//! record is constitutive (record_durability.rs). Whether the turn goes on
-//! once the dispatcher has settled stays the coordinator's.
+//! the sandbox cannot be built, an attended Workspace turn can ask the
+//! person (turn/sandbox_approval.rs) about running unsandboxed. A Read-only
+//! or unattended turn fails without asking. Every degradation is audited
+//! before the dispatcher is handed back, and a failed audit fails the turn.
+//! The coordinator decides how a turn with a settled dispatcher proceeds.
 
 use super::{
     AgentConfig, AppState, BuildScopes, CancellationToken, ExecutionIsolation,
@@ -21,6 +20,7 @@ use super::{
     shutdown_sandbox_guard,
 };
 use std::sync::Arc;
+use swage_protocol::client::permission::PermissionPreset;
 
 /// What the coordinator resolved for building the turn's dispatcher.
 pub(super) struct DispatcherSettlement<'a> {
@@ -48,8 +48,8 @@ pub(super) enum SettledDispatcher {
 }
 
 /// Build the turn's tool dispatcher at an isolation the turn may run at.
-/// A failed build blocks the turn, unless the turn is attended and asked
-/// for a sandbox — then the person decides whether it runs unsandboxed.
+/// An attended Workspace turn can ask to run unsandboxed after a failed
+/// sandbox build. Other failed builds block the turn.
 /// Every degradation is audited before the dispatcher is handed back.
 pub(super) async fn settle_turn_dispatcher(
     state: &AppState,
@@ -90,7 +90,11 @@ pub(super) async fn settle_turn_dispatcher(
     .await
     {
         Ok(build) => build,
-        Err(error) if config.sandbox.enabled && attendance == TurnAttendance::Attended => {
+        Err(error)
+            if config.sandbox.enabled
+                && attendance == TurnAttendance::Attended
+                && config.permission_preset == PermissionPreset::Workspace =>
+        {
             let detected_degradation = ExecutionIsolation::Degraded {
                 reason: format!("sandbox_setup_failed: {error}"),
             };
