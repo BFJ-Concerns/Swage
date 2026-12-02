@@ -3769,6 +3769,18 @@ impl Agent {
                                 )
                                 .await;
                         }
+                        Err(swage_core::ToolError::RequiresDelegation { request }) => {
+                            return self
+                                .run_delegation(
+                                    *request,
+                                    call,
+                                    execution,
+                                    current_context,
+                                    event_tx,
+                                    cancel_token,
+                                )
+                                .await;
+                        }
                         Err(e) => {
                             return tool_dispatch_result(Err(e));
                         }
@@ -3838,6 +3850,17 @@ impl Agent {
                                 )
                                 .await
                             }
+                            Err(swage_core::ToolError::RequiresDelegation { request }) => {
+                                self.run_delegation(
+                                    *request,
+                                    call,
+                                    execution,
+                                    current_context,
+                                    event_tx,
+                                    cancel_token,
+                                )
+                                .await
+                            }
                             Err(e) => tool_dispatch_result(Err(e)),
                         };
                         result.map(|result| crate::approval::with_user_approval_note(result, scope))
@@ -3886,173 +3909,194 @@ impl Agent {
             }
             // --- Tool-as-delegation: the LLM invoked the delegate tool ---
             Err(swage_core::ToolError::RequiresDelegation { request }) => {
-                let swage_core::DelegationRequest {
-                    name: _,
-                    target_agent_id,
-                    task,
-                    task_definition,
-                    cwd,
-                    isolation,
-                    skills,
-                    child,
-                    composition,
-                    completion_mode,
-                } = *request;
-                let handler = match &self.delegation_handler {
-                    Some(h) => h.clone(),
-                    None => {
-                        return Ok((
-                            "delegation is not available — no delegation handler configured"
-                                .to_string(),
-                            true,
-                            "error".to_string(),
-                        )
-                            .into());
-                    }
-                };
-
-                let Some(topic_id) = execution.topic_id else {
-                    return Ok((
-                        "delegation is not available — topic context is missing".to_string(),
-                        true,
-                        "error".to_string(),
-                    )
-                        .into());
-                };
-
-                let transferred = crate::context_transfer::transfer_context_async(
-                    &self.context_transfer_config,
-                    &target_agent_id,
+                self.run_delegation(
+                    *request,
+                    call,
+                    execution,
                     current_context,
-                    Some(self.provider.as_ref()),
-                    self.config.model_id.as_deref(),
+                    event_tx,
+                    cancel_token,
                 )
-                .await;
-                let transferred_context = if transferred.messages.is_empty() {
-                    None
-                } else {
-                    serde_json::to_value(&transferred.messages).ok()
-                };
-
-                // Suspend the parent turn — durable state so restart recovery
-                // can find it and resume it. The mark is what selects the
-                // turn for resumption, so a delegation whose wait cannot be
-                // recorded is not started: the model is told, and the turn
-                // goes on as it was.
-                if let Err(error) = self
-                    .storage
-                    .update_turn_state(execution.turn_id, TurnState::Delegating)
-                    .await
-                {
-                    return Ok(ToolDispatchResult {
-                        content: format!(
-                            "delegation not started: the turn's wait could not be recorded ({error}); a restart could not resume it"
-                        ),
-                        is_error: true,
-                        status: "error".to_string(),
-                        approval_note: None,
-                        delivered: false,
-                        execution: swage_protocol::client::conversation::ToolExecution::refused(),
-                    });
-                }
-
-                // Emit DelegationStarted event so clients can track progress.
-                let _ = event_tx.send(AgentEvent::DelegationStarted {
-                    target_agent_id: target_agent_id.clone(),
-                    task: task.clone(),
-                });
-
-                // Run the delegation — this may take significant time.
-                let delegation_result = handler
-                    .handle_delegation(
-                        &target_agent_id,
-                        &task,
-                        task_definition.as_deref(),
-                        transferred_context,
-                        cwd,
-                        isolation,
-                        skills,
-                        child.as_deref(),
-                        *composition,
-                        &call.call_id,
-                        &self.config.agent_id,
-                        execution.turn_id,
-                        topic_id,
-                        cancel_token.clone(),
-                        completion_mode,
-                    )
-                    .await;
-
-                if !cancel_token.is_cancelled() {
-                    self.storage
-                        .update_turn_state(execution.turn_id, TurnState::Processing)
-                        .await?;
-                }
-
-                match delegation_result {
-                    Ok(crate::delegation::DelegationOutcome::Completed(result)) => {
-                        let incomplete_reason = result
-                            .get("incomplete_reason")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned);
-                        // A child that ended in error answers with `error`
-                        // in place of a response; one stopped answers with
-                        // the cancellation's own error.
-                        let child_error = result.get("error").and_then(Value::as_str);
-                        let _ = event_tx.send(AgentEvent::DelegationCompleted {
-                            incomplete_reason: incomplete_reason.clone(),
-                            target_agent_id: target_agent_id.clone(),
-                            success: incomplete_reason.is_none() && child_error.is_none(),
-                        });
-                        let result_str = serde_json::to_string(&result).unwrap_or_default();
-                        let mut delivered: ToolDispatchResult = match child_error {
-                            None => (result_str, false, "success".to_string()).into(),
-                            Some(error) if error == AgentError::Cancelled.to_string() => {
-                                let mut cancelled: ToolDispatchResult = (
-                                    result_str,
-                                    true,
-                                    swage_storage::store::CANCELLED_TOOL_STATUS.to_string(),
-                                )
-                                    .into();
-                                cancelled.execution =
-                                    swage_protocol::client::conversation::ToolExecution {
-                                        outcome:
-                                            swage_protocol::client::conversation::ToolOutcome::Cancelled,
-                                        stage: swage_protocol::client::conversation::ToolExecutionStage::Finished,
-                                        completion: swage_protocol::client::conversation::ToolCompletion::Confirmed,
-                                    };
-                                cancelled
-                            }
-                            Some(_) => {
-                                let mut failed: ToolDispatchResult =
-                                    (result_str, true, "error".to_string()).into();
-                                failed.execution =
-                                    swage_protocol::client::conversation::ToolExecution::failed();
-                                failed
-                            }
-                        };
-                        delivered.delivered = true;
-                        Ok(delivered)
-                    }
-                    Ok(crate::delegation::DelegationOutcome::Detached(detached)) => {
-                        // The delegate has started, not completed. The actual
-                        // child completion is represented by the durable Result
-                        // message correlated to delegate_message_id.
-                        let result_str =
-                            serde_json::to_string(&detached.tool_output()).unwrap_or_default();
-                        Ok((result_str, false, "success".to_string()).into())
-                    }
-                    Err(e) => {
-                        let _ = event_tx.send(AgentEvent::DelegationCompleted {
-                            incomplete_reason: None,
-                            target_agent_id: target_agent_id.clone(),
-                            success: false,
-                        });
-                        Ok((format!("delegation failed: {e}"), true, "error".to_string()).into())
-                    }
-                }
+                .await
             }
             Err(e) => tool_dispatch_result(Err(e)),
+        }
+    }
+
+    /// Run the delegation a `delegate` call asked for — whether the call ran
+    /// at once or after its question was answered — suspending the turn
+    /// while the child works.
+    async fn run_delegation(
+        &self,
+        request: swage_core::DelegationRequest,
+        call: &ToolCall,
+        execution: &TurnExecutionContext,
+        current_context: &[ChatMessage],
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<ToolDispatchResult, AgentError> {
+        let swage_core::DelegationRequest {
+            name: _,
+            target_agent_id,
+            task,
+            task_definition,
+            cwd,
+            isolation,
+            skills,
+            child,
+            composition,
+            completion_mode,
+        } = request;
+        let handler = match &self.delegation_handler {
+            Some(h) => h.clone(),
+            None => {
+                return Ok((
+                    "delegation is not available — no delegation handler configured".to_string(),
+                    true,
+                    "error".to_string(),
+                )
+                    .into());
+            }
+        };
+
+        let Some(topic_id) = execution.topic_id else {
+            return Ok((
+                "delegation is not available — topic context is missing".to_string(),
+                true,
+                "error".to_string(),
+            )
+                .into());
+        };
+
+        let transferred = crate::context_transfer::transfer_context_async(
+            &self.context_transfer_config,
+            &target_agent_id,
+            current_context,
+            Some(self.provider.as_ref()),
+            self.config.model_id.as_deref(),
+        )
+        .await;
+        let transferred_context = if transferred.messages.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&transferred.messages).ok()
+        };
+
+        // Suspend the parent turn — durable state so restart recovery
+        // can find it and resume it. The mark is what selects the
+        // turn for resumption, so a delegation whose wait cannot be
+        // recorded is not started: the model is told, and the turn
+        // goes on as it was.
+        if let Err(error) = self
+            .storage
+            .update_turn_state(execution.turn_id, TurnState::Delegating)
+            .await
+        {
+            return Ok(ToolDispatchResult {
+                content: format!(
+                    "delegation not started: the turn's wait could not be recorded ({error}); a restart could not resume it"
+                ),
+                is_error: true,
+                status: "error".to_string(),
+                approval_note: None,
+                delivered: false,
+                execution: swage_protocol::client::conversation::ToolExecution::refused(),
+            });
+        }
+
+        // Emit DelegationStarted event so clients can track progress.
+        let _ = event_tx.send(AgentEvent::DelegationStarted {
+            target_agent_id: target_agent_id.clone(),
+            task: task.clone(),
+        });
+
+        // Run the delegation — this may take significant time.
+        let delegation_result = handler
+            .handle_delegation(
+                &target_agent_id,
+                &task,
+                task_definition.as_deref(),
+                transferred_context,
+                cwd,
+                isolation,
+                skills,
+                child.as_deref(),
+                *composition,
+                &call.call_id,
+                &self.config.agent_id,
+                execution.turn_id,
+                topic_id,
+                cancel_token.clone(),
+                completion_mode,
+            )
+            .await;
+
+        if !cancel_token.is_cancelled() {
+            self.storage
+                .update_turn_state(execution.turn_id, TurnState::Processing)
+                .await?;
+        }
+
+        match delegation_result {
+            Ok(crate::delegation::DelegationOutcome::Completed(result)) => {
+                let incomplete_reason = result
+                    .get("incomplete_reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                // A child that ended in error answers with `error`
+                // in place of a response; one stopped answers with
+                // the cancellation's own error.
+                let child_error = result.get("error").and_then(Value::as_str);
+                let _ = event_tx.send(AgentEvent::DelegationCompleted {
+                    incomplete_reason: incomplete_reason.clone(),
+                    target_agent_id: target_agent_id.clone(),
+                    success: incomplete_reason.is_none() && child_error.is_none(),
+                });
+                let result_str = serde_json::to_string(&result).unwrap_or_default();
+                let mut delivered: ToolDispatchResult = match child_error {
+                    None => (result_str, false, "success".to_string()).into(),
+                    Some(error) if error == AgentError::Cancelled.to_string() => {
+                        let mut cancelled: ToolDispatchResult = (
+                            result_str,
+                            true,
+                            swage_storage::store::CANCELLED_TOOL_STATUS.to_string(),
+                        )
+                            .into();
+                        cancelled.execution = swage_protocol::client::conversation::ToolExecution {
+                            outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
+                            stage:
+                                swage_protocol::client::conversation::ToolExecutionStage::Finished,
+                            completion:
+                                swage_protocol::client::conversation::ToolCompletion::Confirmed,
+                        };
+                        cancelled
+                    }
+                    Some(_) => {
+                        let mut failed: ToolDispatchResult =
+                            (result_str, true, "error".to_string()).into();
+                        failed.execution =
+                            swage_protocol::client::conversation::ToolExecution::failed();
+                        failed
+                    }
+                };
+                delivered.delivered = true;
+                Ok(delivered)
+            }
+            Ok(crate::delegation::DelegationOutcome::Detached(detached)) => {
+                // The delegate has started, not completed. The actual
+                // child completion is represented by the durable Result
+                // message correlated to delegate_message_id.
+                let result_str = serde_json::to_string(&detached.tool_output()).unwrap_or_default();
+                Ok((result_str, false, "success".to_string()).into())
+            }
+            Err(e) => {
+                let _ = event_tx.send(AgentEvent::DelegationCompleted {
+                    incomplete_reason: None,
+                    target_agent_id: target_agent_id.clone(),
+                    success: false,
+                });
+                Ok((format!("delegation failed: {e}"), true, "error".to_string()).into())
+            }
         }
     }
 }
