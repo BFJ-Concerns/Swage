@@ -247,15 +247,14 @@ type Bundles = std::collections::BTreeMap<String, Vec<String>>;
 struct RecordedReading {
     #[serde(flatten)]
     response: SecuritySettingsResponse,
-    #[serde(default)]
-    approval_bundles: Option<Bundles>,
+    approval_bundles: Bundles,
 }
 
 impl Reading {
     fn record(&self) -> Result<serde_json::Value, ApiError> {
         serde_json::to_value(RecordedReading {
             response: self.response.clone(),
-            approval_bundles: Some(self.bundles.clone()),
+            approval_bundles: self.bundles.clone(),
         })
         .map_err(snapshot_error)
     }
@@ -535,16 +534,12 @@ impl ResolvedScope {
         recorded: Option<RecordedReading>,
     ) -> Result<Reading, ApiError> {
         // The approval list is expanded with the bundles the scope defined
-        // when it was recorded; a record that kept none, or no record, reads
-        // them as they are now.
+        // when it was recorded; with no record, as they are now.
         let (recorded, bundles) = match recorded {
             Some(RecordedReading {
                 response,
                 approval_bundles,
-            }) => (
-                Some(response),
-                approval_bundles.unwrap_or_else(|| current.bundles.clone()),
-            ),
+            }) => (Some(response), approval_bundles),
             None => (None, current.bundles.clone()),
         };
         if self.files.len() == 1 {
