@@ -38,8 +38,9 @@ callers: child runs created through composition and resumed runs bypass it,
 and concurrent `start_run` calls race the async mutex without serialisation.
 
 The launch path (`launch_existing_run`) is shared between new and resumed runs.
-It loads the journal replay, computes initial token and call counts from
-completed entries, spawns the host-command loop, and starts a dedicated OS
+It loads the journal replay, computes the initial token count from settled
+entries and the initial call count from every agent call except budget
+refusals, spawns the host-command loop, and starts a dedicated OS
 thread running the V8 isolate. When the engine finishes, the spawned
 completion task resolves the terminal state — recording the output, the error,
 or the handover depending on the outcome.
@@ -67,7 +68,8 @@ Reaching a limit stops the script and fails the run. The audit trail records
 A script may open with a `export const meta = { ... };` header declaring
 portable metadata: `name`, `description`, `task` (an opaque identity for
 grouping runs of the same task), and `argumentSchema` (a JSON Schema
-governing the workflow's arguments). The meta header is parsed at save time;
+governing the arguments of a saved or carried workflow; a script run from
+source is not checked against it). The meta header is parsed at save time;
 the caged runtime never sees it.
 
 A script may open with `export const defaults = { ... };` to set default
@@ -141,7 +143,7 @@ in source order, and the final schema-valid value wins. A model may reason
 through provisional values before delivering its result, so the extractor
 tolerates surrounding text and intermediate candidates rather than requiring
 the response to be pure JSON. When no value passes validation after the
-configured retries (`maxAttempts`), the call returns `null` for `agent()`, or
+configured attempts (`maxAttempts`, counting the first), the call returns `null` for `agent()`, or
 the handle's `.result` is `null` for `agentStart()`.
 
 ### Model fallback
@@ -269,17 +271,22 @@ route: calls on one entry never consume another entry's allowance. Routes
 without a `per_route` entry fall back to the top-level `max_total_tokens`.
 
 Declared fallback models that resolve to a routed provider entry are admitted
-against that entry's ledger, not the primary model's. When a call's usage is
-unavailable, the closing is charged only to the call's own route.
+against that entry's ledger, not the primary model's. A call whose usage is
+unavailable adds no tokens; it counts in its ledger's
+`usage_unavailable_calls`, that ledger's balances read as unknown, and
+every later new call against that ledger is refused with
+`BudgetUsageUnavailableError`.
 
 `budgetSnapshot()` returns per-route balances in its `per_route` map when
 per-route budgets are configured. Each entry reports `spent`, `remaining`,
 `closing_remaining`, and `usage_unavailable_calls`. The terminal budget record
 at run completion carries the same per-route breakdown.
 
-At run creation, every `per_route` key must name a provider entry; a route's
+At run creation a `per_route` key must not be blank, and a route's
 `reserved_closing_tokens` requires `max_total_tokens` on the same entry and
-cannot exceed it.
+cannot exceed it. A key is not checked against the configured providers: a
+key that names no provider entry is accepted and simply never matches a
+call's route.
 
 ### Wind-down
 
@@ -293,15 +300,13 @@ the estimate a second time would admit work the closing partition cannot fund.
 
 Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
 finds the working partition's remaining capacity has dropped below that
-estimate. At that point:
-
-1. A `wind_down` journal entry is written with a budget reading.
-2. The `closing_limit` latches to `spent + reserved_closing_tokens`.
-
-When an agent call triggers the transition, that call is refused with
-`BudgetWindDownError`. When `budgetSnapshot()` triggers it, the snapshot
-succeeds and returns a reading with `winding_down: true` — it is the next
-agent call that is refused, not the snapshot itself.
+estimate, and the `closing_limit` latches to `spent +
+reserved_closing_tokens`. When an agent call triggers it, a `wind_down`
+journal entry is written with a budget reading and that call is refused
+with `BudgetWindDownError`. When `budgetSnapshot()` triggers it, the
+snapshot's own `budget` entry records the reading with `winding_down: true`
+and the snapshot succeeds; the next agent call is admitted against the
+closing allowance.
 
 After wind-down, new agent calls are admitted against `closing_limit` rather
 than `max_total_tokens`. When the closing partition is also exhausted, calls
@@ -370,8 +375,11 @@ resume, not four.
 
 Detached worker children post events to the run's durable pending queue via
 `postEvent(kind, payload)`. Three event kinds are accepted: `completion`,
-`failure`, and `escalation`. Events are journalled (exactly-once under replay)
-and assigned a monotonic sequence number.
+Event kinds are namespaced: two or more non-empty segments of ASCII
+letters, digits, `_` and `-`, joined by `.`, `:` or `/` (`worker.report`,
+`decision.needed`); a bare word such as `completion` is refused. Events are
+journalled (exactly-once under replay) and assigned a monotonic sequence
+number.
 
 ### Wake-gate evaluation
 
@@ -402,9 +410,9 @@ registered on the run: the run page lists it, and an agent granted the
 answers one (`action: "answer"` with the `hold_id` and a `verdict` from the
 set), the answering session recorded; the script names no decider. An answer outside the
 set is refused with feedback and the hold keeps waiting. The run resumes with
-`{ verdict }`; cancelling the run releases its holds. The raise, the answer
-and each refused answer are journalled, and a replayed `hold` returns its
-recorded verdict. A hold differs from `awaitEvent` in who validates the
+`{ verdict }`; cancelling the run releases its holds. The raise and the answer
+are journalled, each refused answer is kept on the hold's record with its
+feedback and source, and a replayed `hold` returns its recorded verdict. A hold differs from `awaitEvent` in who validates the
 reply: the engine checks the answer against the declared set, so a script
 never loops over events to find an acceptable one.
 

@@ -42,8 +42,10 @@ callers rather than a hard gateway-wide limit.
 `launch_existing_run` is the shared path for new and resumed runs:
 
 1. Loads the journal replay from storage.
-2. Computes `initial_agent_calls` and `initial_spent_tokens` from
-   completed journal entries.
+2. Computes `initial_spent_tokens` from settled accounting and
+   `initial_agent_calls` from every positional `agent_call` entry except
+   those whose error starts `BudgetExceededError:` or
+   `BudgetUsageUnavailableError:` (`engine_supervision.rs`).
 3. Spawns the host-command loop (`run_host_commands`).
 4. Creates a `ChannelWorkflowHost` wrapping the command channel.
 5. Determines `ScriptCapabilities` — `composition` is disabled for child
@@ -81,7 +83,10 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). The header is parsed at save time and
+governing the workflow's arguments). Saved and carried workflows check
+their arguments against it at start; inline starts (`start_inline_run`,
+`WorkflowLauncher::start_inline`) pass no schema, so a script run from
+source is not checked. The header is parsed at save time and
 never exposed to the caged runtime.
 
 ### Defaults header
@@ -165,7 +170,7 @@ non-overlapping JSON value is validated against the schema in source order;
 the final schema-valid value wins. A model may reason through provisional
 values before delivering its result, so extraction tolerates surrounding
 text and intermediate candidates. When no value passes validation after
-`maxAttempts` retries, the call returns `null` (for `agent()`) or the
+`maxAttempts` attempts (the first plus `maxAttempts - 1` retries), the call returns `null` (for `agent()`) or the
 handle's `.result` is `null` (for `agentStart()`).
 
 ### Held workers
@@ -272,7 +277,9 @@ deterministic and independent of scheduler timing.
 Journal entries store `args_hash` — SHA-256 of the canonical JSON
 serialisation of the request (computed by `journal_args_hash`). On
 replay, the current request's hash is compared against the recorded
-entry's hash. A mismatch produces `NondeterministicReplayError`.
+entry's hash. A mismatch produces `NondeterministicReplayError`, which
+the script sees as `NondeterministicCallError` (the host-error name map in
+`swage-workflow` `engine.rs`).
 
 ### Replay behaviour by status
 
@@ -302,7 +309,7 @@ rank, preserving the original interleaving for deterministic scripts.
 | `event` | `postEvent()` / `deliverEvents()` | Event posts and delivery stamps. |
 | `gate` | `gate()` | Wake-gate evaluations, spawned like agent calls. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
-| `wind_down` | Agent admission or `budgetSnapshot()` | Written when working allowance is exhausted. When triggered by an agent call, that call is refused; when triggered by `budgetSnapshot()`, the snapshot succeeds. |
+| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
 ### Effect recovery
 
@@ -344,8 +351,10 @@ that entry's ceiling. Routes without a `per_route` entry fall back to the
 top-level `max_total_tokens`.
 
 When usage is unavailable for a call (the provider reported no token counts),
-the closing is charged only to the route the call resolved to. Route
-exhaustion refuses new calls on that route with `BudgetExceededError`
+no tokens are charged. The governing ledger's `usage_unavailable_calls`
+counter (the route's, or the top-level one) increments, its balances read
+as unknown, and every later fresh call against that ledger is refused with
+`BudgetUsageUnavailableError`. Route exhaustion refuses new calls on that route with `BudgetExceededError`
 without affecting other routes.
 
 `budgetSnapshot()` returns per-route balances in a `per_route` map when
@@ -353,9 +362,11 @@ per-route budgets are configured. Each entry reports `{spent, remaining,
 closing_remaining, usage_unavailable_calls}`. The terminal budget record
 written at run completion carries the same per-route shape.
 
-Validation at `start_run`: every `per_route` key must name a provider entry
-in the topic's configuration; `reserved_closing_tokens` on a route requires
-`max_total_tokens` on the same route and cannot exceed it.
+Validation at `start_run` (`validate_budget`): a `per_route` key must not be
+blank, and `reserved_closing_tokens` on a route requires `max_total_tokens`
+on the same route and cannot exceed it. Keys are not checked against the
+topic's provider entries; a key that names none is accepted and never
+matches a call.
 
 ### Two partitions
 
@@ -374,14 +385,15 @@ per-call reservation estimate. The trigger:
 
 1. Computes `working_limit = limit - reserve`.
 2. Computes `committed = spent + working_reserved + closing_reserved`.
-3. If `working_limit - committed < reservation`:
-   - Writes a `wind_down` journal entry with a budget reading.
-   - Latches `closing_limit = spent + reserve`.
+3. If `working_limit - committed < reservation`, latches
+   `closing_limit = spent + reserve`.
 
-When an agent call triggers this transition, that call is refused with
-`BudgetWindDownError`. When `budgetSnapshot()` triggers the transition,
-the snapshot succeeds and returns a reading with `winding_down: true` —
-it is the next agent call that is refused, not the snapshot itself.
+When an agent call triggers this transition, a `wind_down` journal entry
+is written with a budget reading and that call is refused with
+`BudgetWindDownError`. When `budgetSnapshot()` triggers it, no `wind_down`
+entry is written: the snapshot completes its `budget` entry with
+`winding_down: true` and succeeds, and the next agent call is admitted
+against `closing_limit`.
 
 Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
@@ -441,7 +453,7 @@ this run as in-process sleeps.
 A timer parks the run when all three hold:
 
 1. Remaining sleep ≥ `PARK_TIMER_THRESHOLD_MS`.
-2. No other timer is armed (`pending_timers` is empty).
+2. No other timer is armed (`armed_timers` is empty).
 3. No host work is outstanding (`in_flight == 0`).
 
 ### How parking works
@@ -481,8 +493,10 @@ A replayed timer entry in status `started` re-arms with remaining time:
 
 ### Boot recovery
 
-At gateway startup, `interrupt_running_workflow_runs` bulk-transitions
-all `running` runs to `interrupted`. The wake loop's first pass
+At gateway startup, `record_gateway_interruption` appends an interruption
+record (`detected_at`, `run_state`) to the `interruptions_json` of every
+`running` and `parked` run, then transitions the `running` runs to
+`interrupted`; parked runs stay parked. The wake loop's first pass
 (immediate at spawn) picks these up alongside due parked runs and
 relaunches them by replay.
 
@@ -523,8 +537,10 @@ agent granted the `workflow_hold` tool lists the open holds in its topic
 the set), the answering session recorded; the script names no decider. An
 answer outside the set is refused with feedback and the hold keeps waiting.
 The run resumes with `{ verdict }`; cancelling the run releases its holds.
-The raise, the answer and each refused answer are journalled, and a
-replayed `hold` returns its recorded verdict. A hold differs from
+The raise and the answer are journalled (the `hold` entry, settled by the
+waiting run); each refused answer is stored in
+`workflow_run_hold_rejections` and shown in the hold projection's
+`rejections`; a replayed `hold` returns its recorded verdict. A hold differs from
 `awaitEvent` in who validates the reply: the engine checks the answer
 against the declared set, so a script never loops over events to find an
 acceptable one. Reach for `hold` whenever the run needs an approve/postpone,
