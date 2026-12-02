@@ -987,8 +987,8 @@ hosting, device and channel contracts. HTTP failures follow the
 ## Build and test commands
 
 From the repository root, run `just test` to check the Rust workspace, web
-frontend and desktop shell. Install [just](https://just.systems/) in addition
-to the [source build prerequisites](../README.md#quick-start). The default
+frontend and desktop shell. Install the [just command runner](https://just.systems/)
+and the [source build prerequisites](../README.md#quick-start). The default
 Rust runner requires [cargo-nextest](https://nexte.st/docs/installation/).
 With Cargo alone, run `SWAGE_TEST_RUNNER=cargo just test`. The Electron
 smoke checks need Electron's Linux libraries and a graphical session.
