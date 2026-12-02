@@ -96,11 +96,12 @@
       {:else}
         Until then, unless a topic or agent sets otherwise, a turn whose sandbox
         is on asks before it runs without isolation, and allowing it lets that
-        conversation's later turns do the same without asking; unattended work
-        fails.
+        conversation's later attended turns do the same without asking;
+        unattended and delegated work fails.
       {/if}
-      Without isolation, commands and Python are kept to the turn's writable
-      folders only where this machine's kernel provides Landlock.
+      Without isolation, Landlock keeps what commands and Python write to the
+      turn's writable folders as far as this machine's kernel supports it; a
+      kernel without Landlock leaves their writes unconfined.
     </p>
     <div class="actions">
       <button type="button" disabled={busy} onclick={runWithoutSandbox}>

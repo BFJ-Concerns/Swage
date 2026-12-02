@@ -104,9 +104,9 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   await settle();
   const text = (document.body.textContent ?? "").replace(/\s+/g, " ");
   expect(text).toContain("asks before it runs without isolation");
-  expect(text).toContain("lets that conversation's later turns do the same without asking");
+  expect(text).toContain("lets that conversation's later attended turns do the same without asking");
   expect(text).toContain("unless a topic or agent sets otherwise");
-  expect(text).toContain("only where this machine's kernel provides Landlock");
+  expect(text).toContain("as far as this machine's kernel supports it");
 });
 
 it("says turns run without asking where the install's configuration permits it", async () => {
