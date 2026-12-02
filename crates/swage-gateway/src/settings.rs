@@ -740,6 +740,18 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
     Ok(restart_status(state))
 }
 
+const METADATA_NULL_REFUSAL: &str =
+    "the settings file cannot store null; leave the member out instead";
+
+fn json_holds_null(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(items) => items.iter().any(json_holds_null),
+        serde_json::Value::Object(members) => members.values().any(json_holds_null),
+        _ => false,
+    }
+}
+
 fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiError> {
     for (id, provider) in &request.providers {
         if let Some(endpoint) = provider.base_url.as_deref() {
@@ -782,6 +794,20 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
         return Err(ApiError::validation(
             "generation presets must be named".to_string(),
         ));
+    }
+    // Presets are written to config.toml, and TOML has no null.
+    let mut preset_ids: Vec<_> = request.generation_presets.keys().collect();
+    preset_ids.sort();
+    for id in preset_ids {
+        if request.generation_presets[id]
+            .metadata
+            .as_ref()
+            .is_some_and(json_holds_null)
+        {
+            return Err(ApiError::validation(format!(
+                "generation_presets.{id}.metadata: {METADATA_NULL_REFUSAL}"
+            )));
+        }
     }
     for (id, model) in &request.models {
         if let Some(preset) = model.generation_preset.as_deref()
@@ -3433,6 +3459,24 @@ mod tests {
         request.generation_presets.insert(" ".to_string(), empty);
         let error = validate_settings_request(&request).expect_err("an unnamed preset is refused");
         assert!(error.message().contains("generation presets must be named"));
+
+        request.generation_presets.remove(" ");
+        request.generation_presets.insert(
+            "hollow".to_string(),
+            swage_protocol::client::settings::GenerationPresetConfig {
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: vec![],
+                metadata: Some(json!({"tier": "fast", "optional": null})),
+            },
+        );
+        let error = validate_settings_request(&request)
+            .expect_err("metadata holding null cannot be written to TOML");
+        assert!(
+            error.message().contains(
+                "generation_presets.hollow.metadata: the settings file cannot store null"
+            )
+        );
     }
 
     #[test]
