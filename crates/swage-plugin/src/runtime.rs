@@ -503,10 +503,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
             error.name = "PluginHandlerError";
             throw error;
         }
-        const input = JSON.parse(inputJson);
-        const context = JSON.parse(contextJson);
-        if (table === replyControls) input.settings = context.settings;
-        const result = await handler(input, context);
+        const result = await handler(JSON.parse(inputJson), JSON.parse(contextJson));
         return JSON.stringify(result === undefined ? null : result);
     };
     Object.defineProperty(globalThis, "__swagePlugin", {
@@ -874,6 +871,64 @@ mod tests {
             json!({ "echoed": "hi", "session": "session-1", "call": "call-1", "cwd": "/work" })
         );
         assert_eq!(runtime.state(), PluginRuntimeState::Serving);
+    }
+
+    /// A tool-only plugin's handler reads its saved settings from its
+    /// context, each declared field falling back to its default, and an
+    /// invocation reads the values saved when it was made.
+    #[tokio::test]
+    async fn a_tool_handler_receives_the_saved_settings_in_its_context() {
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "probe"
+            version = "1"
+            description = "A probe."
+            script = "plugin.js"
+            [[provides.tools]]
+            name = "probe"
+            description = "Probe."
+            parameters = { type = "object" }
+            [[provides.settings_sections]]
+            name = "greeting"
+            label = "Greeting"
+            [provides.settings_sections.fields.word]
+            label = "Word"
+            default = "hello"
+            [provides.settings_sections.fields.loud]
+            label = "Loud"
+            default = false
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"swage.provide.tool("probe", (params, { settings }) => settings.greeting);"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let host = Arc::new(RecordingHost::default());
+        let read = |runtime: Arc<PluginRuntime>, host: Arc<RecordingHost>| async move {
+            runtime
+                .invoke_tool("probe", &json!({}), &context(), host)
+                .await
+                .expect("serves")
+        };
+        assert_eq!(
+            read(Arc::clone(&runtime), Arc::clone(&host)).await,
+            json!({ "word": "hello", "loud": false })
+        );
+        runtime.set_saved_settings(&PluginSettings::from([(
+            "greeting".to_owned(),
+            std::collections::BTreeMap::from([(
+                "word".to_owned(),
+                swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+            )]),
+        )]));
+        assert_eq!(
+            read(runtime, host).await,
+            json!({ "word": "hi", "loud": false })
+        );
     }
 
     #[tokio::test]
