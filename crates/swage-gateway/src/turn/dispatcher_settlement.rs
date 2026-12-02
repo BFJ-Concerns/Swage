@@ -307,15 +307,16 @@ pub(super) async fn settle_turn_dispatcher(
 
 /// The question an attended turn puts when its sandbox cannot be built. On a
 /// machine that cannot sandbox at all it names what stops it and the ways
-/// out that end the question; otherwise only this turn's failure.
+/// out that end the question; otherwise this turn's failure. Either way the
+/// answer is remembered for the session, and the question says so.
 fn unsandboxed_question(state: &AppState, error: &swage_core::SandboxError) -> String {
     let host = state.host_sandbox();
     match (host.unavailable_detail(), host.ways_out()) {
         (Some(detail), Some(ways_out)) => format!(
-            "This machine cannot run the sandbox: {detail}. Run this session's turns without sandbox isolation? {ways_out}"
+            "This machine cannot run the sandbox: {detail}. Run this session's turns without sandbox isolation? The answer holds for the rest of this session. {ways_out}"
         ),
         _ => format!(
-            "The sandbox could not start for this turn: {error}. Run it without sandbox isolation?"
+            "The sandbox could not start for this turn: {error}. Run this session's turns without sandbox isolation? The answer holds for the rest of this session."
         ),
     }
 }

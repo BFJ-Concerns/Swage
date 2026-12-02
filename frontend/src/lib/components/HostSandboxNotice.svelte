@@ -4,8 +4,10 @@
   run. It names what stops the sandbox and the two ways out: make
   bubblewrap work and restart the gateway, or run the install without the
   sandbox — the install's own Sandbox setting, saved here as it would be in
-  Settings → Security and recorded as a relaxation. Until one is taken,
-  each conversation asks once before its turns run unsandboxed.
+  Settings → Security and recorded as a relaxation. Until one is taken it
+  says what applies: a conversation whose sandbox is on asks once, for that
+  conversation, before its turns run unsandboxed — or runs them so without
+  asking where the install's configuration permits that.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -29,19 +31,28 @@
   );
 
   onMount(() => {
+    // A save of the install's checks anywhere on the page — here or in
+    // Settings → Security — decides whether the install still asks for the
+    // sandbox, and is newer than any reading this notice has or is still
+    // waiting for. Subscribed on mount, not in an effect, so the finding the
+    // callback rewrites never re-runs the subscription; the value the store
+    // already held when this mounted is no newer than the read below.
+    let savedSandbox: boolean | null = null;
+    let subscribed = false;
+    const unsubscribe = savedInstallSecurity.subscribe((saved) => {
+      if (!subscribed || !saved) return;
+      savedSandbox = saved.effective.sandbox_enabled;
+      if (finding) finding = { ...finding, sandbox_enabled: savedSandbox };
+    });
+    subscribed = true;
     void hostSandbox().then(
-      (found) => (finding = found),
+      (found) =>
+        (finding = savedSandbox === null ? found : { ...found, sandbox_enabled: savedSandbox }),
       // A gateway that cannot answer this says so elsewhere; the notice
       // only speaks to what it was told.
       () => (finding = null),
     );
-    // A save of the install's checks anywhere on the page — here or in
-    // Settings → Security — decides whether the install still asks for the
-    // sandbox. Subscribed on mount, not in an effect, so the finding the
-    // callback rewrites never re-runs the subscription.
-    return savedInstallSecurity.subscribe((saved) => {
-      if (saved && finding) finding = { ...finding, sandbox_enabled: saved.effective.sandbox_enabled };
-    });
+    return unsubscribe;
   });
 
   async function runWithoutSandbox(): Promise<void> {
@@ -65,9 +76,15 @@
       {finding.detail}
     </p>
     <p>
-      {firstWayOut}, or run this install without the sandbox. Until then, each
-      conversation asks once before its turns run without isolation, and
-      unattended work fails.
+      {firstWayOut}, or run this install without the sandbox.
+      {#if finding.allow_degraded_execution}
+        Until then, this install's configuration lets a turn whose sandbox is on
+        run without isolation, without asking.
+      {:else}
+        Until then, a conversation whose sandbox is on asks once before its turns
+        run without isolation, and the answer holds for that conversation;
+        unattended work there fails.
+      {/if}
     </p>
     <div class="actions">
       <button type="button" disabled={busy} onclick={runWithoutSandbox}>

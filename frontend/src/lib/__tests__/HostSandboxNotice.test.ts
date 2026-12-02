@@ -24,6 +24,7 @@ const missing: HostSandboxResponse = {
   problem: "missing",
   detail: "bwrap not found on PATH",
   sandbox_enabled: true,
+  allow_degraded_execution: false,
 };
 
 it("names what stops the sandbox and both ways out", async () => {
@@ -36,13 +37,13 @@ it("names what stops the sandbox and both ways out", async () => {
 });
 
 it("names the start failure's own way out", async () => {
-  show({ problem: "cannot_start", detail: "No permissions to create new namespace", sandbox_enabled: true });
+  show({ problem: "cannot_start", detail: "No permissions to create new namespace", sandbox_enabled: true, allow_degraded_execution: false });
   await settle();
   expect(document.body.textContent).toContain("Let bubblewrap start a sandbox on this machine");
 });
 
 it.each([
-  { problem: undefined, sandbox_enabled: true },
+  { problem: undefined, sandbox_enabled: true, allow_degraded_execution: false },
   { ...missing, sandbox_enabled: false },
 ])("says nothing where the sandbox runs or the install has turned it off (%o)", async (finding) => {
   show(finding);
@@ -91,4 +92,33 @@ it("reads a save made before it opened without rewriting its finding again and a
   await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
   expect(client.hostSandbox).toHaveBeenCalledTimes(1);
+});
+
+it("says a conversation asks once and the answer holds for that conversation", async () => {
+  show(missing);
+  await settle();
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("asks once");
+  expect(text).toContain("holds for that conversation");
+});
+
+it("says turns run without asking where the install's configuration permits it", async () => {
+  show({ ...missing, allow_degraded_execution: true });
+  await settle();
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("without asking");
+  expect(text).not.toContain("asks once");
+});
+
+it("keeps a save made while its own reading was still on its way", async () => {
+  let answer!: (finding: HostSandboxResponse) => void;
+  vi.mocked(client.hostSandbox).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+  component = mount(HostSandboxNotice, { target: document.body });
+  await settle();
+  savedInstallSecurity.set({ effective: { sandbox_enabled: false } } as SecuritySettingsResponse);
+  await settle();
+  // The reading was taken before the save, and still says the sandbox is on.
+  answer(missing);
+  await settle();
+  expect(document.querySelector('[aria-label="Sandbox unavailable"]')).toBeNull();
 });

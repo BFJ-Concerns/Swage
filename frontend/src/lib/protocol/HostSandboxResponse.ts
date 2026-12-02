@@ -22,4 +22,10 @@ detail?: string,
  * Whether the install's own settings run turns in the sandbox. A topic
  * or an agent may still turn it off for itself.
  */
-sandbox_enabled: boolean, };
+sandbox_enabled: boolean,
+/**
+ * Whether the install's configuration lets a turn whose sandbox cannot
+ * start run without it, without asking anyone
+ * (`sandbox.allow_degraded_execution`).
+ */
+allow_degraded_execution: boolean, };

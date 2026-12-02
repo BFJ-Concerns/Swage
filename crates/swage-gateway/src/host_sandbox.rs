@@ -96,8 +96,13 @@ pub fn notice(response: &HostSandboxResponse) -> Option<String> {
         detail: detail.clone(),
     }
     .ways_out()?;
+    let until_then = if response.allow_degraded_execution {
+        "Until then, this install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking."
+    } else {
+        "Until then, a session whose sandbox is on is asked once before its turns run without isolation, and the answer holds for that session; an unattended turn there fails."
+    };
     Some(format!(
-        "This machine cannot run the sandbox: {detail}\n{ways_out}\nUntil then, an attended session is asked once before its turns run without isolation, and an unattended turn fails."
+        "This machine cannot run the sandbox: {detail}\n{ways_out}\n{until_then}"
     ))
 }
 
@@ -156,6 +161,7 @@ pub(crate) async fn record_probe(
 /// the install asks for the sandbox.
 pub async fn host_sandbox(State(state): State<AppState>) -> Json<HostSandboxResponse> {
     let found = state.host_sandbox();
+    let config = state.active_config();
     let (problem, detail) = match found {
         HostSandbox::Available => (None, None),
         HostSandbox::Unavailable { problem, detail } => (Some(*problem), Some(detail.clone())),
@@ -163,7 +169,8 @@ pub async fn host_sandbox(State(state): State<AppState>) -> Json<HostSandboxResp
     Json(HostSandboxResponse {
         problem,
         detail,
-        sandbox_enabled: state.active_config().sandbox.enabled,
+        sandbox_enabled: config.sandbox.enabled,
+        allow_degraded_execution: config.sandbox.allow_degraded_execution,
     })
 }
 
@@ -206,16 +213,21 @@ mod tests {
 
     #[test]
     fn the_notice_speaks_only_while_the_install_asks_for_a_sandbox_it_cannot_have() {
-        let response = |problem, sandbox_enabled| HostSandboxResponse {
+        let response = |problem, sandbox_enabled, allow_degraded_execution| HostSandboxResponse {
             problem,
             detail: problem.map(|_| "bwrap not found on PATH".to_owned()),
             sandbox_enabled,
+            allow_degraded_execution,
         };
-        let told = notice(&response(Some(HostSandboxProblem::Missing), true)).unwrap();
+        let told = notice(&response(Some(HostSandboxProblem::Missing), true, false)).unwrap();
         assert!(told.contains("bwrap not found on PATH"), "{told}");
         assert!(told.contains("Install bubblewrap"), "{told}");
-        assert!(notice(&response(Some(HostSandboxProblem::Missing), false)).is_none());
-        assert!(notice(&response(None, true)).is_none());
+        assert!(told.contains("holds for that session"), "{told}");
+        let permitted = notice(&response(Some(HostSandboxProblem::Missing), true, true)).unwrap();
+        assert!(permitted.contains("without asking"), "{permitted}");
+        assert!(!permitted.contains("is asked once"), "{permitted}");
+        assert!(notice(&response(Some(HostSandboxProblem::Missing), false, false)).is_none());
+        assert!(notice(&response(None, true, false)).is_none());
     }
 
     #[test]

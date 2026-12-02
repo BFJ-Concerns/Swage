@@ -1027,12 +1027,12 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     // Python is offered on every host where it is enabled: where it cannot
     // run, the tool refuses each call with the reason rather than vanishing
     // from the agent's tools.
-    if !config.tools.python_execute.enabled {
-        warn!(
-            "tools.python_execute.enabled is false; python_execute was not registered; enable it unless this was intentional"
-        );
-    } else {
+    // Python switched off in the configuration is the operator's choice,
+    // and nothing to warn about.
+    if config.tools.python_execute.enabled {
         all_tools.push(Arc::new(python_execute_tool(config, storage)));
+    } else {
+        info!("tools.python_execute.enabled is false; python_execute is not offered");
     }
 
     info!(

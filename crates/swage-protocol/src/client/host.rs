@@ -34,4 +34,8 @@ pub struct HostSandboxResponse {
     /// Whether the install's own settings run turns in the sandbox. A topic
     /// or an agent may still turn it off for itself.
     pub sandbox_enabled: bool,
+    /// Whether the install's configuration lets a turn whose sandbox cannot
+    /// start run without it, without asking anyone
+    /// (`sandbox.allow_degraded_execution`).
+    pub allow_degraded_execution: bool,
 }
