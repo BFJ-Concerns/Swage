@@ -54,6 +54,9 @@ Bound to loopback, the gateway asks nothing of a request. Bound to any other
 address, it serves a request from another machine only when the request
 carries the gateway's token; requests from the gateway's own machine —
 over loopback, or from the one address it is bound to — never need it.
+Bound to every address (`0.0.0.0` or `::`), the gateway has no one address of
+its own, so a request from its own machine to its network address carries the
+token like any other.
 Liveness (`/api/health`), the access status (`/api/access`) and pairing
 itself (`/api/pair`) answer anyone, and the web UI's own files load
 unpaired so the page can ask to pair. A device's link
@@ -947,8 +950,10 @@ combined:
    (which retries flaky tests) plus a separate doctest stage; setting
    `SWAGE_TEST_RUNNER=cargo` runs `cargo test --workspace --no-fail-fast`
    instead.
-9. **Projection freshness** — a `git diff` that verifies the committed
-   TypeScript bindings and JSON Schemas match what the tests just regenerated.
+9. **Projection freshness** — verifies the committed TypeScript bindings and
+   JSON Schemas match what the tests just regenerated. It fails on any
+   uncommitted change to a tracked file, not only a projection, and on any
+   new, uncommitted file in the projection directories.
 
 When both the test suite and the projection check fail, the gate reports both
 sets of errors in a single message. CI runs the same `just verify` recipe, so
@@ -1073,6 +1078,13 @@ under the answer already given for the `python_execute` call — the person's
 approval, or the turn's pass where it asks nothing — so a tool on the approval
 list does not ask again; a tool the turn is denied stays refused, and every
 call keeps the turn's grants and sandbox.
+
+The interpreter is the one `runtime_path` names under `[tools.python_execute]`
+when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
+directory beside the `swage` binary, then `~/.swage/python` — and falls back
+to `python3` or `python` on `PATH`. The tool is registered at startup only
+when a runtime is found and, unless `require_sandbox = false` is set there,
+bubblewrap is available; otherwise the gateway logs why it was left out.
 
 **Browser** — `browser_navigate`, `browser_snapshot`, `browser_click`,
 `browser_type`, `browser_select`, and `browser_scroll`.

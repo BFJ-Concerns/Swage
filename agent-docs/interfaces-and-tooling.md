@@ -939,26 +939,27 @@ Most logic is Rust, but `xtask` shells out for some checks (e.g.
 
 | Recipe | What it runs |
 |---|---|
-| `just check-gate` | The six static stages below; no tests |
+| `just check-gate` | The seven static stages below; no tests |
 | `just check` | `cargo check --workspace` + frontend type check (`npm run check`) |
 | `just test` | Full test suite with failure aggregation (see below) |
 | `just verify` (alias: `just ci`) | `check-gate`, then the test and projection stages below; the gate CI runs |
 
 ### Verify stages
 
-`check-gate` runs stages 1–6 and aborts on the first failure (`?` operator).
-Stages 7–8 run regardless; their results are combined.
+`check-gate` runs stages 1–7 and aborts on the first failure (`?` operator).
+Stages 8–9 run regardless; their results are combined.
 
 | # | Stage | Short-circuits? |
 |---|---|---|
 | 1 | Tracked-local-state check (`scripts/check-tracked-local-state.sh`) | Yes |
-| 2 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
-| 3 | Type check (`cargo check --workspace` + frontend) | Yes |
-| 4 | Frontend design-token check | Yes |
-| 5 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
-| 6 | Clippy (`-D warnings`) | Yes |
-| 7 | Test suite (Rust, frontend, desktop smoke) | No |
-| 8 | Projection freshness (`git diff --exit-code` on generated files) | No |
+| 2 | Tracker-tag check (`xtask/src/tracker_tags.rs`, `check_tracker_tags`) | Yes |
+| 3 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
+| 4 | Type check (`cargo check --workspace` + frontend) | Yes |
+| 5 | Frontend design-token check | Yes |
+| 6 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
+| 7 | Clippy (`-D warnings`) | Yes |
+| 8 | Test suite (Rust, frontend, desktop smoke) | No |
+| 9 | Projection freshness (`check_projections_are_current`: `git diff --exit-code` over every tracked change, then no untracked files under `PROJECTION_DIRECTORIES`) | No |
 
 The Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
 variable. The Justfile defaults it to `nextest`, so `just verify` runs

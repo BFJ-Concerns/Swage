@@ -230,7 +230,7 @@ These register or work only when their prerequisite is present:
 |---|---|
 | Web search | A self-hosted [SearxNG](https://github.com/searxng/searxng) instance, configured under `[tools.search]` with `provider_type = "searxng"` and its `base_url` ([details](docs/agents-and-permissions.md#search-configuration)) |
 | Browser tool | Chromium or Chrome on `PATH`, or its path in `SWAGE_BROWSER_BIN` |
-| Python execution | `python3` on `PATH` |
+| Python execution | A Python runtime: one named by `runtime_path` under `[tools.python_execute]`, a bundled runtime in a `python` directory beside the `swage` binary or at `~/.swage/python`, or else `python3` or `python` on `PATH`; and bubblewrap, unless `require_sandbox = false` there |
 | Telegram channel | A bot token from BotFather, named under `[channels.telegram]` as `bot_token_env = "<VARIABLE>"` |
 | Voice | An OpenAI-protocol provider that serves the audio APIs (below) |
 
@@ -280,7 +280,10 @@ Bound to any address but loopback, the gateway serves another machine only
 once that client has paired: run `swage gateway pair` on the gateway's
 machine for a one-time code and enter it on the client, which remembers the
 gateway's token from then on. A few wrong codes spend every outstanding code.
-Requests from the gateway's own machine need no pairing. The gate is a token,
+Requests from the gateway's own machine need no pairing when they arrive over
+loopback or from the one address the gateway is bound to; bound to every
+address (`0.0.0.0`), a browser on the same machine that uses its network
+address still pairs. The gate is a token,
 not authentication for the public internet, so bind only to a trusted private
 network such as a LAN or a tailnet. The host firewall must also allow the port
 before other machines can connect. [Pairing beyond
