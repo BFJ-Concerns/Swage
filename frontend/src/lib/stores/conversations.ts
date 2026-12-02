@@ -261,8 +261,17 @@ export function createConversationStore(): ConversationStore {
         message.turn_id != null && existing.turn_id === message.turn_id &&
         (existing.id === undefined || message.id === undefined)),
     );
-    if (recordedIndex < 0) messages.push(appendedMessage);
-    else if (message.id !== undefined) messages[recordedIndex] = appendedMessage;
+    if (recordedIndex < 0) {
+      // A reopened view can finish a reply before the gateway announces
+      // the request that began its turn.
+      const replyIndex = message.id !== undefined && message.turn_id != null && isPersonsMessage(message)
+        ? messages.findIndex((existing) => existing.role === "assistant" && existing.turn_id === message.turn_id)
+        : -1;
+      if (replyIndex < 0) messages.push(appendedMessage);
+      else messages.splice(replyIndex, 0, appendedMessage);
+    } else if (message.id !== undefined) {
+      messages[recordedIndex] = appendedMessage;
+    }
 
     activeConversationStore.set({
       ...activeConversation,

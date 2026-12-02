@@ -346,6 +346,32 @@ describe("recorded turn endings", () => {
     timestamp, turn_state: "awaiting_approval", tool_calls: [],
   } satisfies MessageView;
 
+  it("places a request missing at reload before the reply the view already received", async () => {
+    const { conversation, streaming } = await openConversation([{
+      id: "earlier-reply", role: "assistant", thread_id: "root-1", turn_id: "earlier-turn",
+      content: "Earlier reply", timestamp: "2026-10-04T20:24:00Z", turn_state: "completed",
+    }]);
+    const clientId = "original-send";
+    const recorded = { ...request, client_id: clientId, turn_state: "completed" } satisfies MessageView;
+
+    flushSync(() => {
+      streaming.handleServerEvent({
+        type: "turn_started", turn_id: request.turn_id, thread_id: request.thread_id, client_id: clientId,
+      }, "conv-1");
+      streaming.handleServerEvent({ type: "token", content: "The command ran." }, "conv-1");
+      streaming.handleServerEvent({ type: "turn_complete", turn_id: request.turn_id }, "conv-1");
+    });
+    const recover = () => streaming.handleServerEvent({
+      type: "request_recorded", session_id: "conv-1", client_id: clientId, message: recorded,
+    }, "conv-1");
+    flushSync(recover);
+    flushSync(recover);
+
+    expect(conversation.activeConversation?.messages.map(({ content }) => content))
+      .toEqual(["Earlier reply", request.content, "The command ran."]);
+    expect(conversation.activeConversation?.messages[1]?.id).toBe(recorded.id);
+  });
+
   it.each([false, true])("keeps the platform failure notice when adopting the request (already recorded: %s)", async (alreadyRecorded) => {
     const { conversation, streaming, connection } = await openConversation();
     streaming.startTurn(request.content);
