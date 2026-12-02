@@ -326,18 +326,33 @@ plugin and nested Python dispatchers:
 - Workspace asks per call for a `Run` tool when the turn is unsandboxed.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
-  `reach_allowed_unanswered` audit event for each. `SessionPolicy::site`
-  exists for browser destinations but no navigation consults it yet.
+  `reach_allowed_unanswered` audit event for each.
+- `browser_navigate` decides a new site through `SessionPolicy::site`
+  (`tool/browser.rs`): a host in the browser's `allow_hosts`, or one a
+  remembered answer covers, opens; otherwise an attended workspace turn asks
+  a `site` question, read-only and unattended turns refuse, and unrestricted
+  opens it and records `reach_allowed_unanswered`. A remote device that runs
+  the browser itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
-- A nested Python call keeps the review of the `python_execute` call that
-  runs it; grants and the read-only refusal still apply to it.
+- A nested Python call meets the gates a model's own call meets
+  (`tool/nested_tool_runtime.rs`): grants and the read-only refusal, then a
+  `tool_call` or `location` question of its own, raised through the turn's
+  question gate (`ToolContext::ask`). Unattended turns, and turns that skip
+  questions, have no gate, so the call is refused where it would have
+  asked.
 - The Codex harness runs its own sandbox read-only under a read-only session.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
-A switch to unrestricted without a remembered answer returns
-`confirmation_required` with the `unrestricted` question subject (scopes
-`once`, `everywhere`); the client repeats the request with `answer`. Each
-switch is recorded with entity kind `session_permission_preset`.
+A switch to unrestricted without a remembered answer raises a question the
+session owns (`QuestionOwner::Session`, subject `unrestricted`, scopes
+`once`, `everywhere`) and returns `confirmation_required` with its
+`approval_id`; the read returns the same while it is open, and survives a
+restart. It is answered through `POST /api/approvals/{id}` like any other
+question: an allowing answer makes the switch (`permission_preset::decide`),
+a refusal changes nothing and is recorded by the question's own state
+change, and a switch to another preset meanwhile withdraws it. Each switch
+is recorded with entity kind `session_permission_preset`, carrying the
+confirming `approval_id`.
 
 ### Skipping questions
 
@@ -630,10 +645,13 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
+| `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
 (`handle_approval_gate`), and `unsandboxed` by `turn/sandbox_approval.rs`,
-which reads its remembered answer before it asks. Nothing raises `site`.
+which reads its remembered answer before it asks. `site` is raised by
+`browser_navigate`, `unrestricted` by a preset switch, and a running tool
+may raise `tool_call`, `location` or `site` through `ToolContext::ask`.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the

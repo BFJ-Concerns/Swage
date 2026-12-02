@@ -293,21 +293,24 @@ tools a session may call; a preset decides how those granted calls are
 reviewed and confined.
 
 - **Workspace** (the default) runs commands inside the per-turn sandbox and
-  asks before the agent reaches a location outside its workspace. Where the
-  sandbox is off, each shell or Python call asks first.
+  asks before the agent reaches a location outside its workspace or opens a
+  site the browser has not been allowed. Where the sandbox is off, each
+  shell or Python call asks first.
 - **Read-only** refuses every call that would change something — file edits,
-  commands, browser actions — and any location outside the workspace. Calls
-  that only read, browsing included, still run.
+  commands, browser actions — and any location outside the workspace or new
+  site. Calls that only read, browsing allowed sites included, still run.
 - **Unrestricted** asks nothing and runs commands without the sandbox. A
-  location it reaches without asking is still recorded in the audit trail.
+  location or site it reaches without asking is still recorded in the audit
+  trail.
 
 A new session takes its scope's default: `permission_preset` in a topic's
 configuration over the install's, which can also be set under **Settings →
 Security**. The session keeps that preset when the default later changes.
 Switch a session from the **Preset** control in the conversation's session
-bar. A switch to unrestricted is confirmed first, through the same question
-card as every other question, and "don't ask again" is remembered like any
-other answer. Each switch is recorded in the audit trail.
+bar. A switch to unrestricted waits on a question, shown by the same card as
+every other question and to every client the conversation is open in, until
+you answer it; "don't ask again" is remembered like any other answer. Each
+switch, and each refusal, is recorded in the audit trail.
 
 ### Skipping questions
 
@@ -323,8 +326,9 @@ A fresh configuration allows all tools (`allow: ["*"]`), denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
-Python program's own calls through the `swage` module run under the answer
-given for the `python_execute` call that runs it and do not ask again. This
+Python program's own calls through the `swage` module meet the same review:
+a call that needs one asks its own question, and where nobody can be asked
+it is refused. This
 default is defined in `ToolPermissionConfig::default()`; a `require_approval`
 list in a global, topic or agent config file replaces it rather than adding
 to it. An agent definition's permission overlay narrows grants only; an
