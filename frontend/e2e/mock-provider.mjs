@@ -149,7 +149,7 @@ async function handle(request, response) {
   }
 }
 
-createServer((request, response) => void handle(request, response)).listen(
-  Number(process.env.SWAGE_E2E_PROVIDER_PORT ?? "33101"),
-  "127.0.0.1",
-);
+const server = createServer((request, response) => void handle(request, response));
+server.listen(Number(process.env.SWAGE_E2E_PROVIDER_PORT ?? "0"), "127.0.0.1", () => {
+  process.send?.({ port: server.address().port });
+});

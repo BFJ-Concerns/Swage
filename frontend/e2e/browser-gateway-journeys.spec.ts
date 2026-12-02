@@ -1,12 +1,11 @@
 // The provider is controlled; Chromium, the rendered Svelte app, HTTP/WebSocket
 // transport, gateway turn loop, storage, cancellation and approvals are live.
 import { access, readFile, rm } from "node:fs/promises";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
-import { makeScratchDir } from "./scratch-root.mjs";
-import { unusedPorts } from "./unused-ports.mjs";
+import { startIsolatedStack } from "./isolated-stack";
 
 const frontendDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -18,37 +17,6 @@ async function waitForHealth(baseUrl: string): Promise<void> {
       return false;
     }
   }, { timeout: 30_000 }).toBe(true);
-}
-
-async function startIsolatedStack(): Promise<{ baseUrl: string; child: ChildProcess; root: string }> {
-  const root = await makeScratchDir("swage-browser-e2e-isolation-");
-  let child: ChildProcess | undefined;
-  try {
-    const [gatewayPort, providerPort] = await unusedPorts(2);
-    child = spawn(process.execPath, [join(frontendDir, "e2e/run-stack.mjs")], {
-      cwd: frontendDir,
-      stdio: "pipe",
-      env: {
-        ...process.env,
-        SWAGE_E2E_INVOCATION_DIR: root,
-        SWAGE_E2E_GATEWAY_PORT: String(gatewayPort),
-        SWAGE_E2E_PROVIDER_PORT: String(providerPort),
-      },
-    });
-    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
-    await waitForHealth(baseUrl);
-    return { baseUrl, child, root };
-  } catch (error) {
-    if (child) await stopStack(child);
-    await rm(root, { recursive: true, force: true });
-    throw error;
-  }
-}
-
-async function stopStack(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) return;
-  child.kill("SIGTERM");
-  await new Promise<void>((resolveExit) => child.once("exit", () => resolveExit()));
 }
 
 async function listConcurrentSuite(): Promise<void> {
@@ -430,6 +398,7 @@ test("keeps concurrent browser-suite stacks isolated during teardown", async ({ 
   try {
     first = await startIsolatedStack();
     second = await startIsolatedStack();
+    expect(first.baseUrl).not.toBe(second.baseUrl);
     firstPage = await browser.newPage();
     secondPage = await browser.newPage();
 
@@ -444,14 +413,14 @@ test("keeps concurrent browser-suite stacks isolated during teardown", async ({ 
     await access(join(first.root, "state"));
     await access(join(second.root, "state"));
 
-    await stopStack(first.child);
+    await first.stop();
     await waitForHealth(second.baseUrl);
     await access(join(second.root, "state"));
     await secondPage.reload();
     await openComposer(secondPage);
   } finally {
-    if (first) await stopStack(first.child);
-    if (second) await stopStack(second.child);
+    if (first) await first.stop();
+    if (second) await second.stop();
     if (firstPage) await firstPage.close();
     if (secondPage) await secondPage.close();
     if (first) await rm(first.root, { recursive: true, force: true });
@@ -1012,7 +981,7 @@ test("shows the available model after Settings removes the session’s selected 
     await page.getByRole("button", { name: "Close settings", exact: true }).click();
     await expect(model).toHaveValue("preferred-model");
   } finally {
-    await stopStack(stack.child);
+    await stack.stop();
     await rm(stack.root, { recursive: true, force: true });
   }
 });
