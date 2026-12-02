@@ -2260,10 +2260,18 @@ impl Agent {
             .await;
             let tool_results = match tool_dispatch_result {
                 Ok(tool_results) => tool_results,
-                Err(AgentError::ApprovalTimedOut) => {
-                    self.persist_terminal_response(&execution, &accumulated)
-                        .await?;
-                    return Err(AgentError::ApprovalTimedOut);
+                Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut)) => {
+                    self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
+                    if let Err(error) = self
+                        .persist_terminal_response(&execution, &accumulated)
+                        .await
+                    {
+                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                            turn_id: turn.id,
+                            reason: format!("partial response could not be persisted: {error}"),
+                        });
+                    }
+                    return Err(error);
                 }
                 Err(AgentError::Cancelled) => {
                     // This function owns the accumulated partial: no cancellation
@@ -2297,20 +2305,7 @@ impl Agent {
                     return Err(AgentError::Cancelled);
                 }
                 Err(error) => {
-                    if let Err(storage_error) = self
-                        .storage
-                        .settle_started_tool_calls(
-                            turn.id,
-                            swage_storage::store::INTERRUPTED_TOOL_RESULT,
-                            swage_storage::store::INTERRUPTED_TOOL_STATUS,
-                        )
-                        .await
-                    {
-                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                            turn_id: turn.id,
-                            reason: format!("failed turn's started tool calls could not be settled: {storage_error}"),
-                        });
-                    }
+                    self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
                     self.record_failed_reply(
                         &execution,
                         &accumulated,
@@ -4364,6 +4359,29 @@ impl Agent {
     // -----------------------------------------------------------------------
     // Leak detection
     // -----------------------------------------------------------------------
+
+    /// Dispatch has unwound. The parent may already have a precise outcome,
+    /// while a nested call whose future was dropped can still lack a result.
+    async fn settle_interrupted_tool_calls(
+        &self,
+        turn_id: Uuid,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if let Err(error) = self
+            .storage
+            .settle_started_tool_calls(
+                turn_id,
+                swage_storage::store::INTERRUPTED_TOOL_RESULT,
+                swage_storage::store::INTERRUPTED_TOOL_STATUS,
+            )
+            .await
+        {
+            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                turn_id,
+                reason: format!("interrupted tool calls could not be settled: {error}"),
+            });
+        }
+    }
 
     /// Settle a failed turn that already streamed part of its reply.
     async fn record_failed_reply(
