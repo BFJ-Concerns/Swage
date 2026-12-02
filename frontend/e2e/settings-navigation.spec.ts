@@ -1,4 +1,7 @@
 import { expect, test, type Locator } from "@playwright/test";
+import type { ApiErrorBody } from "../src/lib/protocol/ApiErrorBody";
+import type { SaveSettingsRequest } from "../src/lib/protocol/SaveSettingsRequest";
+import type { SettingsResponse } from "../src/lib/protocol/SettingsResponse";
 
 test("keeps Settings headings, sections and save feedback clear of navigation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -53,3 +56,97 @@ test("keeps Settings headings, sections and save feedback clear of navigation", 
   }
   await page.screenshot({ path: testInfo.outputPath("settings-saved.png") });
 });
+
+const saveJourneys = [
+  { name: "stay", departure: "stay" },
+  { name: "close", departure: "close" },
+  { name: "back", departure: "back" },
+  { name: "retry-first", departure: "close", failAttempt: 1 },
+  { name: "retry-follow-up", departure: "close", failAttempt: 2 },
+] as const;
+
+for (const journey of saveJourneys) {
+  test(`saves the next edit after a pending Settings save (${journey.name})`, async ({ page }) => {
+    const firstModel = `first-judge-${journey.name}`;
+    const latestModel = `latest-judge-${journey.name}`;
+    const failAttempt = "failAttempt" in journey ? journey.failAttempt : undefined;
+    if (failAttempt === 1) await page.setViewportSize({ width: 800, height: 650 });
+    const firstReached = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const submitted: string[] = [];
+    await page.route((url) => url.pathname === "/api/settings", async (route) => {
+      const request = route.request();
+      if (request.method() !== "PUT") {
+        await route.continue();
+        return;
+      }
+      submitted.push((request.postDataJSON() as SaveSettingsRequest).judge?.model ?? "");
+      const attempt = submitted.length;
+      const fails = attempt === failAttempt;
+      const response = fails ? undefined : await route.fetch();
+      if (attempt === 1) {
+        firstReached.resolve();
+        await releaseFirst.promise;
+      }
+      if (fails) {
+        const error: ApiErrorBody = { code: "internal_error", message: "Settings temporarily unavailable." };
+        await route.fulfill({ status: 503, json: error });
+      } else {
+        await route.fulfill({ response });
+      }
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const automationTab = page.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Automation" });
+    await automationTab.click();
+    const judge = page.getByRole("textbox", { name: "Judge model", exact: true });
+    await judge.fill(firstModel);
+    try {
+      await firstReached.promise;
+      const automation = page.getByRole("region", { name: "Automation settings" });
+      await expect(automation.getByText("Saving…", { exact: true })).toBeVisible();
+      await judge.fill(latestModel);
+      if (journey.departure === "close") {
+        await page.getByRole("button", { name: "Close settings" }).click();
+        await expect(page).toHaveURL("/");
+        await expect(judge).toBeHidden();
+      } else if (journey.departure === "back") {
+        await page.goBack();
+        await expect(page).toHaveURL("/settings/providers");
+        await page.goBack();
+        await expect(page).toHaveURL("/");
+        await expect(judge).toBeHidden();
+      }
+
+      expect(submitted).toEqual([firstModel]);
+      let retry: Locator | undefined;
+      if (failAttempt) {
+        releaseFirst.resolve();
+        const alert = page.getByRole("alert").filter({ hasText: "Settings temporarily unavailable." });
+        await expect(alert).toContainText("Settings changes could not be saved.");
+        await expect(alert.getByRole("button", { name: "Retry", exact: true })).toBeInViewport({ ratio: 1 });
+        expect(submitted).toEqual(failAttempt === 1 ? [firstModel] : [firstModel, latestModel]);
+        if (failAttempt === 2) {
+          await page.getByRole("button", { name: "Settings", exact: true }).click();
+          await automationTab.click();
+          await expect(judge).toHaveValue(latestModel);
+        }
+        retry = alert.getByRole("button", { name: "Retry", exact: true });
+      }
+      const latestSaved = page.waitForResponse((response) => {
+        const request = response.request();
+        return response.ok() && new URL(response.url()).pathname === "/api/settings" && request.method() === "PUT"
+          && (request.postDataJSON() as SaveSettingsRequest).judge?.model === latestModel;
+      });
+      if (retry) await retry.click();
+      else releaseFirst.resolve();
+      await latestSaved;
+      expect(submitted).toEqual(failAttempt === 2 ? [firstModel, latestModel, latestModel] : [firstModel, latestModel]);
+      const persisted = await page.request.get("/api/settings");
+      expect(((await persisted.json()) as SettingsResponse).judge.model).toBe(latestModel);
+    } finally {
+      releaseFirst.resolve();
+    }
+  });
+}

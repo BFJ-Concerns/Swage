@@ -53,6 +53,9 @@
     | "account";
 
   interface Props {
+    active?: boolean;
+    // Keep the save and its draft mounted when the Settings route leaves.
+    retainDraft?: boolean;
     tab?: SettingsTabId;
     topicId?: string | null;
     topics?: Topic[];
@@ -65,6 +68,8 @@
   }
 
   let {
+    active = true,
+    retainDraft = $bindable(false),
     tab = "providers",
     topicId = null,
     topics = [],
@@ -82,7 +87,8 @@
   let saved = $state<SettingsResponse | null>(null);
   let savedRequest = $state("");
   let isPersisting = $state(false);
-  let saveFailed = $state(false);
+  let failedSave = $state<{ draft: string; message: string } | null>(null);
+  const saveFailed = $derived(failedSave !== null);
   const savedProviderIds = $derived(new Set(Object.keys(saved?.providers ?? {})));
 
   const refusals = $derived(settings && saved ? fieldRefusals(settings, saved) : {});
@@ -106,11 +112,10 @@
     event.returnValue = "";
   }
 
-  // Closing Settings sends what is still waiting for the autosave timer.
-  let closed = false;
+  let destroyed = false;
   onDestroy(() => {
+    destroyed = true;
     if (editsPending && !isPersisting && !saveFailed) void persist();
-    closed = true;
   });
 
   let status = $state("");
@@ -285,7 +290,7 @@
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
     isPersisting = true;
-    saveFailed = false;
+    failedSave = null;
     error = null;
     status = "";
     saveSucceeded = false;
@@ -317,14 +322,16 @@
       saveSucceeded = true;
       return true;
     } catch (err) {
-      saveFailed = true;
-      error = err instanceof Error ? err.message : "Failed to save settings.";
+      failedSave = {
+        draft: pendingRequest,
+        message: err instanceof Error ? err.message : "Failed to save settings.",
+      };
       return false;
     } finally {
       isPersisting = false;
-      // An edit typed while this save ran found it busy; send it now. A
-      // page already closed sends nothing more.
-      if (!closed && !saveFailed && settings && saved && JSON.stringify(saveRequest(settings, saved)) !== savedRequest) void persist();
+      // Build the next request after applying the answer, including any
+      // credential references the gateway just assigned.
+      if (!destroyed && !saveFailed && editsPending) void persist();
     }
   }
 
@@ -444,12 +451,20 @@
   const SAVE_STATE_TABS: ReadonlySet<SettingsTabId> = new Set(["providers", "generation", "automation", "voice"]);
   const showsSaveState = $derived(SAVE_STATE_TABS.has(tab));
 
-  // An edit saves itself once typing pauses; a save already running is
-  // followed by another when it succeeds. A failed save waits for an edit
-  // or Retry.
   $effect(() => {
-    const pending = pendingRequest;
-    if (!pending || pending === untrack(() => savedRequest)) return;
+    if (active) retainDraft = true;
+    if (isPersisting) return;
+    if (!active) {
+      // Navigation hides the form. Keep its draft through the last write
+      // or until the person can recover a failed save.
+      if (saveFailed) return;
+      if (editsPending) void untrack(persist);
+      else retainDraft = false;
+      return;
+    }
+    // After a failure, a different draft can autosave and Retry can resend
+    // the current one.
+    if (!editsPending || pendingRequest === failedSave?.draft) return;
     const timer = window.setTimeout(() => void persist(), 650);
     return () => window.clearTimeout(timer);
   });
@@ -463,6 +478,23 @@
           </span>
 {/snippet}
 
+{#snippet errorNotice()}
+  {#if failedSave || (active && error)}
+    <div class="notice error" role="alert">
+      {#if failedSave}
+        <span>{active ? "" : "Settings changes could not be saved. "}{failedSave.message}</span>
+        <button type="button" class="notice-action" onclick={() => persist()}>Retry</button>
+      {:else}
+        <span>{error}</span>
+        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#if !active}
+  {@render errorNotice()}
+{:else}
 <div class="settings-pane" aria-label="Settings">
   {#if isShellTab}
     {@const heading = TAB_TITLES[tab]}
@@ -494,15 +526,7 @@
       </div>
     {/if}
 
-    {#if error}
-      <div class="notice error" role="alert">
-        <span>{error}</span>
-        {#if saveFailed}
-          <button type="button" class="notice-action" onclick={() => persist()} disabled={isPersisting}>Retry</button>
-        {/if}
-        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
-      </div>
-    {/if}
+    {@render errorNotice()}
 
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
@@ -566,15 +590,7 @@
       </div>
     </div>
 
-    {#if error}
-      <div class="notice error" role="alert">
-        <span>{error}</span>
-        {#if saveFailed}
-          <button type="button" class="notice-action" onclick={() => persist()} disabled={isPersisting}>Retry</button>
-        {/if}
-        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
-      </div>
-    {/if}
+    {@render errorNotice()}
 
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
@@ -617,6 +633,7 @@
     </div>
   {/if}
 </div>
+{/if}
 
 <style>
   /* ---------------------------------------------------------------------------

@@ -226,6 +226,7 @@
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
   const settingsMode = $derived(settingsTab !== null || settingsTopicSlug !== null);
+  let retainSettingsDraft = $state(false);
   const libraryMode = $derived(route?.library ?? false);
   const settingsTopic = $derived(
     settingsTopicSlug
@@ -302,6 +303,51 @@
   </header>
 {/if}
 
+{#if settingsMode || retainSettingsDraft}
+  <!-- The settings window chrome lives here; the surfaces own their content only. -->
+  <div class:settings-window={settingsMode}>
+    {#if settingsMode}
+      <header class="settings-chrome">
+        <h2>Settings</h2>
+        <nav aria-label="Settings sections">
+          {#each SETTINGS_PAGES as [page, label] (page)}
+            <button class:active={settingsTab === page} onclick={() => onNavigate?.(`/settings/${page}`)}>{label}</button>
+          {/each}
+          {#each topicStore?.topics ?? [] as topic (topic.id)}
+            <button
+              class="topic-tab"
+              class:active={settingsTopicSlug === topic.slug}
+              onclick={() => onNavigate?.(`/settings/topic/${encodeURIComponent(topic.slug)}/overview`)}
+            >
+              {topic.name}
+            </button>
+          {/each}
+        </nav>
+        <button class="close" onclick={closeSettings} aria-label="Close settings">×</button>
+      </header>
+    {/if}
+    <div class:settings-body={settingsMode}>
+      {#if settingsTab || retainSettingsDraft}
+        <SettingsPage
+          active={settingsTab !== null}
+          bind:retainDraft={retainSettingsDraft}
+          tab={settingsTab ?? undefined}
+          topicId={currentTopic?.id ?? null}
+          topics={topicStore?.topics ?? []}
+          memoryPage={route?.settingsMemoryPage ?? null}
+          provider={route?.settingsProvider ?? null}
+          {onSettingsSaved}
+          {onNavigate}
+        />
+      {/if}
+      {#if settingsTopicSlug}
+        <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if !settingsMode}
 {#if workflowRunId}
   <!-- A run addressed directly by URL owns the body: its terminal account
        and detailed journal are the complete record of the visit. -->
@@ -322,35 +368,6 @@
       errorMessage={workflowRunError}
     />
   </main>
-{:else if settingsMode}
-  <!-- The settings window chrome lives here; the surfaces own their content only. -->
-  <div class="settings-window">
-    <header class="settings-chrome">
-      <h2>Settings</h2>
-      <nav aria-label="Settings sections">
-        {#each SETTINGS_PAGES as [page, label] (page)}
-          <button class:active={settingsTab === page} onclick={() => onNavigate?.(`/settings/${page}`)}>{label}</button>
-        {/each}
-        {#each topicStore?.topics ?? [] as topic (topic.id)}
-          <button
-            class="topic-tab"
-            class:active={settingsTopicSlug === topic.slug}
-            onclick={() => onNavigate?.(`/settings/topic/${encodeURIComponent(topic.slug)}/overview`)}
-          >
-            {topic.name}
-          </button>
-        {/each}
-      </nav>
-      <button class="close" onclick={closeSettings} aria-label="Close settings">×</button>
-    </header>
-    <div class="settings-body">
-      {#if settingsTopicSlug}
-        <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
-      {:else}
-        <SettingsPage tab={settingsTab ?? undefined} topicId={currentTopic?.id ?? null} topics={topicStore?.topics ?? []} memoryPage={route?.settingsMemoryPage ?? null} provider={route?.settingsProvider ?? null} {onSettingsSaved} {onNavigate} />
-      {/if}
-    </div>
-  </div>
 {:else if libraryMode}
   <!-- The shared library's catalogue: what is saved, described and tagged,
        reachable from any session or from the front door. -->
@@ -429,6 +446,7 @@
     <aside><ConversationList store={conversationStore} {onNewConversation} /></aside>
     <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
+{/if}
 {/if}
 </div>
 
