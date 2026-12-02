@@ -34,6 +34,7 @@
 //! security model, not a relaxable check.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use swage_config::RESERVED_WORKFLOW_AGENT_ID;
 use swage_core::ScopeLocation;
@@ -265,20 +266,23 @@ impl Reading {
 fn gated_tools_for(
     config: &swage_config::ResolvedConfig,
     checks: &EffectiveSecurityChecks,
+    tools: &[Arc<dyn swage_tool::tool::Tool>],
 ) -> Result<Vec<String>, ApiError> {
     let mut config = config.clone();
     config.tools.permissions.require_approval = config_entries(&checks.require_approval)?;
-    Ok(gated_tools(&config, checks))
+    Ok(gated_tools(&config, checks, tools))
 }
 
-/// The tools a turn under `config` with `checks` in force asks about,
-/// bundles expanded: those its grants reach, and none where the turn's call
-/// policy reviews no call — questions skipped, or a session preset that
-/// asks nothing. An approval entry for a tool the grants do not reach asks
-/// about nothing.
+/// The tools a turn under `config` with `checks` in force asks about before
+/// each call, sorted: those an approval entry names, bundles expanded, and
+/// those of `tools` the session policy reviews of its own — without the
+/// sandbox, every call that can change something. Only tools the grants
+/// reach are counted, and none where the call policy reviews no call —
+/// questions skipped, or a session preset that asks nothing.
 fn gated_tools(
     config: &swage_config::ResolvedConfig,
     checks: &EffectiveSecurityChecks,
+    tools: &[Arc<dyn swage_tool::tool::Tool>],
 ) -> Vec<String> {
     let policy = swage_tool::session_policy::SessionPolicy {
         preset: checks.permission_preset,
@@ -295,10 +299,40 @@ fn gated_tools(
         bundles: config.tools.permissions.bundles.clone(),
         require_approval: Vec::new(),
     };
-    crate::turn::expand_require_approval_entries(config)
+    let mut gated: Vec<String> = crate::turn::expand_require_approval_entries(config)
         .into_iter()
         .map(|entry| entry.tool_name)
         .filter(|tool| swage_tool::permission::check_permission(&grants, tool).is_ok())
+        .collect();
+    for tool in tools {
+        let reviewed = policy.check_call(
+            &grants,
+            tool.as_ref(),
+            &serde_json::Value::Null,
+            swage_tool::session_policy::TurnAttendance::Attended,
+            policy.requests_sandbox(),
+            |_| false,
+        );
+        if matches!(
+            reviewed,
+            Ok(swage_tool::permission::PermissionCheckResult::RequiresApproval { .. })
+        ) {
+            gated.push(tool.name().to_string());
+        }
+    }
+    gated.sort();
+    gated.dedup();
+    gated
+}
+
+/// The tools turns run with, as the settings account weighs them.
+fn registered_tools(state: &AppState) -> Vec<Arc<dyn swage_tool::tool::Tool>> {
+    let dispatcher = state.active_tool_dispatcher();
+    let registry = dispatcher.registry();
+    registry
+        .list()
+        .into_iter()
+        .filter_map(|name| registry.get(name))
         .collect()
 }
 
@@ -427,7 +461,7 @@ impl ResolvedScope {
             questions_skipped: config.dangerously_skip_permissions
                 || state.config.dangerously_skip_permissions,
         };
-        let gated_tools = gated_tools(&config, &effective);
+        let gated_tools = gated_tools(&config, &effective, &registered_tools(state));
         let relaxed = relaxations(&effective, &gated_tools, &layers);
         let overrides = layers
             .last()
@@ -540,7 +574,11 @@ impl ResolvedScope {
                 relaxed: Vec::new(),
             });
             return Ok(Reading {
-                gated_tools: gated_tools_for(&config, &response.effective)?,
+                gated_tools: gated_tools_for(
+                    &config,
+                    &response.effective,
+                    &registered_tools(state),
+                )?,
                 layers: vec![(SettingsScope::Install, response.overrides.clone())],
                 response,
                 bundles,
@@ -572,7 +610,7 @@ impl ResolvedScope {
                 .unwrap_or(base.permission_preset),
             questions_skipped: base.questions_skipped,
         };
-        let gated_tools = gated_tools_for(&config, &effective)?;
+        let gated_tools = gated_tools_for(&config, &effective, &registered_tools(state))?;
         let mut layers = enclosing.layers;
         layers.push((self.scope.clone(), overrides.clone()));
         let relaxed = relaxations(&effective, &gated_tools, &layers);
@@ -984,6 +1022,12 @@ mod tests {
     const AGENT: &str = "gateway";
 
     async fn fixture() -> (AppState, Arc<SqliteStorage>, tempfile::TempDir) {
+        fixture_with_tools(vec![]).await
+    }
+
+    async fn fixture_with_tools(
+        tools: Vec<Arc<dyn crate::tool::Tool>>,
+    ) -> (AppState, Arc<SqliteStorage>, tempfile::TempDir) {
         let root = tempfile::tempdir().expect("config root");
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let config = swage_config::ResolvedConfig::default();
@@ -993,7 +1037,7 @@ mod tests {
             Arc::new(crate::turn::tests::MockProvider::new(vec![]))
                 as Arc<dyn swage_provider::LlmProvider>,
             config,
-            crate::tool::ToolDispatcher::allow_all(vec![]),
+            crate::tool::ToolDispatcher::allow_all(tools),
             None,
             root.path().to_path_buf(),
         );
@@ -1689,6 +1733,41 @@ mod tests {
                 "security settings found in the configuration file for the install: \
                  approval prompts relaxed"
             )
+        );
+    }
+
+    /// Without the sandbox a workspace session already asks before each
+    /// write, so an approval entry for the write tool moves no check, and
+    /// no tightening or relaxation of the prompts is recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_the_unsandboxed_review_covers_moves_no_prompt() {
+        let (state, storage, _root) =
+            fixture_with_tools(vec![Arc::new(crate::tool::file_write::FileWriteTool)]).await;
+        let overrides = |require_approval: Vec<RequireApprovalEntry>| SecurityOverrides {
+            permission_preset: None,
+            sandbox_enabled: Some(false),
+            sandbox_network: None,
+            access_gate: None,
+            require_approval: Some(require_approval),
+        };
+        save_security_settings(&state, SettingsScope::Install, save(overrides(vec![])))
+            .await
+            .unwrap();
+        let before = security_summaries(&storage).await.len();
+        for list in [
+            vec![RequireApprovalEntry::Simple("file_write".into())],
+            vec![],
+        ] {
+            save_security_settings(&state, SettingsScope::Install, save(overrides(list)))
+                .await
+                .unwrap();
+        }
+        let later = security_summaries(&storage).await.split_off(before);
+        assert!(
+            later
+                .iter()
+                .all(|summary| !summary.contains("approval prompts")),
+            "{later:?}"
         );
     }
 
