@@ -621,7 +621,10 @@ export function createStreamingStore(
         case "approval_required":
           // Surface the request for the ApprovalCard. We retain only the
           // latest active approval;
-          // cross-conversation approval queues are not modelled here.
+          // cross-conversation approval queues are not modelled here. Only a
+          // turn's question holds the stream; a question a session or a
+          // reply action owns is shown where it was asked.
+          if (!("turn_id" in event)) break;
           stream.pendingApprovalStore.set({
             approval_id: event.approval_id,
             turn_id: event.turn_id,
