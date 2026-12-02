@@ -826,7 +826,7 @@ fn open_storage(path: &std::path::Path) -> Arc<swage_storage::SqliteStorage> {
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
     if matches!(error, swage_core::StorageError::UnknownSchema { .. }) {
         return format!(
-            "The database at {} was not produced by this build. Rebuild this data root or run the build that owns it. Data migration is unavailable during the private alpha.",
+            "The database at {} has a schema that differs from this build's. Rebuild this data root, or point SWAGE_HOME at another one. Data migration is unavailable during the private alpha.",
             path.display()
         );
     }
@@ -1797,7 +1797,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn store_another_build_made_reports_rebuild_instruction() {
+    async fn store_with_another_schema_reports_rebuild_instruction() {
         let directory = tempfile::tempdir().expect("obsolete data root");
         let path = directory.path().join("swage.db");
         let storage = swage_storage::SqliteStorage::open(&path).expect("seed current database");
@@ -1818,7 +1818,7 @@ mod tests {
         let message = storage_open_error(&path, &error);
 
         assert!(message.contains(&path.display().to_string()));
-        assert!(message.contains("not produced by this build"));
+        assert!(message.contains("schema that differs from this build's"));
         assert_eq!(message.matches("Rebuild this data root").count(), 1);
         assert!(message.contains("Data migration is unavailable"));
     }
