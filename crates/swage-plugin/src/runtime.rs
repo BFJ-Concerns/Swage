@@ -75,6 +75,13 @@ pub trait PluginHost: Send + Sync {
     }
     /// A line the plugin wants in the host's log.
     fn log(&self, message: &str);
+    /// The stop of the invocation this host serves, where it has one. When
+    /// it fires the handler is terminated wherever it is — mid-loop, or
+    /// waiting on a host call — and the isolate starts afresh on its next
+    /// call. A host without one leaves the handler to its limits.
+    fn invocation_stop(&self) -> Option<CancellationToken> {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -237,7 +244,20 @@ impl PluginRuntime {
                                 }
                             }
                         }
+                        let stop = invocation
+                            .serving
+                            .as_ref()
+                            .and_then(|serving| serving.host.invocation_stop());
+                        // An invocation stopped while it waited its turn never
+                        // starts, and costs the isolate nothing.
+                        if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                            let _ = invocation
+                                .reply
+                                .send(Err(PluginError::Terminated(Termination::Cancelled)));
+                            continue;
+                        }
                         let live = program.as_mut().expect("the isolate was just built");
+                        live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
                         let result = invoke(
                             live,
@@ -248,6 +268,9 @@ impl PluginRuntime {
                         )
                         .await;
                         host_calls.set_serving(None);
+                        if let Some(live) = program.as_mut() {
+                            live.set_entry_cancellation(None);
+                        }
                         if let Err(PluginError::Terminated(termination)) = &result {
                             set_state(&thread_state, PluginRuntimeState::Terminated(*termination));
                             program = None;
@@ -1147,6 +1170,93 @@ mod tests {
             .expect("serves again on a fresh isolate");
         assert_eq!(kept, 0, "state does not survive a termination");
         assert_eq!(runtime.state(), PluginRuntimeState::Serving);
+    }
+
+    /// A host whose invocation can be stopped from outside.
+    struct StoppableHost(CancellationToken);
+
+    #[async_trait]
+    impl PluginHost for StoppableHost {
+        async fn call_tool(&self, name: &str, _: Value) -> Result<Value, HostCallFailure> {
+            Err(HostCallFailure {
+                name: "InterruptedError".into(),
+                message: format!("'{name}' was not run"),
+            })
+        }
+
+        fn log(&self, _: &str) {}
+
+        fn invocation_stop(&self) -> Option<CancellationToken> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_invocation_ends_its_handler_and_the_next_call_serves_afresh() {
+        let runtime = PluginRuntime::start(
+            manifest("\"tools\"", "continuous_execution_secs = 30"),
+            r#"
+            let served = 0;
+            swage.provide.tool("probe", async (params) => {
+                served += 1;
+                if (params.spin) {
+                    try { await swage.callTool("anything", {}); } catch (_) {}
+                    for (;;) {}
+                }
+                return served;
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let stop = CancellationToken::new();
+        let stopper = {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                stop.cancel();
+            })
+        };
+        let error = runtime
+            .invoke_tool(
+                "probe",
+                &json!({ "spin": true }),
+                &context(),
+                Arc::new(StoppableHost(stop.clone())),
+            )
+            .await
+            .expect_err("stopped");
+        stopper.await.expect("stopper");
+        assert!(
+            matches!(error, PluginError::Terminated(Termination::Cancelled)),
+            "{error}"
+        );
+
+        // Already stopped: the handler never starts.
+        let error = runtime
+            .invoke_tool(
+                "probe",
+                &json!({}),
+                &context(),
+                Arc::new(StoppableHost(stop)),
+            )
+            .await
+            .expect_err("never started");
+        assert!(matches!(
+            error,
+            PluginError::Terminated(Termination::Cancelled)
+        ));
+
+        let served = runtime
+            .invoke_tool(
+                "probe",
+                &json!({}),
+                &context(),
+                Arc::new(StoppableHost(CancellationToken::new())),
+            )
+            .await
+            .expect("serves on a fresh isolate");
+        assert_eq!(served, 1, "the stopped handler's isolate is gone");
     }
 
     #[tokio::test]
