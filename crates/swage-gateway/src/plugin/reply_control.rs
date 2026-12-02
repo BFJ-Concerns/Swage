@@ -481,6 +481,7 @@ impl ReplyControlHost {
                 tools.context.clone().with_call_id(call_id),
                 name,
                 arguments.clone(),
+                None,
             )
             .await
     }

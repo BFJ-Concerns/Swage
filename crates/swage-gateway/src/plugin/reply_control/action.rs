@@ -325,11 +325,8 @@ pub(crate) enum ActionAnswer {
 }
 
 impl ReplyAction {
-    /// Run a call of the action, asking in the reply's conversation about
-    /// each gate it meets, as a turn's call is asked about: the tool where
-    /// it needs approval, then each location outside what the session may
-    /// reach. The call runs once every gate is allowed; a refusal fails it
-    /// with the person's reason.
+    /// Run a call under the reply's session policy. Ask in the reply's
+    /// conversation when a tool or a location requires an answer.
     pub(crate) async fn dispatch_asking(
         &self,
         state: &crate::state::AppState,
@@ -337,8 +334,10 @@ impl ReplyAction {
         mut context: crate::tool_executor::GatewayToolContext,
         name: &str,
         arguments: Value,
+        parent_call_id: Option<&str>,
     ) -> Result<ToolOutput, HostCallFailure> {
         use swage_tool::context::ToolContext;
+        use swage_tool::session_policy::Reach;
         let refuse = |name: &str, message: String| HostCallFailure {
             name: name.to_owned(),
             message,
@@ -406,6 +405,56 @@ impl ReplyAction {
                         context = context.with_allowed_path(root);
                         continue;
                     }
+                    let policy = dispatcher.call_policy().ok_or_else(|| {
+                        refuse(
+                            "HostUnavailableError",
+                            format!("'{name}' was not run: the session's permission policy is unavailable"),
+                        )
+                    })?;
+                    let subject = QuestionSubject::Location {
+                        path: path.clone(),
+                        access,
+                    };
+                    let root = std::path::PathBuf::from(&path);
+                    let subject = match policy.session.unanswered(root, subject, policy.attendance)
+                    {
+                        Reach::Ask(subject) => subject,
+                        Reach::Refuse(reason) => {
+                            return Err(refuse(
+                                "ToolError",
+                                format!("'{name}' was not run: {reason} ({access} {path})"),
+                            ));
+                        }
+                        Reach::Granted(root) => {
+                            context = context.with_allowed_path(root);
+                            continue;
+                        }
+                        Reach::AllowAndRecord(root, subject) => {
+                            let recorded = crate::question::record_unanswered_reach(
+                                state.storage.as_ref(),
+                                crate::question::UnansweredReach {
+                                    session_id: Some(self.place.session_id),
+                                    owner: QuestionOwner::ReplyAction(self.reference),
+                                    tool: &name,
+                                    parent_call_id,
+                                    subject: &subject,
+                                    reached: format!("{access} {path}"),
+                                    policy: &policy.session,
+                                },
+                            )
+                            .await;
+                            if !recorded {
+                                return Err(refuse(
+                                    "ToolError",
+                                    format!(
+                                        "'{name}' was not run: its access to {path} could not be recorded"
+                                    ),
+                                ));
+                            }
+                            context = context.with_allowed_path(root);
+                            continue;
+                        }
+                    };
                     let mut prompt = format!(
                         "Plugin {} asks to {access} location: {path}",
                         self.lifetime.plugin
@@ -413,7 +462,6 @@ impl ReplyAction {
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }
-                    let subject = QuestionSubject::Location { path, access };
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
                 other => break other,
@@ -790,8 +838,8 @@ impl InvocationEffect for QuestionWait {
 /// The host a Python program run from a reply action calls tools through:
 /// each child call joins the action's account under the `python_execute`
 /// call that ran it, through the session's nested dispatcher, which carries
-/// the answer already given to that call. A location the child reaches
-/// outside the session is asked about as the action's own question.
+/// the answer already given to that call. A location question belongs to
+/// the reply action.
 pub(crate) struct ActionPythonHost {
     pub action: Arc<ReplyAction>,
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
@@ -829,6 +877,7 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                             self.context.clone().with_call_id(call_id),
                             tool_name,
                             arguments.clone(),
+                            Some(&self.parent_call_id),
                         )
                         .await
                 },

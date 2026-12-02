@@ -741,6 +741,140 @@ const PATHS_SCRIPT: &str = r#"
     });
 "#;
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_location_reach_follows_the_session_preset() {
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
+    use swage_storage::SessionStore;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.python_execute.require_sandbox = false;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().canonicalize().unwrap().join("notes.txt");
+    std::fs::write(&file, "outside notes").unwrap();
+    let path = file.to_str().unwrap();
+    let subject = QuestionSubject::Location {
+        path: file.parent().unwrap().to_str().unwrap().to_owned(),
+        access: LocationAccess::Read,
+    };
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+
+    fixture
+        .storage
+        .set_session_permission_preset(fixture.session_id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let read = || {
+        invoke(
+            &fixture.state,
+            call_for(&fixture, fixture.reply_id, "read", 1, Some(path)),
+        )
+    };
+    let denied = tokio::select! {
+        result = read() => result.unwrap_err(),
+        question = super::tests::next_question(&mut listened) => {
+            panic!("read-only reply action asked about an unanswered location: {question:?}")
+        }
+    };
+    assert!(denied.to_string().contains("read-only session"), "{denied}");
+
+    let remembered = fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: subject.clone(),
+                remembered_for: RememberedFor::Session {
+                    session_id: fixture.session_id,
+                },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let read_result = tokio::select! {
+        result = read() => result.unwrap(),
+        question = super::tests::next_question(&mut listened) => {
+            panic!("reply action asked about a remembered location: {question:?}")
+        }
+    };
+    assert!(read_result.message.contains("outside notes"));
+    fixture.storage.forget_answer(remembered.id).await.unwrap();
+
+    fixture
+        .storage
+        .set_session_permission_preset(fixture.session_id, PermissionPreset::Unrestricted)
+        .await
+        .unwrap();
+    let program = format!("print(swage.read_file({path:?}))");
+    for (control, input) in [("read", path), ("run_python", program.as_str())] {
+        let result = tokio::select! {
+            result = invoke(&fixture.state, call_for(&fixture, fixture.reply_id, control, 1, Some(input))) => {
+                result.unwrap()
+            }
+            question = super::tests::next_question(&mut listened) => {
+                panic!("unrestricted reply action asked about a location: {question:?}")
+            }
+        };
+        assert!(
+            result.message.contains("outside notes"),
+            "{}",
+            result.message
+        );
+    }
+
+    let audit = fixture.storage.list_audit_events().await.unwrap();
+    let reaches: Vec<_> = audit
+        .iter()
+        .filter(|event| event.event_kind == "reach_allowed_unanswered")
+        .collect();
+    assert_eq!(reaches.len(), 2);
+    for event in &reaches {
+        assert_eq!(event.entity_kind, "reply_action");
+        assert_eq!(event.session_id, Some(fixture.session_id));
+        assert_eq!(
+            event.metadata["owner"]["reply_action"]["message_id"],
+            fixture.reply_id.to_string()
+        );
+        assert_eq!(event.metadata["tool"], "file_read");
+        assert_eq!(event.metadata["subject"], json!(subject));
+    }
+    assert_eq!(
+        reaches
+            .iter()
+            .filter(|event| event.metadata["parent_call_id"].is_null())
+            .count(),
+        1
+    );
+    let python_call = audit
+        .iter()
+        .find(|event| {
+            event.event_kind == "plugin_reply_control_call"
+                && event.metadata["tool"] == "python_execute"
+        })
+        .expect("the Python call is recorded");
+    assert!(
+        reaches
+            .iter()
+            .any(|event| event.metadata["parent_call_id"] == python_call.metadata["call_id"])
+    );
+}
+
 /// An answer the person remembered for the place holding Swage's own data
 /// opens what is beside the data, never the data itself: a reply action's
 /// read or write there, its own or a Python program's, is asked about the
