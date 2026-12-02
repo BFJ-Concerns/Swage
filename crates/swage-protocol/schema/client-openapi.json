@@ -2839,7 +2839,8 @@
           "curator_idle_minutes"
         ],
         "type": "object",
-        "x-settings-panel": "automation"
+        "x-settings-panel": "automation",
+        "x-settings-save-route": "general"
       },
       "MemoryInstructionRequest": {
         "additionalProperties": false,

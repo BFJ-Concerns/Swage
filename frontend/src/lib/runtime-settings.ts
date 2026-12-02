@@ -11,12 +11,32 @@ interface FieldLabels {
   "x-settings-levels": readonly string[];
 }
 
-type Field = FieldLabels & (
-  | { type: "integer"; minimum: number; maximum: number; default: number }
-  | { type: "string"; enum: readonly string[]; default: string }
-);
+// JSON Schema includes "null" in a scalar's types when clearing its input unsets it.
+type ScalarType<T extends string> = T | readonly (T | "null")[];
+type IntegerField = FieldLabels & {
+  type: ScalarType<"integer">; minimum?: number; maximum?: number; default: number | null;
+};
+type TextField = FieldLabels & {
+  type: ScalarType<"string">; enum?: readonly (string | null)[]; default: string | null;
+};
+type Field = IntegerField | TextField;
 
-export const runtimeControls = settingsControls.flatMap(({ section, panel, fields }) =>
+export function isIntegerField(field: Field): field is IntegerField {
+  return field.type === "integer" || (Array.isArray(field.type) && field.type.includes("integer"));
+}
+
+function canClear(field: Field): boolean {
+  return Array.isArray(field.type) && field.type.includes("null");
+}
+
+export function scalarInputValue(field: Field, input: HTMLInputElement | HTMLSelectElement) {
+  if (input.value === "" && !input.validity.badInput && canClear(field)) return null;
+  return input instanceof HTMLInputElement && input.type === "number" ? input.valueAsNumber : input.value;
+}
+
+const generalSections = settingsControls.filter(({ saveRoute }) => saveRoute === "general");
+
+export const runtimeControls = generalSections.flatMap(({ section, panel, fields }) =>
   Object.entries<Field>(fields).map(([name, schema]) => ({
     section, panel, name, schema, path: `${section}.${name}` as const,
   })),
@@ -30,12 +50,19 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
   for (const { section, name, schema, path } of runtimeControls) {
     const values: Record<string, unknown> = current[section];
     const value = values[name];
-    if (schema.type === "integer") {
-      if (typeof value !== "number" || !Number.isInteger(value) || value < schema.minimum || value > schema.maximum) {
+    if (value == null && canClear(schema)) continue;
+    if (isIntegerField(schema)) {
+      const { minimum, maximum } = schema;
+      if (typeof value !== "number" || !Number.isInteger(value) ||
+          (minimum != null && value < minimum) || (maximum != null && value > maximum)) {
         const quantity = schema["x-quantity"] ?? schema.title;
-        refusals[path] = `${quantity} must be a whole number from ${schema.minimum} to ${schema.maximum}.`;
+        const bounds = minimum != null && maximum != null ? ` from ${minimum} to ${maximum}`
+          : minimum != null ? ` of at least ${minimum}` : maximum != null ? ` of at most ${maximum}` : "";
+        refusals[path] = `${quantity} must be a whole number${bounds}.`;
       }
-    } else if (typeof value !== "string" || !schema.enum.includes(value)) {
+    } else if (typeof value !== "string") {
+      refusals[path] = `${schema.title} must be text.`;
+    } else if (schema.enum && !schema.enum.includes(value)) {
       refusals[path] = `${schema.title} must be one of ${schema.enum.join(", ")}.`;
     }
   }
@@ -46,7 +73,7 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
 // declared sections, since the response also carries read-only information.
 export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSettings, refusals: RuntimeRefusals) {
   const update: Partial<RuntimeSettings> = {};
-  for (const { section, fields } of settingsControls) {
+  for (const { section, fields } of generalSections) {
     const saved: Record<string, unknown> = last[section];
     const accepted = { ...current[section] };
     for (const name of Object.keys(fields)) {

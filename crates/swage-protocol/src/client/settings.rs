@@ -599,7 +599,7 @@ settings_section! {
         let mut problems = Vec::new();
         if !(1..=MAX_ARCHIVE_AFTER_DAYS).contains(&section.archive_after_days) {
             problems.push(SettingsProblem {
-                field: "archive_after_days",
+                field: "archive_after_days".into(),
                 message: format!(
                     "sessions.archive_after_days must be between 1 and {MAX_ARCHIVE_AFTER_DAYS}, got {}",
                     section.archive_after_days
@@ -608,7 +608,7 @@ settings_section! {
         }
         if section.max_delegation_depth == 0 {
             problems.push(SettingsProblem {
-                field: "max_delegation_depth",
+                field: "max_delegation_depth".into(),
                 message: "sessions.max_delegation_depth must be at least 1".into(),
             });
         }
@@ -626,7 +626,7 @@ settings_section! {
         let mut problems = Vec::new();
         if section.accepted_schemes.is_empty() {
             problems.push(SettingsProblem {
-                field: "accepted_schemes",
+                field: "accepted_schemes".into(),
                 message: "at least one image reference scheme is required".into(),
             });
         }
@@ -636,7 +636,7 @@ settings_section! {
                 || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
             {
                 problems.push(SettingsProblem {
-                    field: "accepted_schemes",
+                    field: "accepted_schemes".into(),
                     message: format!("invalid URI scheme `{scheme}`: use a letter followed by letters, digits, +, - or . (without a colon)"),
                 });
             }

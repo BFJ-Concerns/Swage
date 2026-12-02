@@ -53,43 +53,10 @@ impl SettingsFieldKind {
     }
 }
 
-/// A Rust field type's TOML kind. Implemented for the scalar and collection types a
-/// declared section may carry; a field of another type is a compile error
-/// at the declaration, which is where it should be caught.
-pub trait SettingsField {
-    const KIND: SettingsFieldKind;
-}
-
-macro_rules! scalar_settings_fields {
-    ($($ty:ty => $kind:ident),+ $(,)?) => {
-        $(impl SettingsField for $ty {
-            const KIND: SettingsFieldKind = SettingsFieldKind::$kind;
-        })+
-    };
-}
-
-scalar_settings_fields! {
-    u16 => Integer,
-    u32 => Integer,
-    u64 => Integer,
-    i32 => Integer,
-    i64 => Integer,
-    bool => Boolean,
-    String => String,
-    f64 => Float,
-}
-
-impl<T> SettingsField for Vec<T> {
-    const KIND: SettingsFieldKind = SettingsFieldKind::Array;
-}
-
-impl<T> SettingsField for std::collections::BTreeMap<String, T> {
-    const KIND: SettingsFieldKind = SettingsFieldKind::Table;
-}
-
-impl<T> SettingsField for std::collections::HashMap<String, T> {
-    const KIND: SettingsFieldKind = SettingsFieldKind::Table;
-}
+#[cfg(test)]
+mod example;
+mod field;
+pub use field::{SettingsField, SettingsScalar, choice_values, overlay_field, present_field};
 
 /// One declared field, as the config file walker reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +84,15 @@ impl SettingsSectionSchema {
 /// the file loader can point at `section.field`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsProblem {
-    pub field: &'static str,
+    pub field: String,
     pub message: String,
+}
+
+impl SettingsProblem {
+    pub fn under(mut self, parent: &str) -> Self {
+        self.field = format!("{parent}.{}", self.field);
+        self
+    }
 }
 
 impl fmt::Display for SettingsProblem {
@@ -189,7 +163,7 @@ macro_rules! settings_section {
                     $(, "x-quantity" = $quantity)?
                 ))]
                 $(#[schemars(range(min = $min, max = $max))])?
-                $(#[schemars(extend("enum" = $choices))])?)?
+                $(#[schemars(extend("enum" = $crate::client::settings_section::choice_values::<$ty>(&$choices)))])?)?
                 pub $field: $ty,
             )+
         }
@@ -206,30 +180,56 @@ macro_rules! settings_section {
         #[derive(Debug, Clone, Default, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct $partial {
-            $(pub $field: Option<$ty>,)+
+            $(
+                #[serde(
+                    default, skip_serializing_if = "Option::is_none",
+                    deserialize_with = "swage_protocol::client::settings_section::present_field")]
+                pub $field: Option<<$ty as $crate::client::settings_section::SettingsField>::Layer>,
+            )+
         }
 
         impl From<$name> for $partial {
             fn from(section: $name) -> Self {
                 Self {
-                    $($field: Some(section.$field),)+
+                    $($field: Some(<$ty as $crate::client::settings_section::SettingsField>::into_layer(section.$field)),)+
                 }
             }
         }
 
         impl $partial {
-            /// Child-wins overlay: a field the overlay sets replaces the base's.
+            /// Apply the child layer using each field type’s overlay semantics.
             pub fn overlay(self, overlay: Self) -> Self {
                 Self {
-                    $($field: overlay.$field.or(self.$field),)+
+                    $($field: $crate::client::settings_section::overlay_field::<$ty>(self.$field, overlay.$field),)+
                 }
             }
 
             /// The complete section, defaults filling what no layer set.
             pub fn resolve(self) -> $name {
+                self.resolve_over($name::default())
+            }
+
+            fn resolve_over(self, base: $name) -> $name {
                 $name {
-                    $($field: self.$field.unwrap_or($default),)+
+                    $($field: match self.$field {
+                        Some(layer) => <$ty as $crate::client::settings_section::SettingsField>::resolve(layer, base.$field),
+                        None => base.$field,
+                    },)+
                 }
+            }
+        }
+
+        impl $crate::client::settings_section::SettingsField for $name {
+            type Layer = $partial;
+            const KIND: $crate::client::settings_section::SettingsFieldKind =
+                $crate::client::settings_section::SettingsFieldKind::Table;
+
+            fn into_layer(self) -> Self::Layer { self.into() }
+            fn merge(base: Self::Layer, child: Self::Layer) -> Self::Layer { base.overlay(child) }
+            fn resolve(layer: Self::Layer, base: Self) -> Self { layer.resolve_over(base) }
+
+            fn child_problems(&self) -> Vec<$crate::client::settings_section::SettingsProblem> {
+                <Self as $crate::client::settings_section::SettingsSection>::problems(self)
             }
         }
 
@@ -262,6 +262,8 @@ macro_rules! settings_section {
                     problems.append(&mut $problems);
                 )?
                 $(
+                    problems.extend(<$ty as $crate::client::settings_section::SettingsField>::child_problems(&self.$field)
+                        .into_iter().map(|p| p.under(stringify!($field))));
                     $crate::settings_section!(@check problems, self.$field, $field;
                         $($(range($min, $max))? $(choices($choices))?)?
                     );
@@ -272,17 +274,19 @@ macro_rules! settings_section {
     };
     (@check $problems:ident, $value:expr, $field:ident;) => {};
     (@check $problems:ident, $value:expr, $field:ident; range($min:expr, $max:expr)) => {
-        if !($min..=$max).contains(&$value) {
+        if let Some(value) = $crate::client::settings_section::SettingsScalar::present(&$value)
+            && !($min..=$max).contains(value) {
             $problems.push($crate::client::settings_section::SettingsProblem {
-                field: stringify!($field),
-                message: format!("must be between {} and {}, got {}", $min, $max, $value),
+                field: stringify!($field).into(),
+                message: format!("must be between {} and {}, got {}", $min, $max, value),
             });
         }
     };
     (@check $problems:ident, $value:expr, $field:ident; choices($choices:expr)) => {
-        if !$choices.contains(&$value.as_str()) {
+        if let Some(value) = $crate::client::settings_section::SettingsScalar::present(&$value)
+            && !$choices.contains(&value.as_str()) {
             $problems.push($crate::client::settings_section::SettingsProblem {
-                field: stringify!($field),
+                field: stringify!($field).into(),
                 message: format!("must be one of {}", $choices.join(", ")),
             });
         }
@@ -316,7 +320,7 @@ mod tests {
             let mut problems = Vec::new();
             if section.count == 0 {
                 problems.push(SettingsProblem {
-                    field: "count",
+                    field: "count".into(),
                     message: "probe.count must be positive".into(),
                 });
             }

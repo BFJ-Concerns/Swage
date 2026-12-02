@@ -18,6 +18,7 @@ export const settingsControls = [
       }
     },
     "panel": "automation",
+    "saveRoute": "general",
     "section": "memory"
   }
 ] as const;

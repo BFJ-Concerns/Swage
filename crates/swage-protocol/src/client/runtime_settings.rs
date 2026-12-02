@@ -1,9 +1,7 @@
-//! Runtime settings shared by the file cascade and general Settings saves.
-//! Each entry in the declaration contributes a top-level table to both
-//! contracts. A file can override individual fields. A general Settings save
-//! replaces each complete section it supplies, so only sections writable in
-//! full through that route belong here. Specialised save routes can use
-//! `settings_section!` with their own request and admission policy.
+//! Runtime sections shared by the configuration cascade and Settings.
+//! A section saves through general Settings unless it declares
+//! `via scoped_security` after its panel. Scoped sections appear in the
+//! control schema and retain the scope and clear semantics of the Security API.
 
 use super::settings_section::SettingsSection;
 use schemars::JsonSchema;
@@ -13,13 +11,16 @@ use ts_rs::TS;
 macro_rules! runtime_settings {
     ($(
         $(#[$attr:meta])*
-        section $table:ident in $panel:literal as $section:ident / $partial:ident $fields:tt
+        section $table:ident in $panel:literal $(via $route:ident)? as $section:ident / $partial:ident $fields:tt
         $(problems($value:ident) $rules:block)?
     )+) => {
         $(
             crate::settings_section! {
                 $(#[$attr])*
-                #[schemars(extend("x-settings-panel" = $panel))]
+                #[schemars(extend(
+                    "x-settings-panel" = $panel,
+                    "x-settings-save-route" = runtime_settings!(@route $($route)?)
+                ))]
                 section (stringify!($table)) as $section / $partial $fields
                 $(problems($value) $rules)?
             }
@@ -58,6 +59,27 @@ macro_rules! runtime_settings {
             }
         }
 
+        /// Supply the declared section types to the configuration file walker.
+        #[macro_export]
+        macro_rules! with_runtime_settings_sections {
+            ($visit:ident) => {
+                $visit!($($crate::client::runtime_settings::$section),+)
+            };
+        }
+
+        runtime_settings!(@admit [] $(($table $section $($route)?))+);
+    };
+    (@route) => { "general" };
+    (@route scoped_security) => { "scoped_security" };
+
+    // Only general sections become members of the closed save request.
+    (@admit [$($general:tt)*] ($table:ident $section:ident scoped_security) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)*] $($rest)*);
+    };
+    (@admit [$($general:tt)*] ($table:ident $section:ident) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)* ($table $section)] $($rest)*);
+    };
+    (@admit [$(($table:ident $section:ident))*]) => {
         // Flattened into the install-wide save envelope.
         #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
         #[serde(deny_unknown_fields)]
@@ -66,7 +88,7 @@ macro_rules! runtime_settings {
             $(
                 #[schemars(default)]
                 pub $table: Option<$section>,
-            )+
+            )*
         }
 
         impl RuntimeSettingsUpdate {
@@ -75,29 +97,21 @@ macro_rules! runtime_settings {
                 $(if let Some(section) = &self.$table {
                     problems.extend(section.problems().into_iter().map(|problem|
                         format!("{}.{}: {}", stringify!($table), problem.field, problem.message)));
-                })+
+                })*
                 problems
             }
 
             pub fn write_to(&self, file: &mut PartialRuntimeSettings) {
                 $(if let Some(value) = &self.$table {
                     file.$table = Some(value.clone().into());
-                })+
+                })*
             }
 
             pub fn apply(self, running: &mut RuntimeSettings) {
                 $(if let Some(value) = self.$table {
                     running.$table = value;
-                })+
+                })*
             }
-        }
-
-        /// Supply the declared section types to the configuration file walker.
-        #[macro_export]
-        macro_rules! with_runtime_settings_sections {
-            ($visit:ident) => {
-                $visit!($($crate::client::runtime_settings::$section),+)
-            };
         }
     };
 }
