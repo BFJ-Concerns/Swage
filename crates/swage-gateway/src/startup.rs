@@ -183,9 +183,9 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         (host_sandbox.unavailable_detail(), host_sandbox.ways_out())
     {
         if config.sandbox.enabled {
-            warn!(
-                "This machine cannot run the sandbox: {detail}. Until a way out is taken, an attended session is asked once before its turns run without isolation, and an unattended turn fails. {ways_out}"
-            );
+            let until_then =
+                crate::host_sandbox::until_then(config.sandbox.allow_degraded_execution);
+            warn!("This machine cannot run the sandbox: {detail}. {ways_out} {until_then}");
         } else {
             info!(
                 "This machine cannot run the sandbox ({detail}); the install runs turns without it"

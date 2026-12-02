@@ -94,12 +94,12 @@ it("reads a save made before it opened without rewriting its finding again and a
   expect(client.hostSandbox).toHaveBeenCalledTimes(1);
 });
 
-it("says a conversation asks once and the answer holds for that conversation", async () => {
+it("says a conversation asks and an approval holds for that conversation", async () => {
   show(missing);
   await settle();
   const text = document.body.textContent ?? "";
-  expect(text).toContain("asks once");
-  expect(text).toContain("holds for that conversation");
+  expect(text).toContain("asks before its turns run");
+  expect(text).toContain("an approval holds for the rest of that");
 });
 
 it("says turns run without asking where the install's configuration permits it", async () => {
@@ -107,7 +107,7 @@ it("says turns run without asking where the install's configuration permits it",
   await settle();
   const text = document.body.textContent ?? "";
   expect(text).toContain("without asking");
-  expect(text).not.toContain("asks once");
+  expect(text).not.toContain("asks before");
 });
 
 it("keeps a save made while its own reading was still on its way", async () => {

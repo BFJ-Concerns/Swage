@@ -601,8 +601,9 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation asks once before its turns run
-without sandbox isolation, and remembers your answer for that conversation;
+Until one is taken, an attended conversation asks before its turns run
+without sandbox isolation, and remembers an approval for that conversation
+(after a refusal it asks again at the next message);
 an unattended or delegated turn fails, naming what stops the sandbox and the
 ways out. Setting `allow_degraded_execution` to `true` runs such turns
 without the question, for both attended and unattended turns. Each turn that

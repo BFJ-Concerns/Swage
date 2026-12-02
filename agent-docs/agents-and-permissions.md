@@ -574,8 +574,9 @@ fails to start, the recovery path depends on the turn's attendance:
 - **Attended turns** (interactive client connected) — the turn pauses with
   the `unsandboxed` question, naming what stops the sandbox and the ways out
   (make bubblewrap work and restart, or turn the sandbox off for the
-  install). Its answer is offered for the session and remembered there, so
-  the session is asked once. The client may approve (the turn runs degraded),
+  install). An approval is offered for the session and remembered there, so
+  an approving session is asked once; a refusal is not remembered, and the
+  next turn asks again. The client may approve (the turn runs degraded),
   reject (the turn is marked Failed), or the question may time out or be
   interrupted.
 - **Unattended or delegated turns** — the turn is blocked and marked Failed,

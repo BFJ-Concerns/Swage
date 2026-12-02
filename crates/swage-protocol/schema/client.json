@@ -2468,7 +2468,7 @@
       ]
     },
     "HostSandboxResponse": {
-      "description": "Whether turns on this install can run in the sandbox, as the gateway\nfound when it started, and whether the install asks for it. A machine\nthat cannot sandbox leaves two ways out: make bubblewrap work and restart\nthe gateway, or turn the sandbox off for the install, a recorded\nrelaxation. Until one is taken, an attended session is asked once\nbefore its turns run without isolation, and an unattended turn fails.",
+      "description": "Whether turns on this install can run in the sandbox, as the gateway\nfound when it started, and whether the install asks for it. A machine\nthat cannot sandbox leaves two ways out: make bubblewrap work and restart\nthe gateway, or turn the sandbox off for the install, a recorded\nrelaxation. Until one is taken, an attended session is asked before its\nturns run without isolation and an approval holds for the rest of it,\nand an unattended turn fails — unless `allow_degraded_execution` lets\nturns run so without asking.",
       "properties": {
         "allow_degraded_execution": {
           "description": "Whether the install's configuration lets a turn whose sandbox cannot\nstart run without it, without asking anyone\n(`sandbox.allow_degraded_execution`).",

@@ -18,8 +18,10 @@ pub enum HostSandboxProblem {
 /// found when it started, and whether the install asks for it. A machine
 /// that cannot sandbox leaves two ways out: make bubblewrap work and restart
 /// the gateway, or turn the sandbox off for the install, a recorded
-/// relaxation. Until one is taken, an attended session is asked once
-/// before its turns run without isolation, and an unattended turn fails.
+/// relaxation. Until one is taken, an attended session is asked before its
+/// turns run without isolation and an approval holds for the rest of it,
+/// and an unattended turn fails — unless `allow_degraded_execution` lets
+/// turns run so without asking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct HostSandboxResponse {

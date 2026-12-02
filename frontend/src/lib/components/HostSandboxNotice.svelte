@@ -5,9 +5,10 @@
   bubblewrap work and restart the gateway, or run the install without the
   sandbox — the install's own Sandbox setting, saved here as it would be in
   Settings → Security and recorded as a relaxation. Until one is taken it
-  says what applies: a conversation whose sandbox is on asks once, for that
-  conversation, before its turns run unsandboxed — or runs them so without
-  asking where the install's configuration permits that.
+  says what applies: a conversation whose sandbox is on asks before its
+  turns run unsandboxed and remembers an approval for that conversation —
+  or runs them so without asking where the install's configuration permits
+  that.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -81,9 +82,9 @@
         Until then, this install's configuration lets a turn whose sandbox is on
         run without isolation, without asking.
       {:else}
-        Until then, a conversation whose sandbox is on asks once before its turns
-        run without isolation, and the answer holds for that conversation;
-        unattended work there fails.
+        Until then, a conversation whose sandbox is on asks before its turns run
+        without isolation, and an approval holds for the rest of that
+        conversation; unattended work there fails.
       {/if}
     </p>
     <div class="actions">

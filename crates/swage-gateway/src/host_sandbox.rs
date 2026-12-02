@@ -81,6 +81,19 @@ impl HostSandbox {
     }
 }
 
+/// What happens to a turn whose sandbox is on, on a machine that cannot
+/// sandbox, until a way out is taken: under the install's configuration
+/// that permits it, it runs without isolation unasked; otherwise an attended
+/// session is asked and an approval is remembered for it (a refusal is
+/// not), and an unattended turn fails.
+pub fn until_then(allow_degraded_execution: bool) -> &'static str {
+    if allow_degraded_execution {
+        "Until then, this install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking."
+    } else {
+        "Until then, a session whose sandbox is on is asked before its turns run without isolation, and an approval holds for the rest of that session; an unattended turn there fails."
+    }
+}
+
 /// What a person starting or checking the gateway is told about the
 /// sandbox: nothing where it runs or the install has turned it off;
 /// otherwise what stops it, the ways out, and what happens until one is
@@ -96,11 +109,7 @@ pub fn notice(response: &HostSandboxResponse) -> Option<String> {
         detail: detail.clone(),
     }
     .ways_out()?;
-    let until_then = if response.allow_degraded_execution {
-        "Until then, this install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking."
-    } else {
-        "Until then, a session whose sandbox is on is asked once before its turns run without isolation, and the answer holds for that session; an unattended turn there fails."
-    };
+    let until_then = until_then(response.allow_degraded_execution);
     Some(format!(
         "This machine cannot run the sandbox: {detail}\n{ways_out}\n{until_then}"
     ))
@@ -222,10 +231,10 @@ mod tests {
         let told = notice(&response(Some(HostSandboxProblem::Missing), true, false)).unwrap();
         assert!(told.contains("bwrap not found on PATH"), "{told}");
         assert!(told.contains("Install bubblewrap"), "{told}");
-        assert!(told.contains("holds for that session"), "{told}");
+        assert!(told.contains("an approval holds"), "{told}");
         let permitted = notice(&response(Some(HostSandboxProblem::Missing), true, true)).unwrap();
         assert!(permitted.contains("without asking"), "{permitted}");
-        assert!(!permitted.contains("is asked once"), "{permitted}");
+        assert!(!permitted.contains("is asked"), "{permitted}");
         assert!(notice(&response(Some(HostSandboxProblem::Missing), false, false)).is_none());
         assert!(notice(&response(None, true, false)).is_none());
     }
