@@ -793,6 +793,7 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
         ],
     )
     .await;
+    allow_tools_everywhere(&storage, &["delegate"]).await;
 
     let (status, granting_conversation) = http(&router, "POST", "/api/conversations").await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1469,6 +1470,29 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
     );
 }
 
+/// Allow `tools` as a person who has answered "everywhere" has. An
+/// unsandboxed workspace session asks before each call that can change
+/// something; these tests are about the location gate behind it.
+async fn allow_tools_everywhere(storage: &SqliteStorage, tools: &[&str]) {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    for tool in tools {
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: tool.to_string(),
+                    },
+                    remembered_for: RememberedFor::Everywhere,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+const FILE_WRITERS: &[&str] = &["file_write", "file_edit"];
+
 fn native_file_tools() -> Vec<Arc<dyn swage_tool::tool::Tool>> {
     vec![
         Arc::new(swage_gateway::tool::file_read::FileReadTool {
@@ -1636,6 +1660,7 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
     config.tools.permissions.require_approval.clear();
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config.clone(), native_file_tools()).await;
+    allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conversation) = http(&router, "POST", "/api/conversations").await;
     let id = conversation["id"].as_str().unwrap();
     attach_native_workspace(&storage, id, &project).await;
@@ -2148,6 +2173,7 @@ async fn reaching_tool_justification(name: &str) {
     let mut tools = native_file_tools();
     tools.push(Arc::new(swage_gateway::tool::file_edit::FileEditTool));
     let (router, addr, storage) = start_test_server_with_tools(provider, config, tools).await;
+    allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
     let id = conv["id"].as_str().unwrap();
     attach_native_workspace(&storage, id, &project).await;
@@ -2268,6 +2294,7 @@ async fn attended_repeated_reads(confident: bool) {
     config.tools.permissions.require_approval.clear();
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config, native_file_tools()).await;
+    allow_tools_everywhere(&storage, FILE_WRITERS).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
     let id = conv["id"].as_str().unwrap();
     attach_native_workspace(&storage, id, &project).await;
@@ -2412,6 +2439,7 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
             data_root,
         )
         .await;
+        allow_tools_everywhere(&storage, FILE_WRITERS).await;
         let (_, conversation) = http(&router, "POST", "/api/conversations").await;
         let id = conversation["id"].as_str().unwrap();
         attach_native_workspace(&storage, id, &project).await;

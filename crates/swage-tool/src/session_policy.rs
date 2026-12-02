@@ -27,7 +27,8 @@ pub enum TurnAttendance {
 pub enum CallEffect {
     /// Read, search or browse, including scrolling.
     Observe,
-    /// Can change state outside the conversation.
+    /// Can change state outside the conversation. Outside the sandbox a
+    /// session that asks reviews each such call.
     Act,
     /// Runs commands or code that the turn's sandbox confines. Outside the
     /// sandbox nothing confines it, so a session that asks reviews each call.
@@ -96,7 +97,9 @@ impl SessionPolicy {
         if !self.reviews_calls() || attendance == TurnAttendance::Unattended {
             return Ok(Allowed);
         }
-        let review = if effect == CallEffect::Run && !sandboxed && review == Allowed {
+        // Without the sandbox, every call that can change something is
+        // reviewed in a session that asks, not only commands and code.
+        let review = if effect != CallEffect::Observe && !sandboxed && review == Allowed {
             RequiresApproval {
                 timeout_secs: None,
                 timeout_policy: None,
@@ -302,12 +305,14 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_session_asks_about_commands_only_outside_the_sandbox() {
+    fn a_workspace_session_asks_about_every_change_only_outside_the_sandbox() {
         let workspace = policy(PermissionPreset::Workspace, false);
         let all = grants(&["*"], &[], &[]);
         assert!(!asks(check(workspace, &all, &SHELL, true)));
-        assert!(!asks(check(workspace, &all, &WRITE, false)));
+        assert!(!asks(check(workspace, &all, &WRITE, true)));
         assert!(asks(check(workspace, &all, &SHELL, false)));
+        assert!(asks(check(workspace, &all, &WRITE, false)));
+        assert!(!asks(check(workspace, &all, &READ, false)));
     }
 
     #[test]
