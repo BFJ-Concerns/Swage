@@ -98,7 +98,7 @@ async fn registered_value_masking_middleware(
     if !path.starts_with("/api/")
         || response
             .extensions()
-            .get::<crate::answer_masking::MaskedContextReport>()
+            .get::<crate::answer_masking::MaskedResponse>()
             .is_some()
         || owned_text
         || !is_json

@@ -294,12 +294,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         }
     };
 
-    if session
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("task_definition"))
-        .and_then(serde_json::Value::as_str)
-        .is_some()
+    if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(
             state,
             &config.experimentation,

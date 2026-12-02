@@ -374,6 +374,92 @@ async fn a_provider_credential_matching_session_effort_keeps_later_turns_usable(
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_matching_failed_keeps_both_conversation_lists_readable() {
+    use swage_protocol::client::conversation::{
+        RecentSessionsResponse, RecentSessionsSource, TurnState,
+    };
+
+    let provider = MockProvider::new(vec![StreamChunk::Error {
+        message: "fixture provider rejected the request".into(),
+    }]);
+    let (_, addr, storage) = start_test_server(provider).await;
+    let credential_dir = scratch_tempdir();
+    let credential_path = credential_dir.path().join("credential");
+    std::fs::write(&credential_path, "failed").unwrap();
+    let (status, credential) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/secrets",
+        Some(json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": credential_path,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{credential}");
+
+    let base = format!("http://{addr}");
+    let client = swage_client::http::GatewayClient::new(&base);
+    let (_, conversation) =
+        live_http_json(addr, reqwest::Method::POST, "/api/conversations", None).await;
+    let id = conversation["id"].as_str().unwrap();
+    let (mut writer, _reader) = connect_ws(addr, id).await;
+    ws_send(
+        &mut writer,
+        json!({"type": "send_message", "content": "One failed request"}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let activity = storage
+                .get_session_activity(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            if activity
+                .latest_turn
+                .is_some_and(|turn| turn.state == swage_storage::TurnState::Failed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider failure should reach the session record");
+
+    let conversations = client.list_conversations().await.unwrap();
+    assert_eq!(conversations.len(), 1);
+    let summary = &conversations[0];
+    assert_eq!(summary.latest_turn_state, Some(TurnState::Failed));
+    assert_eq!(
+        summary.opening_message.as_deref(),
+        Some("One [REDACTED_SECRET] request")
+    );
+    assert_eq!(summary.message_preview, summary.opening_message);
+
+    let response: RecentSessionsResponse = reqwest::get(format!("{base}/api/sessions"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response.entries.len(), 1);
+    let RecentSessionsSource::Conversation { session } = &response.entries[0].source else {
+        panic!("the recent list should contain the conversation");
+    };
+    assert_eq!(session.id, summary.id);
+    assert_eq!(session.latest_turn_state, Some(TurnState::Failed));
+    assert_eq!(session.message_preview, summary.message_preview);
+}
+
 /// Full conversation lifecycle through HTTP and WebSocket.
 ///
 /// Journey: Conversational Assistance

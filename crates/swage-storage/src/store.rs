@@ -22,11 +22,11 @@ use crate::model::{
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, RemovedSurfaceModule,
     Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
-    SessionListing, SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer,
-    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    SessionDispatchBounds, SessionListing, SessionVariable, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
 };
@@ -116,7 +116,16 @@ pub trait WorkspaceAttachmentStore: Send + Sync {
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError>;
+    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError> {
+        self.create_session_with_dispatch_bounds(session, SessionDispatchBounds::default())
+            .await
+    }
+
+    async fn create_session_with_dispatch_bounds(
+        &self,
+        session: NewSession,
+        dispatch_bounds: SessionDispatchBounds,
+    ) -> Result<Session, StorageError>;
     async fn get_session(&self, id: Uuid) -> Result<Option<Session>, StorageError>;
     /// List sessions in the topic ordered by updated_at DESC.
     async fn list_by_topic(&self, topic_id: Uuid) -> Result<Vec<Session>, StorageError>;
@@ -1946,7 +1955,11 @@ mod tests {
 
     #[async_trait]
     impl SessionStore for StubStorage {
-        async fn create_session(&self, _: NewSession) -> Result<Session, StorageError> {
+        async fn create_session_with_dispatch_bounds(
+            &self,
+            _: NewSession,
+            _: SessionDispatchBounds,
+        ) -> Result<Session, StorageError> {
             unimplemented!()
         }
         async fn get_session(&self, _: Uuid) -> Result<Option<Session>, StorageError> {

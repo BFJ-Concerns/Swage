@@ -13,27 +13,64 @@ use axum::{
     Extension,
     response::{IntoResponse, Response},
 };
+use serde::Serialize;
 use swage_core::secret_masking::{answer_key_candidates, mask_answer, mask_record_text};
-use swage_protocol::client::{context::TurnContextResponse, websocket::ServerEvent};
+use swage_protocol::client::{
+    conversation::{ConversationListResponse, RecentSessionsResponse, RecentSessionsSource},
+    websocket::ServerEvent,
+};
 use swage_storage::store::SecretStore;
 
-/// Marks a context response whose report was masked while still typed.
+/// Marks a response whose content was masked before serialisation.
 #[derive(Clone)]
-pub(crate) struct MaskedContextReport(());
+pub(crate) struct MaskedResponse(());
 
-pub(crate) fn context_response(
+pub(crate) fn typed_response<T: Serialize>(
     store: &dyn SecretStore,
-    mut response: TurnContextResponse,
+    mut response: T,
+    mask_content: impl FnOnce(&mut T, &[String]),
 ) -> Response {
-    swage_storage::mask_context_report(
-        &mut response.report,
-        &store.registered_secret_values().current(),
-    );
-    (
-        Extension(MaskedContextReport(())),
-        crate::error::Json(response),
-    )
-        .into_response()
+    let secrets = store.registered_secret_values().current();
+    if !secrets.is_empty() {
+        mask_content(&mut response, &secrets);
+    }
+    (Extension(MaskedResponse(())), crate::error::Json(response)).into_response()
+}
+
+pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, secrets: &[String]) {
+    for summary in &mut response.conversations {
+        for text in summary
+            .message_preview
+            .iter_mut()
+            .chain(&mut summary.opening_message)
+        {
+            mask_record_text(text, secrets);
+        }
+    }
+}
+
+pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secrets: &[String]) {
+    for entry in &mut response.entries {
+        let source_session = match &mut entry.source {
+            RecentSessionsSource::Conversation { session } => Some(session),
+            RecentSessionsSource::Schedule { message, .. } => {
+                mask_record_text(message, secrets);
+                None
+            }
+            RecentSessionsSource::WorkflowRun { label, .. } => {
+                if let Some(label) = label {
+                    mask_record_text(label, secrets);
+                }
+                None
+            }
+        };
+        for session in source_session.into_iter().chain(&mut entry.automated) {
+            mask_record_text(&mut session.topic_name, secrets);
+            if let Some(preview) = &mut session.message_preview {
+                mask_record_text(preview, secrets);
+            }
+        }
+    }
 }
 
 pub(crate) async fn server_event_text(

@@ -54,6 +54,7 @@ pub fn session(topic_id: Uuid) -> Session {
         topic_id,
         agent_id: FIXTURE_AGENT_ID.to_string(),
         origin: SessionOrigin::Direct,
+        dispatch_bounds: Default::default(),
         metadata: None,
         selected_model_id: None,
         active_workspace_attachment_id: None,

@@ -77,6 +77,7 @@ CREATE TABLE sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     metadata_json TEXT,
+    dispatch_bounds_json TEXT NOT NULL DEFAULT '{}',
     active_workspace_attachment_id TEXT REFERENCES workspace_attachments(id) ON DELETE SET NULL,
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',

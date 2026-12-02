@@ -7,7 +7,8 @@ use uuid::Uuid;
 use swage_core::{Effort, StorageError, secret_masking::mask_record_text};
 
 use crate::model::{
-    NewSession, Session, SessionActivity, SessionListing, SessionOrigin, SessionTurnActivity,
+    NewSession, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
+    SessionTurnActivity,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::SessionStore;
@@ -17,7 +18,8 @@ use crate::store::SessionStore;
 const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id, \
     sessions.metadata_json, sessions.selected_model_id, \
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
-    sessions.origin_kind, sessions.origin_source_id, sessions.archived_at";
+    sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
+    sessions.dispatch_bounds_json";
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -35,6 +37,10 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
     let origin_kind: String = row.get(8)?;
     let origin_source_id: Option<String> = row.get(9)?;
     let archived_at: Option<String> = row.get(10)?;
+    let dispatch_bounds_json: String = row.get(11)?;
+    let dispatch_bounds = serde_json::from_str(&dispatch_bounds_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, error.into())
+    })?;
 
     let origin = SessionOrigin::from_columns(
         &origin_kind,
@@ -49,6 +55,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
         topic_id: parse_uuid(&topic_id)?,
         agent_id,
         origin,
+        dispatch_bounds,
         metadata: parse_metadata(metadata_json.as_deref())?,
         selected_model_id,
         active_workspace_attachment_id: active_workspace_attachment_id
@@ -64,9 +71,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(11)?;
-    let latest_message: Option<String> = row.get(12)?;
-    let has_interrupted_turn: bool = row.get(13)?;
+    let last_activity: String = row.get(12)?;
+    let latest_message: Option<String> = row.get(13)?;
+    let has_interrupted_turn: bool = row.get(14)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -84,18 +91,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(16)?;
+    let has_processing_turn = row.get(17)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(14, 15)?,
+        latest_turn: read_turn(15, 16)?,
         active_turn: if has_processing_turn {
-            read_turn(17, 18)?
+            read_turn(18, 19)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(19)?,
+        opening_message: row.get(20)?,
         has_interrupted_turn,
         session,
     })
@@ -247,7 +254,13 @@ pub(super) fn mask_metadata(json: &mut String, secrets: &[String]) {
 
 #[async_trait]
 impl SessionStore for SqliteStorage {
-    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError> {
+    async fn create_session_with_dispatch_bounds(
+        &self,
+        session: NewSession,
+        dispatch_bounds: SessionDispatchBounds,
+    ) -> Result<Session, StorageError> {
+        let dispatch_bounds_json = serde_json::to_string(&dispatch_bounds)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let metadata_json = serialise_metadata(session.metadata.as_ref())
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(|conn| {
@@ -256,8 +269,8 @@ impl SessionStore for SqliteStorage {
             let now_str = now.to_rfc3339();
 
             conn.execute(
-                "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
+                "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
                 params![
                     id.to_string(),
                     session.topic_id.to_string(),
@@ -269,6 +282,7 @@ impl SessionStore for SqliteStorage {
                     &now_str,
                     session.origin.kind(),
                     session.origin.source_id().map(|id| id.to_string()),
+                    dispatch_bounds_json,
                 ],
             )?;
 
@@ -1222,6 +1236,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.metadata, Some(json!({"effort": "low"})));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_masking_preserves_dispatch_bounds_beside_opaque_content() {
+        use crate::store::SecretStore;
+        use serde_json::json;
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let bounds = SessionDispatchBounds {
+            agent_ids: vec!["parent".into(), "child".into()],
+            task_definition_ids: vec!["review".into()],
+            task_definition_id: Some("work".into()),
+            tools: Some(Vec::new()),
+        };
+        storage.registered_secret_values().replace(vec![
+            "agent_ids".into(),
+            "parent".into(),
+            "review".into(),
+            "work".into(),
+        ]);
+        let session = storage
+            .create_session_with_dispatch_bounds(
+                NewSession {
+                    metadata: Some(json!({"agent_ids": ["parent"], "detail": "please review"})),
+                    ..new_session(topic_id)
+                },
+                bounds.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.dispatch_bounds, bounds);
+        assert_eq!(
+            session.metadata,
+            Some(json!({
+                "[REDACTED_SECRET]": ["[REDACTED_SECRET]"],
+                "detail": "please [REDACTED_SECRET]"
+            }))
+        );
+
+        let updated = storage
+            .set_session_metadata(session.id, Some(json!({"detail": "next work"})))
+            .await
+            .unwrap();
+        assert_eq!(updated.dispatch_bounds, bounds);
+        assert_eq!(
+            updated.metadata,
+            Some(json!({"detail": "next [REDACTED_SECRET]"}))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

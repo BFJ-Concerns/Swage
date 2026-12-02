@@ -3747,12 +3747,17 @@ impl TopicStore for MockStorage {
 
 #[async_trait]
 impl SessionStore for MockStorage {
-    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError> {
+    async fn create_session_with_dispatch_bounds(
+        &self,
+        session: NewSession,
+        dispatch_bounds: swage_storage::SessionDispatchBounds,
+    ) -> Result<Session, StorageError> {
         let s = Session {
             id: Uuid::new_v4(),
             topic_id: session.topic_id,
             agent_id: session.agent_id,
             origin: session.origin,
+            dispatch_bounds,
             archived_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -12461,10 +12466,10 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
-        .create_session(NewSession {
-            metadata: dispatch_bound_metadata(&["upstream".to_string()]),
-            ..new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            new_session(topic.id),
+            swage_storage::SessionDispatchBounds::default().for_child("upstream"),
+        )
         .await
         .expect("create session");
     let session_id = session.id;
@@ -12786,23 +12791,15 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("list child sessions");
     assert_eq!(child_sessions.len(), 1, "expected one child session");
     assert_eq!(
-        child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(crate::turn::DISPATCH_BOUND_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![
-            serde_json::Value::String("upstream".into()),
-            serde_json::Value::String("gateway".into()),
-        ]),
+        child_sessions[0].dispatch_bounds.agent_ids,
+        ["upstream", "gateway"],
         "delegated child should persist its complete dispatch-bound lineage"
     );
     assert_eq!(
         child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("task_definition"))
-            .and_then(serde_json::Value::as_str),
+            .dispatch_bounds
+            .task_definition_id
+            .as_deref(),
         Some("strict-review"),
         "delegated child should persist its task definition for later turns"
     );
@@ -14364,13 +14361,16 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
-        .create_session(NewSession {
-            agent_id: "agent-a".into(),
-            metadata: Some(serde_json::json!({
-                WORKFLOW_CALL_TOOLS_METADATA_KEY: ["delegate"],
-            })),
-            ..new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            NewSession {
+                agent_id: "agent-a".into(),
+                ..new_session(topic.id)
+            },
+            swage_storage::SessionDispatchBounds {
+                tools: Some(vec!["delegate".into()]),
+                ..Default::default()
+            },
+        )
         .await
         .expect("create workflow worker session");
     let root_thread = ThreadStore::create(
@@ -14472,11 +14472,8 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
         .next()
         .expect("delegated child session");
     assert_eq!(
-        child_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(WORKFLOW_CALL_TOOLS_METADATA_KEY)),
-        Some(&serde_json::json!(["delegate"])),
+        child_session.dispatch_bounds.tools,
+        Some(vec!["delegate".into()]),
         "the delegated session must persist its caller's workflow tool bound"
     );
 
@@ -14640,6 +14637,12 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         })
         .await
         .expect("store task permission overlay");
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref()).replace(vec![
+        "dispatch_bound_agent_ids".into(),
+        "dispatch_bound_task_definition_ids".into(),
+        "gateway".into(),
+        "delegation-only".into(),
+    ]);
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -14752,12 +14755,12 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         .next()
         .expect("nested child session");
     assert_eq!(
-        nested_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(DISPATCH_BOUND_TASK_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![serde_json::Value::String("delegation-only".into())]),
+        nested_session.dispatch_bounds.agent_ids,
+        ["gateway", "agent-b"]
+    );
+    assert_eq!(
+        nested_session.dispatch_bounds.task_definition_ids,
+        ["delegation-only"],
         "the sender's task overlay must become a durable descendant bound"
     );
     let nested_thread = storage
@@ -16793,9 +16796,16 @@ async fn session_prompt_variants_are_recorded_at_the_start_of_the_first_turn() {
         })
         .await
         .unwrap();
-    let mut request = new_session(topic.id);
-    request.metadata = Some(serde_json::json!({"task_definition": "session-task"}));
-    let session = storage.create_session(request).await.unwrap();
+    let session = storage
+        .create_session_with_dispatch_bounds(
+            new_session(topic.id),
+            swage_storage::SessionDispatchBounds {
+                task_definition_id: Some("session-task".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     ThreadStore::create(
         storage.as_ref(),
         NewThread {

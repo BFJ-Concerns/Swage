@@ -6,14 +6,14 @@
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use uuid::Uuid;
 
 use swage_core::GatewayError;
-use swage_protocol::client::conversation::RecentSessionsResponse;
 
 use crate::{
+    answer_masking::{mask_conversation_list, mask_recent_sessions, typed_response},
     error::{ApiError, Json, Path},
     service::{
         ConversationBranchListResponse, ConversationDetail, ConversationResponse,
@@ -45,14 +45,16 @@ pub async fn create_conversation(
 /// `GET /api/conversations` — list all conversations.
 ///
 /// Returns 200 with `{ conversations: [...] }`.
-pub async fn list_conversations(
-    State(state): State<AppState>,
-) -> Result<Json<ConversationListResponse>, ApiError> {
+pub async fn list_conversations(State(state): State<AppState>) -> Result<Response, ApiError> {
     let config = state.active_config();
-    let svc = ConversationService::new(state.storage, state.topic_store)
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
         .with_config(config, state.config_root);
     let conversations = svc.list_conversations().await?;
-    Ok(Json(ConversationListResponse { conversations }))
+    Ok(typed_response(
+        state.storage.as_ref(),
+        ConversationListResponse { conversations },
+        mask_conversation_list,
+    ))
 }
 
 /// `GET /api/sessions` — the recent-sessions list across every scope.
@@ -62,7 +64,7 @@ pub async fn list_conversations(
 pub async fn list_recent_sessions(
     State(state): State<AppState>,
     Query(query): Query<RecentSessionsQuery>,
-) -> Result<Json<RecentSessionsResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let response = crate::recent_sessions::list_recent_sessions(
         &state,
         swage_storage::SessionListing {
@@ -72,7 +74,11 @@ pub async fn list_recent_sessions(
         },
     )
     .await?;
-    Ok(Json(response))
+    Ok(typed_response(
+        state.storage.as_ref(),
+        response,
+        mask_recent_sessions,
+    ))
 }
 
 /// `GET /api/conversations/:id` — get a conversation with full message history.
@@ -93,10 +99,14 @@ pub async fn get_conversation(
 pub async fn list_topic_sessions(
     State(state): State<AppState>,
     Path(topic_id): Path<Uuid>,
-) -> Result<Json<ConversationListResponse>, ApiError> {
-    let svc = ConversationService::new(state.storage, state.topic_store);
+) -> Result<Response, ApiError> {
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
     let conversations = svc.list_sessions_by_topic(topic_id).await?;
-    Ok(Json(ConversationListResponse { conversations }))
+    Ok(typed_response(
+        state.storage.as_ref(),
+        ConversationListResponse { conversations },
+        mask_conversation_list,
+    ))
 }
 
 /// `POST /api/topics/:topic_id/sessions` — create a session in a topic.

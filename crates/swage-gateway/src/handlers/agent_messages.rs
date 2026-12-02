@@ -115,25 +115,19 @@ async fn execute_external_delegate_message(
         &delegate_msg.recipient_agent_id,
     )
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let mut bound_agent_ids = match sender_turn_id {
-        Some(turn_id) => crate::turn::dispatch_bound_agent_ids_for_turn(&state, turn_id)
+    let bounds = match sender_turn_id {
+        Some(turn_id) => crate::turn::dispatch_bounds_for_turn(&state, turn_id)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?,
-        None => Vec::new(),
-    };
-    bound_agent_ids.push(delegate_msg.sender_agent_id.clone());
-    let bound_task_definition_ids = match sender_turn_id {
-        Some(turn_id) => crate::turn::dispatch_bound_task_definition_ids_for_turn(&state, turn_id)
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?,
-        None => Vec::new(),
-    };
+        None => Default::default(),
+    }
+    .for_child(&delegate_msg.sender_agent_id);
     let effective_target_resolved = crate::turn::apply_dispatch_bounds(
         &state,
         &topic.location(),
         topic_id,
         target_resolved.clone(),
-        &bound_agent_ids,
+        &bounds.agent_ids,
         &format!("delegated agent {:?}", delegate_msg.recipient_agent_id),
     )
     .await
@@ -141,17 +135,13 @@ async fn execute_external_delegate_message(
     let effective_target_resolved = crate::turn::apply_dispatch_task_bounds(
         &state,
         effective_target_resolved,
-        &bound_task_definition_ids,
+        &bounds.task_definition_ids,
         &format!("delegated agent {:?}", delegate_msg.recipient_agent_id),
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let mut session_metadata = crate::turn::dispatch_bound_metadata(&bound_agent_ids)
-        .expect("a delegated session always has at least its sender bound");
-    crate::turn::add_dispatch_bound_task_definition_ids(
-        &mut session_metadata,
-        &bound_task_definition_ids,
-    );
+    let effective_target_resolved =
+        crate::turn::apply_workflow_call_tools(effective_target_resolved, bounds.tools.as_deref());
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
 
     let active_workspace_attachment_id =
@@ -235,7 +225,8 @@ async fn execute_external_delegate_message(
             target_agent_config,
             target_context_transfer_config,
             Some(dispatcher_build.dispatcher),
-            session_metadata,
+            serde_json::json!({}),
+            bounds,
             tokio_util::sync::CancellationToken::new(),
             None,
             None,

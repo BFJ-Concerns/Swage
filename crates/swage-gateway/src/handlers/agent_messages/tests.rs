@@ -501,15 +501,7 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
         .await
         .expect("list child sessions");
     assert_eq!(child_sessions.len(), 1, "expected one child session");
-    assert_eq!(
-        child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(crate::turn::DISPATCH_BOUND_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![serde_json::Value::String("agent-a".into())]),
-        "external delegated child should persist its dispatching agent bound"
-    );
+    assert_eq!(child_sessions[0].dispatch_bounds.agent_ids, ["agent-a"]);
 
     let captured_requests = captured_requests.lock().unwrap();
     assert_eq!(captured_requests.len(), 2);
