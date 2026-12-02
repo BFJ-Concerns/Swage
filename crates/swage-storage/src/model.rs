@@ -352,6 +352,8 @@ pub struct Session {
     /// What opened the session. See [`SessionOrigin`].
     pub origin: SessionOrigin,
     pub dispatch_bounds: SessionDispatchBounds,
+    /// The selection the delegated child was created with, where it made one.
+    pub delegated_selection: Option<crate::DelegatedSelection>,
     /// Host-managed opaque metadata associated with the session.
     ///
     /// This stays outside prompt and WebSocket transport surfaces unless a
@@ -392,6 +394,13 @@ impl SessionDispatchBounds {
         }
         inherited
     }
+}
+
+/// Runtime records written atomically when a session opens.
+#[derive(Debug, Clone, Default)]
+pub struct SessionRuntime {
+    pub dispatch_bounds: SessionDispatchBounds,
+    pub delegated_selection: Option<crate::DelegatedSelection>,
 }
 
 /// A session as the recent-sessions list reads it: the row plus the

@@ -3747,17 +3747,18 @@ impl TopicStore for MockStorage {
 
 #[async_trait]
 impl SessionStore for MockStorage {
-    async fn create_session_with_dispatch_bounds(
+    async fn create_session_with_runtime(
         &self,
         session: NewSession,
-        dispatch_bounds: swage_storage::SessionDispatchBounds,
+        runtime: swage_storage::SessionRuntime,
     ) -> Result<Session, StorageError> {
         let s = Session {
             id: Uuid::new_v4(),
             topic_id: session.topic_id,
             agent_id: session.agent_id,
             origin: session.origin,
-            dispatch_bounds,
+            dispatch_bounds: runtime.dispatch_bounds,
+            delegated_selection: runtime.delegated_selection,
             archived_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -25650,7 +25651,7 @@ fn delegation_answer() -> Vec<StreamChunk> {
     ]
 }
 
-async fn continue_child_after_selection_change(invalid_pin: bool) {
+async fn continue_child_after_selection_change(invalid_pin: bool, registered: Option<&str>) {
     let _home = SwageHomeGuard::isolate();
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
@@ -25696,6 +25697,25 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         config,
     )
     .await;
+    if let Some(value) = registered {
+        let path = state.config_root.join("fixture-credential");
+        std::fs::write(&path, value).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": path,
+        }))
+        .unwrap();
+        crate::handlers::secrets::create_secret(
+            axum::extract::State(state.clone()),
+            crate::error::Json(request),
+        )
+        .await
+        .unwrap();
+    }
     storage
         .upsert_task_definition(swage_storage::NewTaskDefinition {
             id: "retained".into(),
@@ -25828,7 +25848,13 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         );
         drop(requests);
         let children = storage.list_sessions_by_agent_id("a").await.unwrap();
-        assert!(children.iter().any(|child| child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"] == "second"));
+        assert!(
+            children
+                .iter()
+                .filter_map(|child| child.delegated_selection.as_ref())
+                .filter_map(|selection| selection.model.as_ref())
+                .any(|model| model.provider_id == "second")
+        );
     }
     let child = storage
         .list_sessions_by_agent_id("a")
@@ -25836,35 +25862,45 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         .unwrap()
         .into_iter()
         .find(|child| {
-            child.metadata.as_ref().unwrap()["delegated_child_selection"]["model_id"] == "original"
+            child
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| selection.model_id == "original")
         })
         .unwrap();
-    assert_eq!(
-        child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"],
-        "test"
-    );
+    let selection = child.delegated_selection.as_ref().unwrap();
+    let model = selection.model.as_ref().unwrap();
+    assert_eq!(model.provider_id, "test");
+    assert_eq!(model.default_effort, Some(swage_core::Effort::Low));
     let turns = storage.list_by_session(child.id).await.unwrap();
     let turns = storage.list_turns_by_thread(turns[0].id).await.unwrap();
     assert_eq!(turns.len(), 2);
     for turn in turns {
+        assert_eq!(turn.state, TurnState::Completed);
         let snapshot: serde_json::Value =
             serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
         assert_eq!(
             snapshot["selection"]["model_id"], "original",
             "the actual child snapshot carries its fixed selection"
         );
+        assert_eq!(snapshot["selection"]["model"]["default_effort"], "low");
         assert_eq!(snapshot["selection"]["effort"]["requested"], "low");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_retains_model_and_effort_after_configuration_changes() {
-    continue_child_after_selection_change(false).await;
+    continue_child_after_selection_change(false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_continues_under_an_invalid_new_prompt_pin() {
-    continue_child_after_selection_change(true).await;
+    continue_child_after_selection_change(true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_matching_child_effort_preserves_creation_and_continuation() {
+    continue_child_after_selection_change(false, Some("low")).await;
 }
 
 async fn exercise_delegation_bound(
@@ -26128,7 +26164,6 @@ async fn delegated_child_effort_uses_selected_provider() {
         .unwrap()
         .pop()
         .unwrap_or_else(|| panic!("child did not start: {:?}", result.err()));
-    let metadata = child.metadata.unwrap();
     let expected = swage_core::resolve_effort(
         swage_core::Effort::High,
         &swage_provider::openai::OpenAiProvider::from_config(
@@ -26138,8 +26173,8 @@ async fn delegated_child_effort_uses_selected_provider() {
         .unwrap(),
     );
     assert_eq!(
-        metadata["delegated_child_selection"]["effort"],
-        serde_json::to_value(expected).unwrap(),
+        child.delegated_selection.unwrap().effort,
+        Some(expected),
         "retained effort must use the selected child provider adapter"
     );
     let bodies = bodies.lock().unwrap();

@@ -202,7 +202,7 @@ impl DelegationExecutor {
         target_context_transfer_config: swage_config::ContextTransferConfig,
         target_tool_dispatcher: Option<ToolDispatcher>,
         session_metadata: serde_json::Value,
-        dispatch_bounds: swage_storage::SessionDispatchBounds,
+        session_runtime: swage_storage::SessionRuntime,
         cancel_token: tokio_util::sync::CancellationToken,
         started_tx: Option<tokio::sync::oneshot::Sender<DetachedDelegation>>,
         existing_child: Option<DelegatedChildContinuation>,
@@ -248,7 +248,7 @@ impl DelegationExecutor {
             None => {
                 let session = self
                     .storage
-                    .create_session_with_dispatch_bounds(
+                    .create_session_with_runtime(
                         NewSession {
                             topic_id,
                             agent_id: target_agent_id.clone(),
@@ -264,7 +264,7 @@ impl DelegationExecutor {
                             metadata: Some(session_metadata),
                             active_workspace_attachment_id: None,
                         },
-                        dispatch_bounds,
+                        session_runtime,
                     )
                     .await?;
                 let thread = ThreadStore::create(
@@ -929,7 +929,11 @@ mod tests {
                 swage_config::ContextTransferConfig::default(),
                 None,
                 serde_json::json!({}),
-                swage_storage::SessionDispatchBounds::default().for_child("agent-a"),
+                swage_storage::SessionRuntime {
+                    dispatch_bounds: swage_storage::SessionDispatchBounds::default()
+                        .for_child("agent-a"),
+                    ..Default::default()
+                },
                 tokio_util::sync::CancellationToken::new(),
                 None,
                 None,
@@ -1012,7 +1016,11 @@ mod tests {
                 swage_config::ContextTransferConfig::default(),
                 None,
                 serde_json::json!({}),
-                swage_storage::SessionDispatchBounds::default().for_child("agent-a"),
+                swage_storage::SessionRuntime {
+                    dispatch_bounds: swage_storage::SessionDispatchBounds::default()
+                        .for_child("agent-a"),
+                    ..Default::default()
+                },
                 tokio_util::sync::CancellationToken::new(),
                 None,
                 None,

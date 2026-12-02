@@ -226,7 +226,10 @@ async fn execute_external_delegate_message(
             target_context_transfer_config,
             Some(dispatcher_build.dispatcher),
             serde_json::json!({}),
-            bounds,
+            swage_storage::SessionRuntime {
+                dispatch_bounds: bounds,
+                ..Default::default()
+            },
             tokio_util::sync::CancellationToken::new(),
             None,
             None,

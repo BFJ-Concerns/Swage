@@ -6,8 +6,9 @@ use uuid::Uuid;
 
 use swage_core::{Effort, StorageError, secret_masking::mask_record_text};
 
+use crate::DelegatedSelection;
 use crate::model::{
-    NewSession, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
+    NewSession, Session, SessionActivity, SessionListing, SessionOrigin, SessionRuntime,
     SessionTurnActivity,
 };
 use crate::sqlite::SqliteStorage;
@@ -19,7 +20,7 @@ const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id
     sessions.metadata_json, sessions.selected_model_id, \
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
     sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
-    sessions.dispatch_bounds_json";
+    sessions.dispatch_bounds_json, sessions.delegated_selection_json";
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -37,10 +38,11 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
     let origin_kind: String = row.get(8)?;
     let origin_source_id: Option<String> = row.get(9)?;
     let archived_at: Option<String> = row.get(10)?;
-    let dispatch_bounds_json: String = row.get(11)?;
-    let dispatch_bounds = serde_json::from_str(&dispatch_bounds_json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, error.into())
-    })?;
+    let dispatch_bounds = parse_json_column(&row.get::<_, String>(11)?, 11)?;
+    let delegated_selection = row
+        .get::<_, Option<String>>(12)?
+        .map(|json| parse_json_column(&json, 12))
+        .transpose()?;
 
     let origin = SessionOrigin::from_columns(
         &origin_kind,
@@ -56,7 +58,10 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
         agent_id,
         origin,
         dispatch_bounds,
-        metadata: parse_metadata(metadata_json.as_deref())?,
+        delegated_selection,
+        metadata: metadata_json
+            .map(|json| parse_json_column(&json, 3))
+            .transpose()?,
         selected_model_id,
         active_workspace_attachment_id: active_workspace_attachment_id
             .as_deref()
@@ -71,9 +76,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(12)?;
-    let latest_message: Option<String> = row.get(13)?;
-    let has_interrupted_turn: bool = row.get(14)?;
+    let last_activity: String = row.get(13)?;
+    let latest_message: Option<String> = row.get(14)?;
+    let has_interrupted_turn: bool = row.get(15)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -91,18 +96,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(17)?;
+    let has_processing_turn = row.get(18)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(15, 16)?,
+        latest_turn: read_turn(16, 17)?,
         active_turn: if has_processing_turn {
-            read_turn(18, 19)?
+            read_turn(19, 20)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(20)?,
+        opening_message: row.get(21)?,
         has_interrupted_turn,
         session,
     })
@@ -184,29 +189,34 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
-fn parse_metadata(metadata_json: Option<&str>) -> rusqlite::Result<Option<serde_json::Value>> {
-    metadata_json
-        .map(|json| {
-            serde_json::from_str(json).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })
-        })
-        .transpose()
+fn parse_json_column<T: serde::de::DeserializeOwned>(
+    json: &str,
+    column: usize,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, error.into())
+    })
 }
 
-fn serialise_metadata(
-    metadata: Option<&serde_json::Value>,
-) -> Result<Option<String>, rusqlite::Error> {
-    metadata
-        .map(|value| {
-            serde_json::to_string(value)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-        })
+fn serialise_optional<T: serde::Serialize>(
+    value: Option<&T>,
+) -> Result<Option<String>, StorageError> {
+    value
+        .map(serde_json::to_string)
         .transpose()
+        .map_err(|error| StorageError::QueryFailed(error.to_string()))
+}
+
+pub(super) fn mask_delegated_selection(json: &mut String, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    if let Ok(mut selection) = serde_json::from_str::<DelegatedSelection>(json) {
+        selection.mask_content(secrets);
+        *json = serde_json::to_string(&selection).expect("delegated selection serialises");
+    } else {
+        mask_record_text(json, secrets);
+    }
 }
 
 /// Keep the recognised effort in the host-managed session envelope while
@@ -254,23 +264,23 @@ pub(super) fn mask_metadata(json: &mut String, secrets: &[String]) {
 
 #[async_trait]
 impl SessionStore for SqliteStorage {
-    async fn create_session_with_dispatch_bounds(
+    async fn create_session_with_runtime(
         &self,
         session: NewSession,
-        dispatch_bounds: SessionDispatchBounds,
+        runtime: SessionRuntime,
     ) -> Result<Session, StorageError> {
-        let dispatch_bounds_json = serde_json::to_string(&dispatch_bounds)
+        let dispatch_bounds_json = serde_json::to_string(&runtime.dispatch_bounds)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        let metadata_json = serialise_metadata(session.metadata.as_ref())
-            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let selection_json = serialise_optional(runtime.delegated_selection.as_ref())?;
+        let metadata_json = serialise_optional(session.metadata.as_ref())?;
         self.with_conn(|conn| {
             let id = Uuid::new_v4();
             let now = Utc::now();
             let now_str = now.to_rfc3339();
 
             conn.execute(
-                "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
+                "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json, delegated_selection_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id.to_string(),
                     session.topic_id.to_string(),
@@ -283,6 +293,7 @@ impl SessionStore for SqliteStorage {
                     session.origin.kind(),
                     session.origin.source_id().map(|id| id.to_string()),
                     dispatch_bounds_json,
+                    selection_json,
                 ],
             )?;
 
@@ -493,8 +504,7 @@ impl SessionStore for SqliteStorage {
         id: Uuid,
         metadata: Option<serde_json::Value>,
     ) -> Result<Session, StorageError> {
-        let metadata_json = serialise_metadata(metadata.as_ref())
-            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let metadata_json = serialise_optional(metadata.as_ref())?;
         let affected = self
             .with_conn(move |conn| {
                 let now_str = Utc::now().to_rfc3339();
@@ -1244,7 +1254,7 @@ mod tests {
         use serde_json::json;
 
         let (storage, topic_id) = make_storage_with_topic().await;
-        let bounds = SessionDispatchBounds {
+        let bounds = crate::SessionDispatchBounds {
             agent_ids: vec!["parent".into(), "child".into()],
             task_definition_ids: vec!["review".into()],
             task_definition_id: Some("work".into()),
@@ -1284,6 +1294,102 @@ mod tests {
             updated.metadata,
             Some(json!({"detail": "next [REDACTED_SECRET]"}))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_selection_keeps_runtime_settings_and_masks_its_content() {
+        use crate::store::SecretStore;
+        use serde_json::json;
+        use swage_core::{EffortCapability, EffortControl, ResolvedEffort};
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        storage.registered_secret_values().replace(vec![
+            "medium".into(),
+            "levels".into(),
+            "model".into(),
+            "1200".into(),
+        ]);
+        let session = storage
+            .create_session_with_runtime(
+                NewSession {
+                    metadata: Some(json!({"opaque": {"model": "medium"}})),
+                    ..new_session(topic_id)
+                },
+                SessionRuntime {
+                    delegated_selection: Some(DelegatedSelection {
+                        model_key: "model".into(),
+                        model_id: "fixture".into(),
+                        model: Some(swage_config::ModelEndpointConfig {
+                            model_id: "fixture".into(),
+                            default_effort: Some(Effort::Medium),
+                            capabilities: swage_config::ModelCapabilitiesConfig {
+                                effort: Some(EffortCapability::Levels {
+                                    levels: vec![Effort::Medium],
+                                    can_disable: false,
+                                }),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                        preset: Some(swage_config::GenerationPresetConfig {
+                            max_tokens: Some(1200),
+                            temperature: None,
+                            stop_sequences: vec!["stop medium".into()],
+                            metadata: Some(json!({"model": "medium", "tokens": 1200})),
+                        }),
+                        effort: Some(ResolvedEffort {
+                            requested: Effort::Medium,
+                            control: EffortControl::Level {
+                                level: Effort::Medium,
+                            },
+                            clamped_to: None,
+                            note: Some("note about medium".into()),
+                        }),
+                        prompt: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session.metadata,
+            Some(json!({"opaque": {"[REDACTED_SECRET]": "[REDACTED_SECRET]"}}))
+        );
+        let selection = session.delegated_selection.as_ref().unwrap();
+        assert_eq!(selection.model_key, "model");
+        let model = selection.model.as_ref().unwrap();
+        assert_eq!(model.default_effort, Some(Effort::Medium));
+        assert_eq!(
+            model.capabilities.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Medium],
+                can_disable: false,
+            })
+        );
+        let effort = selection.effort.as_ref().unwrap();
+        assert_eq!(
+            effort.control,
+            EffortControl::Level {
+                level: Effort::Medium
+            }
+        );
+        assert_eq!(effort.note.as_deref(), Some("note about [REDACTED_SECRET]"));
+        let preset = selection.preset.as_ref().unwrap();
+        assert_eq!(preset.max_tokens, Some(1200));
+        assert_eq!(preset.stop_sequences, ["stop [REDACTED_SECRET]"]);
+        assert_eq!(
+            preset.metadata,
+            Some(json!({
+                "[REDACTED_SECRET]": "[REDACTED_SECRET]", "tokens": "[REDACTED_SECRET]"
+            }))
+        );
+
+        let updated = storage
+            .set_session_metadata(session.id, None)
+            .await
+            .unwrap();
+        assert_eq!(updated.delegated_selection, session.delegated_selection);
     }
 
     #[tokio::test(flavor = "multi_thread")]

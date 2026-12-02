@@ -24,6 +24,10 @@ pub(super) fn install(conn: &Connection, values: &RegisteredSecretValues) -> rus
         ),
         ("swage_mask_session_metadata", super::session::mask_metadata),
         (
+            "swage_mask_delegated_selection",
+            super::session::mask_delegated_selection,
+        ),
+        (
             "swage_mask_attachments",
             crate::message_attachments::mask_attachment_record,
         ),
@@ -80,6 +84,7 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         | ("thread_branches", "created_at") => None,
         ("messages" | "turn_queue", "attachments") => Some("swage_mask_attachments"),
         ("sessions", "metadata_json") => Some("swage_mask_session_metadata"),
+        ("sessions", "delegated_selection_json") => Some("swage_mask_delegated_selection"),
         ("context_snapshots", "report_json") => Some("swage_mask_context_snapshot"),
         _ => Some("swage_mask"),
     }

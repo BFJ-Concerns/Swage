@@ -13,6 +13,7 @@ workspace = true
 test-fixtures = []
 
 [dependencies]
+swage-config = { path = "../swage-config" }
 swage-core = { path = "../swage-core" }
 swage-protocol = { path = "../swage-protocol" }
 serde = { workspace = true }

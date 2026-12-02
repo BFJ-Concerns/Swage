@@ -8,6 +8,8 @@ pub use message_attachments::mask_message_attachments;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
+mod session_selection;
+pub use session_selection::{DelegatedSelection, SelectionReason, VariantDecision};
 pub mod sqlite;
 pub mod store;
 
@@ -37,7 +39,7 @@ pub use model::{
     ProviderRoundRecord, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
     ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus,
     SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
-    SessionPolicy, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
+    SessionPolicy, SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
     TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
