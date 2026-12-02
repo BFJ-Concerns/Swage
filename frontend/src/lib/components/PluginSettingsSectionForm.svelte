@@ -3,7 +3,9 @@
   declared default (text, a checkbox, a whole number), read from the gateway
   for the revision serving and saved back as the whole section against that
   revision. A save the gateway refuses — a value outside the declaration, or
-  a revision that no longer serves — says why and keeps the edits.
+  a revision that no longer serves — says why and keeps the edits. An edit
+  made while a save is in flight is kept rather than replaced by the values
+  that save stored.
 -->
 <script lang="ts">
   import { getPluginSettingsSection, savePluginSettingsSection } from "../api/plugins";
@@ -23,6 +25,9 @@
   let error = $state<string | null>(null);
   let saved = $state(false);
   let loadGeneration = 0;
+  // Counts the person's edits, so a save's answer knows whether the form
+  // still shows what it sent.
+  let edits = 0;
 
   const fields = $derived(Object.entries(section.fields));
   // The panel hands a fresh summary after any change to the plugin, such as
@@ -55,6 +60,7 @@
 
   function setValue(field: string, value: PluginSettingValue) {
     values = { ...values, [field]: value };
+    edits += 1;
     saved = false;
   }
 
@@ -72,11 +78,14 @@
     saving = true;
     error = null;
     saved = false;
+    const submitted = edits;
     try {
       const stored = await savePluginSettingsSection(plugin, section.name, { revision, values });
       revision = stored.revision;
-      values = { ...stored.values };
-      saved = true;
+      if (edits === submitted) {
+        values = { ...stored.values };
+        saved = true;
+      }
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to save the plugin's settings.";
     } finally {
