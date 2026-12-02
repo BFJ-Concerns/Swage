@@ -286,6 +286,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/plugins/{name}/enablement",
             put(handlers::plugins::set_plugin_enablement),
         )
+        .route(
+            "/api/plugins/{name}/settings/{section}",
+            get(handlers::plugins::get_plugin_settings_section)
+                .put(handlers::plugins::save_plugin_settings_section),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}",
+            post(handlers::plugins::invoke_reply_control),
+        )
         .route("/api/turn-graph", get(handlers::turn_graph::get_turn_graph))
         .route(
             "/api/turn-graph/revisions",

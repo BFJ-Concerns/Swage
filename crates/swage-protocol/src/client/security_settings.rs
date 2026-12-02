@@ -31,7 +31,7 @@ pub enum SettingsScope {
     /// surface neither reads nor writes it.
     Agent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         topic_id: Option<Uuid>,
         agent_id: String,
     },
@@ -93,20 +93,20 @@ pub struct EffectiveSecurityChecks {
 #[ts(optional_fields = nullable)]
 pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub sandbox_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub sandbox_network: Option<SandboxNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub require_approval: Option<Vec<RequireApprovalEntry>>,
     /// Install scope only; a topic's request carrying it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub access_gate: Option<AccessGateMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub permission_preset: Option<PermissionPreset>,
 }
 
@@ -134,21 +134,21 @@ pub struct SaveSecuritySettingsRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_override"
     )]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub sandbox_enabled: Option<Option<bool>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_override"
     )]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub sandbox_network: Option<Option<SandboxNetwork>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_override"
     )]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub require_approval: Option<Option<Vec<RequireApprovalEntry>>>,
     /// Install scope only; a topic's request carrying it is refused.
     #[serde(
@@ -156,14 +156,14 @@ pub struct SaveSecuritySettingsRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_override"
     )]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub access_gate: Option<Option<AccessGateMode>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_override"
     )]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub permission_preset: Option<Option<PermissionPreset>>,
 }
 

@@ -388,7 +388,7 @@ export function createConversationStore(): ConversationStore {
         timestamp: message.timestamp,
         turn_state: message.failure_message ? "failed" : "pending",
         ...(message.thread_id === undefined ? {} : { thread_id: message.thread_id }),
-        ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+        ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
       }, conversationId);
     },
 
@@ -401,7 +401,7 @@ export function createConversationStore(): ConversationStore {
         ...(message.thread_id === undefined ? {} : { thread_id: message.thread_id }),
         ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
         ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
-        ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+        ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
       }, conversationId);
     },
 
@@ -473,7 +473,7 @@ export function createConversationStore(): ConversationStore {
         ...(message.turn_id === undefined || message.turn_id === null
           ? {}
           : { turn_id: message.turn_id }),
-        ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+        ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
         // The wire tool-call view narrows to the display view the same way
         // the conversation API's fetch does.
         ...(message.tool_calls.length === 0

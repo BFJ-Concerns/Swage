@@ -747,7 +747,9 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockImplementation(async (overrides) => {
       reading.overrides = JSON.parse(JSON.stringify(overrides));
-      reading.effective = { ...reading.effective, ...reading.overrides };
+      // An override left unset (absent or null) leaves the effective value.
+      const set = Object.fromEntries(Object.entries(reading.overrides).filter(([, value]) => value != null));
+      reading.effective = { ...reading.effective, ...set };
       return JSON.parse(JSON.stringify(reading));
     });
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });

@@ -244,6 +244,7 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "location",
             "site",
             "unsandboxed",
+            "unrestricted",
         ],
         // context_transfer is a dynamic sub-table — field-level validation
         // skipped for its contents, same as pricing.models.
@@ -360,7 +361,7 @@ fn check_field_type(
         // [hitl] — human-in-the-loop settings
         ("hitl", "timeout") => ("integer", matches!(value, Value::Integer(_))),
         ("hitl", "timeout_policy") => ("string", matches!(value, Value::String(_))),
-        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
+        ("hitl", "tool_call" | "location" | "site" | "unsandboxed" | "unrestricted") => {
             ("table", matches!(value, Value::Table(_)))
         }
         // [communication] — inter-agent messaging settings
@@ -686,7 +687,7 @@ fn check_field_semantics(
                 ));
             }
         }
-        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
+        ("hitl", "tool_call" | "location" | "site" | "unsandboxed" | "unrestricted") => {
             if let Value::Table(table) = value {
                 problems.extend(validate_question_timer_table(table, file_path, field_path));
             }

@@ -1,12 +1,16 @@
-//! Installed plugins (`/api/plugins`): listing them, installing a package and
-//! enabling one for the install or a topic.
+//! Installed plugins (`/api/plugins`): listing them, installing a package,
+//! enabling one for the install or a topic and keeping its settings; and a
+//! plugin's control invoked on a conversation's reply.
 
 use axum::extract::State;
 
 use swage_core::GatewayError;
+use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
-    InstallPluginRequest, PluginEnablementRequest, PluginListResponse, PluginSummary,
+    InstallPluginRequest, InvokeReplyControlRequest, PluginEnablementRequest, PluginListResponse,
+    PluginSettingsSectionValues, PluginSummary, ReplyControlResult,
 };
+use uuid::Uuid;
 
 use crate::{
     error::{ApiError, Json, Path},
@@ -69,6 +73,63 @@ pub async fn set_plugin_enablement(
     Ok(Json(summary))
 }
 
+/// `GET /api/plugins/{name}/settings/{section}` — a settings section's
+/// values as the serving revision reads them, with that revision.
+pub async fn get_plugin_settings_section(
+    State(state): State<AppState>,
+    Path((name, section)): Path<(String, String)>,
+) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
+    state
+        .plugins
+        .settings_section_values(&name, &section)
+        .map(Json)
+        .map_err(plugin_service_error)
+}
+
+/// `PUT /api/plugins/{name}/settings/{section}` — replace a settings
+/// section's values, edited against the revision the body names.
+pub async fn save_plugin_settings_section(
+    State(state): State<AppState>,
+    Path((name, section)): Path<(String, String)>,
+    Json(values): Json<PluginSettingsSectionValues>,
+) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
+    state
+        .plugins
+        .save_settings_section(&name, &section, values)
+        .await
+        .map(Json)
+        .map_err(plugin_service_error)
+}
+
+/// `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}`
+/// — run a plugin's control on an assistant reply of the conversation.
+pub async fn invoke_reply_control(
+    State(state): State<AppState>,
+    Path((session_id, message_id, plugin, control)): Path<(Uuid, Uuid, String, String)>,
+    Json(request): Json<InvokeReplyControlRequest>,
+) -> Result<Json<ReplyControlResult>, ApiError> {
+    use crate::plugin::reply_control::{ReplyControlCall, ReplyControlError, invoke};
+    invoke(
+        &state,
+        ReplyControlCall {
+            session_id,
+            message_id,
+            plugin: &plugin,
+            control: &control,
+            request,
+        },
+    )
+    .await
+    .map(Json)
+    .map_err(|error| match error {
+        ReplyControlError::NotFound(entity, id) => ApiError::not_found_str(entity, &id),
+        ReplyControlError::Refused(message) => ApiError::validation(message),
+        ReplyControlError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
+        ReplyControlError::Failed(message) => ApiError::new(ErrorCode::RuntimeError, message),
+        ReplyControlError::Internal(message) => ApiError::internal(message),
+    })
+}
+
 fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
     use crate::plugin::PluginServiceError;
     match error {
@@ -76,5 +137,6 @@ fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
         PluginServiceError::NotFound(name) => ApiError::not_found_str("plugin", &name),
         PluginServiceError::Storage(error) => ApiError::from(GatewayError::Storage(error)),
         PluginServiceError::Unrecorded(message) => ApiError::internal(message),
+        PluginServiceError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
     }
 }

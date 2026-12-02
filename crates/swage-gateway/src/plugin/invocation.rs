@@ -1,0 +1,194 @@
+//! Ownership of a plugin invocation from admission through its last account write.
+
+use std::sync::OnceLock;
+
+use async_trait::async_trait;
+use swage_plugin::HostCallFailure;
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Default)]
+pub(crate) struct PluginInvocations {
+    shutdown: CancellationToken,
+    active: TaskTracker,
+}
+
+impl PluginInvocations {
+    pub fn begin(
+        &self,
+        plugin: &str,
+        session_id: Option<Uuid>,
+    ) -> Result<InvocationLifetime, HostCallFailure> {
+        // Register before checking admission. A concurrent drain either sees
+        // this ticket or has already closed admission.
+        let admission = self.active.token();
+        if self.shutdown.is_cancelled() {
+            return Err(interrupted("the gateway is shutting down"));
+        }
+        Ok(InvocationLifetime {
+            id: Uuid::new_v4(),
+            plugin: plugin.to_owned(),
+            session_id,
+            stop: self.shutdown.child_token(),
+            shutdown: self.shutdown.clone(),
+            reason: OnceLock::new(),
+            effects: TaskTracker::new(),
+            admission,
+        })
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.cancel();
+        self.active.close();
+    }
+
+    pub async fn drained(&self) {
+        self.active.wait().await;
+    }
+}
+
+pub(crate) struct InvocationLifetime {
+    pub id: Uuid,
+    pub plugin: String,
+    pub session_id: Option<Uuid>,
+    stop: CancellationToken,
+    shutdown: CancellationToken,
+    reason: OnceLock<String>,
+    effects: TaskTracker,
+    // The action holds its admission until it has written its own ending.
+    admission: TaskTrackerToken,
+}
+
+impl Drop for InvocationLifetime {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl InvocationLifetime {
+    pub fn interrupt(&self, reason: String) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        self.reason.get_or_init(|| reason);
+        self.stop.cancel();
+    }
+
+    pub fn interruption(&self) -> Option<&str> {
+        self.reason.get().map(String::as_str).or_else(|| {
+            self.shutdown
+                .is_cancelled()
+                .then_some("the gateway is shutting down")
+        })
+    }
+
+    /// Run an effect and its accounting on an owned task. Dropping the caller
+    /// stops the work. Its settlement can still finish, and `finish` joins it.
+    pub async fn effect<E: InvocationEffect>(
+        &self,
+        mut effect: E,
+    ) -> Result<E::Output, HostCallFailure> {
+        let pending = self.effects.token();
+        if self.effects.is_closed() {
+            return Err(interrupted("the invocation has ended"));
+        }
+        let stop = self.execution_token();
+        let _on_drop = stop.clone().drop_guard();
+        let call = InvocationCall {
+            invocation_id: self.id,
+            call_id: Uuid::new_v4(),
+            plugin: self.plugin.clone(),
+            session_id: self.session_id,
+        };
+        // Settlement still belongs to the gateway drain if the execution
+        // holding the lifetime disappears before it can call finish().
+        let admission = self.admission.clone();
+        tokio::spawn(async move {
+            let _tickets = (pending, admission);
+            let result = tokio::select! {
+                biased;
+                () = stop.cancelled() => Err(EffectError::Interrupted),
+                result = effect.run(&call) => result.map_err(EffectError::Failed),
+            };
+            effect.settle(&call, &result).await?;
+            result.map_err(|error| match error {
+                EffectError::Interrupted => interrupted("the plugin call was interrupted"),
+                EffectError::Failed(error) => error,
+            })
+        })
+        .await
+        .map_err(|error| HostCallFailure {
+            name: "HostUnavailableError".into(),
+            message: format!("the plugin effect stopped: {error}"),
+        })?
+    }
+
+    /// Hold the invocation open for work that settles off the effect path —
+    /// a call the handler awaits directly, whose account may be written
+    /// after the handler is gone. `finish` and the gateway drain wait for
+    /// every ticket to drop.
+    pub fn settlement_ticket(&self) -> SettlementTicket {
+        SettlementTicket {
+            _effect: self.effects.token(),
+            _admission: self.admission.clone(),
+        }
+    }
+
+    /// A child for an execution engine or wait that accepts a cancellation token.
+    pub fn execution_token(&self) -> CancellationToken {
+        self.stop.child_token()
+    }
+
+    /// Seal admission and join every admitted effect's settlement before
+    /// taking the action account or releasing its resources.
+    pub async fn finish(&self) -> Option<&str> {
+        self.effects.close();
+        self.stop.cancel();
+        self.effects.wait().await;
+        self.interruption()
+    }
+}
+
+/// Keeps an invocation's settlement open; see
+/// [`InvocationLifetime::settlement_ticket`].
+pub(crate) struct SettlementTicket {
+    _effect: TaskTrackerToken,
+    _admission: TaskTrackerToken,
+}
+
+pub(crate) struct InvocationCall {
+    pub invocation_id: Uuid,
+    pub call_id: Uuid,
+    pub plugin: String,
+    pub session_id: Option<Uuid>,
+}
+
+pub(crate) enum EffectError {
+    Interrupted,
+    Failed(HostCallFailure),
+}
+
+/// `run` may be dropped at any await. Keep child execution handles on the
+/// effect so `settle` can reap them and record the outcome before returning.
+/// An interruption before the first poll also goes through `settle`.
+#[async_trait]
+pub(crate) trait InvocationEffect: Send + 'static {
+    type Output: Send + Sync;
+
+    async fn run(&mut self, call: &InvocationCall) -> Result<Self::Output, HostCallFailure>;
+    async fn settle(
+        &mut self,
+        call: &InvocationCall,
+        result: &Result<Self::Output, EffectError>,
+    ) -> Result<(), HostCallFailure>;
+}
+
+pub(crate) fn interrupted(message: &str) -> HostCallFailure {
+    HostCallFailure {
+        name: "InterruptedError".into(),
+        message: message.into(),
+    }
+}

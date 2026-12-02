@@ -37,7 +37,7 @@ fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     })
 }
 
-fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
+pub(super) fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .map_err(|e| {
@@ -113,12 +113,12 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
 
     let tool_arguments = tool_arguments_text
         .as_deref()
-        .map(|t| parse_json(t, 6))
+        .map(|t| parse_json(t, 8))
         .transpose()?;
 
     let context = context_text
         .as_deref()
-        .map(|t| parse_json(t, 9))
+        .map(|t| parse_json(t, 11))
         .transpose()?;
 
     Ok(ApprovalRequest {
@@ -137,9 +137,9 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
         hook_name,
         prompt,
         context,
-        state: parse_str(&state_str, 10)?,
+        state: parse_str(&state_str, 12)?,
         timeout_at: timeout_at_str.as_deref().map(parse_dt).transpose()?,
-        timeout_policy: parse_str(&timeout_policy_str, 12)?,
+        timeout_policy: parse_str(&timeout_policy_str, 14)?,
         decision_reason,
         created_at: parse_dt(&created_at_str)?,
         decided_at: decided_at_str.as_deref().map(parse_dt).transpose()?,
@@ -178,6 +178,39 @@ fn row_to_remembered_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredR
 // ---------------------------------------------------------------------------
 // ApprovalStore
 // ---------------------------------------------------------------------------
+
+fn store_remembered_answer(
+    conn: &rusqlite::Connection,
+    answer: RememberedAnswer,
+    approval_id: Option<Uuid>,
+) -> rusqlite::Result<StoredRememberedAnswer> {
+    let subject_text = to_json_text(&answer.subject)?;
+    let (session_id, topic_id) = match answer.remembered_for {
+        RememberedFor::Session { session_id } => (Some(session_id.to_string()), None),
+        RememberedFor::Topic { topic_id } => (None, Some(topic_id.to_string())),
+        RememberedFor::Everywhere => (None, None),
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO remembered_answers
+         (id, subject, session_id, topic_id, approval_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            Uuid::new_v4().to_string(),
+            &subject_text,
+            &session_id,
+            &topic_id,
+            approval_id.map(|id| id.to_string()),
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    conn.query_row(
+        "SELECT id, subject, session_id, topic_id, approval_id, created_at
+         FROM remembered_answers
+         WHERE subject = ?1 AND session_id IS ?2 AND topic_id IS ?3",
+        params![&subject_text, &session_id, &topic_id],
+        row_to_remembered_answer,
+    )
+}
 
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
@@ -262,6 +295,63 @@ impl ApprovalStore for SqliteStorage {
                 row_to_approval,
             )
             .optional()
+        })
+        .await
+    }
+
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        self.with_conn(|conn| {
+            super::session_question::while_pending(conn, session_id, id, |_| Ok(()))
+        })
+        .await
+    }
+
+    async fn decide_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        use crate::model::SessionQuestionDecision;
+
+        self.with_conn(move |conn| {
+            super::session_question::while_pending(conn, session_id, id, |tx| {
+                let (outcome, reason) = match decision {
+                    SessionQuestionDecision::Reject { reason } => (ApprovalState::Rejected, reason),
+                    SessionQuestionDecision::AllowPreset {
+                        preset,
+                        remember,
+                        reason,
+                    } => {
+                        if let Some(answer) = remember {
+                            store_remembered_answer(tx, answer, Some(id))?;
+                        }
+                        tx.execute(
+                            "UPDATE sessions SET permission_preset = ?1 WHERE id = ?2",
+                            params![
+                                super::session::preset_column(preset),
+                                session_id.to_string()
+                            ],
+                        )?;
+                        (ApprovalState::Approved, reason)
+                    }
+                };
+                tx.execute(
+                    "UPDATE approval_requests
+                     SET state = ?1, decision_reason = ?2, decided_at = ?3 WHERE id = ?4",
+                    params![
+                        outcome.to_string(),
+                        reason,
+                        Utc::now().to_rfc3339(),
+                        id.to_string()
+                    ],
+                )?;
+                Ok(())
+            })
         })
         .await
     }
@@ -367,35 +457,8 @@ impl ApprovalStore for SqliteStorage {
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
     ) -> Result<StoredRememberedAnswer, StorageError> {
-        self.with_conn(move |conn| {
-            let subject_text = to_json_text(&answer.subject)?;
-            let (session_id, topic_id) = match answer.remembered_for {
-                RememberedFor::Session { session_id } => (Some(session_id.to_string()), None),
-                RememberedFor::Topic { topic_id } => (None, Some(topic_id.to_string())),
-                RememberedFor::Everywhere => (None, None),
-            };
-            conn.execute(
-                "INSERT OR IGNORE INTO remembered_answers
-                 (id, subject, session_id, topic_id, approval_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    Uuid::new_v4().to_string(),
-                    &subject_text,
-                    &session_id,
-                    &topic_id,
-                    approval_id.map(|id| id.to_string()),
-                    Utc::now().to_rfc3339(),
-                ],
-            )?;
-            conn.query_row(
-                "SELECT id, subject, session_id, topic_id, approval_id, created_at
-                 FROM remembered_answers
-                 WHERE subject = ?1 AND session_id IS ?2 AND topic_id IS ?3",
-                params![&subject_text, &session_id, &topic_id],
-                row_to_remembered_answer,
-            )
-        })
-        .await
+        self.with_conn(move |conn| store_remembered_answer(conn, answer, approval_id))
+            .await
     }
 
     async fn remembered_answers(

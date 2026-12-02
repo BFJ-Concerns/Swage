@@ -13,6 +13,7 @@ use swage_core::SandboxError;
 
 mod agent_loop;
 mod bubblewrap;
+pub mod completion;
 mod config;
 pub mod egress;
 mod environment;

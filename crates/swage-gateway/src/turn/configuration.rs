@@ -740,7 +740,10 @@ fn expanded_approval_entries(
 pub(crate) fn effective_tool_permissions_record(
     config: &swage_config::ResolvedConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
-) -> serde_json::Value {
+) -> swage_protocol::client::context::EffectiveToolPermissions {
+    use swage_protocol::client::settings::{
+        ApprovalTimeoutPolicy, RequireApprovalEntry, RequireApprovalOptions,
+    };
     let permissions = &config.tools.permissions;
     let allow = expanded_allow(permissions)
         .map(|tools| tools.into_iter().collect::<Vec<_>>())
@@ -748,21 +751,26 @@ pub(crate) fn effective_tool_permissions_record(
     let approvals: Vec<_> = approvals
         .iter()
         .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {
-            (None, None) => {
-                swage_config::model::RequireApprovalEntry::Simple(entry.tool_name.clone())
+            (None, None) => RequireApprovalEntry::Simple(entry.tool_name.clone()),
+            (timeout, timeout_policy) => {
+                RequireApprovalEntry::WithOptions(RequireApprovalOptions {
+                    tool: entry.tool_name.clone(),
+                    timeout,
+                    timeout_policy: timeout_policy.as_ref().map(|policy| match policy {
+                        swage_core::ApprovalTimeoutPolicy::Reject => ApprovalTimeoutPolicy::Reject,
+                        swage_core::ApprovalTimeoutPolicy::Interrupt => {
+                            ApprovalTimeoutPolicy::Interrupt
+                        }
+                    }),
+                })
             }
-            (timeout, timeout_policy) => swage_config::model::RequireApprovalEntry::WithOptions {
-                tool: entry.tool_name.clone(),
-                timeout,
-                timeout_policy: timeout_policy.clone(),
-            },
         })
         .collect();
-    serde_json::json!({
-        "allow": allow,
-        "deny": permissions.deny,
-        "require_approval": approvals,
-    })
+    swage_protocol::client::context::EffectiveToolPermissions {
+        allow,
+        deny: permissions.deny.clone(),
+        require_approval: approvals,
+    }
 }
 
 /// Confine a worker's resolved config to its dispatching context's grants.
@@ -1336,10 +1344,11 @@ mod tests {
             bundles: config.tools.permissions.bundles.clone(),
             require_approval: crate::turn::expand_require_approval_entries(config),
         };
-        effective_tool_permissions_record(
+        serde_json::to_value(effective_tool_permissions_record(
             config,
             &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
-        )
+        ))
+        .unwrap()
     }
 
     /// The record's approvals are the ones the turn's call policy enforces:

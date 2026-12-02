@@ -634,6 +634,9 @@ pub struct HitlConfig {
     /// The timer for the question whether to run without the sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<QuestionTimerConfig>,
+    /// The timer for switching to unrestricted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrestricted: Option<QuestionTimerConfig>,
 }
 
 /// The timer for one kind of question. A field left out is taken from the
@@ -676,8 +679,7 @@ impl HitlConfig {
             QuestionKind::Location => self.location.as_ref(),
             QuestionKind::Site => self.site.as_ref(),
             QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
-            // Asked when the person switches the preset, and answered then.
-            QuestionKind::Unrestricted => None,
+            QuestionKind::Unrestricted => self.unrestricted.as_ref(),
         }
     }
 }

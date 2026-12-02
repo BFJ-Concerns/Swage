@@ -90,6 +90,7 @@ pub struct AppState {
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
+    pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Maps session_id → CancellationToken for turns currently being processed.
     /// Used by `cancel_turn` and by graceful shutdown to interrupt active work.
     pub active_turns: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
@@ -139,6 +140,7 @@ pub struct AppState {
     pub approval_channels: Arc<Mutex<HashMap<Uuid, ApprovalWaiter>>>,
     /// Optional lifecycle hooks honoured by gateway-owned execution paths.
     pub hook_registry: Option<Arc<HookRegistry>>,
+    pub(crate) plugin_invocations: crate::plugin::invocation::PluginInvocations,
     /// The installed plugins: their isolates, tools and enablement.
     pub plugins: Arc<crate::plugin::PluginService>,
     /// The turn graph's revisions and the one that serves.
@@ -354,6 +356,7 @@ impl AppState {
             )))),
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_authority: Arc::default(),
             active_turns: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -366,6 +369,7 @@ impl AppState {
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
+            plugin_invocations: Default::default(),
             plugins,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),

@@ -209,8 +209,7 @@ pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> 
 }
 
 /// Resolve a stored tool-call reference (`tool_call:<turn>:<call>:result`)
-/// to the call it names, provided the call's turn belongs to the current
-/// turn's thread. A malformed reference is refused before anything is read.
+/// to the call it names, provided the call belongs to the invoking thread. A malformed reference is refused before anything is read.
 /// A reference to a missing call or to another thread is reported as
 /// unavailable.
 pub(crate) async fn stored_tool_call_in_current_thread(
@@ -225,25 +224,25 @@ pub(crate) async fn stored_tool_call_in_current_thread(
         }
         .before_execution()
     })?;
-    let current_turn_id = ctx.turn_id().ok_or_else(|| ToolError::ExecutionFailed {
-        name: tool_name.to_owned(),
-        message: format!("{tool_name} requires a turn ID"),
-    })?;
     let gateway_ctx = super::require_gateway_context(
         ctx,
         tool_name,
         "reading a stored tool result requires gateway execution context",
     )?;
 
-    let current_turn = gateway_ctx
-        .storage()
-        .get_turn(current_turn_id)
-        .await
-        .map_err(storage_error(tool_name))?
-        .ok_or_else(|| ToolError::ExecutionFailed {
-            name: tool_name.to_owned(),
-            message: format!("Turn {current_turn_id} was not found"),
-        })?;
+    let thread_id = match gateway_ctx.invocation() {
+        Some(crate::tool_executor::ToolInvocation::ReplyAction(action)) => action.thread_id,
+        Some(crate::tool_executor::ToolInvocation::Turn(id)) => {
+            gateway_ctx
+                .storage()
+                .get_turn(*id)
+                .await
+                .map_err(storage_error(tool_name))?
+                .ok_or_else(|| unavailable_reference(tool_name))?
+                .thread_id
+        }
+        None => return Err(unavailable_reference(tool_name)),
+    };
     let referenced_turn = gateway_ctx
         .storage()
         .get_turn(parsed.turn_id)
@@ -251,7 +250,7 @@ pub(crate) async fn stored_tool_call_in_current_thread(
         .map_err(storage_error(tool_name))?
         .ok_or_else(|| unavailable_reference(tool_name))?;
 
-    if referenced_turn.thread_id != current_turn.thread_id {
+    if referenced_turn.thread_id != thread_id {
         return Err(unavailable_reference(tool_name));
     }
 

@@ -428,6 +428,8 @@ CREATE VIEW session_questions AS
 
 CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
 
+CREATE INDEX idx_approval_requests_reply_message_id ON approval_requests(reply_message_id);
+
 CREATE INDEX idx_approval_requests_agent_id ON approval_requests(agent_id);
 
 CREATE INDEX idx_approval_requests_state    ON approval_requests(state);
@@ -1389,6 +1391,15 @@ CREATE TABLE plugin_enablement (
     enabled     INTEGER NOT NULL CHECK (enabled IN (0, 1)),
     changed_at  TEXT    NOT NULL,
     PRIMARY KEY (plugin_name, scope)
+);
+
+CREATE TABLE plugin_settings (
+    plugin_name    TEXT    NOT NULL,
+    section        TEXT    NOT NULL,
+    revision       INTEGER NOT NULL,
+    setting_values TEXT    NOT NULL,
+    changed_at     TEXT    NOT NULL,
+    PRIMARY KEY (plugin_name, section)
 );
 
 CREATE TABLE turn_graph_revisions (

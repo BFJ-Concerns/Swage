@@ -24,7 +24,9 @@ use swage_core::{
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
 use crate::http::{map_http_error, provider_client_builder, request_destination};
-use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{
+    CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder,
+};
 
 /// The two translations an endpoint's adapter supplies.
 #[async_trait]
@@ -137,14 +139,32 @@ impl TranslatedProvider {
         })
     }
 
-    /// One whole completion, for the callers that do not stream.
-    async fn complete_once(&self, request: CompletionRequest) -> Result<Exchange, ProviderError> {
+    /// One whole completion, for the callers that do not stream. The body is
+    /// reported as it is sent and the usage as it is read, before the reply
+    /// is judged, so a call that fails still accounts for both.
+    async fn complete_once(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ProviderReply, ProviderError> {
         let url = self.completion_url()?;
         let model = self.model_for(&request);
         let body = self.translator.prepare(&model, &request).await?;
-        Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await
+        report(StreamChunk::ProviderRequestSent {
+            request: request_document(self.translator.label(), &model, body.clone()),
+        });
+        let Exchange { reply, .. } =
+            Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await?;
+        if let Some(usage) = &reply.usage {
+            report(StreamChunk::Usage(usage.clone()));
+        }
+        reject_empty_reply(&reply)?;
+        Ok(reply)
     }
 }
+
+/// How a stream's failure names this protocol.
+const ADAPTED_ENDPOINT: &str = "adapted endpoint";
 
 /// The record's account of a request: the shape every adapter's snapshot
 /// takes, with `body` the endpoint's own document.
@@ -233,9 +253,33 @@ fn reply_chunks(exchange: Exchange) -> Vec<StreamChunk> {
         finish_reason: Some(reply.finish_reason),
     }));
     if !output.completed {
-        chunks.push(output.anomaly("adapted endpoint"));
+        chunks.push(output.anomaly(ADAPTED_ENDPOINT));
     }
     chunks
+}
+
+/// Refuse a reply with no model output and no cause for having none, for a
+/// caller that does not stream, as a streamed round classifies it.
+fn reject_empty_reply(reply: &ProviderReply) -> Result<(), ProviderError> {
+    let mut output = ModelOutputWitness::default();
+    for piece in &reply.output {
+        let chunk = match piece {
+            ProviderOutput::Text { content } => StreamChunk::Delta {
+                content: content.clone(),
+            },
+            ProviderOutput::ToolCall(call) => StreamChunk::ToolUse {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: Value::Null,
+            },
+            ProviderOutput::Reasoning { .. } => continue,
+        };
+        output.observe(chunk);
+    }
+    output.observe(StreamChunk::Done {
+        finish_reason: Some(reply.finish_reason.clone()),
+    });
+    output.failure(ADAPTED_ENDPOINT).map_or(Ok(()), Err)
 }
 
 fn text_of(output: &[ProviderOutput]) -> String {
@@ -278,7 +322,22 @@ impl LlmProvider for TranslatedProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let Exchange { reply, .. } = self.complete_once(request).await?;
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let reply = self.complete_once(request, report).await?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.unwrap_or_default();
         Ok(CompletionResponse {
@@ -289,24 +348,29 @@ impl LlmProvider for TranslatedProvider {
             finish_reason: reply.finish_reason,
             provider_stop_reason: reply.provider_stop_reason,
             cost: None,
+            model: None,
         })
     }
 
-    async fn complete_with_tools(
+    async fn complete_with_tools_reporting(
         &self,
         request: ToolCompletionRequest,
+        report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let Exchange { reply, .. } = self
-            .complete_once(CompletionRequest {
-                messages: request.messages,
-                model: request.model,
-                effort: None,
-                max_tokens: request.max_tokens,
-                temperature: request.temperature,
-                stop_sequences: request.stop_sequences,
-                metadata: request.metadata,
-                tool_definitions: request.tool_definitions,
-            })
+        let reply = self
+            .complete_once(
+                CompletionRequest {
+                    messages: request.messages,
+                    model: request.model,
+                    effort: None,
+                    max_tokens: request.max_tokens,
+                    temperature: request.temperature,
+                    stop_sequences: request.stop_sequences,
+                    metadata: request.metadata,
+                    tool_definitions: request.tool_definitions,
+                },
+                report,
+            )
             .await?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.clone().unwrap_or_default();
@@ -327,6 +391,7 @@ impl LlmProvider for TranslatedProvider {
             finish_reason: reply.finish_reason,
             cost: None,
             tool_calls,
+            model: None,
         })
     }
 

@@ -120,9 +120,6 @@ pub(crate) async fn decide_approval(
         // A session's question has no live waiter: the answer itself makes
         // the change it asked about, or records its refusal.
         QuestionOwner::Session(_) => {
-            if !offers_scope {
-                return Err(refused_scope());
-            }
             return crate::permission_preset::decide(state, approval, decision).await;
         }
     };

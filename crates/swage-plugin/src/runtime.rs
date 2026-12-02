@@ -26,6 +26,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::manifest::{HostGrant, PluginManifest};
 
+pub mod reply_control;
+mod settings;
+
+use settings::InvocationSettings;
+pub use settings::PluginSettings;
+
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
 /// context, shared with the isolate.
@@ -69,6 +75,13 @@ pub trait PluginHost: Send + Sync {
     }
     /// A line the plugin wants in the host's log.
     fn log(&self, message: &str);
+    /// The stop of the invocation this host serves, where it has one. When
+    /// it fires the handler is terminated wherever it is — mid-loop, or
+    /// waiting on a host call — and the isolate starts afresh on its next
+    /// call. A host without one leaves the handler to its limits.
+    fn invocation_stop(&self) -> Option<CancellationToken> {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +128,7 @@ pub enum PluginRuntimeState {
 /// The handler the isolate runs for an invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvocationKind {
+    ReplyControl,
     Tool,
     Slot,
     Hook,
@@ -126,6 +140,7 @@ pub enum InvocationKind {
 impl InvocationKind {
     fn entry(self) -> &'static str {
         match self {
+            InvocationKind::ReplyControl => "invokeReplyControl",
             InvocationKind::Tool => "invokeTool",
             InvocationKind::Slot => "invokeSlot",
             InvocationKind::Hook => "invokeHook",
@@ -147,6 +162,7 @@ struct Invocation {
 
 /// A plugin's isolate and the thread it lives on.
 pub struct PluginRuntime {
+    settings: InvocationSettings,
     name: String,
     invocations: mpsc::UnboundedSender<Invocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
@@ -183,6 +199,7 @@ impl PluginRuntime {
         let cancellation = CancellationToken::new();
         let thread_cancellation = cancellation.clone();
         let name = manifest.name.clone();
+        let settings = InvocationSettings::new(manifest.provides.settings_sections.clone());
         std::thread::Builder::new()
             .name(format!("plugin-{name}"))
             .spawn(move || {
@@ -227,7 +244,20 @@ impl PluginRuntime {
                                 }
                             }
                         }
+                        let stop = invocation
+                            .serving
+                            .as_ref()
+                            .and_then(|serving| serving.host.invocation_stop());
+                        // An invocation stopped while it waited its turn never
+                        // starts, and costs the isolate nothing.
+                        if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                            let _ = invocation
+                                .reply
+                                .send(Err(PluginError::Terminated(Termination::Cancelled)));
+                            continue;
+                        }
                         let live = program.as_mut().expect("the isolate was just built");
+                        live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
                         let result = invoke(
                             live,
@@ -238,6 +268,9 @@ impl PluginRuntime {
                         )
                         .await;
                         host_calls.set_serving(None);
+                        if let Some(live) = program.as_mut() {
+                            live.set_entry_cancellation(None);
+                        }
                         if let Err(PluginError::Terminated(termination)) = &result {
                             set_state(&thread_state, PluginRuntimeState::Terminated(*termination));
                             program = None;
@@ -249,11 +282,17 @@ impl PluginRuntime {
             .map_err(|error| PluginError::Engine(error.to_string()))?;
         loaded_rx.await.map_err(|_| PluginError::Stopped)??;
         Ok(Arc::new(Self {
+            settings,
             name,
             invocations,
             state,
             cancellation,
         }))
+    }
+
+    /// Publish the saved values to subsequent invocations of this revision.
+    pub fn set_saved_settings(&self, saved: &PluginSettings) {
+        self.settings.replace(saved);
     }
 
     pub fn name(&self) -> &str {
@@ -321,8 +360,9 @@ impl PluginRuntime {
                 name: name.to_owned(),
                 params_json: serde_json::to_string(input)
                     .map_err(|error| PluginError::Engine(error.to_string()))?,
-                context_json: serde_json::to_string(&session.as_ref().map(|(context, _)| context))
-                    .expect("a context serialises"),
+                context_json: self
+                    .settings
+                    .context_json(session.as_ref().map(|(context, _)| *context)),
                 serving: session.map(|(_, host)| Serving {
                     host,
                     caller: tokio::runtime::Handle::current(),
@@ -343,6 +383,7 @@ struct ProvidedHandlers {
     tools: Vec<String>,
     slots: Vec<String>,
     hooks: Vec<String>,
+    reply_controls: Vec<String>,
 }
 
 fn set_state(state: &Mutex<PluginRuntimeState>, next: PluginRuntimeState) {
@@ -405,6 +446,14 @@ fn load_program(
             )));
         }
     }
+    for control in &manifest.provides.reply_controls {
+        if !provided.reply_controls.contains(&control.name) {
+            return Err(PluginError::Script(format!(
+                "missing swage.provide.replyControl handler for '{}'",
+                control.name
+            )));
+        }
+    }
     Ok(program)
 }
 
@@ -451,6 +500,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
         error.name = parsed.error.name;
         throw error;
     };
+    const replyControls = Object.create(null);
     const handlers = Object.create(null);
     const slots = Object.create(null);
     const hooks = Object.create(null);
@@ -477,6 +527,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
             },
             slot(name, handler) { register(slots, "slot", name, handler); },
             hook(point, handler) { register(hooks, "hook", point, handler); },
+            replyControl(name, handler) { register(replyControls, "replyControl", name, handler); },
         }),
         log(message) {
             unwrap(door.callSync("log", JSON.stringify(String(message))));
@@ -509,6 +560,9 @@ fn host_shim(manifest: &PluginManifest) -> String {
     };
     Object.defineProperty(globalThis, "__swagePlugin", {
         value: Object.freeze({
+            invokeReplyControl(name, inputJson, contextJson) {
+                return run(replyControls, "reply control", name, inputJson, contextJson);
+            },
             async invokeTool(name, paramsJson, contextJson) {
                 return run(handlers, "tool", name, paramsJson, contextJson);
             },
@@ -523,7 +577,8 @@ fn host_shim(manifest: &PluginManifest) -> String {
             providerReply(name, input, context) { return run(replies, "provider", name, input, context); },
             provided() {
                 return JSON.stringify({
-                    providers: Object.keys(models), tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
+                    providers: Object.keys(models), reply_controls: Object.keys(replyControls),
+                    tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
                 });
             },
         }),
@@ -866,6 +921,114 @@ mod tests {
         assert_eq!(runtime.state(), PluginRuntimeState::Serving);
     }
 
+    /// A tool-only plugin's handler reads its saved settings from its
+    /// context, each declared field falling back to its default, and an
+    /// invocation reads the values saved when it was made.
+    #[tokio::test]
+    async fn a_tool_handler_receives_the_saved_settings_in_its_context() {
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "probe"
+            version = "1"
+            description = "A probe."
+            script = "plugin.js"
+            [[provides.tools]]
+            name = "probe"
+            description = "Probe."
+            parameters = { type = "object" }
+            [[provides.settings_sections]]
+            name = "greeting"
+            label = "Greeting"
+            [provides.settings_sections.fields.word]
+            label = "Word"
+            default = "hello"
+            [provides.settings_sections.fields.loud]
+            label = "Loud"
+            default = false
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"swage.provide.tool("probe", (params, { settings }) => settings.greeting);"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let host = Arc::new(RecordingHost::default());
+        let read = |runtime: Arc<PluginRuntime>, host: Arc<RecordingHost>| async move {
+            runtime
+                .invoke_tool("probe", &json!({}), &context(), host)
+                .await
+                .expect("serves")
+        };
+        assert_eq!(
+            read(Arc::clone(&runtime), Arc::clone(&host)).await,
+            json!({ "word": "hello", "loud": false })
+        );
+        runtime.set_saved_settings(&PluginSettings::from([(
+            "greeting".to_owned(),
+            std::collections::BTreeMap::from([(
+                "word".to_owned(),
+                swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+            )]),
+        )]));
+        assert_eq!(
+            read(runtime, host).await,
+            json!({ "word": "hi", "loud": false })
+        );
+    }
+
+    /// A provider adapter has no session, and still reads its plugin's
+    /// saved settings from its context.
+    #[tokio::test]
+    async fn a_provider_adapter_reads_the_saved_settings_without_a_session() {
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "probe"
+            version = "1"
+            description = "A probe."
+            script = "plugin.js"
+            [[provides.providers]]
+            name = "probe"
+            models_path = "models"
+            completion_path = "generate"
+            [[provides.settings_sections]]
+            name = "catalogue"
+            label = "Catalogue"
+            [provides.settings_sections.fields.suffix]
+            label = "Suffix"
+            default = "-default"
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"swage.provide.provider("probe", {
+                models: (body, { settings }) => body.ids.map(id => ({
+                    id, name: id + settings.catalogue.suffix, context_window: null,
+                })),
+                request: () => ({}),
+                reply: () => ({}),
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        runtime.set_saved_settings(&PluginSettings::from([(
+            "catalogue".to_owned(),
+            std::collections::BTreeMap::from([(
+                "suffix".to_owned(),
+                swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+            )]),
+        )]));
+        let models = runtime
+            .provider_models("probe", &json!({ "ids": ["m1"] }))
+            .await
+            .expect("lists");
+        assert_eq!(models[0].name, "m1-saved");
+    }
+
     #[tokio::test]
     async fn a_script_reaching_outside_the_host_api_finds_nothing() {
         let (runtime, host) = probe(
@@ -1007,6 +1170,93 @@ mod tests {
             .expect("serves again on a fresh isolate");
         assert_eq!(kept, 0, "state does not survive a termination");
         assert_eq!(runtime.state(), PluginRuntimeState::Serving);
+    }
+
+    /// A host whose invocation can be stopped from outside.
+    struct StoppableHost(CancellationToken);
+
+    #[async_trait]
+    impl PluginHost for StoppableHost {
+        async fn call_tool(&self, name: &str, _: Value) -> Result<Value, HostCallFailure> {
+            Err(HostCallFailure {
+                name: "InterruptedError".into(),
+                message: format!("'{name}' was not run"),
+            })
+        }
+
+        fn log(&self, _: &str) {}
+
+        fn invocation_stop(&self) -> Option<CancellationToken> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_invocation_ends_its_handler_and_the_next_call_serves_afresh() {
+        let runtime = PluginRuntime::start(
+            manifest("\"tools\"", "continuous_execution_secs = 30"),
+            r#"
+            let served = 0;
+            swage.provide.tool("probe", async (params) => {
+                served += 1;
+                if (params.spin) {
+                    try { await swage.callTool("anything", {}); } catch (_) {}
+                    for (;;) {}
+                }
+                return served;
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let stop = CancellationToken::new();
+        let stopper = {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                stop.cancel();
+            })
+        };
+        let error = runtime
+            .invoke_tool(
+                "probe",
+                &json!({ "spin": true }),
+                &context(),
+                Arc::new(StoppableHost(stop.clone())),
+            )
+            .await
+            .expect_err("stopped");
+        stopper.await.expect("stopper");
+        assert!(
+            matches!(error, PluginError::Terminated(Termination::Cancelled)),
+            "{error}"
+        );
+
+        // Already stopped: the handler never starts.
+        let error = runtime
+            .invoke_tool(
+                "probe",
+                &json!({}),
+                &context(),
+                Arc::new(StoppableHost(stop)),
+            )
+            .await
+            .expect_err("never started");
+        assert!(matches!(
+            error,
+            PluginError::Terminated(Termination::Cancelled)
+        ));
+
+        let served = runtime
+            .invoke_tool(
+                "probe",
+                &json!({}),
+                &context(),
+                Arc::new(StoppableHost(CancellationToken::new())),
+            )
+            .await
+            .expect("serves on a fresh isolate");
+        assert_eq!(served, 1, "the stopped handler's isolate is gone");
     }
 
     #[tokio::test]

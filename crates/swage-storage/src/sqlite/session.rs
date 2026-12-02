@@ -20,7 +20,7 @@ const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id
     sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
     sessions.permission_preset";
 
-fn preset_column(preset: PermissionPreset) -> String {
+pub(super) fn preset_column(preset: PermissionPreset) -> String {
     match serde_json::to_value(preset) {
         Ok(serde_json::Value::String(name)) => name,
         _ => unreachable!("a preset serialises as its name"),

@@ -208,6 +208,7 @@ pub struct PartialHitlConfig {
     pub location: Option<crate::model::QuestionTimerConfig>,
     pub site: Option<crate::model::QuestionTimerConfig>,
     pub unsandboxed: Option<crate::model::QuestionTimerConfig>,
+    pub unrestricted: Option<crate::model::QuestionTimerConfig>,
 }
 
 /// Partial mirror of `ContextTransferTargetConfig`.
@@ -445,6 +446,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 location: hitl.location,
                 site: hitl.site,
                 unsandboxed: hitl.unsandboxed,
+                unrestricted: hitl.unrestricted,
             }),
             communication: Some(PartialCommunicationConfig {
                 context_transfer: Some(PartialContextTransferConfig {
@@ -595,6 +597,7 @@ impl_merge_overlay!(PartialHitlConfig {
     location,
     site,
     unsandboxed,
+    unrestricted,
 });
 impl_merge_overlay!(PartialSchedulingConfig {
     run_history_max_age_days,
@@ -868,6 +871,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                 location: h.location.or(dh.location),
                 site: h.site.or(dh.site),
                 unsandboxed: h.unsandboxed.or(dh.unsandboxed),
+                unrestricted: h.unrestricted.or(dh.unrestricted),
             }
         },
         providers: provider_catalog,

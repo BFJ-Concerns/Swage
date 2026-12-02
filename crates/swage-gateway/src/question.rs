@@ -7,6 +7,8 @@
 //! the route that takes an answer keeps it with [`remember_answer`], and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
 
+pub(crate) mod deadline;
+
 use std::path::{Path, PathBuf};
 
 use swage_core::GatewayError;
@@ -39,10 +41,17 @@ pub(crate) async fn question_place(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    Ok(QuestionPlace {
+    Ok(session_question_place(session_id, &topic))
+}
+
+pub(crate) fn session_question_place(
+    session_id: Uuid,
+    topic: &swage_storage::Topic,
+) -> QuestionPlace {
+    QuestionPlace {
         session_id,
         topic_id: (!topic.is_general).then_some(topic.id),
-    })
+    }
 }
 
 /// Keep the person's allowing answer to `approval` for the scope they

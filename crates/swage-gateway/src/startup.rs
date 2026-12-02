@@ -352,6 +352,10 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         eprintln!("Failed to restore devices: {error}");
         std::process::exit(1);
     }
+    if let Err(error) = crate::question::deadline::restore_timers(&state).await {
+        eprintln!("Failed to restore question timers: {error}");
+        std::process::exit(1);
+    }
     let router = crate::server::build_router(state.clone());
     let background_shutdown = CancellationToken::new();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
@@ -481,10 +485,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 info!("HTTP shutdown endpoint triggered graceful shutdown");
             }
         }
+        state_for_shutdown.plugin_invocations.stop();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
     })
     .await
     .expect("server error");
+    state.plugin_invocations.drained().await;
 
     {
         state.stop_agent_message_expiry();

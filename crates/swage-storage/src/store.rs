@@ -20,14 +20,15 @@ use crate::model::{
     NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, ProviderRoundRecord, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionListing, SessionVariable,
-    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
-    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
-    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, RemovedSurfaceModule,
+    Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
+    SessionListing, SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer,
+    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
+    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -1013,6 +1014,19 @@ pub trait PluginStore: Send + Sync {
 
     /// Every enablement row, by plugin name.
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError>;
+
+    /// Replace the saved values of `plugin_name`'s settings section
+    /// `section`, checked against `revision`'s declaration.
+    async fn save_plugin_settings(
+        &self,
+        plugin_name: &str,
+        section: &str,
+        revision: u32,
+        values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError>;
+
+    /// Every saved settings section of every plugin, by plugin then section.
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError>;
 }
 
 /// The turn graph's revisions: recorded in order, one active at a time.
@@ -1048,6 +1062,23 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// Reconcile a session-owned question with its stored deadline for a
+    /// pending view or a timer wake. An answer checks again inside the
+    /// transaction that applies it.
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
+
+    /// Settle a session question and apply its authorised changes together, if in time.
+    async fn decide_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
 
     /// List all pending approval requests for a specific agent.
     ///
@@ -3086,6 +3117,18 @@ mod tests {
         ) -> Result<Vec<PluginEnablementRecord>, StorageError> {
             unimplemented!()
         }
+        async fn save_plugin_settings(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: serde_json::Value,
+        ) -> Result<PluginSettingsRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
+            unimplemented!()
+        }
     }
 
     #[async_trait]
@@ -3108,6 +3151,23 @@ mod tests {
 
     #[async_trait]
     impl ApprovalStore for StubStorage {
+        async fn decide_session_question(
+            &self,
+            _session_id: Uuid,
+            _id: Uuid,
+            _decision: crate::model::SessionQuestionDecision,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            unimplemented!("session decisions require SQLite in these tests")
+        }
+
+        async fn refresh_session_question(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            Ok(crate::model::SessionQuestionResult::Closed)
+        }
+
         async fn create_approval(
             &self,
             _: NewApprovalRequest,

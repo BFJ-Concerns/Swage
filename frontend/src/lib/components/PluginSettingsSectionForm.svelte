@@ -1,0 +1,174 @@
+<!--
+  One settings section a plugin declares: each field drawn by the type of its
+  declared default (text, a checkbox, a whole number), read from the gateway
+  for the revision serving and saved back as the whole section against that
+  revision. A save the gateway refuses — a value outside the declaration, or
+  a revision that no longer serves — says why and keeps the edits. An edit
+  made while a save is in flight is kept rather than replaced by the values
+  that save stored.
+-->
+<script lang="ts">
+  import { getPluginSettingsSection, savePluginSettingsSection } from "../api/plugins";
+  import type { PluginSettingsSection } from "../protocol/PluginSettingsSection";
+  import type { PluginSettingValue } from "../protocol/PluginSettingValue";
+
+  interface Props {
+    plugin: string;
+    section: PluginSettingsSection;
+  }
+
+  let { plugin, section }: Props = $props();
+  let revision = $state<number | null>(null);
+  let values = $state<Record<string, PluginSettingValue>>({});
+  let loading = $state(true);
+  let saving = $state(false);
+  let error = $state<string | null>(null);
+  let saved = $state(false);
+  let loadGeneration = 0;
+  // Counts the person's edits, so a save's answer knows whether the form
+  // still shows what it sent.
+  let edits = 0;
+
+  const fields = $derived(Object.entries(section.fields));
+  // The panel hands a fresh summary after any change to the plugin, such as
+  // its enablement; the values are reloaded only when the plugin or section
+  // named changes, so edits in progress survive it.
+  const pluginName = $derived(plugin);
+  const sectionName = $derived(section.name);
+
+  $effect(() => {
+    const generation = ++loadGeneration;
+    const name = pluginName;
+    const requested = sectionName;
+    loading = true;
+    error = null;
+    saved = false;
+    void getPluginSettingsSection(name, requested)
+      .then((loaded) => {
+        if (generation !== loadGeneration) return;
+        revision = loaded.revision;
+        values = { ...loaded.values };
+      })
+      .catch((err: unknown) => {
+        if (generation !== loadGeneration) return;
+        error = err instanceof Error ? err.message : "Failed to load the plugin's settings.";
+      })
+      .finally(() => {
+        if (generation === loadGeneration) loading = false;
+      });
+  });
+
+  function setValue(field: string, value: PluginSettingValue) {
+    values = { ...values, [field]: value };
+    edits += 1;
+    saved = false;
+  }
+
+  /** A whole-number field's text, or null while it does not read as one. */
+  function integerOf(text: string): number | null {
+    return /^-?\d+$/.test(text.trim()) ? Number(text.trim()) : null;
+  }
+
+  const invalidIntegers = $derived(
+    fields.filter(([name, field]) => typeof field.default === "number" && !Number.isInteger(values[name])),
+  );
+
+  async function save() {
+    if (revision === null || saving || invalidIntegers.length > 0) return;
+    saving = true;
+    error = null;
+    saved = false;
+    const submitted = edits;
+    try {
+      const stored = await savePluginSettingsSection(plugin, section.name, { revision, values });
+      revision = stored.revision;
+      if (edits === submitted) {
+        values = { ...stored.values };
+        saved = true;
+      }
+    } catch (err: unknown) {
+      error = err instanceof Error ? err.message : "Failed to save the plugin's settings.";
+    } finally {
+      saving = false;
+    }
+  }
+</script>
+
+<form
+  class="settings-section"
+  aria-label={section.label}
+  onsubmit={(event) => {
+    event.preventDefault();
+    void save();
+  }}
+>
+  <h3>{section.label}</h3>
+  {#if loading}
+    <p class="meta">Loading…</p>
+  {:else if revision !== null}
+    {#each fields as [name, field] (name)}
+      {#if typeof field.default === "boolean"}
+        <label class="opt">
+          <input
+            type="checkbox"
+            checked={values[name] === true}
+            onchange={(event) => setValue(name, (event.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>{field.label}</span>
+        </label>
+      {:else if typeof field.default === "number"}
+        <label class="field">
+          <span class="key">{field.label}</span>
+          <input
+            type="number"
+            step="1"
+            value={typeof values[name] === "number" ? String(values[name]) : ""}
+            aria-invalid={!Number.isInteger(values[name])}
+            oninput={(event) => {
+              const parsed = integerOf((event.currentTarget as HTMLInputElement).value);
+              setValue(name, parsed ?? Number.NaN);
+            }}
+          />
+        </label>
+      {:else}
+        <label class="field">
+          <span class="key">{field.label}</span>
+          <input
+            type="text"
+            value={typeof values[name] === "string" ? values[name] : ""}
+            autocomplete="off"
+            spellcheck="false"
+            oninput={(event) => setValue(name, (event.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+      {/if}
+    {/each}
+    {#if invalidIntegers.length > 0}
+      <p class="meta warn">{invalidIntegers.map(([, field]) => field.label).join(", ")} must be a whole number.</p>
+    {/if}
+    <div class="actions">
+      <button type="submit" class="btn" disabled={saving || invalidIntegers.length > 0}>
+        {saving ? "Saving…" : "Save"}
+      </button>
+      {#if saved}<span class="meta" role="status">Saved for revision {revision}</span>{/if}
+    </div>
+  {/if}
+  {#if error}
+    <p class="error" role="alert">{error}</p>
+  {/if}
+</form>
+
+<style>
+  .settings-section { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--ink); }
+  h3 { margin: 0; font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field input { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
+  .key, .meta { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+  .meta { margin: 0; }
+  .meta.warn { color: var(--accent); }
+  .opt { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+  .actions { display: flex; gap: 12px; align-items: center; }
+  .btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; padding: 9px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; align-self: flex-start; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .error { margin: 0; padding: 12px; border: 2px solid var(--accent); background: var(--ink); color: var(--paper); }
+</style>

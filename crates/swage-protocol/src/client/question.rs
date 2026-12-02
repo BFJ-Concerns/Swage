@@ -43,6 +43,16 @@ pub enum QuestionOwner {
     Session(Uuid),
 }
 
+impl QuestionOwner {
+    /// The model turn waiting for the answer, where a turn is.
+    pub fn turn_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Turn(id) => Some(*id),
+            Self::ReplyAction(_) | Self::Session(_) => None,
+        }
+    }
+}
+
 /// One invocation of a control on a stored reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ReplyActionRef {

@@ -14,14 +14,16 @@ use swage_protocol::client::approval::ApprovalDecision;
 use swage_protocol::client::permission::{
     PermissionPreset, PermissionPresetResponse, SwitchPermissionPresetRequest,
 };
-use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
-use swage_storage::model::Session;
+use swage_protocol::client::question::{
+    AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
+};
+use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResult};
 use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, record_config_change};
 use crate::error::ApiError;
-use crate::question::{SessionAnswers, question_place};
+use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
 
 /// Resolve the session's preset. When the snapshot has no preset, initialise
@@ -94,6 +96,7 @@ pub(crate) async fn switch(
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
 ) -> Result<PermissionPresetResponse, ApiError> {
+    let mut transition = state.session_authority.transition(session_id).await;
     let session = read_session(state, session_id).await?;
     let prior = session_preset(state, &session).await?;
     let next = request.preset;
@@ -117,16 +120,22 @@ pub(crate) async fn switch(
         withdraw(state, &question).await?;
     }
     if prior != next {
-        apply(state, session_id, prior, next, None).await?;
+        if next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted {
+            transition.stop_and_drain().await;
+        }
+        state
+            .storage
+            .set_session_permission_preset(session_id, next)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        publish_switch(state, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
 }
 
 /// Settle the person's answer to a session's unrestricted confirmation. The
-/// answer is stored first, so a refusal is recorded by the question's own
-/// state change; an allowing answer is remembered at its scope and the
-/// switch is then made and recorded with it.
+/// answer, remembered scope and preset settle in one transaction.
 pub(crate) async fn decide(
     state: &AppState,
     question: &ApprovalRequest,
@@ -144,38 +153,80 @@ pub(crate) async fn decide(
             question.id
         )));
     }
-    let outcome = if decision.is_approved() {
-        ApprovalState::Approved
-    } else {
-        ApprovalState::Rejected
-    };
-    let settled = state
-        .storage
-        .update_approval_state(question.id, outcome, decision.reason.as_deref())
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    if !settled {
-        return Err(ApiError::conflict(
-            "approval request is already decided; retry the operation".to_string(),
+    let _transition = state.session_authority.transition(session_id).await;
+    if deadline::pending_questions(state, vec![question.clone()])
+        .await?
+        .is_empty()
+    {
+        return Err(closed_confirmation());
+    }
+    let approved = decision.is_approved();
+    if approved && !question.offered.contains(&decision.scope) {
+        return Err(ApiError::validation(
+            "this question does not offer an answer with that scope".to_string(),
         ));
     }
-    if decision.is_approved() {
-        crate::question::remember_answer(state, question, decision.scope).await?;
+    let (prior, stored_decision) = if approved {
         let session = read_session(state, session_id).await?;
         let prior = session_preset(state, &session).await?;
-        if prior != PermissionPreset::Unrestricted {
-            apply(
-                state,
-                session_id,
-                prior,
-                PermissionPreset::Unrestricted,
-                Some((question.id, decision.scope)),
+        let remember = if decision.scope.is_once() {
+            None
+        } else {
+            let place = question_place(state, session_id).await?;
+            Some(
+                RememberedAnswer::given(question.subject.clone(), decision.scope, &place)
+                    .ok_or_else(|| {
+                        ApiError::validation(
+                            "this answer cannot be remembered for that scope here".to_string(),
+                        )
+                    })?,
             )
-            .await?;
+        };
+        (
+            Some(prior),
+            SessionQuestionDecision::AllowPreset {
+                preset: PermissionPreset::Unrestricted,
+                remember,
+                reason: decision.reason,
+            },
+        )
+    } else {
+        (
+            None,
+            SessionQuestionDecision::Reject {
+                reason: decision.reason,
+            },
+        )
+    };
+    match state
+        .storage
+        .decide_session_question(session_id, question.id, stored_decision)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    {
+        SessionQuestionResult::ExpiredNow => {
+            deadline::announce_expiry(state, session_id, question).await;
+            return Err(closed_confirmation());
         }
+        SessionQuestionResult::Closed => return Err(closed_confirmation()),
+        SessionQuestionResult::InTime(()) => {}
+    }
+    if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
+        publish_switch(
+            state,
+            session_id,
+            prior,
+            PermissionPreset::Unrestricted,
+            Some((question.id, decision.scope)),
+        )
+        .await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(())
+}
+
+fn closed_confirmation() -> ApiError {
+    ApiError::conflict("approval request is already closed; retry the operation".to_string())
 }
 
 const CONFIRMATION_PROMPT: &str = "Switch this session to the unrestricted preset? \
@@ -189,13 +240,16 @@ async fn pending_confirmation(
 ) -> Result<Option<ApprovalRequest>, ApiError> {
     let pending = state
         .storage
-        .list_all_pending()
+        .list_pending_by_session(session_id)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok(pending.into_iter().find(|question| {
-        question.owner == QuestionOwner::Session(session_id)
-            && question.subject == QuestionSubject::Unrestricted
-    }))
+    Ok(deadline::pending_questions(state, pending)
+        .await?
+        .into_iter()
+        .find(|question| {
+            question.owner == QuestionOwner::Session(session_id)
+                && question.subject == QuestionSubject::Unrestricted
+        }))
 }
 
 async fn ask_confirmation(
@@ -206,7 +260,22 @@ async fn ask_confirmation(
     let subject = QuestionSubject::Unrestricted;
     let place = question_place(state, session.id).await?;
     let offered = subject.offered_scopes(&place);
-    state
+    let topic = state
+        .topic_store
+        .get(session.topic_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("topic", session.topic_id))?;
+    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    let timer = config.hitl.timer_for(subject.kind()).and_then(|timer| {
+        let at =
+            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
+        Some((at, timer.policy))
+    });
+    let (timeout_at, timeout_policy) = timer
+        .map(|(at, policy)| (Some(at), policy))
+        .unwrap_or_default();
+    let question = state
         .storage
         .create_approval(NewApprovalRequest {
             owner: QuestionOwner::Session(session.id),
@@ -221,12 +290,13 @@ async fn ask_confirmation(
                 "preset": PermissionPreset::Unrestricted,
                 "from": prior,
             })),
-            // The question waits for the person; nothing else runs on it.
-            timeout_at: None,
-            timeout_policy: Default::default(),
+            timeout_at,
+            timeout_policy,
         })
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    deadline::arm(state, &question);
+    Ok(question)
 }
 
 /// Close an open confirmation the person has answered by switching elsewhere.
@@ -252,19 +322,14 @@ fn confirmation_required(question: &ApprovalRequest) -> PermissionPresetResponse
     }
 }
 
-/// Store a switch and record it once, with the answer that confirmed it.
-async fn apply(
+/// Publish the committed switch and record the answer that confirmed it.
+async fn publish_switch(
     state: &AppState,
     session_id: Uuid,
     prior: PermissionPreset,
     next: PermissionPreset,
     confirmation: Option<(Uuid, AnswerScope)>,
 ) -> Result<(), ApiError> {
-    state
-        .storage
-        .set_session_permission_preset(session_id, next)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
     // A page the session left open must not keep sites the old preset
     // decided; the next browser call decides them under the new one.
     if let Some(browser) = state.browser_host.get() {
@@ -421,6 +486,236 @@ mod tests {
             hop(&browser, &page, unrestricted, Err("refused".into())).await,
             (false, 1),
             "the site is decided again after the switch"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_switch_drains_a_turn_waiting_to_write() {
+        use futures::StreamExt;
+        use swage_core::{
+            CompletionRequest, CompletionResponse, ProviderError, StreamChunk,
+            ToolCompletionRequest, ToolCompletionResponse,
+        };
+        use swage_provider::LlmProvider;
+        use tokio::sync::{Mutex, Notify, mpsc};
+
+        struct HeldProvider {
+            requested: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for HeldProvider {
+            fn model_id(&self) -> &str {
+                "held-writer"
+            }
+
+            async fn complete(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                unreachable!("the turn uses streaming")
+            }
+
+            async fn complete_with_tools(
+                &self,
+                _: ToolCompletionRequest,
+            ) -> Result<ToolCompletionResponse, ProviderError> {
+                unreachable!("the turn uses streaming")
+            }
+
+            fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+                let requested = self.requested.clone();
+                let release = self.release.clone();
+                Box::pin(futures::stream::once(async move {
+                    requested.notify_one();
+                    release.notified().await;
+                    StreamChunk::ToolUse {
+                        call_id: "held-write".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({"path": "held.txt", "content": "written"}),
+                    }
+                }).chain(futures::stream::iter([StreamChunk::Done { finish_reason: None }])))
+            }
+        }
+
+        let (state, storage, session_id, root) = fixture(PermissionPreset::Unrestricted).await;
+        swage_storage::ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .tools
+            .permissions
+            .allow = vec!["file_write".into()];
+        let writer: Arc<dyn crate::tool::Tool> = Arc::new(crate::tool::file_write::FileWriteTool);
+        state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all([writer]));
+        let requested = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        state.replace_provider(Arc::new(HeldProvider {
+            requested: requested.clone(),
+            release: release.clone(),
+        }));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let turn_state = state.clone();
+        let turn = tokio::spawn(async move {
+            crate::turn::process_turn(
+                &turn_state,
+                session_id,
+                None,
+                "Write a marker".to_owned(),
+                tx,
+                Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
+                    true,
+                ))),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), requested.notified())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                ask(&state, session_id, PermissionPreset::ReadOnly)
+            )
+            .await
+            .unwrap(),
+            current(PermissionPreset::ReadOnly)
+        );
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read(&state, session_id).await.unwrap(),
+            current(PermissionPreset::ReadOnly)
+        );
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::websocket::ServerEvent::Cancelled {}))
+        );
+        assert!(!events.iter().any(|event| matches!(event, crate::websocket::ServerEvent::ToolStart { tool, .. } if tool == "file_write")));
+        assert!(!root.path().join("held.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unrestricted_confirmation_expires_and_refuses_a_late_answer() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        state.runtime_config.write().unwrap().hitl.timeout = Some(1);
+
+        let id = approval_id(&ask(&state, session_id, PermissionPreset::Unrestricted).await);
+        let issued = storage.get_approval(id).await.unwrap().unwrap();
+        assert!(issued.timeout_at.is_some());
+
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                if storage.get_approval(id).await.unwrap().unwrap().state == ApprovalState::Expired
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the timer settles expiry without a client request");
+        assert!(
+            answer(
+                &state,
+                id,
+                ApprovalDecisionValue::Approved,
+                AnswerScope::Everywhere
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            read(&state, session_id).await.unwrap(),
+            current(PermissionPreset::Workspace)
+        );
+        assert!(storage.every_remembered_answer().await.unwrap().is_empty());
+        assert!(switches(&storage, session_id).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_question_deadline_is_restored_after_restart() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        let persisted = storage
+            .create_approval(NewApprovalRequest {
+                owner: QuestionOwner::Session(session_id),
+                agent_id: "gateway".into(),
+                subject: QuestionSubject::Unrestricted,
+                offered: vec![AnswerScope::Once, AnswerScope::Everywhere],
+                tool_name: None,
+                tool_arguments: None,
+                hook_name: None,
+                prompt: CONFIRMATION_PROMPT.to_owned(),
+                context: None,
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
+                timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+            })
+            .await
+            .unwrap();
+
+        crate::shutdown::recover_expired_approvals(
+            storage.as_ref(),
+            swage_agent::DEFAULT_MESSAGE_TTL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            storage
+                .get_approval(persisted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+        let mut events = state.broadcast.subscribe();
+        deadline::restore_timers(&state).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_approval(persisted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Expired
+        );
+        assert!(
+            answer(
+                &state,
+                persisted.id,
+                ApprovalDecisionValue::Approved,
+                AnswerScope::Once
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            read(&state, session_id).await.unwrap(),
+            current(PermissionPreset::Workspace)
         );
     }
 

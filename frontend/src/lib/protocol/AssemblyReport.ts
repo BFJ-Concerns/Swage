@@ -2,8 +2,12 @@
 import type { AssemblyError } from "./AssemblyError";
 import type { CompactionRecord } from "./CompactionRecord";
 import type { DeclaredOmission } from "./DeclaredOmission";
+import type { EffectiveToolPermissions } from "./EffectiveToolPermissions";
 import type { ElementReport } from "./ElementReport";
 import type { ProviderAttemptRecord } from "./ProviderAttemptRecord";
+import type { ProviderVisibleSummary } from "./ProviderVisibleSummary";
+import type { ToolScope } from "./ToolScope";
+import type { TurnGraphAccount } from "./TurnGraphAccount";
 
 export type AssemblyReport = { assembly_name: string, elements: Array<ElementReport>, total_tokens: number, provider_attempts?: Array<ProviderAttemptRecord>, budget?: number | null, budget_remaining?: number | null, compaction_applied: Array<CompactionRecord>, warnings: Array<string>, errors: Array<AssemblyError>,
 /**
@@ -11,10 +15,10 @@ export type AssemblyReport = { assembly_name: string, elements: Array<ElementRep
  * reason it gave. An element absent from the assembled context and
  * absent from this list is a floor breach, not a choice.
  */
-declared_omissions?: Array<DeclaredOmission>, effective_tool_permissions?: Record<string, unknown>, tool_scope?: Record<string, unknown>,
+declared_omissions?: Array<DeclaredOmission>, effective_tool_permissions?: EffectiveToolPermissions | null, tool_scope?: ToolScope | null,
 /**
  * The turn-graph revision the turn ran under and what filled its
  * slots — the kernel's own implementation, a plugin, or a workflow —
  * with the hooks attached and the branches that shadowed it.
  */
-turn_graph?: Record<string, unknown>, provider_visible?: Record<string, unknown>, duration: { secs: number; nanos: number }, };
+turn_graph?: TurnGraphAccount | null, provider_visible?: ProviderVisibleSummary | null, duration: { secs: number; nanos: number }, };

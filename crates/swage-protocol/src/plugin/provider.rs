@@ -31,7 +31,7 @@ pub struct ProviderInput {
     pub effort: Option<EffortControl>,
     /// The generation preset's free-form `metadata`, for the adapter to put
     /// where its endpoint takes it; absent when the preset sets none.
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub metadata: Option<Value>,
 }
 

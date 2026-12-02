@@ -96,6 +96,7 @@
     branches.find((branch) => branch.child_thread_id === activeThreadId) ?? null,
   );
   const activeBranchAbandoned = $derived(activeBranch?.state === "abandoned");
+  const waitingQuestion = $derived(activeStream?.pendingApproval ?? streamingStore.pendingApproval);
 
   let selectedThreadId = $state("");
   $effect(() => {
@@ -193,12 +194,17 @@
   <MessageDisplay store={conversationStore} {streamingStore} {displayPreferences} {onNavigate} />
   <!-- Keep the composer, and any waiting question above it, visible while the transcript scrolls. -->
   <div class="composer-slot">
+    <!-- A waiting question is answerable on every branch, an abandoned one
+         included: a reply control there can still ask one. Keyed, so the
+         next question waiting starts with a fresh card. -->
+    {#if waitingQuestion}
+      {#key waitingQuestion.approval_id}
+        <ApprovalCard approval={waitingQuestion} />
+      {/key}
+    {/if}
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      {#if activeStream?.pendingApproval ?? streamingStore.pendingApproval}
-        <ApprovalCard approval={activeStream?.pendingApproval ?? streamingStore.pendingApproval!} />
-      {/if}
       <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>

@@ -215,7 +215,7 @@ struct GatewayDelegatedContextAssembler {
     tool_root: ResolvedToolRoot,
     swage_root: std::path::PathBuf,
     context_event_tx: mpsc::UnboundedSender<crate::websocket::ServerEvent>,
-    effective_tool_permissions: serde_json::Value,
+    effective_tool_permissions: swage_protocol::client::context::EffectiveToolPermissions,
     composition: DispatchContextComposition,
     /// The tools the child's own dispatcher offers it, by name: the standing
     /// text follows them.
@@ -229,7 +229,7 @@ pub(crate) fn delegated_context_assembler(
     agent_id: String,
     tool_root: ResolvedToolRoot,
     context_event_tx: mpsc::UnboundedSender<crate::websocket::ServerEvent>,
-    effective_tool_permissions: serde_json::Value,
+    effective_tool_permissions: swage_protocol::client::context::EffectiveToolPermissions,
     composition: DispatchContextComposition,
     offered_tools: swage_tool::registry::OfferedTools,
 ) -> Arc<dyn DelegationContextAssembler> {
@@ -402,9 +402,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         let mut assembly_report = output.report;
         super::redact_report_texts(&self.state, &mut assembly_report).await;
         assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
-        assembly_report.tool_scope = Some(serde_json::json!({
-            "effective_root": self.tool_root.path,
-        }));
+        assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
+            effective_root: self.tool_root.path.clone(),
+        });
         let mut report = serde_json::to_value(&assembly_report).unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
@@ -864,6 +864,27 @@ impl GatewayDelegationHandler {
         }).await?;
         Err(AgentError::InvalidConfig(reason))
     }
+}
+
+pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
+    Arc::new(move |session_id, preset, stop| {
+        let state = state.clone();
+        Box::pin(async move {
+            let admission = state.session_authority.admit(session_id, stop).await;
+            let session = state
+                .storage
+                .get_session(session_id)
+                .await?
+                .ok_or(AgentError::SessionNotFound(session_id))?;
+            if session.permission_preset != Some(preset) {
+                return Err(AgentError::InvalidConfig(
+                    "the delegated session's permission preset changed while starting its turn"
+                        .into(),
+                ));
+            }
+            Ok(Box::new(admission) as Box<dyn Send + Sync>)
+        })
+    })
 }
 
 fn delegate_message_payload(
@@ -1358,6 +1379,7 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let router = Arc::new(self.state.message_router());
         let executor = DelegationExecutor {
+            admission: Some(admit_delegation(self.state.clone())),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
             storage: self.state.storage.clone(),
             provider: child_provider,

@@ -148,10 +148,14 @@ function makeStreamingStore(
     get pendingApproval() {
       return null;
     },
+    get turnAwaitingAnswer() {
+      return false;
+    },
     handleServerEvent: () => {},
     startTurn: () => {},
     cancelTurn: async () => {},
     clearConnectionError: () => {},
+    awaitQuestionReplay: () => {},
     reconcileAfterReconnect: () => {},
   };
 }

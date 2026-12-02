@@ -1842,6 +1842,20 @@ pub struct PluginEnablementRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The values a person saved for one of a plugin's settings sections, and
+/// the plugin revision whose declaration they were checked against. The
+/// values are the section's fields by name, kept as the JSON object the
+/// gateway validated; the gateway reads them back against the revision
+/// serving at the time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSettingsRecord {
+    pub plugin_name: String,
+    pub section: String,
+    pub revision: u32,
+    pub values: serde_json::Value,
+    pub changed_at: DateTime<Utc>,
+}
+
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
 pub use swage_protocol::client::schedule::{
@@ -1978,6 +1992,27 @@ impl FromStr for ApprovalState {
             other => Err(format!("unknown approval state: {other}")),
         }
     }
+}
+
+/// What a transaction found when it took a pending session question for
+/// observation or decision. Only the writer of `ExpiredNow` announces expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionQuestionResult<T> {
+    InTime(T),
+    ExpiredNow,
+    /// Already settled, absent, or owned by someone else.
+    Closed,
+}
+
+pub enum SessionQuestionDecision {
+    Reject {
+        reason: Option<String>,
+    },
+    AllowPreset {
+        preset: swage_protocol::client::permission::PermissionPreset,
+        remember: Option<swage_protocol::client::question::RememberedAnswer>,
+        reason: Option<String>,
+    },
 }
 
 /// A persisted question to the person — one row in the `approval_requests`

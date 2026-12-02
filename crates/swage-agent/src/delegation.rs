@@ -111,6 +111,8 @@ pub fn active_delegations() -> ActiveDelegations {
 
 /// Dependencies needed to instantiate and execute target agents for delegation.
 pub struct DelegationExecutor {
+    /// Retain the caller's session admission until child execution ends.
+    pub admission: Option<crate::delegation::AdmitDelegation>,
     /// The boundary supplied by the runner that built the child dispatcher.
     pub execution_isolation: Option<swage_storage::TurnIsolation>,
     pub storage: Arc<dyn Storage>,
@@ -135,6 +137,16 @@ pub struct DelegationExecutor {
     /// escalation machinery live above the agent runtime.
     pub snapshot_recorder: Option<Arc<dyn DelegationSnapshotRecorder>>,
 }
+
+pub type AdmitDelegation = Arc<
+    dyn Fn(
+            Uuid,
+            swage_protocol::client::permission::PermissionPreset,
+            tokio_util::sync::CancellationToken,
+        ) -> futures::future::BoxFuture<'static, Result<Box<dyn Send + Sync>, AgentError>>
+        + Send
+        + Sync,
+>;
 
 #[async_trait::async_trait]
 pub trait DelegationSnapshotRecorder: Send + Sync {
@@ -280,6 +292,18 @@ impl DelegationExecutor {
                 .await?;
                 (session, thread)
             }
+        };
+
+        let _admission = match &self.admission {
+            Some(admit) => Some(
+                admit(
+                    session.id,
+                    target_config.permission_preset,
+                    cancel_token.clone(),
+                )
+                .await?,
+            ),
+            None => None,
         };
 
         // Annotate the delegate message with the child thread_id so the
@@ -907,6 +931,7 @@ mod tests {
             .await
             .expect("create delegate message");
         let executor = DelegationExecutor {
+            admission: None,
             execution_isolation: None,
             storage: storage_trait,
             provider: Arc::new(NeverCalledProvider),
@@ -998,6 +1023,7 @@ mod tests {
             .await
             .expect("install write failure");
         let executor = DelegationExecutor {
+            admission: None,
             execution_isolation: None,
             storage: storage_trait,
             provider: Arc::new(NeverCalledProvider),

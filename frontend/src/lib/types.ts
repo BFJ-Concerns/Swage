@@ -139,8 +139,10 @@ export type ToolCallView = Omit<
   WireToolCallView,
   "arguments" | "result" | "status" | "duration_ms" | "total_bytes" | "parent_call_id" | "summary"
 > & {
-  arguments: Record<string, unknown>;
-  result: string | Record<string, unknown> | null;
+  // Any JSON the tool was called with or returned; a reader that wants a
+  // particular shape checks for it first.
+  arguments: unknown;
+  result: unknown;
   status: string | null;
   duration_ms: number | null;
   total_bytes: number | null;

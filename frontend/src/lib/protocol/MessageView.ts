@@ -22,4 +22,4 @@ attachments?: Array<MessageAttachment>, timestamp: string, turn_state?: TurnStat
  * Why the message's turn ended without a reply, as the person was told
  * live; carried on the message that holds the turn's account.
  */
-failure_message?: string, };
+failure_message?: string | null, };

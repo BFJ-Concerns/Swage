@@ -196,6 +196,7 @@ async fn execute_external_delegate_message(
     let router = Arc::new(state.message_router());
 
     let executor = DelegationExecutor {
+        admission: Some(crate::turn::admit_delegation(state.clone())),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
         provider: state.active_provider(),

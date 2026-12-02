@@ -2,7 +2,8 @@
 /**
  * The conversation channel's thread controls: the switcher that lists the
  * root thread and every branch, the abandon control on an active branch,
- * and the composer giving way to a notice on an abandoned one; and a turn
+ * and the composer giving way to a notice on an abandoned one, where a
+ * waiting question is still shown; and a turn
  * blocked on an approval showing its card pinned in view.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -214,6 +215,27 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
     expect(document.querySelector("textarea")).toBeNull();
     expect(document.querySelector('[role="status"]')?.textContent).toContain("abandoned");
+  });
+
+  it("shows a reply control's waiting question on an abandoned branch", () => {
+    const conversationStore = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
+    const streamingStore = createStreamingStore({ conversationStore });
+    streamingStore.handleServerEvent({
+      type: "approval_required",
+      approval_id: "approval-1",
+      reply_action: { invocation_id: "action-1", message_id: "reply-1" },
+      agent_id: "agent-1",
+      subject: { kind: "tool_call", tool: "file_write" },
+      offered: ["once"],
+      tool_name: "file_write",
+      prompt: "Plugin reply-notes asks to run tool: file_write",
+      timeout_policy: "reject",
+    });
+    component = mountChannel(conversationStore, streamingStore);
+
+    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
+      .toContain("Plugin reply-notes asks to run tool: file_write");
+    expect(document.querySelector("textarea")).toBeNull();
   });
 });
 

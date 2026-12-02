@@ -87,6 +87,7 @@ pub mod security_settings;
 pub mod server;
 pub mod service;
 pub mod session_archive;
+mod session_authority;
 pub mod settings;
 pub mod shipped_docs;
 mod shipped_plugins;

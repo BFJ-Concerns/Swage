@@ -100,6 +100,7 @@ impl LlmProvider for CompactionStreamingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -193,6 +194,7 @@ impl LlmProvider for NativeCountCompactionProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 

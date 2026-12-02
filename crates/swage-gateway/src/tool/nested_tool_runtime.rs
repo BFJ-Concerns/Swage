@@ -16,6 +16,7 @@ use swage_tool::context::{SerializableToolContext, ToolContext};
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::question::{AskQuestion, ToolQuestion};
 
+use crate::tool_executor::GatewayToolContext;
 use crate::websocket::ServerEvent;
 
 pub struct NestedToolRuntime {
@@ -229,6 +230,106 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                 })
             }
         }
+    }
+}
+
+/// Run one tool call that host-side code — a Python program, a plugin —
+/// makes on the session's behalf, through `dispatcher` under `ctx`: the
+/// native file-write check the turn's own calls meet first, then the
+/// dispatcher's gates, and a location the person has already allowed with
+/// the access asked is reached as the turn's own gate reaches it. Recording
+/// the call is the caller's.
+pub(crate) async fn dispatch_on_behalf(
+    dispatcher: &ToolDispatcher,
+    tool_name: &str,
+    arguments: Value,
+    ctx: &GatewayToolContext,
+) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+    dispatch_on_behalf_with(dispatcher, tool_name, arguments, ctx, false).await
+}
+
+/// As [`dispatch_on_behalf`], for a call whose tool the person has already
+/// approved: the dispatcher's permission gate is passed, and every other
+/// check, the location gate included, still applies.
+pub(crate) async fn dispatch_approved_on_behalf(
+    dispatcher: &ToolDispatcher,
+    tool_name: &str,
+    arguments: Value,
+    ctx: &GatewayToolContext,
+) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+    dispatch_on_behalf_with(dispatcher, tool_name, arguments, ctx, true).await
+}
+
+async fn dispatch_on_behalf_with(
+    dispatcher: &ToolDispatcher,
+    tool_name: &str,
+    arguments: Value,
+    ctx: &GatewayToolContext,
+    approved: bool,
+) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+    let agent_id = ctx.agent_id();
+    let dispatch = |arguments: Value, ctx: GatewayToolContext| async move {
+        if approved {
+            dispatcher
+                .dispatch_approved(tool_name, arguments, &ctx, agent_id)
+                .await
+        } else {
+            dispatcher
+                .dispatch(tool_name, arguments, &ctx, agent_id)
+                .await
+        }
+    };
+
+    match crate::tool::workspace::require_native_file_write_access(
+        tool_name, &arguments, ctx, false,
+    )
+    .await
+    {
+        Ok(()) => {
+            match dispatch(arguments.clone(), ctx.clone()).await {
+                // A location the person has already allowed, with the
+                // access the call asks for, is reached as the turn's own
+                // gate reaches it: this call runs with it granted.
+                Err(swage_core::ToolError::RequiresLocationApproval {
+                    name,
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                }) => {
+                    let root = match (ctx.app_state(), Uuid::parse_str(ctx.session_id())) {
+                        (Some(state), Ok(session_id)) => {
+                            crate::question::remembered_location_root(
+                                state,
+                                session_id,
+                                std::path::Path::new(&path),
+                                access,
+                                within_private.as_deref().map(std::path::Path::new),
+                            )
+                            .await
+                        }
+                        _ => None,
+                    };
+                    if let Some(root) = root {
+                        dispatch(arguments, ctx.clone().with_allowed_path(root)).await
+                    } else {
+                        Err(swage_core::ToolError::RequiresLocationApproval {
+                            name,
+                            path,
+                            access,
+                            holds,
+                            within_private,
+                            timeout_secs,
+                            timeout_policy,
+                        })
+                    }
+                }
+                other => other,
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 

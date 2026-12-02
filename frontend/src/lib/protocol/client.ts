@@ -24,6 +24,7 @@ import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse"
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
+import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
 import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
@@ -39,6 +40,7 @@ import type { PairingCodeResponse } from "./PairingCodeResponse";
 import type { PermissionPresetResponse } from "./PermissionPresetResponse";
 import type { PluginEnablementRequest } from "./PluginEnablementRequest";
 import type { PluginListResponse } from "./PluginListResponse";
+import type { PluginSettingsSectionValues } from "./PluginSettingsSectionValues";
 import type { PluginSummary } from "./PluginSummary";
 import type { PostWorkflowRunEventRequest } from "./PostWorkflowRunEventRequest";
 import type { PostWorkflowRunEventResponse } from "./PostWorkflowRunEventResponse";
@@ -48,6 +50,7 @@ import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
 import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
+import type { ReplyControlResult } from "./ReplyControlResult";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
 import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest";
@@ -334,6 +337,21 @@ export async function diffTurnGraph(from: string, to: string): Promise<TurnGraph
 /** Enable or disable a plugin for the install, or for one topic. */
 export async function setPluginEnablement(name: string, body: PluginEnablementRequest): Promise<PluginSummary> {
   return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/enablement`, body);
+}
+
+/** A plugin settings section's values, with the plugin revision serving. */
+export async function getPluginSettingsSection(name: string, section: string): Promise<PluginSettingsSectionValues> {
+  return request<PluginSettingsSectionValues>("GET", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`);
+}
+
+/** Replace a plugin settings section's values, edited against the named revision. */
+export async function savePluginSettingsSection(name: string, section: string, body: PluginSettingsSectionValues): Promise<PluginSettingsSectionValues> {
+  return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`, body);
+}
+
+/** Run a plugin's control on an assistant reply of the conversation. */
+export async function invokeReplyControl(id: string, messageId: string, plugin: string, control: string, body: InvokeReplyControlRequest): Promise<ReplyControlResult> {
+  return request<ReplyControlResult>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(plugin)}/${encodeURIComponent(control)}`, body);
 }
 
 /** List a session's surfaces — the work surfaces open with it. */

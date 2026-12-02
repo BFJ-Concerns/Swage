@@ -833,6 +833,7 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
                     &hitl.location,
                     &hitl.site,
                     &hitl.unsandboxed,
+                    &hitl.unrestricted,
                 ]
                 .into_iter()
                 .map(|timer| timer.as_ref().and_then(|timer| timer.timeout)),
@@ -1043,6 +1044,7 @@ fn apply_runtime_settings_to_partial(
             location: hitl.location,
             site: hitl.site,
             unsandboxed: hitl.unsandboxed,
+            unrestricted: hitl.unrestricted,
         });
     }
     if let Some(context) = context {
@@ -3456,6 +3458,7 @@ mod tests {
             location: None,
             site: None,
             unsandboxed: None,
+            unrestricted: None,
         });
         let error = validate_settings_request(&request).expect_err("zero HITL timeout is invalid");
         assert!(error.message().contains("hitl timeout"));

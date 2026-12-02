@@ -30,9 +30,9 @@ use swage_storage::{
         NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration, NewMaterial,
         NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread,
         NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
-        PluginRevisionRecord, Schedule, ScheduleRun, ScheduleRunState, ScheduleRunUpdate,
-        ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState, ToolCallRecord, Topic,
-        TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+        PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
+        ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
+        ToolCallRecord, Topic, TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
     },
     store::{
         AgentDefinitionStore, AgentMessageStore, ApprovalStore, AttachmentStore, AuditStore,
@@ -1754,6 +1754,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
     async fn complete_with_tools(
@@ -2121,6 +2122,7 @@ impl LlmProvider for SummarisingCapturingProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -2368,6 +2370,7 @@ impl LlmProvider for MockProvider {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         })
     }
 
@@ -5944,6 +5947,20 @@ impl PluginStore for MockStorage {
             "plugin enablement is not exercised in turn tests".to_owned(),
         ))
     }
+    async fn save_plugin_settings(
+        &self,
+        _plugin_name: &str,
+        _section: &str,
+        _revision: u32,
+        _values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin settings are not exercised in turn tests".to_owned(),
+        ))
+    }
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
+        Ok(vec![])
+    }
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError> {
         Ok(vec![])
     }
@@ -6010,6 +6027,40 @@ impl SkillActivationStore for MockStorage {
 
 #[async_trait]
 impl ApprovalStore for MockStorage {
+    async fn decide_session_question(
+        &self,
+        _session_id: Uuid,
+        _id: Uuid,
+        _decision: swage_storage::model::SessionQuestionDecision,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        unimplemented!("session decisions require SQLite in these tests")
+    }
+
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_storage::model::SessionQuestionResult;
+
+        let mut db = self.db.lock().await;
+        let Some(question) = db.approvals.get_mut(&id).filter(|question| {
+            question.owner == QuestionOwner::Session(session_id)
+                && question.state == ApprovalState::Pending
+        }) else {
+            return Ok(SessionQuestionResult::Closed);
+        };
+        let now = chrono::Utc::now();
+        if question.timeout_at.is_some_and(|deadline| deadline <= now) {
+            question.state = ApprovalState::Expired;
+            question.decided_at = Some(now);
+            question.decision_reason = Some("question timed out".into());
+            return Ok(SessionQuestionResult::ExpiredNow);
+        }
+        Ok(SessionQuestionResult::InTime(()))
+    }
+
     async fn create_approval(
         &self,
         approval: NewApprovalRequest,
@@ -19907,7 +19958,11 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
             source: ToolRootSource::AttachedWorkspace,
         },
         context_event_tx,
-        serde_json::json!({}),
+        swage_protocol::client::context::EffectiveToolPermissions {
+            allow: vec![],
+            deny: vec![],
+            require_approval: vec![],
+        },
         DispatchContextComposition {
             elements: Some(vec!["current-work".into()]),
             variables: Some(std::collections::BTreeMap::from([(
@@ -20606,8 +20661,8 @@ async fn context_assembled_precedes_first_token() {
                 report
                     .tool_scope
                     .as_ref()
-                    .and_then(|scope| scope.get("effective_root")),
-                Some(&serde_json::json!(expected)),
+                    .map(|scope| &scope.effective_root),
+                Some(&expected),
                 "live turn diagnostics must report the root passed to tools"
             );
         }
@@ -20683,7 +20738,11 @@ async fn assembly_report_persisted_as_context_snapshot() {
     );
     assert_eq!(
         parsed["effective_tool_permissions"],
-        crate::turn::effective_tool_permissions_record(&state.active_config(), &[]),
+        serde_json::to_value(crate::turn::effective_tool_permissions_record(
+            &state.active_config(),
+            &[]
+        ))
+        .unwrap(),
         "an ordinary turn's diagnostics must record what its tools may do"
     );
     let provider_request = &parsed["provider_visible"]["requests"][0];
@@ -28032,6 +28091,25 @@ fn the_summariser_served_only_where_the_succession_step_requested_the_compaction
     assert!(super::succession_ran(&[record(
         swage_context::succession::THRESHOLD_STRATEGY
     )]));
+}
+
+/// A threshold succession that could not build a successor — a history too
+/// short to split, or a summariser that failed — leaves the agent runtime to
+/// compact the turn; the summariser is not named as having served it.
+#[test]
+fn the_summariser_is_not_named_as_serving_a_succession_that_failed() {
+    let history = vec![swage_core::ChatMessage::new(
+        swage_core::Role::User,
+        "hello",
+    )];
+    let failed = swage_context::succession::failure_record(
+        &history,
+        &swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o"),
+        None,
+        swage_context::succession::THRESHOLD_STRATEGY,
+        &swage_context::succession::SuccessionError::Summariser("endpoint refused".into()),
+    );
+    assert!(!super::succession_ran(&[failed]));
 }
 
 /// The real coordinator resolves the shipped part and its topic variant,

@@ -114,6 +114,8 @@
   }
 
   const connectionStore = createConnectionStore({
+    // The gateway offers every waiting question when a connection opens.
+    onConnected: (conversationId) => streamingStore.awaitQuestionReplay(conversationId),
     onReconnect: async (conversationId, sentPendingMessages) => {
       streamingStore.clearConnectionError(conversationId);
       const stream = streamingStore.streamFor?.(conversationId);

@@ -418,7 +418,22 @@ pub async fn recover_expired_approvals(
 
     for approval in pending {
         let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
-        if matches!(approval.owner, QuestionOwner::Session(_)) && !timed_out {
+        if let QuestionOwner::Session(session_id) = approval.owner {
+            match storage
+                .refresh_session_question(session_id, approval.id)
+                .await
+            {
+                Ok(swage_storage::model::SessionQuestionResult::ExpiredNow) => {
+                    match approval.timeout_policy {
+                        ApprovalTimeoutPolicy::Reject => counts.rejected_by_timeout += 1,
+                        ApprovalTimeoutPolicy::Interrupt => counts.interrupted_by_timeout += 1,
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(approval_id = %approval.id, %error, "failed to expire a session question during startup recovery")
+                }
+            }
             continue;
         }
         let reason = if timed_out {
@@ -448,7 +463,8 @@ pub async fn recover_expired_approvals(
             // Already in a terminal state — no turn state change needed.
             continue;
         }
-
+        // A reply action's question has no turn to settle: the control's
+        // request ended with the gateway.
         // Both policies result in Interrupted at startup — no live agent
         // exists to consume a rejection, so Processing would orphan the turn
         // permanently (blocking the conversation with TurnInProgress).
