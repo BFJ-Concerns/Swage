@@ -6,12 +6,13 @@ import * as client from "../protocol/client";
 import * as settings from "../api/settings";
 import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
+import { savedInstallSecurity } from "../stores/install-security";
 
 vi.mock("../protocol/client", () => ({ hostSandbox: vi.fn() }));
 vi.mock("../api/settings", () => ({ saveInstallSecuritySettings: vi.fn() }));
 
 let component: ReturnType<typeof mount>;
-afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); });
+afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); savedInstallSecurity.set(null); });
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise(resolve => setTimeout(resolve, 0));
 }
@@ -51,9 +52,11 @@ it.each([
 
 it("turns the install's sandbox off through its security settings and goes away", async () => {
   show(missing);
-  vi.mocked(settings.saveInstallSecuritySettings).mockResolvedValue({
-    effective: { sandbox_enabled: false },
-  } as SecuritySettingsResponse);
+  vi.mocked(settings.saveInstallSecuritySettings).mockImplementation(async () => {
+    const saved = { effective: { sandbox_enabled: false } } as SecuritySettingsResponse;
+    savedInstallSecurity.set(saved);
+    return saved;
+  });
   await settle();
   [...document.querySelectorAll("button")].find(button => button.textContent?.includes("Run without the sandbox"))!.click();
   await settle();
@@ -68,5 +71,16 @@ it("keeps the notice and says why when the setting cannot be saved", async () =>
   [...document.querySelectorAll("button")].find(button => button.textContent?.includes("Run without the sandbox"))!.click();
   await settle();
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("settings are read-only");
+  expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
+});
+
+it("goes when the install's sandbox is turned off in Settings → Security, and returns when turned on", async () => {
+  show(missing);
+  await settle();
+  savedInstallSecurity.set({ effective: { sandbox_enabled: false } } as SecuritySettingsResponse);
+  await settle();
+  expect(document.querySelector('[aria-label="Sandbox unavailable"]')).toBeNull();
+  savedInstallSecurity.set({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse);
+  await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).not.toBeNull();
 });

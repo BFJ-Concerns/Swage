@@ -11,6 +11,7 @@
   import { onMount } from "svelte";
   import { hostSandbox } from "../protocol/client";
   import { saveInstallSecuritySettings } from "../api/settings";
+  import { savedInstallSecurity } from "../stores/install-security";
   import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 
   let finding = $state<HostSandboxResponse | null>(null);
@@ -25,6 +26,15 @@
     finding?.problem === "cannot_start"
       ? "Let bubblewrap start a sandbox on this machine and restart the gateway"
       : "Install bubblewrap and restart the gateway",
+  );
+
+  // A save of the install's checks anywhere on the page — here or in
+  // Settings → Security — decides whether the install still asks for the
+  // sandbox.
+  $effect(() =>
+    savedInstallSecurity.subscribe((saved) => {
+      if (saved && finding) finding = { ...finding, sandbox_enabled: saved.effective.sandbox_enabled };
+    }),
   );
 
   onMount(async () => {
@@ -42,8 +52,7 @@
     busy = true;
     error = null;
     try {
-      const saved = await saveInstallSecuritySettings({ sandbox_enabled: false });
-      if (finding) finding = { ...finding, sandbox_enabled: saved.effective.sandbox_enabled };
+      await saveInstallSecuritySettings({ sandbox_enabled: false });
     } catch (err) {
       error = err instanceof Error ? err.message : "The setting could not be saved.";
     } finally {

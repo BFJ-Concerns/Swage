@@ -5,13 +5,14 @@ import SecuritySettingsPanel from "../components/settings/SecuritySettingsPanel.
 import * as api from "../api/settings";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettingsRequest";
+import { savedInstallSecurity } from "../stores/install-security";
 
 vi.mock("../api/settings", () => ({
   fetchInstallSecuritySettings: vi.fn(), saveInstallSecuritySettings: vi.fn(),
   fetchTopicSecuritySettings: vi.fn(), saveTopicSecuritySettings: vi.fn(),
 }));
 let component: ReturnType<typeof mount>;
-afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); });
+afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); savedInstallSecurity.set(null); });
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise(resolve => setTimeout(resolve, 0));
 }
@@ -90,4 +91,23 @@ it("confines the sandbox network for the install", async () => {
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenLastCalledWith({ sandbox_network: "none" });
+});
+
+it("follows the install's sandbox saved elsewhere on the page", async () => {
+  const reading = (enabled: boolean): SecuritySettingsResponse => ({
+    available_tools: ["shell"],
+    scope: { kind: "install" },
+    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    overrides: enabled ? {} : { sandbox_enabled: false },
+    relaxed: [],
+  });
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading(true));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
+  await settle();
+  const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!;
+  expect(select().value).toBe("inherit");
+  savedInstallSecurity.set(reading(false));
+  await settle();
+  expect(select().value).toBe("off");
+  expect(document.body.textContent).toContain("Sandbox: Off");
 });

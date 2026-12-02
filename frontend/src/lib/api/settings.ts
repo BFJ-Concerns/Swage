@@ -13,6 +13,7 @@ import type { SaveProviderSettings } from "../protocol/SaveProviderSettings";
 import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettingsRequest";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import * as generated from "../protocol/client";
+import { savedInstallSecurity } from "../stores/install-security";
 
 export async function fetchSettings(): Promise<SettingsResponse> {
   return generated.getSettings();
@@ -54,7 +55,9 @@ export async function fetchInstallSecuritySettings(): Promise<SecuritySettingsRe
 export async function saveInstallSecuritySettings(
   overrides: SaveSecuritySettingsRequest,
 ): Promise<SecuritySettingsResponse> {
-  return generated.saveInstallSecuritySettings(overrides);
+  const saved = await generated.saveInstallSecuritySettings(overrides);
+  savedInstallSecurity.set(saved);
+  return saved;
 }
 
 export async function fetchTopicSecuritySettings(topicId: string): Promise<SecuritySettingsResponse> {
