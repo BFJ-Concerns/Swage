@@ -75,11 +75,16 @@ pub struct SettingsFieldSchema {
 pub struct SettingsSectionSchema {
     pub name: &'static str,
     pub fields: &'static [SettingsFieldSchema],
+    /// Sections whose fields belong to this same table.
+    pub flattened: &'static [SettingsSectionSchema],
 }
 
 impl SettingsSectionSchema {
     pub fn field(&self, name: &str) -> Option<&SettingsFieldSchema> {
-        self.fields.iter().find(|field| field.name == name)
+        self.fields
+            .iter()
+            .find(|field| field.name == name)
+            .or_else(|| self.flattened.iter().find_map(|group| group.field(name)))
     }
 }
 
@@ -132,6 +137,8 @@ pub trait SettingsSection: Sized + Default {
 /// Field attributes are applied to the section struct only (the partial
 /// derives no projection, so a `#[ts(...)]` attribute has nothing to say
 /// there). Field types are those `SettingsField` is implemented for.
+/// A trailing `flatten { member: Section }` keeps the declared section as a
+/// Rust member while exposing its individual fields in this table.
 #[macro_export]
 macro_rules! settings_section {
     (
@@ -147,6 +154,7 @@ macro_rules! settings_section {
                         $(, quantity: $quantity:literal)? $(,)? })?
             ),+ $(,)?
         }
+        $(flatten { $group:ident: $group_ty:ty })*
         $(problems($this:ident) $problems:block)?
     ) => {
         #[derive(
@@ -169,12 +177,17 @@ macro_rules! settings_section {
                 $(#[schemars(extend("enum" = $crate::client::settings_section::choice_values::<$ty>(&$choices)))])?)?
                 pub $field: $ty,
             )+
+            $(
+                #[serde(flatten)]
+                pub $group: $group_ty,
+            )*
         }
 
         impl Default for $name {
             fn default() -> Self {
                 Self {
                     $($field: $default,)+
+                    $($group: Default::default(),)*
                 }
             }
         }
@@ -189,12 +202,17 @@ macro_rules! settings_section {
                     deserialize_with = "swage_protocol::client::settings_section::present_field")]
                 pub $field: Option<<$ty as $crate::client::settings_section::SettingsField>::Layer>,
             )+
+            $(
+                #[serde(flatten)]
+                pub $group: <$group_ty as $crate::client::settings_section::SettingsField>::Layer,
+            )*
         }
 
         impl From<$name> for $partial {
             fn from(section: $name) -> Self {
                 Self {
                     $($field: Some(<$ty as $crate::client::settings_section::SettingsField>::into_layer(section.$field)),)+
+                    $($group: section.$group.into(),)*
                 }
             }
         }
@@ -204,6 +222,7 @@ macro_rules! settings_section {
             pub fn overlay(self, overlay: Self) -> Self {
                 Self {
                     $($field: $crate::client::settings_section::overlay_field::<$ty>(self.$field, overlay.$field),)+
+                    $($group: self.$group.overlay(overlay.$group),)*
                 }
             }
 
@@ -218,6 +237,8 @@ macro_rules! settings_section {
                         Some(layer) => <$ty as $crate::client::settings_section::SettingsField>::resolve(layer, base.$field),
                         None => base.$field,
                     },)+
+                    $($group: <$group_ty as $crate::client::settings_section::SettingsField>::resolve(
+                        self.$group, base.$group),)*
                 }
             }
         }
@@ -251,6 +272,7 @@ macro_rules! settings_section {
                             },
                         )+
                     ],
+                    flattened: &[$(<$group_ty as $crate::client::settings_section::SettingsSection>::SCHEMA,)*],
                 };
 
             fn resolve_partial(partial: Self::Partial) -> Self {
@@ -271,6 +293,9 @@ macro_rules! settings_section {
                         $($(range($min, $max))? $(choices($choices))?)?
                     );
                 )+
+                $(problems.extend(
+                    <$group_ty as $crate::client::settings_section::SettingsSection>::problems(&self.$group)
+                );)*
                 problems
             }
         }
