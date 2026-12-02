@@ -47,14 +47,18 @@ export function allowedWords(subject: QuestionSubject): string {
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`
- *  names a topic by its id where the list knows it. */
+ *  and `sessionName` name a topic or a session by its id where the list
+ *  knows it. */
 export function rememberedForWords(
   rememberedFor: RememberedFor,
   topicName: (topicId: string) => string | undefined = () => undefined,
+  sessionName: (sessionId: string) => string | undefined = () => undefined,
 ): string {
   switch (rememberedFor.scope) {
-    case "session":
-      return "in one session";
+    case "session": {
+      const name = sessionName(rememberedFor.session_id);
+      return name ? `in the session “${name}”` : "in one session";
+    }
     case "topic": {
       const name = topicName(rememberedFor.topic_id);
       return name ? `in the topic ${name}` : "in one topic";

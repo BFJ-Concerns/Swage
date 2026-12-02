@@ -2,11 +2,13 @@
   The session's permission preset, shown where the session is and switched
   from here in one step. A switch to unrestricted is confirmed first, through
   the same question card every other question uses; the gateway says when
-  the person has already chosen not to be asked again.
+  the person has already chosen not to be asked again. A switch made
+  anywhere else reaches the control through the gateway's session signal.
 -->
 <script lang="ts">
   import ApprovalCard, { type QuestionAnswer } from "./ApprovalCard.svelte";
   import { getPermissionPreset, switchPermissionPreset } from "../protocol/client";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PermissionPreset } from "../protocol/PermissionPreset";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
@@ -15,9 +17,11 @@
     sessionId: string;
     /** The preset the conversation's detail carried, where it did. */
     initial?: PermissionPreset;
+    /** The gateway's session signal; the shared one unless a test supplies its own. */
+    openChannel?: () => WorkSurfaceChannel;
   }
 
-  let { sessionId, initial }: Props = $props();
+  let { sessionId, initial, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
   const LABELS: Record<PermissionPreset, string> = {
     workspace: "Workspace",
@@ -40,6 +44,15 @@
     }
   }
 
+  function reread(id: string): void {
+    getPermissionPreset(id)
+      // A question the person is answering here stays open over a reread.
+      .then((response) => { if (id === sessionId && pending === null) settle(response); })
+      // The shown preset stands until a read succeeds; a switch reports its
+      // own failure.
+      .catch((err: unknown) => { console.warn("Could not read the session's preset:", err); });
+  }
+
   $effect(() => {
     const id = sessionId;
     pending = null;
@@ -48,11 +61,15 @@
       preset = initial;
       selected = initial;
     }
-    getPermissionPreset(id)
-      .then((response) => { if (id === sessionId) settle(response); })
-      // The detail's preset stands until a read succeeds; a switch reports
-      // its own failure.
-      .catch((err: unknown) => { console.warn("Could not read the session's preset:", err); });
+    reread(id);
+    const channel = openChannel();
+    channel.onSignal((event) => {
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") {
+        reread(id);
+      }
+    });
+    channel.onReconnect(() => reread(id));
+    return () => channel.close();
   });
 
   async function request(next: PermissionPreset, answer?: AnswerScope): Promise<void> {

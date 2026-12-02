@@ -7,6 +7,7 @@ import * as topics from "../api/topics";
 
 vi.mock("../protocol/client", () => ({
   listRememberedAnswers: vi.fn(), listTopicRememberedAnswers: vi.fn(), forgetRememberedAnswer: vi.fn(),
+  getConversation: vi.fn(),
 }));
 vi.mock("../api/topics", () => ({ listTopics: vi.fn() }));
 
@@ -40,4 +41,28 @@ it("lists a topic's own answers", async () => {
   await settle();
   expect(generated.listTopicRememberedAnswers).toHaveBeenCalledWith("t1");
   expect(document.body.textContent).toContain("Nothing for this topic: every question is asked.");
+});
+
+it("names the session an answer is kept for, in the install's list and the topic's", async () => {
+  const answers = { answers: [
+    { id: "a", subject: { kind: "unsandboxed" }, remembered_for: { scope: "session", session_id: "s1" }, remembered_at: "2026-11-29T10:00:00Z" },
+    { id: "b", subject: { kind: "unsandboxed" }, remembered_for: { scope: "session", session_id: "s2" }, remembered_at: "2026-11-29T10:01:00Z" },
+  ] };
+  vi.mocked(generated.listRememberedAnswers).mockResolvedValue(answers as never);
+  vi.mocked(generated.getConversation).mockImplementation(async (id: string) => {
+    if (id === "s2") throw new Error("gone");
+    return { messages: [{ role: "user", content: "Tidy the release notes" }] } as never;
+  });
+  component = mount(RememberedAnswers, { target: document.body, props: {} });
+  await settle();
+  expect(lines()).toEqual([
+    "Run commands without the sandbox in the session “Tidy the release notes”",
+    "Run commands without the sandbox in one session",
+  ]);
+  unmount(component);
+
+  vi.mocked(generated.listTopicRememberedAnswers).mockResolvedValue({ answers: [answers.answers[0]] } as never);
+  component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });
+  await settle();
+  expect(lines()).toEqual(["Run commands without the sandbox in the session “Tidy the release notes”"]);
 });
