@@ -295,7 +295,7 @@ reviewed and confined.
 - **Workspace** (the default) runs commands inside the per-turn sandbox and
   asks before the agent reaches a location outside its workspace or opens a
   site the browser has not been allowed, including one a page redirects
-  to. Where the sandbox is off, each call that can change something — a
+  to or a form submits to; once allowed, the page's own request goes on. Where the sandbox is off, each call that can change something — a
   command, Python, a file edit, a browser action — asks first.
 - **Read-only** refuses every call that would change something — file edits,
   commands, browser actions — and any location outside the workspace or new

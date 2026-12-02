@@ -328,19 +328,20 @@ plugin and nested Python dispatchers:
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
-- `browser_navigate` decides a new site through `SessionPolicy::site`
+- A browser call decides a new site through `SessionPolicy::site`
   (`tool/browser.rs`): a host in the browser's `allow_hosts`, or one a
   remembered answer covers, opens; otherwise an attended workspace turn asks
   a `site` question, read-only and unattended turns refuse, and unrestricted
-  opens it and records `reach_allowed_unanswered`. Every top-level request
-  the page then makes — a redirect, or a navigation on load — is held by
-  the browser host's site gate (`browser/mod.rs`, Fetch interception) until
-  its host is configured or decided for the call; an undecided one is
-  failed before it is sent, returned as `Navigation::Stopped`, and decided
-  by `browser_navigate` in the same way before it goes on. Each hop also
-  meets the address checks. A navigation a click or typing starts is held
-  the same way and reported with the next observation. A remote device that
-  runs the browser itself is not consulted.
+  opens it and records `reach_allowed_unanswered`. The browser host holds
+  every top-level document request a page makes — the address, a redirect,
+  a form submission, a navigation on load (`browser/mod.rs`, Fetch
+  interception) — unsent until its host is configured or decided. While a
+  browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
+  held request is decided by that call as above and then goes on unchanged,
+  a POST with its body included, or fails. With no call running, an
+  undecided host is refused and reported with the next observation. Each
+  hop also meets the address checks. A remote device that runs the browser
+  itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
   (`tool/nested_tool_runtime.rs`): grants and the read-only refusal, then a
