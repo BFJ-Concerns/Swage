@@ -1998,8 +1998,7 @@ mod tests {
 
     #[tokio::test]
     async fn configuration_changes_emit_one_environment_credential_warning() {
-        use swage_agent::fixtures::MessageRecorder;
-        use tracing_subscriber::{Registry, layer::SubscriberExt};
+        use swage_agent::fixtures::TraceRecorder;
 
         let home = SwageHomeGuard::new();
         let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
@@ -2013,28 +2012,28 @@ mod tests {
             home.path().to_path_buf(),
         );
         unsafe { std::env::set_var("SWAGE_SETTINGS_WARNING_TEST_KEY", "test-key") };
-        let events = MessageRecorder::default();
-        let captured = std::sync::Arc::clone(&events.0);
-        let _subscriber = tracing::subscriber::set_default(Registry::default().with(events));
 
         for context_window in [Some(128_000), Some(256_000)] {
             let mut request = succession_settings_request(None);
             request.providers.get_mut("local").unwrap().api_key_env =
                 Some("SWAGE_SETTINGS_WARNING_TEST_KEY".into());
             request.models.get_mut("kept").unwrap().context_window = context_window;
-            captured.lock().unwrap().clear();
-            save_settings(&state, request).await.expect("settings save");
+            let recorder = TraceRecorder::default();
+            recorder
+                .capture(save_settings(&state, request))
+                .await
+                .expect("settings save");
             assert_eq!(
                 state.active_config().models.entries["kept"].context_window,
                 context_window
             );
-            let events = captured.lock().unwrap();
+            let events = recorder.messages();
             assert_eq!(
                 events
                     .iter()
-                    .filter(|event| event
-                        .message
-                        .contains("legacy api_key_env credential resolution"))
+                    .filter(|event| event.message().is_some_and(
+                        |message| message.contains("legacy api_key_env credential resolution")
+                    ))
                     .count(),
                 1,
                 "each configuration change must emit one provider credential warning: {events:?}"
