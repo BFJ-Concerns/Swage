@@ -134,7 +134,6 @@ function mockSurfacesStore(): SurfacesStore {
     get library() {
       return [];
     },
-    entryName: () => null,
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},
     openSurface: async () => {},
