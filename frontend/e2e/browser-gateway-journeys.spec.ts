@@ -518,27 +518,47 @@ test("queues a message on a sibling thread and lets Stop reach the running turn"
   await expect(mainReply).toHaveCount(0);
 });
 
+function isConversationSocket(url: URL): boolean {
+  return /^\/api\/conversations\/[^/]+\/ws$/.test(url.pathname);
+}
+
+// Hold the replacement socket until the page has shown the reconnect state.
+async function holdReconnect(
+  page: Page,
+  firstSocket: (socket: WebSocketRoute, gateway: WebSocketRoute) => void,
+): Promise<() => Promise<void>> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  page.once("close", () => resolve());
+  let first = true;
+  await page.routeWebSocket(isConversationSocket, async (socket) => {
+    if (first) {
+      first = false;
+      firstSocket(socket, socket.connectToServer());
+    } else {
+      await promise;
+      if (!page.isClosed()) socket.connectToServer();
+    }
+  });
+  return async () => {
+    try {
+      await expect(page.getByText("Reconnecting")).toBeVisible();
+    } finally {
+      resolve();
+    }
+  };
+}
+
 test("reconnects mid-stream and restores the completed conversation", async ({ page }) => {
-  await page.addInitScript(() => {
-    const NativeWebSocket = window.WebSocket;
-    const sockets: WebSocket[] = [];
-    Object.defineProperty(window, "__e2eSockets", { value: sockets });
-    window.WebSocket = class extends NativeWebSocket {
-      constructor(url: string | URL, protocols?: string | string[]) {
-        super(url, protocols);
-        sockets.push(this);
-      }
-    };
+  let openingSocket: WebSocketRoute | undefined;
+  const reconnect = await holdReconnect(page, (socket) => {
+    openingSocket = socket;
   });
   await send(page, "reconnect this turn");
   await expect(page.getByLabel("Assistant message")).toContainText(
     "First half before disconnect.",
   );
-  await page.evaluate(() => {
-    const sockets = (window as typeof window & { __e2eSockets: WebSocket[] }).__e2eSockets;
-    sockets.at(-1)?.close(4000, "E2E connection interruption");
-  });
-  await expect(page.getByText("Reconnecting")).toBeVisible();
+  await openingSocket!.close({ code: 4000, reason: "E2E connection interruption" });
+  await reconnect();
   await expect(page.getByText("Reconnecting")).not.toBeVisible();
   await expect(page.getByLabel("Assistant message")).toContainText(
     "First half before disconnect. Second half after reconnect.",
@@ -549,9 +569,7 @@ test("reconnects mid-stream and restores the completed conversation", async ({ p
 test("keeps an accepted message sent across a disconnect before the first server event", async ({ page }) => {
   const prompt = "accepted before disconnect";
   let openingSocket: WebSocketRoute | undefined;
-  await page.routeWebSocket(/\/conversations\/[^/]+\/ws$/, (socket) => {
-    const gateway = socket.connectToServer();
-    if (openingSocket) return;
+  const reconnect = await holdReconnect(page, (_, gateway) => {
     openingSocket = gateway;
     // The request reaches the gateway, but this connection loses its replies.
     gateway.onMessage(() => {});
@@ -559,21 +577,17 @@ test("keeps an accepted message sent across a disconnect before the first server
   await send(page, prompt);
   await expect.poll(async () => (await providerRequests()).some((request) => request.prompt === prompt)).toBe(true);
   await openingSocket!.close({ code: 4000 });
-  await expect(page.getByText("Reconnecting")).toBeVisible();
+  await reconnect();
   await expect(page.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
-  await expect(page.getByLabel("Assistant message")).toContainText("The accepted request finished.");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Assistant message")).toContainText("The accepted request finished.");
 });
 
 test("restores an unrecorded message and lets the person retry after reconnect", async ({ page }) => {
   const prompt = "never reaches the gateway";
-  let dropped = false;
-  await page.routeWebSocket(/\/conversations\/[^/]+\/ws$/, (socket) => {
-    const gateway = socket.connectToServer();
-    if (dropped) return;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
     socket.onMessage((message) => {
       if (JSON.parse(String(message)).type === "send_message") {
-        dropped = true;
         void socket.close({ code: 4000 });
       } else {
         gateway.send(message);
@@ -582,7 +596,7 @@ test("restores an unrecorded message and lets the person retry after reconnect",
   });
 
   await send(page, prompt);
-  await expect(page.getByText("Reconnecting")).toBeVisible();
+  await reconnect();
   await expect(page.getByRole("alert")).toContainText("The gateway has no record of this message after reconnecting.");
   await expect(page.getByLabel("Your message")).toContainText(prompt);
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
@@ -594,8 +608,7 @@ test("restores an unrecorded message and lets the person retry after reconnect",
 });
 
 test("stops generating when reconnect recovers an output-limited reply", async ({ page }) => {
-  await page.routeWebSocket(/\/conversations\/[^/]+\/ws$/, (socket) => {
-    const gateway = socket.connectToServer();
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
     gateway.onMessage((message) => {
       if (JSON.parse(String(message)).type === "turn_complete") {
         void socket.close({ code: 4000 });
@@ -605,7 +618,7 @@ test("stops generating when reconnect recovers an output-limited reply", async (
     });
   });
   await send(page, "limit this turn");
-  await expect(page.getByText("Reconnecting")).toBeVisible();
+  await reconnect();
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   const reply = page.getByLabel("Assistant message");
   await expect(reply).toContainText("Partial response at the output limit.");
@@ -615,8 +628,7 @@ test("stops generating when reconnect recovers an output-limited reply", async (
 for (const ending of ["reply", "failure"] as const) {
   test(`recovers a queued turn that settles with a ${ending} across a disconnect`, async ({ page }) => {
     let disconnected = false;
-    await page.routeWebSocket(/\/conversations\/[^/]+\/ws$/, (socket) => {
-      const gateway = socket.connectToServer();
+    const reconnect = await holdReconnect(page, (socket, gateway) => {
       let runningQueuedTurn = false;
       gateway.onMessage((message) => {
         const event = JSON.parse(String(message));
@@ -636,8 +648,9 @@ for (const ending of ["reply", "failure"] as const) {
     await composer.fill(input);
     await composer.press("Enter");
     await expect(page.getByLabel("Queued message").getByText(input, { exact: true })).toBeVisible();
-    await expect(page.getByText("Reconnecting")).toBeVisible();
+    await reconnect();
     await expect(page.getByLabel("Your message").getByText(input, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
     if (ending === "reply") {
       await expect(page.getByLabel("Assistant message").getByText("Streamed response reached the browser.")).toBeVisible();
     } else {
@@ -652,7 +665,7 @@ test("settles a reconnected turn while another conversation is open", async ({ p
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   const other = new URL(page.url()).pathname;
   let interruptedSocket: WebSocketRoute | undefined;
-  await page.routeWebSocket(/\/conversations\/[^/]+\/ws$/, (socket) => {
+  await page.routeWebSocket(isConversationSocket, (socket) => {
     socket.connectToServer();
     interruptedSocket ??= socket;
   });
@@ -699,7 +712,7 @@ test("clears a stopped approval and keeps the tool under its partial reply", asy
 
 test("clears the approval when reconnect recovers a stopped request with no reply", async ({ page, context }) => {
   let openingSocket: WebSocketRoute | undefined;
-  await page.routeWebSocket(/\/conversations\/[^/]+\/ws$/, (socket) => {
+  await page.routeWebSocket(isConversationSocket, (socket) => {
     const gateway = socket.connectToServer();
     openingSocket ??= gateway;
   });
