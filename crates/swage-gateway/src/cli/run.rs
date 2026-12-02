@@ -157,7 +157,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
                     .map_err(|source| ClientError::MetadataIo { source })?;
                 return Ok(());
             }
-            Some(ServerEvent::Error { message, .. }) => {
+            Some(ServerEvent::Error { message, .. } | ServerEvent::TurnFailed { message, .. }) => {
                 return Err(ClientError::RunFailed { reason: message });
             }
             Some(ServerEvent::Cancelled { .. }) => {

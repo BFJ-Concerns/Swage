@@ -13,19 +13,19 @@
 
 use super::ownership::{DrainPermission, OwnedTurn};
 use super::{
-    AppState, GatewayError, SandboxGuard, TurnState, Uuid, WorkflowAttemptResolution,
+    AppState, GatewayError, SandboxGuard, ServerEvent, TurnState, Uuid, WorkflowAttemptResolution,
     shutdown_sandbox_guard,
 };
 
-/// Hand the session on from the turn `owner` holds. A turn still open is
-/// failed first. Its relayed events then reach the session's views, and
-/// `error`, the coordinator's, follows them as that turn's failure — while
-/// the session is still the turn's, so that nothing started after it can be
-/// taken for the one that ended. Only then is the session freed. The
-/// returned permission drains the queue unless the turn was stopped or
-/// interrupted; a turn whose state cannot be read drains it, as the safe
-/// default, since a queue held for a stop nobody recorded would wait on a
-/// person who may not be there.
+/// Hand the session on from the turn `owner` holds. Settle a turn that is
+/// still open, then flush its relayed events. If the coordinator ended on
+/// an error, tell the session's views whether the turn failed or a Stop
+/// won, using the recorded state. The owner holds the session until these
+/// events have reached its listeners.
+///
+/// The returned permission drains the queue unless the turn was cancelled
+/// or interrupted. If the record cannot be read, let the queue drain so
+/// it does not wait for a person who may not be there.
 pub(crate) async fn hand_off(
     state: &AppState,
     owner: OwnedTurn,
@@ -53,7 +53,18 @@ pub(crate) async fn hand_off(
     let relayed = flush_turn_events(state, turn_id).await;
     state.turn_event_deliveries.lock().await.remove(&turn_id);
     if relayed && let Some(error) = error {
-        crate::turn_queue::announce_turn_error(state, session_id, Some(turn_id), error).await;
+        match recorded {
+            TurnState::Failed => {
+                crate::turn_queue::announce_turn_error(state, session_id, Some(turn_id), error)
+                    .await;
+            }
+            TurnState::Cancelled => {
+                state
+                    .send_to_session(session_id, &ServerEvent::Cancelled { turn_id })
+                    .await;
+            }
+            _ => {}
+        }
     }
     let permission = owner.release(recorded).await;
     crate::service::announce_session_updated(&state.broadcast, session_id);
