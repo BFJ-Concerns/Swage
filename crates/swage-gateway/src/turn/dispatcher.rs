@@ -1747,6 +1747,36 @@ pub(crate) async fn record_degraded_execution(
     Ok(())
 }
 
+/// Record in the audit trail that a turn's sandbox could not be set up:
+/// `sandbox_setup_failed` with the error. It claims no execution: a turn the
+/// person then lets run without the sandbox records
+/// `execution_isolation_degraded` when its unsandboxed dispatcher is built,
+/// and one that is refused, rejected or cancelled records nothing more here.
+pub(crate) async fn record_sandbox_setup_failure(
+    state: &AppState,
+    error: &swage_core::SandboxError,
+    execution_context: &'static str,
+    session_id: Uuid,
+    turn_id: Uuid,
+) -> Result<(), swage_core::GatewayError> {
+    state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: format!("sandbox-setup-failure-{}", Uuid::new_v4()),
+            session_id: Some(session_id),
+            entity_kind: "turn".into(),
+            entity_id: turn_id.to_string(),
+            event_kind: "sandbox_setup_failed".into(),
+            summary: "The sandbox could not be set up".into(),
+            metadata: serde_json::json!({
+                "execution_context": execution_context,
+                "error": error.to_string(),
+            }),
+        })
+        .await?;
+    Ok(())
+}
+
 /// The dispatcher's call hook over the `tool_call` attachments a turn
 /// resolved, in the revision's order, each rewrite recorded to the audit
 /// trail under `session_id`; none when nothing attached serves.

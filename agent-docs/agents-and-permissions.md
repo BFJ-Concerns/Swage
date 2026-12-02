@@ -579,8 +579,10 @@ fails to start, the recovery path depends on the turn's attendance:
   reject (the turn is marked Failed), or the question may time out or be
   interrupted.
 - **Unattended or delegated turns** — the turn is blocked and marked Failed,
-  its failure naming the same problem and ways out. The degradation is
-  recorded in the audit trail via an `execution_isolation_degraded` event.
+  its failure naming the same problem and ways out. The failed setup is
+  recorded in the audit trail as a `sandbox_setup_failed` event;
+  `execution_isolation_degraded` is recorded only when a turn's tools are
+  about to run without the sandbox.
 
 `allow_degraded_execution = true` also opts in to unsandboxed execution
 without the question, for both attended and unattended turns. The
