@@ -24,7 +24,7 @@ use super::{
 /// 6. Build message history from the thread and send a streaming request to the provider.
 /// 7. For each chunk: forward Token events to the WebSocket, accumulate content.
 /// 8. On Done: store the reply and any output-limit account, settle the turn, send TurnComplete.
-/// 9. On Cancel: store any partial response, mark the turn Interrupted, send Cancelled.
+/// 9. On Stop: store any partial response, mark the turn Cancelled, send Cancelled.
 /// 10. On provider Error: mark the turn Failed, send an Error event.
 /// 11. Cleanup: hand the session on, draining its queue unless the turn was stopped.
 pub async fn process_turn(
@@ -74,6 +74,13 @@ pub(crate) async fn process_person_turn(
         }
     };
     let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
+    if let Some(client_id) = input.client_id {
+        let _ = events.send(ServerEvent::TurnStarted {
+            turn_id: turn.id,
+            thread_id: turn.thread_id,
+            client_id,
+        });
+    }
     Box::pin(process_turn_with_existing_turn(
         state,
         session_id,
@@ -140,6 +147,7 @@ async fn create_person_turn(
             },
             swage_storage::model::TurnAttribution {
                 attended: true,
+                client_id: input.client_id,
                 ..Default::default()
             },
         )

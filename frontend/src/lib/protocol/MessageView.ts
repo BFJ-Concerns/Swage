@@ -8,7 +8,11 @@ export type MessageView = {
 /**
  * The message's own identity — what a branch is taken from.
  */
-id: string, thread_id: string, turn_id?: string | null, role: string,
+id: string, thread_id: string, turn_id?: string | null,
+/**
+ * Identifies the submitted request on the originating client.
+ */
+client_id?: string, role: string,
 /**
  * Who authored it — what the author label is keyed on.
  */

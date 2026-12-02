@@ -177,12 +177,9 @@ pub enum ServerEvent {
         client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
-    /// A person's message as the conversation now records it, for the view
-    /// showing it to put in place of its own copy: after its turn ended
-    /// without a reply — with its own id, its turn and why the turn failed —
-    /// or after the inbound hooks rewrote it. The view finds its copy by the
-    /// client id it was sent with, when there is one, and otherwise by the
-    /// message's id.
+    /// The saved request and its turn state. The view adopts it when the
+    /// turn ends or when inbound hooks rewrite a queued request. Match by
+    /// the originating client ID if present, or by the saved message ID.
     RequestRecorded {
         session_id: Uuid,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +191,12 @@ pub enum ServerEvent {
     MessagesRemoved {
         session_id: Uuid,
         message_ids: Vec<Uuid>,
+    },
+    /// The gateway assigned a turn to this submitted request.
+    TurnStarted {
+        turn_id: Uuid,
+        thread_id: Uuid,
+        client_id: Uuid,
     },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.
@@ -323,6 +326,12 @@ pub enum ServerEvent {
     /// The identified turn ended on this error. Its recorded requests name
     /// the same turn, including requests announced after a view reconnects.
     TurnFailed {
+        turn_id: Uuid,
+        code: String,
+        message: String,
+    },
+    /// The identified turn was interrupted.
+    TurnInterrupted {
         turn_id: Uuid,
         code: String,
         message: String,

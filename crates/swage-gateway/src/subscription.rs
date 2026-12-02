@@ -191,6 +191,8 @@ impl SubscriptionState {
             ServerEvent::Token { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::TurnFailed { .. }
+            | ServerEvent::TurnStarted { .. }
+            | ServerEvent::TurnInterrupted { .. }
             | ServerEvent::Cancelled { .. }
             | ServerEvent::SkillActivated { .. }
             | ServerEvent::SkillAlreadyActive { .. }

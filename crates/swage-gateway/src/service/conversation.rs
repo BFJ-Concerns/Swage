@@ -42,6 +42,7 @@ pub(crate) fn message_view(
         id: message.id,
         thread_id: message.thread_id,
         turn_id: message.turn_id,
+        client_id: None,
         role: message.role.to_string(),
         origin: message.origin,
         content: message.content,
@@ -69,11 +70,27 @@ pub(crate) async fn recorded_message_view(
         .view(message)
 }
 
+/// Project the rows of a settled turn together so its live ending and a
+/// conversation read place the explanation and tool calls on the same rows.
+pub(crate) async fn recorded_turn_message_views(
+    storage: &dyn Storage,
+    turn: swage_storage::Turn,
+    messages: Vec<swage_storage::Message>,
+) -> Result<Vec<MessageView>, GatewayError> {
+    let accounts = TurnAccounts::load(storage, vec![turn], &messages).await?;
+    messages
+        .into_iter()
+        .map(|message| accounts.view(message))
+        .collect()
+}
+
 /// The per-turn account a conversation view attaches to one message: the
 /// turn's state, its tool calls and its failure explanation, keyed by turn.
 #[derive(Default)]
 struct TurnAccounts {
     state: HashMap<Uuid, TurnState>,
+    direct_clients: HashMap<Uuid, Uuid>,
+    queued_clients: HashMap<Uuid, Uuid>,
     tool_calls: HashMap<Uuid, Vec<ToolCallView>>,
     failure_message: HashMap<Uuid, String>,
     /// Each turn's last message: it carries the failure explanation and,
@@ -94,6 +111,19 @@ impl TurnAccounts {
         let mut accounts = Self::default();
         for turn in turns {
             let turn_id = turn.id;
+            if let Some(client_id) = turn.attribution.client_id {
+                accounts.direct_clients.insert(turn_id, client_id);
+            } else {
+                accounts.queued_clients.extend(
+                    storage
+                        .turn_input_accounts(turn_id)
+                        .await?
+                        .into_iter()
+                        .filter_map(|account| {
+                            Some((account.message_id, account.source.client_id?))
+                        }),
+                );
+            }
             let records = storage.list_tool_calls_by_turn(turn_id).await?;
             accounts.tool_calls.insert(
                 turn_id,
@@ -132,7 +162,16 @@ impl TurnAccounts {
         let failure_message = turn_id
             .filter(|_| is_last)
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
+        let client_id = if message.role == Role::User {
+            self.queued_clients
+                .get(&message.id)
+                .copied()
+                .or_else(|| turn_id.and_then(|id| self.direct_clients.get(&id).copied()))
+        } else {
+            None
+        };
         let mut view = message_view(message, turn_state, tool_calls)?;
+        view.client_id = client_id;
         view.failure_message = failure_message;
         Ok(view)
     }

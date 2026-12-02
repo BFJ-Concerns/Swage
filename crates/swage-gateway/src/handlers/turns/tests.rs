@@ -266,6 +266,11 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .expect("list queue");
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
+    assert!(!queued[0].attended, "REST attendance must survive queuing");
+    assert!(
+        queued[0].unattended_only,
+        "REST inputs cannot join an attended turn"
+    );
 }
 
 #[tokio::test]

@@ -38,12 +38,10 @@ pub(super) struct DispatcherSettlement<'a> {
 }
 
 /// How the dispatcher settled: built at an isolation the turn may run at,
-/// or the person's decision was interrupted — the turn is then already
-/// marked interrupted, its cancellation sent, and its active-turn guard
-/// released.
+/// or the turn ended while waiting for a decision.
 pub(super) enum SettledDispatcher {
     Ready(Box<GatewayDispatcherBuild>),
-    Interrupted,
+    Ended,
 }
 
 /// Build the turn's tool dispatcher at an isolation the turn may run at.
@@ -168,12 +166,33 @@ pub(super) async fn settle_turn_dispatcher(
                         },
                     )
                     .await?;
-                    // The turn's owner hands the session on once this
-                    // cancellation has reached the views.
-                    let _ = ws_tx.send(ServerEvent::Cancelled {
-                        turn_id: prepared_turn_id,
-                    });
-                    return Ok(SettledDispatcher::Interrupted);
+                    let recorded = state.storage.get_turn(prepared_turn_id).await?;
+                    if let Some(turn) = recorded {
+                        let event = match turn.state {
+                            TurnState::Interrupted => {
+                                let message = turn.failure_message.unwrap_or_else(|| {
+                                    "Turn interrupted because approval to run without the sandbox timed out.".into()
+                                });
+                                state
+                                    .storage
+                                    .record_turn_failure_message(prepared_turn_id, &message)
+                                    .await?;
+                                Some(ServerEvent::TurnInterrupted {
+                                    turn_id: prepared_turn_id,
+                                    code: "approval_timeout".into(),
+                                    message,
+                                })
+                            }
+                            TurnState::Cancelled => Some(ServerEvent::Cancelled {
+                                turn_id: prepared_turn_id,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            let _ = ws_tx.send(event);
+                        }
+                    }
+                    return Ok(SettledDispatcher::Ended);
                 }
             }
 

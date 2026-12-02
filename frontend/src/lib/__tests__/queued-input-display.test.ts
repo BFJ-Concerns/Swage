@@ -18,8 +18,8 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-async function openConversation() {
-  vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({ root_thread_id: "root-1" }));
+async function openConversation(messages: ReturnType<typeof makeConversationDetail>["messages"] = []) {
+  vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({ root_thread_id: "root-1", messages }));
   vi.mocked(api.listBranches).mockResolvedValue([]);
   const conversation = createConversationStore();
   await conversation.selectConversation("conv-1");
@@ -157,7 +157,7 @@ describe("queued input display", () => {
   });
 
   it.each([true, false])("settles a failed second request by its turn, leaving the first reply and another client's request (recorded first: %s)", async (recordedFirst) => {
-    const { conversation, streaming } = await openConversation();
+    const { conversation, streaming, connection } = await openConversation();
     const states = () => conversation.activeConversation?.messages.map(({ role, content, turn_state }) => ({ role, content, turn_state }));
     // Each row the view adds is keyed by its time.
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -167,7 +167,10 @@ describe("queued input display", () => {
     flushSync(() => {
       streaming.startTurn("first");
       tick();
-      streaming.handleServerEvent({ type: "context_assembled", turn_id: "turn-1", report: {} as never }, "conv-1");
+      streaming.handleServerEvent({
+        type: "turn_started", turn_id: "turn-1", thread_id: "root-1",
+        client_id: connection.sendMessage.mock.lastCall![5],
+      }, "conv-1");
       streaming.handleServerEvent({ type: "token", content: "answer" }, "conv-1");
       streaming.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
     });
@@ -201,7 +204,12 @@ describe("queued input display", () => {
       { role: "user", content: "theirs", turn_state: "processing" },
     ]);
     // A later ending for another view's turn settles that turn's request alone.
-    flushSync(() => streaming.handleServerEvent({ type: "cancelled", turn_id: "turn-3" }, "conv-1"));
+    flushSync(() => streaming.handleServerEvent({
+      type: "request_recorded", session_id: "conv-1", message: {
+        id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs",
+        timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [],
+      },
+    }, "conv-1"));
     expect(states()?.slice(1).map(({ turn_state }) => turn_state)).toEqual(["completed", "failed", "cancelled"]);
     expect(states()?.[0]).toEqual(firstShown);
   });
@@ -324,5 +332,103 @@ describe("queued input display", () => {
     expect(document.body.textContent).toContain("You · queued");
     flushSync(() => streaming.handleServerEvent({ type: "token", content: "running reply" }, "conv-1"));
     expect(document.body.textContent).toContain("running reply");
+  });
+});
+
+describe("recorded turn endings", () => {
+  const timestamp = "2026-10-04T20:25:00Z";
+  const request = {
+    id: "recorded-request", thread_id: "root-1", turn_id: "old-turn",
+    role: "user", origin: "user", content: "Run the command",
+    timestamp, turn_state: "awaiting_approval", tool_calls: [],
+  } satisfies MessageView;
+
+  it("replaces a reopened view's live Stop state with the stored partial reply and tools", async () => {
+    const { conversation, streaming } = await openConversation([{ ...request, role: "user" }]);
+    const tool = {
+      call_id: "shell-1", tool: "shell", arguments: { command: "echo ok" },
+      result: null, status: "cancelled", duration_ms: null, truncated: false, total_bytes: null,
+    } as const;
+    flushSync(() => {
+      streaming.handleServerEvent({
+        type: "approval_required", approval_id: "approval-1", turn_id: "old-turn", agent_id: "gateway",
+        subject: { kind: "unsandboxed" }, offered: ["once"], prompt: "Approve?",
+        context: {}, timeout_policy: "interrupt",
+      }, "conv-1");
+      streaming.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
+      streaming.handleServerEvent({ type: "tool_start", call_id: tool.call_id, tool: tool.tool, arguments: tool.arguments }, "conv-1");
+      streaming.handleServerEvent({ type: "cancelled", turn_id: "old-turn" }, "conv-1");
+    });
+    expect(document.body.textContent).not.toContain("Cancelled before a reply");
+
+    flushSync(() => {
+      streaming.handleServerEvent({
+        type: "request_recorded", session_id: "conv-1", message: { ...request, turn_state: "cancelled" },
+      }, "conv-1");
+      streaming.handleServerEvent({
+        type: "message_appended", session_id: "conv-1", message: {
+          ...request, id: "stored-reply", role: "assistant", origin: "assistant", content: "Partial",
+          timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [tool],
+        },
+      }, "conv-1");
+    });
+    expect(conversation.activeConversation?.messages.map((row) => row.id)).toEqual(["recorded-request", "stored-reply"]);
+    expect(conversation.activeConversation?.messages[1]?.tool_calls?.[0]?.status).toBe("cancelled");
+    expect(streaming.pendingApproval).toBeNull();
+    expect(streaming.streamFor?.("conv-1").isStreaming).toBe(false);
+    expect(streaming.streamedContent).toBe("");
+    expect(streaming.activeToolCalls).toEqual([]);
+    expect(document.body.textContent).toContain("Response cancelled");
+    expect(document.body.textContent).not.toContain("Cancelled before a reply");
+  });
+
+  it("keeps a newer unacknowledged send separate from an older turn's ending", async () => {
+    const { conversation, streaming, connection } = await openConversation();
+    flushSync(() => {
+      streaming.startTurn("New request");
+      streaming.handleServerEvent({ type: "cancelled", turn_id: "old-turn" }, "conv-1");
+      streaming.handleServerEvent({
+        type: "request_recorded", session_id: "conv-1", client_id: "previous-client",
+        message: { ...request, turn_state: "cancelled" },
+      }, "conv-1");
+    });
+    expect(streaming.isStreaming).toBe(true);
+    expect(conversation.activeConversation?.messages.find((row) => row.content === "New request")?.turn_state).toBe("pending");
+    const clientId = connection.sendMessage.mock.calls[0][5];
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "turn_started", client_id: clientId, turn_id: "new-turn", thread_id: "root-1" }, "conv-1");
+      streaming.handleServerEvent({ type: "token", content: "New answer" }, "conv-1");
+      streaming.handleServerEvent({ type: "turn_complete", turn_id: "new-turn" }, "conv-1");
+      streaming.handleServerEvent({
+        type: "request_recorded", session_id: "conv-1", client_id: clientId, message: {
+          ...request, id: "new-request", turn_id: "new-turn", content: "New request", turn_state: "completed",
+        },
+      }, "conv-1");
+    });
+    expect(streaming.isStreaming).toBe(false);
+    expect(conversation.activeConversation?.messages.find((row) => row.content === "New request")?.turn_state).toBe("completed");
+    expect(conversation.activeConversation?.messages.find((row) => row.content === "New answer")?.turn_state).toBe("completed");
+  });
+
+  it("clears the old stream after reconnect even when a later queued input failed", async () => {
+    const { conversation, streaming, connection } = await openConversation();
+    streaming.startTurn(request.content);
+    const clientId = connection.sendMessage.mock.calls[0][5];
+    streaming.handleServerEvent({ type: "turn_started", client_id: clientId, turn_id: "old-turn", thread_id: "root-1" }, "conv-1");
+    streaming.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
+    const recovered = makeConversationDetail({ root_thread_id: "root-1", messages: [
+      { ...request, role: "user", turn_state: "completed", client_id: clientId },
+      { ...request, id: "recorded-reply", role: "assistant", origin: "assistant", content: "Partial reply", turn_state: "completed" },
+      { ...request, id: "next-request", turn_id: "next-turn", role: "user", content: "Queued input",
+        turn_state: "failed", failure_message: "Model not available" },
+    ] });
+    flushSync(() => {
+      conversation.replaceActiveConversationIfCurrent?.(recovered);
+      streaming.reconcileAfterReconnect(streaming.activeTurnGeneration, "conv-1", recovered.messages, []);
+    });
+    expect(streaming.streamedContent).toBe("");
+    expect(streaming.streamFor?.("conv-1").isStreaming).toBe(false);
+    expect(document.querySelectorAll(".assistant-content")).toHaveLength(1);
+    expect(document.body.textContent).toContain("Model not available");
   });
 });

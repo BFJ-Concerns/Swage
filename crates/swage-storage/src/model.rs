@@ -2242,6 +2242,10 @@ pub struct NewThread {
 /// Attendance, delivery and ownership recorded when a turn starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnAttribution {
+    /// The originating client submission for a direct turn. Queued turns
+    /// keep each submission's identity on its own input account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<Uuid>,
     /// A batch is attended if any of its inputs was attended at its source.
     pub attended: bool,
     /// The automation that started this turn owns its recovery.
@@ -2254,6 +2258,7 @@ pub struct TurnAttribution {
 impl TurnAttribution {
     pub fn from_queue(queued: &[QueuedTurnInput]) -> Self {
         Self {
+            client_id: None,
             attended: queued.iter().any(|input| input.attended),
             automation_owned: queued.iter().all(|input| {
                 matches!(
@@ -2421,6 +2426,8 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
+    /// This input requires a turn that will run unattended.
+    pub unattended_only: bool,
     pub id: Uuid,
     pub session_id: Uuid,
     pub thread_id: Uuid,
@@ -2439,12 +2446,21 @@ pub struct QueuedTurnInput {
     pub channel_message_ids: Vec<Uuid>,
 }
 
+impl QueuedTurnInput {
+    pub fn shares_turn_with(&self, other: &Self) -> bool {
+        self.thread_id == other.thread_id
+            && self.requested_model == other.requested_model
+            && self.unattended_only == other.unattended_only
+    }
+}
+
 /// Input for queueing a message behind a running turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewQueuedTurnInput {
     pub delivery_targets: Vec<serde_json::Value>,
     pub client_id: Option<Uuid>,
     pub attended: bool,
+    pub unattended_only: bool,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.

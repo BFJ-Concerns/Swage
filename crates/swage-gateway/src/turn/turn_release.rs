@@ -339,27 +339,22 @@ async fn settle_failed_turn_records(
     Ok(())
 }
 
-/// Tell the views on the session what a request became once its turn has
-/// ended without a reply: the person's messages as recorded, with their
-/// identity, turn and cause, which no live event otherwise names. A direct
-/// request is found by the client id it was sent with; queued input, which
-/// its views already show under its recorded id, is found by that. A turn
-/// that replied names itself as it completes, and a request refused
-/// outright, whose message was not kept, has none to announce.
-pub(crate) async fn announce_unanswered_request(
+/// Flush the live events and publish the transcript rows needed to settle
+/// the view before another turn takes the session. A reopened view may
+/// have missed the partial reply and the tool calls leading up to Stop.
+pub(super) async fn publish_recorded_ending(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     client_id: Option<Uuid>,
 ) {
-    if let Err(error) =
-        announce_unanswered_request_records(state, session_id, turn_id, client_id).await
-    {
-        tracing::warn!(%error, %turn_id, "an unanswered request's record could not be announced");
+    flush_turn_events(state, turn_id).await;
+    if let Err(error) = announce_ending_rows(state, session_id, turn_id, client_id).await {
+        tracing::warn!(%error, %turn_id, "the turn's ending rows could not be announced");
     }
 }
 
-async fn announce_unanswered_request_records(
+async fn announce_ending_rows(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
@@ -371,36 +366,36 @@ async fn announce_unanswered_request_records(
     if !turn.state.is_terminal() {
         return Ok(());
     }
-    let messages = state
+    let mut messages = state
         .storage
         .list_messages_by_thread(turn.thread_id)
         .await?;
-    let of_turn = |message: &&swage_storage::Message| message.turn_id == Some(turn_id);
-    if messages
+    messages.retain(|message| message.turn_id == Some(turn_id));
+    let replied = messages
         .iter()
-        .filter(of_turn)
-        .any(|message| message.role == swage_core::Role::Assistant)
-    {
+        .any(|message| message.role == swage_core::Role::Assistant);
+    let stopped = matches!(turn.state, TurnState::Cancelled | TurnState::Interrupted);
+    if replied && !stopped && client_id.is_none() {
         return Ok(());
     }
-    let requests: Vec<&swage_storage::Message> = messages
-        .iter()
-        .filter(of_turn)
-        .filter(|message| {
-            message.role == swage_core::Role::User
-                && message.origin == swage_storage::MessageOrigin::User
-        })
-        .collect();
-    // A direct request is one message; its client id names that one.
-    let requests = match client_id {
-        Some(_) => requests
-            .last()
-            .map(|message| vec![*message])
-            .unwrap_or_default(),
-        None => requests,
-    };
-    for message in requests {
-        announce_recorded_message(state, session_id, client_id, message.clone()).await?;
+    for message in
+        crate::service::recorded_turn_message_views(state.storage.as_ref(), turn, messages).await?
+    {
+        let event = match message.role.as_str() {
+            "user" if message.origin == swage_storage::MessageOrigin::User => {
+                ServerEvent::RequestRecorded {
+                    session_id,
+                    client_id,
+                    message,
+                }
+            }
+            "assistant" if stopped => ServerEvent::MessageAppended {
+                session_id,
+                message,
+            },
+            _ => continue,
+        };
+        state.send_to_session(session_id, &event).await;
     }
     Ok(())
 }

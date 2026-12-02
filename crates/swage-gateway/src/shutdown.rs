@@ -351,6 +351,7 @@ async fn resume_delegating_parent(
         .enqueue_delegation_continuation(
             parent.id,
             NewQueuedTurnInput {
+                unattended_only: false,
                 requested_model: None,
                 delivery_targets,
                 client_id: None,
@@ -1056,6 +1057,7 @@ mod tests {
         for (origin, attended, delivery_targets) in inputs {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
+                    unattended_only: false,
                     requested_model: None,
                     delivery_targets: delivery_targets.clone(),
                     client_id: None,
@@ -1220,6 +1222,7 @@ mod tests {
         ] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
+                    unattended_only: false,
                     requested_model: None,
                     delivery_targets,
                     client_id: None,
@@ -1316,6 +1319,7 @@ mod tests {
             .unwrap();
         let rows = storage.list_pending_channel_messages().await.unwrap();
         let input = NewQueuedTurnInput {
+            unattended_only: false,
             requested_model: None,
             delivery_targets: Vec::new(),
             client_id: None,
@@ -1772,6 +1776,7 @@ mod tests {
         for (attended, target) in [(true, chat("person")), (false, chat("channel"))] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
+                    unattended_only: false,
                     requested_model: None,
                     delivery_targets: vec![target],
                     client_id: None,

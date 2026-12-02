@@ -16,7 +16,7 @@ use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only";
 
 fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
     value.parse::<Uuid>().map_err(|error| {
@@ -80,6 +80,7 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
             .transpose()?,
         channel_message_ids: Vec::new(),
         requested_model: row.get(12)?,
+        unattended_only: row.get(13)?,
     })
 }
 
@@ -112,7 +113,7 @@ fn enqueue_inputs(
         )?;
         tx.execute(
                 &format!(
-                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
                 ),
                 params![
                     id.to_string(),
@@ -128,6 +129,7 @@ fn enqueue_inputs(
                     input.client_id.map(|id| id.to_string()),
                     serde_json::to_string(&input.delivery_targets).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     &input.requested_model,
+                    input.unattended_only,
                 ],
             )?;
         for message_id in &input.channel_message_ids {
@@ -144,6 +146,7 @@ fn enqueue_inputs(
             requested_model: input.requested_model,
             delivery_targets: input.delivery_targets,
             attended: input.attended,
+            unattended_only: input.unattended_only,
             client_id: input.client_id,
             id,
             session_id: input.session_id,
@@ -272,7 +275,7 @@ impl TurnQueueStore for SqliteStorage {
             let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id WHERE threads.session_id = ?1 AND turns.state IN ('pending', 'processing', 'awaiting_approval', 'delegating'))", params![session_id.to_string()], |row| row.get(0))?;
             if live { return Ok(None); }
             let group_len = queued.iter()
-                .take_while(|item| item.thread_id == thread_id && item.requested_model == first.requested_model)
+                .take_while(|item| item.shares_turn_with(first))
                 .count();
             queued.truncate(group_len);
             let now = Utc::now();
@@ -524,6 +527,7 @@ mod tests {
 
     fn queued(session_id: Uuid, thread_id: Uuid, content: &str) -> NewQueuedTurnInput {
         NewQueuedTurnInput {
+            unattended_only: false,
             requested_model: None,
             delivery_targets: Vec::new(),
             attended: true,
@@ -1030,6 +1034,36 @@ mod tests {
             (vec![held], false),
             "a reopened queue must retain its client's identity and source attendance through the drain"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_and_attended_requests_keep_separate_execution() {
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                unattended_only: true,
+                ..queued(session_id, thread_id, "API request")
+            })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "Browser request"))
+            .await
+            .unwrap();
+
+        let drained = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!drained.attended);
+        assert_eq!(drained.inputs.len(), 1);
+        assert_eq!(drained.inputs[0].content, "API request");
+        let waiting = storage.list_queued_turn_inputs(session_id).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].content, "Browser request");
+        assert!(waiting[0].attended);
     }
 
     #[tokio::test(flavor = "multi_thread")]

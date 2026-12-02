@@ -62,6 +62,14 @@ pub fn queued_message_view(queued: &QueuedTurnInput) -> Result<QueuedMessageView
     })
 }
 
+pub(crate) enum QueueAttendance {
+    Attended,
+    /// The caller's input must run without waiting for human approval.
+    Unattended,
+    /// A background input can share a turn with an attended input.
+    UnattendedUnlessBatched,
+}
+
 /// Accept a message that arrived while the session's turn is running: hold it
 /// durably and tell every open view it is queued. Returns the queued view;
 /// the caller answers its client with it.
@@ -71,7 +79,15 @@ pub async fn queue_input(
     thread_id: Uuid,
     input: TurnInput,
 ) -> Result<QueuedMessageView, GatewayError> {
-    queue_input_with_model(state, session_id, thread_id, input, None).await
+    queue_input_with_model(
+        state,
+        session_id,
+        thread_id,
+        input,
+        None,
+        QueueAttendance::Attended,
+    )
+    .await
 }
 
 pub(crate) async fn queue_input_with_model(
@@ -80,6 +96,7 @@ pub(crate) async fn queue_input_with_model(
     thread_id: Uuid,
     input: TurnInput,
     requested_model: Option<String>,
+    attendance: QueueAttendance,
 ) -> Result<QueuedMessageView, GatewayError> {
     queue_input_with_attribution(
         state,
@@ -89,7 +106,7 @@ pub(crate) async fn queue_input_with_model(
         requested_model,
         None,
         Vec::new(),
-        TurnAttendance::Attended,
+        attendance,
         Vec::new(),
     )
     .await
@@ -105,7 +122,7 @@ pub(crate) async fn queue_input_with_attribution(
     requested_model: Option<String>,
     schedule_run_id: Option<Uuid>,
     channel_message_ids: Vec<Uuid>,
-    attendance: TurnAttendance,
+    attendance: QueueAttendance,
     delivery_targets: Vec<crate::channel_gateway::DeliveryTarget>,
 ) -> Result<QueuedMessageView, GatewayError> {
     let queued = state
@@ -117,7 +134,8 @@ pub(crate) async fn queue_input_with_attribution(
                 .map(serde_json::to_value)
                 .collect::<Result<_, _>>()
                 .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
-            attended: attendance == TurnAttendance::Attended,
+            attended: matches!(attendance, QueueAttendance::Attended),
+            unattended_only: matches!(attendance, QueueAttendance::Unattended),
             client_id: input.client_id,
             session_id,
             thread_id,
@@ -212,9 +230,7 @@ pub(crate) async fn deliver_turn_to_session(
                 },
             }
         }
-        listeners
-            .finish_queued_turn_events(session_id, turn_id)
-            .await;
+        listeners.finish_turn_events(session_id, turn_id).await;
     });
     state.turn_event_deliveries.lock().await.insert(
         turn_id,
@@ -1407,6 +1423,7 @@ mod tests {
         state
             .storage
             .enqueue_turn_input(NewQueuedTurnInput {
+                unattended_only: false,
                 requested_model: None,
                 delivery_targets: Vec::new(),
                 attended: true,
@@ -1825,6 +1842,7 @@ mod tests {
             thread.id,
             TurnInput::text("first"),
             Some("no-such-model".into()),
+            QueueAttendance::Attended,
         )
         .await
         .unwrap();

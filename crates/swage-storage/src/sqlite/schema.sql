@@ -13,6 +13,7 @@ CREATE TABLE turn_queue (
     delivery_targets TEXT NOT NULL DEFAULT '[]',
     schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
     attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
+    unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
     client_id   TEXT,
     requested_model TEXT,
     UNIQUE (session_id, seq)
@@ -216,6 +217,7 @@ CREATE TABLE turns (
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    client_id          TEXT,
     cost_microcents INTEGER,
     structured_output TEXT,
     parent_turn_id TEXT,

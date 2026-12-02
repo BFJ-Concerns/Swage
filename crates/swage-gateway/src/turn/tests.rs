@@ -1198,7 +1198,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             None,
             Some(run.id),
             Vec::new(),
-            TurnAttendance::Unattended,
+            crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
             Vec::new(),
         )
         .await
@@ -6077,6 +6077,7 @@ impl MessageStore for MockStorage {
                 },
                 swage_storage::model::TurnAttribution {
                     attended: draining.attribution.attended,
+                    client_id: None,
                     automation_owned: draining.attribution.automation_owned,
                     delivery_targets: Vec::new(),
                 },
@@ -6855,6 +6856,7 @@ fn enqueue_mock_turn_input(
         requested_model: input.requested_model,
         delivery_targets: input.delivery_targets,
         attended: input.attended,
+        unattended_only: input.unattended_only,
         client_id: input.client_id,
         id: Uuid::new_v4(),
         session_id: input.session_id,
@@ -6981,9 +6983,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let thread_id = first.thread_id;
         let group_len = queued
             .iter()
-            .take_while(|item| {
-                item.thread_id == thread_id && item.requested_model == first.requested_model
-            })
+            .take_while(|item| item.shares_turn_with(first))
             .count();
         queued.truncate(group_len);
         let user_input = queued
@@ -22235,6 +22235,65 @@ async fn sandbox_degradation_approval_preserves_cancelled_wait() {
         .unwrap()
         .expect("turn should exist");
     assert_eq!(stored_turn.state, TurnState::AwaitingApproval);
+}
+
+#[tokio::test]
+async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
+    let mut config = sandboxed_turn_config();
+    config.hitl.timeout = Some(0);
+    config.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let mut input = TurnInput::text("wait for sandbox approval");
+    input.client_id = Some(client_id);
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        input,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .unwrap();
+
+    let mut ending = None;
+    let mut request = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ServerEvent::Cancelled { .. } => panic!("sandbox expiry published cancellation"),
+            ServerEvent::TurnInterrupted {
+                turn_id, message, ..
+            } => {
+                assert!(ending.replace((turn_id, message)).is_none());
+            }
+            ServerEvent::RequestRecorded {
+                client_id: correlation,
+                message,
+                ..
+            } => {
+                assert_eq!(correlation, Some(client_id));
+                request = Some(message);
+            }
+            _ => {}
+        }
+    }
+    let (turn_id, explanation) = ending.expect("the interrupted turn must reach the socket");
+    let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.state, TurnState::Interrupted);
+    assert_eq!(turn.failure_message.as_deref(), Some(explanation.as_str()));
+    let request = request.expect("the recorded request must reach open views");
+    assert_eq!(request.turn_id, Some(turn_id));
+    assert_eq!(
+        request.turn_state,
+        Some(crate::service::turn_state_to_wire(&turn.state))
+    );
+    assert_eq!(
+        request.failure_message.as_deref(),
+        Some(explanation.as_str())
+    );
 }
 
 #[tokio::test]

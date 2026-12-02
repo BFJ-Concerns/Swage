@@ -364,6 +364,7 @@ mod tests {
             .enqueue_turn_inputs(
                 rows.iter()
                     .map(|row| NewQueuedTurnInput {
+                        unattended_only: false,
                         requested_model: None,
                         session_id,
                         thread_id,

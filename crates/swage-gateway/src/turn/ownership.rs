@@ -364,6 +364,7 @@ mod tests {
         let queued = state
             .storage
             .enqueue_turn_input(NewQueuedTurnInput {
+                unattended_only: false,
                 session_id,
                 thread_id: second.thread_id,
                 origin: MessageOrigin::User,

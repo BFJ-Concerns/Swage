@@ -254,11 +254,14 @@ export function createConversationStore(): ConversationStore {
     const messages = activeConversation.messages.filter((existing) =>
       !queuedSource?.clientId || existing.id !== undefined || existing.client_id !== queuedSource.clientId,
     );
-    const recordedIndex = message.id === undefined
-      ? -1
-      : messages.findIndex((existing) => existing.id === message.id);
+    const recordedIndex = messages.findIndex((existing) =>
+      (message.id !== undefined && existing.id === message.id) ||
+      (message.role === "assistant" && existing.role === "assistant" &&
+        message.turn_id != null && existing.turn_id === message.turn_id &&
+        (existing.id === undefined || message.id === undefined)),
+    );
     if (recordedIndex < 0) messages.push(appendedMessage);
-    else messages[recordedIndex] = appendedMessage;
+    else if (message.id !== undefined) messages[recordedIndex] = appendedMessage;
 
     activeConversationStore.set({
       ...activeConversation,
@@ -275,6 +278,7 @@ export function createConversationStore(): ConversationStore {
     appendMessage({
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       id: message.id,
+      ...(message.client_id == null ? {} : { client_id: message.client_id }),
       role: message.role === "assistant" ? "assistant" : "user",
       origin: message.origin,
       content: message.content,
@@ -510,7 +514,7 @@ export function createConversationStore(): ConversationStore {
         appendRecordedMessage(message, conversationId);
         return;
       }
-      const { attachments: _shown, ...pending } = activeConversation.messages[index]!;
+      const { attachments: _shown, failure_message: _failure, ...pending } = activeConversation.messages[index]!;
       const ended = message.turn_state != null && !liveTurnStates.has(message.turn_state);
       const messages = [...activeConversation.messages];
       // The recorded row's identity, text, attachments and cause. A turn
@@ -521,6 +525,9 @@ export function createConversationStore(): ConversationStore {
         id: message.id,
         content: message.content,
         thread_id: message.thread_id,
+        origin: message.origin,
+        timestamp: message.timestamp,
+        ...(clientId ? { client_id: clientId } : {}),
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
         ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),

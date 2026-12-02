@@ -47,7 +47,8 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 /// assistant_response, input_tokens, output_tokens, state, created_at,
 /// completed_at, cost_microcents, structured_output, parent_turn_id,
 /// delegated_input_tokens, delegated_output_tokens, isolation_kind,
-/// isolation_detail, failure_message
+/// isolation_detail, failure_message, attendance, delivery, automation,
+/// resume_delegation, client_id
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     let id: String = row.get(0)?;
     let thread_id: String = row.get(1)?;
@@ -119,6 +120,11 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
         },
         failure_message: row.get(18)?,
         attribution: TurnAttribution {
+            client_id: row
+                .get::<_, Option<String>>(23)?
+                .as_deref()
+                .map(parse_uuid)
+                .transpose()?,
             attended: row.get(19)?,
             delivery_targets: serde_json::from_str(&row.get::<_, String>(20)?).map_err(
                 |error| {
@@ -161,8 +167,8 @@ impl TurnStore for SqliteStorage {
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             conn.execute(
                 "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
-                                    parent_turn_id, attended, delivery_targets, automation_owned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                    parent_turn_id, attended, delivery_targets, automation_owned, client_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     id.to_string(),
                     turn.thread_id.to_string(),
@@ -174,6 +180,7 @@ impl TurnStore for SqliteStorage {
                     attribution.attended,
                     targets,
                     attribution.automation_owned,
+                    attribution.client_id.map(|id| id.to_string()),
                 ],
             )?;
 
@@ -211,7 +218,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -242,7 +249,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id
                  FROM turns WHERE thread_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -260,7 +267,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -340,7 +347,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;

@@ -178,6 +178,7 @@ pub async fn submit_turn(
                 thread.id,
                 crate::turn::TurnInput::with_attachments(req.message, req.attachments),
                 req.model,
+                crate::turn_queue::QueueAttendance::Unattended,
             )
             .await?;
             let running_turn = state

@@ -95,6 +95,7 @@ describe("reconnect reconciliation", () => {
     } });
     store.startTurn("Request before the socket dropped");
     const generation = store.activeTurnGeneration;
+    store.handleServerEvent({ type: "context_assembled", turn_id: "recovered-turn", report: {} as never });
     store.handleServerEvent({ type: "token", content: "partial" });
     store.reconcileAfterReconnect(generation);
     expect(store.isStreaming).toBe(false);
@@ -120,6 +121,7 @@ describe("reconnect reconciliation", () => {
 
     store.startTurn("Continue the recovered turn");
     const recoveredTurnGeneration = store.activeTurnGeneration;
+    store.handleServerEvent({ type: "context_assembled", turn_id: "recovered-turn", report: {} as never });
     store.handleServerEvent({ type: "token", content: "live content" });
 
     store.reconcileAfterReconnect(recoveredTurnGeneration);
@@ -134,7 +136,9 @@ describe("reconnect reconciliation", () => {
       timestamp: "2026-10-04T19:00:00Z", turn_state: "completed", turn_id: "previous",
     }];
     const appendOptimisticUserMessage = vi.fn();
+    const connection = createMockConnectionStore();
     const store = createStreamingStore({
+      connectionStore: connection,
       conversationStore: {
         get activeConversation() { return { id: "conv-1", messages }; },
         appendOptimisticUserMessage,
@@ -153,6 +157,7 @@ describe("reconnect reconciliation", () => {
 
     messages = [{
       role: "user", content: "Sent while the socket was opening",
+      id: "recorded-input", client_id: connection.sendMessage.mock.calls[0][5],
       timestamp: "2026-10-04T20:00:00Z", turn_state: "completed", turn_id: "recorded",
     }];
     store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
@@ -236,6 +241,7 @@ describe("startTurn", () => {
     const store = createStreamingStore({ conversationStore: conv, connectionStore: conn });
 
     store.startTurn("first");
+    store.handleServerEvent({ type: "turn_started", turn_id: "t-1", thread_id: "root-1", client_id: conn.sendMessage.mock.lastCall![5] });
     store.handleServerEvent({ type: "token", content: "streaming…" });
     const liveGeneration = store.activeTurnGeneration;
 
@@ -374,12 +380,29 @@ describe("startTurn", () => {
     );
   });
 
+  it("keeps a newly created conversation's stream on its root while its transcript loads", () => {
+    const conversation = createMockConversationStore();
+    const connection = createMockConnectionStore();
+    const store = createStreamingStore({ conversationStore: conversation, connectionStore: connection });
+    store.startTurn("First message");
+    store.handleServerEvent({
+      type: "turn_started", turn_id: "first-turn", thread_id: "server-root",
+      client_id: connection.sendMessage.mock.lastCall![5],
+    });
+    store.handleServerEvent({ type: "token", content: "First reply" });
+    const stream = store.streamFor!("test-conversation");
+    expect(stream.threadId).toBeNull();
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.streamedContent).toBe("First reply");
+  });
+
   it("delivers a reply to the thread its turn was sent on, not the thread now in view", () => {
     const conv = { ...createMockConversationStore(), activeThreadId: "branch-1" as string | null };
     const conn = createMockConnectionStore();
     const store = createStreamingStore({ conversationStore: conv, connectionStore: conn });
 
     store.startTurn("On the branch");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-b", thread_id: "branch-1", client_id: conn.sendMessage.mock.lastCall![5] });
     // The person switches back to the root while the turn runs.
     conv.activeThreadId = null;
     store.handleServerEvent({ type: "token", content: "reply" });
@@ -504,10 +527,12 @@ describe("turn_complete", () => {
     });
 
     store.startTurn("Question for A");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-a", thread_id: "main-a", client_id: connection.sendMessage.mock.lastCall![5] });
     store.handleServerEvent({ type: "token", content: "A first" }, "conv-a");
 
     activeConversation = { id: "conv-b", messages: [] };
     store.startTurn("Question for B");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-b", thread_id: "main-b", client_id: connection.sendMessage.mock.lastCall![5] });
     store.handleServerEvent({ type: "token", content: "B reply" }, "conv-b");
 
     expect(store.streamFor?.("conv-a").isStreaming).toBe(true);

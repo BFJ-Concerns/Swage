@@ -222,17 +222,12 @@ pub(super) async fn process_turn_with_composition_and_focus(
         &mut prepared_turn_id,
     ))
     .await;
-    // What the turn itself sent reaches its views before the account of
-    // its request and its ending.
-    if let Some(owner) = &held {
-        turn_release::flush_turn_events(state, owner.id()).await;
-    }
     if let Some(turn_id) = prepared_turn_id {
         if let Err(error) = &result {
             turn_release::settle_failed_turn(state, session_id, turn_id, error, asked.as_ref())
                 .await;
         }
-        turn_release::announce_unanswered_request(
+        turn_release::publish_recorded_ending(
             state,
             session_id,
             turn_id,
@@ -255,7 +250,8 @@ pub(super) async fn process_turn_with_composition_and_focus(
 /// filled in once the turn's record exists, and `held` once the turn holds
 /// its session (from the start for a caller's own turn), so the caller can
 /// settle and hand on a turn that fails after that point. A turn that ends
-/// on its own takes `held` and hands its session on itself.
+/// on its own publishes its ending, clears `prepared_turn_id` and takes
+/// `held` to hand its session on.
 #[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
@@ -287,7 +283,7 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
-        ..
+        client_id,
     } = input;
 
     // Step 1: Resolve the topic and target thread for this session.
@@ -415,6 +411,7 @@ async fn coordinate_turn(
                     },
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
+                        client_id,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
@@ -1247,7 +1244,7 @@ async fn coordinate_turn(
     .await?
     {
         SettledDispatcher::Ready(build) => *build,
-        SettledDispatcher::Interrupted => return Ok(()),
+        SettledDispatcher::Ended => return Ok(()),
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
     let dispatcher = dispatcher_build.dispatcher;
@@ -1532,6 +1529,8 @@ async fn coordinate_turn(
     // `turn_end` run: the next message need not wait on them. Whatever
     // queued behind the turn drains only if nothing has taken the session
     // in the meantime (`hand_off`).
+    turn_release::publish_recorded_ending(state, session_id, final_turn_id, client_id).await;
+    *prepared_turn_slot = None;
     let drain = match held.take() {
         Some(owner) => turn_release::hand_off(state, owner, None).await,
         None => None,
