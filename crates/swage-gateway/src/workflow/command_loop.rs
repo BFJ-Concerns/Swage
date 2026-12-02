@@ -1955,12 +1955,15 @@ async fn run_host_commands_inner(
                 let _ = reply.send(result);
             }
             HostCommand::OpenHeldWorker { open, reply } => {
-                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let current_seq = seq.load(Ordering::SeqCst);
+                // A refused open leaves no row. The next recorded open may
+                // belong to a later request naming a different agent.
                 let open = match replay.get(current_seq as usize) {
                     Some(entry)
                         if entry.kind == "worker"
                             && entry.request.get("action").and_then(Value::as_str)
-                                == Some("open") =>
+                                == Some("open")
+                            && entry.request["open"]["agent"].as_str() == open.agent.as_deref() =>
                     {
                         let recorded = entry
                             .request
@@ -2006,6 +2009,7 @@ async fn run_host_commands_inner(
                     "open": serde_json::to_value(&open).expect("held worker open serialises"),
                 });
                 let hash = journal_args_hash(&request);
+                seq.fetch_add(1, Ordering::SeqCst);
                 let result = match replay.get(current_seq as usize) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())

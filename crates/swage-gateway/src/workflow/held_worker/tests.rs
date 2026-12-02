@@ -884,3 +884,78 @@ async fn held_worker_resolves_and_persists_the_fallback_model_for_continuation()
         "continuation must use the persisted fallback without retrying the failed primary"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_held_worker_refusal_preserves_journal_replay() {
+    let (state, storage, _, topic_id) = fallback_test_state(vec![]).await;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                try {
+                    await session({ agent: "memory-curator" });
+                } catch (error) {
+                    if (!error.message.includes("platform's own agent")) throw error;
+                    const worker = await session({ agent: "gateway" });
+                    await close(worker);
+                    return "closed valid worker";
+                }
+                throw new Error("the named worker was admitted");
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(
+        run.final_output,
+        Some(Value::String("closed valid worker".into()))
+    );
+    let journal = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+
+    storage
+        .update_workflow_run_state(started.id, "interrupted", None, None, None)
+        .await
+        .expect("simulate restart");
+    resume_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("resume workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let resumed = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(
+        resumed.state,
+        "completed",
+        "resume failed: {:?}. Original journal positions: {:?}",
+        resumed.error_message,
+        journal
+            .iter()
+            .map(|entry| (&entry.kind, entry.seq))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(resumed.final_output, run.final_output);
+    let worker_positions = journal
+        .iter()
+        .filter(|entry| entry.kind == "worker")
+        .map(|entry| (entry.seq, entry.request["action"].as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(worker_positions, [(0, Some("open")), (1, Some("close"))]);
+}
