@@ -270,7 +270,11 @@ impl NestedToolRuntime {
                     .await
             };
             match result {
-                Err(swage_core::ToolError::RequiresApproval { .. }) if !reviewed => {
+                Err(swage_core::ToolError::RequiresApproval {
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                }) if !reviewed => {
                     let subject = QuestionSubject::ToolCall {
                         tool: tool_name.to_string(),
                     };
@@ -284,6 +288,8 @@ impl NestedToolRuntime {
                                     "Approval required to execute tool: {tool_name} (called by a Python program)"
                                 ),
                                 context: None,
+                                timeout_secs,
+                                timeout_policy,
                             })
                             .await?;
                     }
@@ -311,7 +317,7 @@ impl NestedToolRuntime {
                         holds: holds.clone(),
                         within_private: within_private.clone(),
                         timeout_secs,
-                        timeout_policy,
+                        timeout_policy: timeout_policy.clone(),
                     };
                     let root = self
                         .reach_location(
@@ -323,6 +329,7 @@ impl NestedToolRuntime {
                             access,
                             holds,
                             within_private,
+                            (timeout_secs, timeout_policy),
                         )
                         .await?;
                     match root {
@@ -366,6 +373,7 @@ impl NestedToolRuntime {
         access: swage_protocol::client::question::LocationAccess,
         holds: Option<String>,
         within_private: Option<String>,
+        (timeout_secs, timeout_policy): (Option<u64>, Option<swage_core::ApprovalTimeoutPolicy>),
     ) -> Result<Option<std::path::PathBuf>, swage_core::ToolError> {
         use swage_tool::session_policy::Reach;
         if let (Some(state), Ok(session_id)) = (&self.app_state, Uuid::parse_str(ctx.session_id()))
@@ -418,6 +426,8 @@ impl NestedToolRuntime {
                         arguments: arguments.clone(),
                         prompt,
                         context: None,
+                        timeout_secs,
+                        timeout_policy,
                     })
                     .await?;
                 Ok(Some(std::path::PathBuf::from(path)))

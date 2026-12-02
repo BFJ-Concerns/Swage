@@ -68,6 +68,8 @@ impl dyn ToolContext + '_ {
     ///     arguments: args,
     ///     prompt: format!("Allow {tool} to run?"),
     ///     context: None,
+    ///     timeout_secs: None,
+    ///     timeout_policy: None,
     /// }).await?;
     /// # Ok(())
     /// # }

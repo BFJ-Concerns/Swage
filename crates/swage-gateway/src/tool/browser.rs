@@ -163,6 +163,8 @@ async fn decide_site(
                 arguments: json!({ "url": url }),
                 prompt: format!("Allow the browser to open {host}?"),
                 context: None,
+                timeout_secs: None,
+                timeout_policy: None,
             })
             .await
             .map(|_| Some(host)),

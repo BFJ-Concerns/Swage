@@ -64,7 +64,11 @@ impl Agent {
             let _ = answer.send(Err(QuestionError::UnsupportedSubject));
             return Ok(());
         }
-        let timer = self.question_timer(question.subject.kind(), None, None);
+        let timer = self.question_timer(
+            question.subject.kind(),
+            question.timeout_secs.map(std::time::Duration::from_secs),
+            question.timeout_policy,
+        );
         let outcome = self
             .handle_approval_gate(
                 execution,

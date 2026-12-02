@@ -107,7 +107,7 @@ async fn start_ptc_test_server_with_permissions(
     provider: impl LlmProvider + 'static,
     preset: swage_protocol::client::permission::PermissionPreset,
     deny: Vec<String>,
-    ask: Vec<&str>,
+    ask: Vec<swage_config::model::RequireApprovalEntry>,
 ) -> (Router, SocketAddr, Arc<SqliteStorage>, tempfile::TempDir) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let workspace = tempfile::tempdir().expect("PTC workspace should be created");
@@ -146,10 +146,7 @@ async fn start_ptc_test_server_with_permissions(
     // run on the host, python_execute is gated only where a test asks for it,
     // and the topic has full workspace permissions. An unsandboxed workspace
     // session asks before each program runs; an unrestricted one does not.
-    config.tools.permissions.require_approval = ask
-        .into_iter()
-        .map(|tool_name| swage_config::model::RequireApprovalEntry::Simple(tool_name.to_owned()))
-        .collect();
+    config.tools.permissions.require_approval = ask;
     config.sandbox.enabled = false;
     config.tools.python_execute.require_sandbox = false;
     config.tools.permissions.deny = deny;
@@ -803,10 +800,13 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
     );
 }
 
-/// Run a program whose own `shell` call is on the approval list, in an
-/// unsandboxed workspace session, answering the program's question and then
-/// the nested call's with `nested_decision`.
-async fn run_program_answering_its_nested_question(nested_decision: &str) -> Vec<Value> {
+/// Run a program whose own `shell` call is on the approval list as `shell`,
+/// in an unsandboxed workspace session, answering the program's question and
+/// then the nested call's with `nested_decision`, or leaving it unanswered.
+async fn run_program_answering_its_nested_question(
+    shell: swage_config::model::RequireApprovalEntry,
+    nested_decision: Option<&str>,
+) -> Vec<Value> {
     let provider = MultiRoundProvider::new(vec![
         vec![
             StreamChunk::ToolUse {
@@ -831,7 +831,7 @@ async fn run_program_answering_its_nested_question(nested_decision: &str) -> Vec
         provider,
         swage_protocol::client::permission::PermissionPreset::Workspace,
         vec![],
-        vec!["shell"],
+        vec![shell],
     )
     .await;
     let body: Value = reqwest::Client::new()
@@ -854,7 +854,10 @@ async fn run_program_answering_its_nested_question(nested_decision: &str) -> Vec
     )
     .await;
     let mut events = Vec::new();
-    for (asking, decision) in [("python_execute", "approved"), ("shell", nested_decision)] {
+    for (asking, decision) in [
+        ("python_execute", Some("approved")),
+        ("shell", nested_decision),
+    ] {
         let question = loop {
             let event = tokio::time::timeout(Duration::from_secs(10), ws_recv(&mut read))
                 .await
@@ -872,6 +875,9 @@ async fn run_program_answering_its_nested_question(nested_decision: &str) -> Vec
                 "the nested call's own arguments are asked about: {question}"
             );
         }
+        let Some(decision) = decision else {
+            break;
+        };
         ws_send(
             &mut write,
             json!({
@@ -886,13 +892,47 @@ async fn run_program_answering_its_nested_question(nested_decision: &str) -> Vec
     events
 }
 
+fn shell_asks() -> swage_config::model::RequireApprovalEntry {
+    swage_config::model::RequireApprovalEntry::Simple("shell".into())
+}
+
+/// A nested call's question keeps the timer its tool's approval entry sets:
+/// left unanswered, it expires after that entry's timeout, and the call is
+/// refused, as the same call made directly would be.
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_nested_question_keeps_its_tools_approval_timer() {
+    let events = run_program_answering_its_nested_question(
+        swage_config::model::RequireApprovalEntry::WithOptions {
+            tool: "shell".into(),
+            timeout: Some(1),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Reject),
+        },
+        None,
+    )
+    .await;
+    let nested = events
+        .iter()
+        .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
+        .expect("the expired nested call still ends");
+    assert_eq!(nested["status"], "error", "{nested}");
+    let parent = events
+        .iter()
+        .find(|event| event["type"] == "tool_end" && event["tool"] == "python_execute")
+        .expect("python_execute must finish");
+    let result = parent["result"].to_string();
+    assert!(
+        result.contains("nested-refused") && !result.contains("nested-ran"),
+        "{parent}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_call_raises_the_question_its_own_call_would() {
     // `shell` asks before it runs, and so does `python_execute` in an
     // unsandboxed workspace session. Letting the program run does not let
     // its own `shell` call run unasked: that call is asked about with its
     // own arguments, and runs once allowed.
-    let events = run_program_answering_its_nested_question("approved").await;
+    let events = run_program_answering_its_nested_question(shell_asks(), Some("approved")).await;
     let nested = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
@@ -910,7 +950,7 @@ async fn ptc_nested_call_raises_the_question_its_own_call_would() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_call_the_person_refuses_does_not_run() {
-    let events = run_program_answering_its_nested_question("rejected").await;
+    let events = run_program_answering_its_nested_question(shell_asks(), Some("rejected")).await;
     let nested = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")

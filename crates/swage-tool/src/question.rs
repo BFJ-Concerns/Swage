@@ -12,6 +12,12 @@ pub struct ToolQuestion {
     pub arguments: Value,
     pub prompt: String,
     pub context: Option<Value>,
+    /// How long the question waits, where the configuration that called
+    /// for it sets that (a tool's own approval entry); `None` takes the
+    /// default for its kind.
+    pub timeout_secs: Option<u64>,
+    /// What happens when it expires, where that configuration sets it.
+    pub timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
 }
 
 #[derive(Debug, thiserror::Error)]
