@@ -95,7 +95,7 @@ impl Tool for BrowserNavigateTool {
 /// read-only or unattended one refuses. Outside a turn there is no
 /// policy, and only the address's own checks apply: `None` says so;
 /// otherwise the decided host is returned.
-async fn decide_site(
+pub(crate) async fn decide_site(
     browser: &BrowserHost,
     tool_name: &str,
     url: &str,
@@ -129,23 +129,31 @@ async fn decide_site(
     match policy.session.site(&host, policy.attendance, |_| answered) {
         Reach::Granted(()) => Ok(Some(host)),
         Reach::AllowAndRecord((), subject) => {
-            let recorded = match ctx.turn_id() {
-                Some(turn_id) => {
-                    crate::question::record_unanswered_reach(
-                        gateway.storage().as_ref(),
-                        crate::question::UnansweredReach {
-                            session_id,
-                            turn_id,
-                            tool: tool_name,
-                            parent_call_id: None,
-                            subject: &subject,
-                            reached: format!("open {host}"),
-                            policy: &policy.session,
-                        },
-                    )
-                    .await
+            use crate::tool_executor::ToolInvocation;
+            use swage_protocol::client::question::QuestionOwner;
+            let owner = match gateway.invocation() {
+                Some(ToolInvocation::Turn(turn_id)) => Some(QuestionOwner::Turn(*turn_id)),
+                Some(ToolInvocation::ReplyAction(action)) => {
+                    Some(QuestionOwner::ReplyAction(action.reference))
                 }
-                None => false,
+                None => None,
+            };
+            let recorded = if let Some(owner) = owner {
+                crate::question::record_unanswered_reach(
+                    gateway.storage().as_ref(),
+                    crate::question::UnansweredReach {
+                        session_id,
+                        owner,
+                        tool: tool_name,
+                        parent_call_id: None,
+                        subject: &subject,
+                        reached: format!("open {host}"),
+                        policy: &policy.session,
+                    },
+                )
+                .await
+            } else {
+                false
             };
             if recorded {
                 Ok(Some(host))

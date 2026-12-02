@@ -502,7 +502,7 @@ impl NestedToolRuntime {
                     self.storage.as_ref(),
                     crate::question::UnansweredReach {
                         session_id: Uuid::parse_str(ctx.session_id()).ok(),
-                        turn_id: self.turn_id,
+                        owner: swage_protocol::client::question::QuestionOwner::Turn(self.turn_id),
                         tool: tool_name,
                         parent_call_id: Some(&self.parent_call_id),
                         subject: &subject,

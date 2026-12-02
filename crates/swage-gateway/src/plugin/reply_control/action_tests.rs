@@ -87,6 +87,147 @@ async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::
     .await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
+    use crate::browser::{BrowserConfig, BrowserHost};
+    use swage_core::ToolError;
+    use swage_protocol::client::approval::ApprovalDecisionValue;
+    use swage_protocol::client::question::{AnswerScope, QuestionOwner};
+    use swage_storage::SessionStore;
+    use swage_tool::context::ToolContext;
+
+    // Exercise the browser's actual site decision through the reply
+    // dispatcher, without depending on a browser process or external site.
+    struct SiteProbe;
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for SiteProbe {
+        fn name(&self) -> &str {
+            "probe_site"
+        }
+        fn description(&self) -> &str {
+            "Check a browser destination."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn requires_device_execution(&self) -> bool {
+            true
+        }
+        fn effect(&self, _: &Value) -> swage_tool::session_policy::CallEffect {
+            swage_tool::session_policy::CallEffect::Observe
+        }
+        async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            let host = BrowserHost::new(BrowserConfig::from_tool_config(
+                &Default::default(),
+                ctx.working_directory(),
+            ));
+            let host =
+                crate::tool::browser::decide_site(&host, self.name(), "https://example.org/", ctx)
+                    .await?;
+            Ok(json!({"host": host}))
+        }
+    }
+
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        Package {
+            name: "reply-sites",
+            manifest: r#"
+                name = "reply-sites"
+                version = "1.0.0"
+                description = "Check sites."
+                script = "plugin.js"
+                grants = ["tools"]
+                [[provides.reply_controls]]
+                name = "visit"
+                label = "Visit"
+            "#,
+            script: r#"swage.provide.replyControl("visit", async () => {
+                const result = await swage.callTool("probe_site", {});
+                return { message: result.host };
+            });"#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await;
+    // Installing the plugin rebuilds the registry from built-in tools.
+    fixture
+        .state
+        .replace_tool_dispatcher(swage_tool::dispatch::ToolDispatcher::allow_all([Arc::new(
+            SiteProbe,
+        )
+            as Arc<dyn crate::tool::Tool>]));
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "visit", 1, None);
+    let mut pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (id, owner, subject, _) = tokio::select! {
+        question = super::tests::next_question(&mut listened) => question,
+        result = &mut pressed => panic!("reply action ended before asking: {result:?}"),
+    };
+    let QuestionOwner::ReplyAction(action) = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(action.message_id, fixture.reply_id);
+    assert_eq!(
+        subject,
+        QuestionSubject::Site {
+            host: "example.org".into()
+        }
+    );
+    super::tests::answer_question(
+        &fixture,
+        id,
+        ApprovalDecisionValue::Approved,
+        AnswerScope::Session,
+    )
+    .await;
+    assert_eq!(pressed.await.unwrap().unwrap().message, "example.org");
+
+    let call = || call_for(&fixture, fixture.reply_id, "visit", 1, None);
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            invoke(&fixture.state, call())
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .message,
+        "example.org",
+    );
+
+    fixture
+        .storage
+        .set_session_permission_preset(
+            fixture.session_id,
+            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        )
+        .await
+        .unwrap();
+    let kept = fixture.storage.every_remembered_answer().await.unwrap();
+    fixture.storage.forget_answer(kept[0].id).await.unwrap();
+    assert_eq!(
+        invoke(&fixture.state, call()).await.unwrap().message,
+        "example.org"
+    );
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_kind == "reach_allowed_unanswered"
+                && event.entity_kind == "reply_action"
+                && event.metadata["owner"]["reply_action"]["message_id"]
+                    == fixture.reply_id.to_string())
+    );
+}
+
 /// A finished turn in `thread_id` with one stored call result.
 async fn stored_result(
     storage: &swage_storage::SqliteStorage,
@@ -857,6 +998,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 tool_name: Some("file_write".into()),
                                 tool_arguments: None,
                                 prompt: "Plugin reply-notes asks to run tool: file_write".into(),
+                                context: None,
                                 timer: None,
                             },
                         )

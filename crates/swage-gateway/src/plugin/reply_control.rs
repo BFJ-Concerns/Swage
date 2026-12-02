@@ -420,7 +420,12 @@ impl ReplyControlHost {
         };
         let context = GatewayToolContext::new(&context, ws_tx, Arc::clone(&state.storage))
             .with_app_state(Some(state.clone()))
-            .for_reply_action(Arc::clone(&self.action));
+            .for_reply_action(Arc::clone(&self.action))
+            .with_questions(Some(Arc::new(action::ReplyActionQuestions {
+                state: state.clone(),
+                action: Arc::clone(&self.action),
+                agent_id: agent_config.agent_id.clone(),
+            })));
         Ok(SessionTools { build, context })
     }
 

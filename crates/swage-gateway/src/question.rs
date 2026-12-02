@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use swage_core::GatewayError;
 use swage_protocol::client::question::{
-    AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
+    AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
     RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
 use swage_storage::model::ApprovalRequest;
@@ -276,7 +276,7 @@ impl SessionAnswers {
 /// session or one that skips questions.
 pub(crate) struct UnansweredReach<'a> {
     pub(crate) session_id: Option<Uuid>,
-    pub(crate) turn_id: Uuid,
+    pub(crate) owner: QuestionOwner,
     pub(crate) tool: &'a str,
     /// The call that made this one — a Python program's — where it was
     /// made by another call.
@@ -294,12 +294,17 @@ pub(crate) async fn record_unanswered_reach(
     storage: &dyn swage_storage::Storage,
     reach: UnansweredReach<'_>,
 ) -> bool {
+    let (entity_kind, entity_id) = match reach.owner {
+        QuestionOwner::Turn(id) => ("turn", id),
+        QuestionOwner::ReplyAction(action) => ("reply_action", action.invocation_id),
+        QuestionOwner::Session(id) => ("session", id),
+    };
     let recorded = storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
             session_id: reach.session_id,
-            entity_kind: "turn".into(),
-            entity_id: reach.turn_id.to_string(),
+            entity_kind: entity_kind.into(),
+            entity_id: entity_id.to_string(),
             event_kind: "reach_allowed_unanswered".into(),
             summary: format!(
                 "{} allowed to {} without a question, under the {} preset",
@@ -308,6 +313,7 @@ pub(crate) async fn record_unanswered_reach(
                 reach.policy.preset.describe()
             ),
             metadata: serde_json::json!({
+                "owner": reach.owner,
                 "tool": reach.tool,
                 "parent_call_id": reach.parent_call_id,
                 "subject": reach.subject,

@@ -9,13 +9,16 @@ use serde_json::{Value, json};
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
     conversation::ToolOutcome,
-    question::{QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
+    question::{AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
 };
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 
 use crate::plugin::invocation::{EffectError, InvocationCall, InvocationEffect};
 use crate::websocket::ServerEvent;
-use swage_tool::output::ToolOutput;
+use swage_tool::{
+    output::ToolOutput,
+    question::{AskQuestion, QuestionError, ToolQuestion},
+};
 use uuid::Uuid;
 
 /// The gateway creates this after checking the reply's thread and session.
@@ -307,6 +310,7 @@ pub(crate) struct ActionQuestion<'a> {
     pub tool_name: Option<String>,
     pub tool_arguments: Option<Value>,
     pub prompt: String,
+    pub context: Option<Value>,
     /// How long the question waits, and what its running out means; `None`
     /// where it waits until answered.
     pub timer: Option<swage_core::QuestionTimer>,
@@ -315,9 +319,9 @@ pub(crate) struct ActionQuestion<'a> {
 /// What the person answered a reply action's question.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActionAnswer {
-    Allowed,
-    /// Refused, or not answered in time; the reason is the handler's.
+    Allowed(AnswerScope),
     Refused(String),
+    Expired(String),
 }
 
 impl ReplyAction {
@@ -414,15 +418,7 @@ impl ReplyAction {
                 }
                 other => break other,
             };
-            let timer = timeout_secs
-                .map(std::time::Duration::from_secs)
-                .or_else(|| self.hitl.timer_for(subject.kind()).map(|timer| timer.after))
-                .map(|after| swage_core::QuestionTimer {
-                    after,
-                    policy: timeout_policy
-                        .clone()
-                        .unwrap_or_else(|| self.hitl.policy_for(subject.kind())),
-                });
+            let timer = self.question_timer(subject.kind(), timeout_secs, timeout_policy);
             let location = match &subject {
                 QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
                 _ => None,
@@ -437,6 +433,7 @@ impl ReplyAction {
                         tool_name: Some(name.clone()),
                         tool_arguments: Some(arguments.clone()),
                         prompt,
+                        context: None,
                         timer,
                     },
                 )
@@ -455,11 +452,11 @@ impl ReplyAction {
                     ),
                 })?;
             match answer {
-                ActionAnswer::Allowed => match location {
+                ActionAnswer::Allowed(_) => match location {
                     Some(path) => context = context.with_allowed_path(path),
                     None => tool_allowed = true,
                 },
-                ActionAnswer::Refused(reason) => {
+                ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
                     return Err(refuse(
                         "ToolError",
                         format!("'{name}' was not run: {reason}"),
@@ -468,6 +465,21 @@ impl ReplyAction {
             }
         };
         dispatched.map_err(|error| refuse("ToolError", error.to_string()))
+    }
+
+    fn question_timer(
+        &self,
+        kind: swage_protocol::client::question::QuestionKind,
+        seconds: Option<u64>,
+        policy: Option<swage_core::ApprovalTimeoutPolicy>,
+    ) -> Option<swage_core::QuestionTimer> {
+        let after = seconds
+            .map(std::time::Duration::from_secs)
+            .or_else(|| self.hitl.timer_for(kind).map(|timer| timer.after))?;
+        Some(swage_core::QuestionTimer {
+            after,
+            policy: policy.unwrap_or_else(|| self.hitl.policy_for(kind)),
+        })
     }
 
     /// Put a question to the person in the reply's conversation and wait for
@@ -492,7 +504,7 @@ impl ReplyAction {
                 .await
                 .cover(&question.subject);
         if remembered {
-            return Ok(ActionAnswer::Allowed);
+            return Ok(ActionAnswer::Allowed(AnswerScope::Once));
         }
         let offered = question.subject.offered_scopes(&self.place);
         let timeout_policy = question
@@ -503,6 +515,10 @@ impl ReplyAction {
         // The wait is an effect of the action's invocation: an interrupted
         // or stopped action, or a gateway shutting down, ends it and settles
         // the stored question, as the question's answer or timer would.
+        let mut context = json!({ "plugin": self.lifetime.plugin });
+        if let Some(detail) = question.context {
+            context["tool_question"] = detail;
+        }
         let waited = self
             .lifetime
             .effect(QuestionWait {
@@ -515,13 +531,15 @@ impl ReplyAction {
                 tool_name: question.tool_name,
                 tool_arguments: question.tool_arguments,
                 prompt: question.prompt,
-                context: json!({ "plugin": self.lifetime.plugin }),
+                context,
                 timer: question.timer,
                 open: None,
             })
             .await?;
         Ok(match waited {
-            Waited::Answered(decision) if decision.is_approved() => ActionAnswer::Allowed,
+            Waited::Answered(decision) if decision.is_approved() => {
+                ActionAnswer::Allowed(decision.scope)
+            }
             Waited::Answered(decision) => ActionAnswer::Refused(match decision.reason {
                 Some(reason) => format!("the person declined: {reason}"),
                 None => "the person declined".to_owned(),
@@ -534,9 +552,55 @@ impl ReplyAction {
                     self.lifetime
                         .interrupt(format!("the action was interrupted: {reason}"));
                 }
-                ActionAnswer::Refused(reason)
+                ActionAnswer::Expired(reason)
             }
         })
+    }
+}
+
+pub(super) struct ReplyActionQuestions {
+    pub(super) state: crate::state::AppState,
+    pub(super) action: Arc<ReplyAction>,
+    pub(super) agent_id: String,
+}
+
+#[async_trait::async_trait]
+impl AskQuestion for ReplyActionQuestions {
+    async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+        if !matches!(
+            question.subject,
+            QuestionSubject::ToolCall { .. }
+                | QuestionSubject::Location { .. }
+                | QuestionSubject::Site { .. }
+        ) {
+            return Err(QuestionError::UnsupportedSubject);
+        }
+        let timer = self.action.question_timer(
+            question.subject.kind(),
+            question.timeout_secs,
+            question.timeout_policy,
+        );
+        match self
+            .action
+            .ask(
+                &self.state,
+                ActionQuestion {
+                    agent_id: &self.agent_id,
+                    subject: question.subject,
+                    tool_name: Some(question.tool_name),
+                    tool_arguments: Some(question.arguments),
+                    prompt: question.prompt,
+                    context: question.context,
+                    timer,
+                },
+            )
+            .await
+            .map_err(|_| QuestionError::Unavailable)?
+        {
+            ActionAnswer::Allowed(scope) => Ok(scope),
+            ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
+            ActionAnswer::Expired(_) => Err(QuestionError::Expired),
+        }
     }
 }
 
