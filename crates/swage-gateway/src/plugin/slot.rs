@@ -35,8 +35,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-use super::completion::complete_on_provider;
-pub use super::completion::complete_via_provider;
+use super::completion::{self, CompletionCaller};
+use super::invocation::InvocationLifetime;
 
 /// A slot's host that keeps each completion it answers, for the step to
 /// record as its own calls.
@@ -105,6 +105,10 @@ impl PluginHost for CompletionRecorder {
     fn log(&self, message: &str) {
         self.inner.log(message);
     }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.inner.invocation_stop()
+    }
 }
 
 /// A completion a summariser made, as the succession record's call. A reply
@@ -154,22 +158,11 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
 
 /// The host a slot or hook runs under: the log, the model under the
 /// plugin's grant, and no session tools — a slot runs before they exist.
-pub struct SlotHost {
-    plugin: String,
-    state: AppState,
-    session_id: Option<Uuid>,
+struct SlotHost {
+    state: Arc<AppState>,
+    lifetime: InvocationLifetime,
+    caller: CompletionCaller,
     provider: Option<Arc<dyn LlmProvider>>,
-}
-
-impl SlotHost {
-    pub fn new(plugin: String, state: AppState, session_id: Option<Uuid>) -> Self {
-        Self {
-            plugin,
-            state,
-            session_id,
-            provider: None,
-        }
-    }
 }
 
 #[async_trait]
@@ -184,25 +177,19 @@ impl PluginHost for SlotHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        match &self.provider {
-            Some(provider) => {
-                complete_on_provider(
-                    &self.state,
-                    &self.plugin,
-                    self.session_id,
-                    provider.as_ref(),
-                    request,
-                )
-                .await
-            }
-            None => {
-                complete_via_provider(&self.state, &self.plugin, self.session_id, request).await
-            }
-        }
+        let provider = self
+            .provider
+            .clone()
+            .unwrap_or_else(|| self.state.active_provider());
+        completion::complete(&self.state, &self.lifetime, &self.caller, provider, request).await
     }
 
     fn log(&self, message: &str) {
-        tracing::info!(plugin = %self.plugin, "{message}");
+        tracing::info!(plugin = %self.lifetime.plugin, "{message}");
+    }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.lifetime.execution_token())
     }
 }
 
@@ -211,11 +198,21 @@ impl PluginHost for SlotHost {
 pub struct PluginSlot {
     pub plugin: String,
     pub(super) runtime: Arc<PluginRuntime>,
-    pub(super) host: Arc<dyn PluginHost>,
+    host: SlotHostSource,
     pub(super) context: InvocationContext,
     /// Who records a termination of the isolate while it serves: given
     /// what it was serving and the reason.
     terminations: Option<TerminationRecorder>,
+}
+
+#[derive(Clone)]
+enum SlotHostSource {
+    Gateway {
+        state: Arc<AppState>,
+        provider: Option<Arc<dyn LlmProvider>>,
+    },
+    #[cfg(test)]
+    Test(Arc<dyn PluginHost>),
 }
 
 /// Records that a slot's isolate was terminated: what it was serving, and
@@ -231,6 +228,7 @@ pub enum HookAction {
 }
 
 impl PluginSlot {
+    #[cfg(test)]
     pub fn new(
         plugin: String,
         runtime: Arc<PluginRuntime>,
@@ -240,7 +238,7 @@ impl PluginSlot {
         Self {
             plugin,
             runtime,
-            host,
+            host: SlotHostSource::Test(host),
             context,
             terminations: None,
         }
@@ -248,17 +246,46 @@ impl PluginSlot {
 
     /// Give this slot the same provider as the conversation it serves.
     pub(crate) fn use_provider(&mut self, state: &AppState, provider: &Arc<dyn LlmProvider>) {
-        let mut host = SlotHost::new(
-            self.plugin.clone(),
-            state.clone(),
-            self.context.session_id.parse().ok(),
-        );
-        host.provider = Some(Arc::clone(provider));
-        self.host = Arc::new(host);
+        self.host = SlotHostSource::Gateway {
+            state: Arc::new(state.clone()),
+            provider: Some(Arc::clone(provider)),
+        };
+    }
+
+    pub(super) fn invocation_host(
+        &self,
+        kind: &'static str,
+        name: &str,
+    ) -> Result<Arc<dyn PluginHost>, PluginError> {
+        match &self.host {
+            SlotHostSource::Gateway { state, provider } => {
+                let session_id = self.context.session_id.parse().ok();
+                let lifetime = state
+                    .plugin_invocations
+                    .begin(&self.plugin, session_id)
+                    .map_err(|error| PluginError::Script(error.message))?;
+                Ok(Arc::new(SlotHost {
+                    state: state.clone(),
+                    lifetime,
+                    provider: provider.clone(),
+                    caller: CompletionCaller {
+                        kind,
+                        name: name.to_owned(),
+                        turn_id: current_attribution()
+                            .filter(|attribution| Some(attribution.session_id) == session_id)
+                            .and_then(|attribution| attribution.turn_id),
+                        parent_call_id: None,
+                    },
+                }))
+            }
+            #[cfg(test)]
+            SlotHostSource::Test(host) => Ok(Arc::clone(host)),
+        }
     }
 
     /// This slot, with each termination of its isolate recorded by
     /// `recorder`.
+    #[cfg(test)]
     pub fn recording_terminations(mut self, recorder: TerminationRecorder) -> Self {
         self.terminations = Some(recorder);
         self
@@ -285,7 +312,9 @@ impl PluginSlot {
     ) -> Result<String, SuccessionError> {
         let input = succession::summary_request_record(&completion);
         let recorder = Arc::new(CompletionRecorder {
-            inner: Arc::clone(&self.host),
+            inner: self
+                .invocation_host("slot", "succession")
+                .map_err(|error| SuccessionError::Summariser(error.to_string()))?,
             completions: std::sync::Mutex::new(Vec::new()),
             attribution: current_attribution(),
             model: completion.model,
@@ -537,11 +566,15 @@ impl PluginSlot {
     /// A hook over `event` at `point`, read against the attachment's `mode`:
     /// an action the mode does not allow is a warning and a `Continue`.
     pub async fn hook(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
-        let answer = match self
-            .runtime
-            .invoke_hook(point, &event, &self.context, Arc::clone(&self.host))
-            .await
-        {
+        let result = match self.invocation_host("hook", point) {
+            Ok(host) => {
+                self.runtime
+                    .invoke_hook(point, &event, &self.context, host)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let answer = match result {
             Ok(answer) => answer,
             Err(error) => {
                 self.note_failure(&format!("the {point} hook"), &error);
@@ -929,13 +962,16 @@ pub fn slot_for_plugin(
                     .await;
                 });
             });
-            Ok(PluginSlot::new(
-                plugin.to_owned(),
+            Ok(PluginSlot {
+                plugin: plugin.to_owned(),
                 runtime,
-                Arc::new(SlotHost::new(plugin.to_owned(), state.clone(), session_id)),
-                context.clone(),
-            )
-            .recording_terminations(recorder))
+                host: SlotHostSource::Gateway {
+                    state: Arc::new(state.clone()),
+                    provider: None,
+                },
+                context: context.clone(),
+                terminations: Some(recorder),
+            })
         }
         Some(crate::plugin::Execution::Process(_)) => {
             let reason =
