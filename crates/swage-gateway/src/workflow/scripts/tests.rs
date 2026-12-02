@@ -1,12 +1,16 @@
+use std::sync::Arc;
+
 use axum::extract::State;
 use serde_json::Value;
+use swage_config::{ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig};
 use swage_protocol::client::workflow::{StartWorkflowRunRequest, UpdateWorkflowScriptRequest};
-use swage_storage::{TopicStore, WorkflowStore};
+use swage_storage::{SqliteStorage, TopicStore, WorkflowStore};
 use uuid::Uuid;
 
 use super::{get_script, list_scripts, update_script};
 
 use crate::error::{Json, Path};
+use crate::state::AppState;
 use crate::workflow::start::{source_hash, start_saved_run};
 use crate::workflow::test_support::{
     research_sweep_source, wait_for_terminal, workflow_test_state,
@@ -99,7 +103,31 @@ async fn updating_an_absent_workflow_script_returns_not_found() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn listed_shipped_carried_workflow_can_start_but_not_update() {
-    let (state, storage) = workflow_test_state();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut config = ResolvedConfig::default();
+    config.providers.default = "test-provider".into();
+    config
+        .providers
+        .entries
+        .insert("test-provider".into(), ProviderEndpointConfig::default());
+    config.models.default = "test-builder".into();
+    config.models.entries.insert(
+        "test-builder".into(),
+        ModelEndpointConfig {
+            provider_id: "test-provider".into(),
+            model_id: "test-builder-upstream".into(),
+            aliases: vec!["workflow.build-verify.builder.gpt".into()],
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
     let Json(list) = list_scripts(State(state.clone()), Path(topic.id))
@@ -158,6 +186,10 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     assert_eq!(run.carrying_skill.as_deref(), Some("assembly"));
     assert_eq!(run.source.as_deref(), Some(embedded));
     assert_eq!(run.source_hash, source_hash(embedded));
+    assert_eq!(
+        run.args["workerModels"]["workflow.build-verify.builder.gpt"],
+        "test-builder"
+    );
     let journal = storage
         .list_workflow_journal(started.id)
         .await
