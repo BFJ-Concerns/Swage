@@ -910,6 +910,7 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         step.filler = StepFiller::Builtin;
     }
     graph.hooks.push(HookAttachment {
+        function: None,
         point: HookPoint::MessageInbound,
         plugin: "refuser".into(),
         mode: HookMode::Veto,
@@ -956,6 +957,270 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     );
     assert!(refusal.to_string().contains("refuser: not this one"));
     assert!(state.active_turns.lock().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_inbound_hook_draws_once_and_keeps_its_ordered_position() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
+    };
+    const LOCATION: &str = "hooks.message_inbound.normalise";
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.experimentation.locations.insert(
+        LOCATION.into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("normalise-b".into()),
+        },
+    );
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(MultiRoundMockProvider::new(vec![
+            provider_witness_chunks();
+            5
+        ])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let install = |name, location: Option<&str>, mode, script| {
+        let package = root.path().join(name);
+        std::fs::create_dir_all(&package).unwrap();
+        let variant =
+            location.map_or_else(String::new, |location| format!("variant_of = {location:?}"));
+        std::fs::write(
+            package.join("plugin.toml"),
+            format!(
+                r#"
+            name = "{name}"
+            version = "1"
+            description = "Hook fixture."
+            script = "plugin.js"
+            {variant}
+            [[provides.hooks]]
+            point = "message_inbound"
+            mode = "{mode}"
+        "#
+            ),
+        )
+        .unwrap();
+        std::fs::write(package.join("plugin.js"), script).unwrap();
+        let state = &state;
+        async move { state.plugins.install(&package, &[], None).await }
+    };
+    let append = |marker| {
+        format!(
+            r#"swage.provide.hook("message_inbound", (event) => ({{action: "rewrite", event: {{content: event.content + " {marker}"}}}}));"#,
+        )
+    };
+    let a = append("[A]");
+    let tail = append("[after]");
+    for (name, location, mode, script) in [
+        ("normalise-a", Some(LOCATION), "rewrite", a.as_str()),
+        (
+            "normalise-b",
+            Some(LOCATION),
+            "veto",
+            r#"
+            swage.provide.hook("message_inbound", (event) => event.content === "cap"
+                ? {action: "veto", reason: "Veto forbidden by attachment"}
+                : {action: "rewrite", event: {content: event.content + " [B]"}});
+        "#,
+        ),
+        ("tail", None, "rewrite", tail.as_str()),
+    ] {
+        install(name, location, mode, script).await.unwrap();
+        state
+            .plugins
+            .set_enablement(name, None, true, None)
+            .await
+            .unwrap();
+    }
+    assert!(
+        install("bad-location", Some("hooks.message_inbound"), "rewrite", &a)
+            .await
+            .is_err()
+    );
+    assert!(
+        install(
+            "wrong-point",
+            Some("hooks.tool_call.normalise"),
+            "rewrite",
+            &a
+        )
+        .await
+        .is_err()
+    );
+
+    let mut graph = TurnGraph::shipped();
+    graph.steps.retain(|step| step.slot != TurnSlot::Succession);
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = vec![
+        HookAttachment {
+            function: Some("normalise".into()),
+            point: HookPoint::MessageInbound,
+            plugin: "normalise-a".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: None,
+            point: HookPoint::MessageInbound,
+            plugin: "tail".into(),
+            mode: HookMode::Rewrite,
+        },
+    ];
+    let revision = state.turn_graph.propose(graph.clone(), None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+
+    let mut duplicate = graph.clone();
+    duplicate.hooks.push(HookAttachment {
+        plugin: "normalise-b".into(),
+        ..graph.hooks[0].clone()
+    });
+    let mut unrelated_default = graph.clone();
+    unrelated_default.hooks[0].plugin = "tail".into();
+    let mut bypass = graph.clone();
+    bypass.hooks[0].function = None;
+    let mut too_strong = graph.clone();
+    too_strong.hooks[0].mode = HookMode::Veto;
+    for invalid in [duplicate, unrelated_default, bypass, too_strong] {
+        let refused = state.turn_graph.propose(invalid, None).await.unwrap();
+        assert_ne!(
+            refused.activation,
+            RevisionActivation::Active,
+            "{refused:?}"
+        );
+    }
+
+    let new_session = || async {
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id,
+            },
+        )
+        .await
+        .unwrap();
+        session.id
+    };
+    let state_ref = &state;
+    let run = |session_id, content: &'static str| async move {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            state_ref,
+            session_id,
+            None,
+            TurnInput::from(content),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+    };
+    let session = new_session().await;
+    run(session, "forced").await;
+    run(session, "cap").await;
+    state
+        .plugins
+        .set_enablement("normalise-b", Some(topic.id), false, None)
+        .await
+        .unwrap();
+    run(session, "disabled in topic").await;
+    state
+        .plugins
+        .set_enablement("normalise-b", Some(topic.id), true, None)
+        .await
+        .unwrap();
+
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .locations
+        .get_mut(LOCATION)
+        .unwrap()
+        .enabled = false;
+    run(session, "same session").await;
+    let fresh = new_session().await;
+    run(fresh, "fresh").await;
+
+    let conversations = crate::service::ConversationService::new(storage.clone(), storage.clone());
+    for (session, expected, owner, reason) in [
+        (
+            session,
+            vec![
+                "forced [B] [after]",
+                "cap [after]",
+                "disabled in topic [after]",
+                "same session [B] [after]",
+            ],
+            "normalise-b",
+            "forced",
+        ),
+        (fresh, vec!["fresh [A] [after]"], "normalise-a", "disabled"),
+    ] {
+        let messages = conversations
+            .get_conversation(session)
+            .await
+            .unwrap()
+            .messages;
+        let stored: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(stored, expected);
+        let audit = storage.list_audit_events_by_session(session).await.unwrap();
+        let events: Vec<_> = audit
+            .iter()
+            .filter(|event| event.entity_id == LOCATION)
+            .collect();
+        let draws: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "variant_selected")
+            .collect();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].metadata["variant"], owner);
+        assert_eq!(draws[0].metadata["reason"], reason);
+        let admitted: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "plugin_hook_admitted")
+            .collect();
+        assert_eq!(admitted.len(), if session == fresh { 1 } else { 3 });
+        assert!(
+            admitted
+                .iter()
+                .all(|event| event.metadata["plugin"] == owner
+                    && event.metadata["revision"] == 1
+                    && event.metadata["graph_revision"] == revision.revision)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_kind == "plugin_hook_skipped")
+                .count(),
+            usize::from(session != fresh)
+        );
+    }
 }
 
 #[tokio::test]
@@ -10101,9 +10366,10 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
             MEMORY_READ_TOOL.into(),
         )];
     let no_answers = crate::question::SessionAnswers::default();
+    let dispatcher = state.active_tool_dispatcher();
+    let registry = dispatcher.registry().for_agent(&agent_config.agent_id);
     assert!(
-        turn_offered_tools(&state, &gated, &agent_config, None, &no_answers)
-            .await
+        turn_offered_tools(&state, &gated, &agent_config, &registry, None, &no_answers)
             .is_offered(MEMORY_READ_TOOL),
         "the agent runtime offers a gated tool and pauses for the approval"
     );
@@ -10111,8 +10377,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     let mut codex = codex_turn_config();
     codex.tools.permissions = gated.tools.permissions.clone();
     assert!(
-        !turn_offered_tools(&state, &codex, &agent_config, None, &no_answers)
-            .await
+        !turn_offered_tools(&state, &codex, &agent_config, &registry, None, &no_answers)
             .is_offered(MEMORY_READ_TOOL),
         "the Codex runtime withholds a gated tool"
     );
@@ -10129,8 +10394,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         },
     );
     assert!(
-        turn_offered_tools(&state, &codex, &agent_config, None, &allowed)
-            .await
+        turn_offered_tools(&state, &codex, &agent_config, &registry, None, &allowed)
             .is_offered(MEMORY_READ_TOOL),
         "a remembered answer lifts the gate and the Codex runtime offers the tool"
     );
@@ -19888,6 +20152,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
             skills: None,
         },
         session_value_dispatcher.offered(),
+        None,
     );
 
     let output = assembler

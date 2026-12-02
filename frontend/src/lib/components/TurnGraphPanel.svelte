@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import { activateTurnGraphRevision, diffTurnGraph, getTurnGraph } from "../api/turnGraph";
+  import type { HookAttachment } from "../protocol/HookAttachment";
   import type { StepFiller } from "../protocol/StepFiller";
   import type { TurnGraphDiff } from "../protocol/TurnGraphDiff";
   import type { TurnGraphRevision } from "../protocol/TurnGraphRevision";
@@ -75,13 +76,17 @@
     }
   }
 
+  function hookLabel(hook: HookAttachment): string {
+    return hook.function ? `${hook.function} (default ${hook.plugin})` : hook.plugin;
+  }
+
   function changeSummary(diff: TurnGraphDiff): string {
     const parts: string[] = [];
     if (diff.steps_added.length) parts.push(`${diff.steps_added.length} step${diff.steps_added.length === 1 ? "" : "s"} added`);
     if (diff.steps_removed.length) parts.push(`${diff.steps_removed.length} removed`);
     for (const refilled of diff.steps_refilled) parts.push(`${refilled.id}: ${fillerLabel(refilled.before)} → ${fillerLabel(refilled.after)}`);
     if (diff.steps_reordered.length) parts.push("reordered");
-    for (const hook of diff.hooks_attached) parts.push(`hook ${hook.plugin} at ${hook.point} (${hook.mode})`);
+    for (const hook of diff.hooks_attached) parts.push(`hook ${hookLabel(hook)} at ${hook.point} (${hook.mode})`);
     if (diff.hooks_detached.length) parts.push(`${diff.hooks_detached.length} hook${diff.hooks_detached.length === 1 ? "" : "s"} detached`);
     if (diff.hooks_reordered) parts.push("hooks reordered");
     for (const branch of diff.branches_added) parts.push(`branch ${branch.id} from ${branch.from}`);
@@ -164,7 +169,7 @@
                 {:else}
                   <ul class="plain">
                     {#each selectedRevision.graph.hooks ?? [] as hook, index (index)}
-                      <li><code>{hook.plugin}</code> at {hook.point} — {hook.mode}</li>
+                      <li><code>{hookLabel(hook)}</code> at {hook.point} — {hook.mode}</li>
                     {/each}
                   </ul>
                 {/if}

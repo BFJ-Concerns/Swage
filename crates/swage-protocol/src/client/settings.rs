@@ -168,7 +168,7 @@ pub struct ProviderSettings {
     pub api_key_env: Option<String>,
     pub has_credential: bool,
     pub command: Option<String>,
-    /// For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+    /// A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub adapter: Option<String>,
@@ -198,7 +198,7 @@ pub struct SaveProviderSettings {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub command: Option<String>,
-    /// For a `plugin` provider, the adapter as `<plugin>/<provider>`.
+    /// A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub adapter: Option<String>,

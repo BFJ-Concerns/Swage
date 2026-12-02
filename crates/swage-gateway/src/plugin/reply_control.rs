@@ -23,17 +23,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::Role;
-use swage_plugin::{
-    HostCallFailure, InvocationContext, PluginError, PluginHost,
-    runtime::reply_control::ReplyControlInput,
+use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost};
+use swage_protocol::client::plugin::{
+    InvokeOfferedReplyControlRequest, InvokeReplyControlRequest, OfferedReplyControl,
+    ReplyControlOffers, ReplyControlResult,
 };
-use swage_protocol::client::plugin::{InvokeReplyControlRequest, ReplyControlResult};
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
+use swage_protocol::plugin::isolate::ReplyControlInput;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::ThreadStore;
 use uuid::Uuid;
 
-use super::PluginServiceError;
+use super::{
+    Execution, PluginService, PluginServiceError, ReplyControlTarget,
+    function::{Function, FunctionBinding, FunctionKind},
+};
 use crate::state::AppState;
 use crate::tool_executor::GatewayToolContext;
 
@@ -77,24 +81,156 @@ pub struct ReplyControlCall<'a> {
     pub request: InvokeReplyControlRequest,
 }
 
-/// Invoke a plugin's reply control on a stored assistant reply of the
-/// session, and record what it did.
+enum ControlAdmission<'a> {
+    Private {
+        plugin: &'a str,
+        control: &'a str,
+        revision: u32,
+    },
+    Offered {
+        function: &'a str,
+        binding: Uuid,
+    },
+}
+
+async fn load_session(
+    state: &AppState,
+    id: Uuid,
+) -> Result<swage_storage::Session, ReplyControlError> {
+    state
+        .storage
+        .get_session(id)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?
+        .ok_or_else(|| ReplyControlError::NotFound("conversation", id.to_string()))
+}
+
+fn function_id(function: &Function) -> String {
+    match &function.private_to {
+        Some(plugin) => format!("{plugin}/{}", function.name),
+        None => function.kind.location(&function.name),
+    }
+}
+
+impl FunctionBinding {
+    fn reply_control(&self, plugins: &PluginService) -> Option<ReplyControlTarget> {
+        self.resolve(plugins, |function, manifest, execution| {
+            let Execution::Isolate(runtime) = execution else {
+                return None;
+            };
+            let declaration = manifest
+                .provides
+                .reply_controls
+                .iter()
+                .find(|control| control.name == function.name)?;
+            Some(ReplyControlTarget {
+                revision: self.revision,
+                declaration: declaration.clone(),
+                runtime: Arc::clone(runtime),
+                calls_tools: manifest.grants(swage_plugin::HostGrant::Tools),
+            })
+        })
+    }
+
+    fn reply_token(&self, plugins: &PluginService, session_id: Uuid, function: &str) -> Uuid {
+        let identity = format!("{function}\0{}\0{}", self.owner, self.revision);
+        crate::synthetic_id::synthetic_id(&plugins.reply_binding_key, session_id, &identity)
+    }
+}
+
+pub async fn list_offered(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<ReplyControlOffers, ReplyControlError> {
+    let session = load_session(state, session_id).await?;
+    let functions = state.plugins.scoped_functions(Some(session.topic_id));
+    let mut controls = Vec::new();
+    let candidates: Vec<_> = functions
+        .functions()
+        .filter(|function| function.kind == FunctionKind::ReplyControl)
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Ok(ReplyControlOffers { controls });
+    }
+    let (_, config) = session_config(state, &session).await?;
+    for function in &candidates {
+        if let Ok(Some(binding)) = functions
+            .select(
+                &state.plugins,
+                state.storage.as_ref(),
+                &config.experimentation,
+                function,
+                Some(session_id),
+                None,
+            )
+            .await
+            && let Some(target) = binding.reply_control(&state.plugins)
+        {
+            let function = function_id(function);
+            controls.push(OfferedReplyControl {
+                binding: binding.reply_token(&state.plugins, session_id, &function),
+                function,
+                control: target.declaration,
+            });
+        }
+    }
+    Ok(ReplyControlOffers { controls })
+}
+
+/// Invoke a package-private control on a stored assistant reply.
 pub async fn invoke(
     state: &AppState,
     call: ReplyControlCall<'_>,
 ) -> Result<ReplyControlResult, ReplyControlError> {
+    invoke_control(
+        state,
+        call.session_id,
+        call.message_id,
+        ControlAdmission::Private {
+            plugin: call.plugin,
+            control: call.control,
+            revision: call.request.revision,
+        },
+        call.request.text,
+    )
+    .await
+}
+
+pub async fn invoke_offered(
+    state: &AppState,
+    session_id: Uuid,
+    message_id: Uuid,
+    function: &str,
+    request: InvokeOfferedReplyControlRequest,
+) -> Result<ReplyControlResult, ReplyControlError> {
+    invoke_control(
+        state,
+        session_id,
+        message_id,
+        ControlAdmission::Offered {
+            function,
+            binding: request.binding,
+        },
+        request.text,
+    )
+    .await
+}
+
+async fn invoke_control(
+    state: &AppState,
+    session_id: Uuid,
+    message_id: Uuid,
+    admission: ControlAdmission<'_>,
+    text: Option<String>,
+) -> Result<ReplyControlResult, ReplyControlError> {
     let internal = |error: swage_core::StorageError| ReplyControlError::Internal(error.to_string());
-    let session = state
-        .storage
-        .get_session(call.session_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ReplyControlError::NotFound("conversation", call.session_id.to_string()))?;
+    let session = load_session(state, session_id).await?;
     let message_missing =
-        || ReplyControlError::NotFound("message in this conversation", call.message_id.to_string());
+        || ReplyControlError::NotFound("message in this conversation", message_id.to_string());
     let message = state
         .storage
-        .get_message(call.message_id)
+        .get_message(message_id)
         .await
         .map_err(internal)?
         .ok_or_else(message_missing)?;
@@ -110,27 +246,66 @@ pub async fn invoke(
             "a reply control acts on an assistant reply".to_owned(),
         ));
     }
-    let target = state.plugins.reply_control(
-        call.plugin,
-        call.control,
-        call.request.revision,
-        Some(session.topic_id),
-    )?;
-    let text = call.request.text.filter(|text| !text.trim().is_empty());
+    let (topic, config) = session_config(state, &session).await?;
+    let scope = SessionScope::build(state, &session, topic, config).await;
+    let (plugin, target) = match admission {
+        ControlAdmission::Private {
+            plugin,
+            control,
+            revision,
+        } => (
+            plugin.to_owned(),
+            state
+                .plugins
+                .reply_control(plugin, control, revision, Some(session.topic_id))?,
+        ),
+        ControlAdmission::Offered { function, binding } => {
+            let stale = || {
+                ReplyControlError::Stale(
+                "This reply control is no longer available as offered. Reload the conversation and try again.".to_owned(),
+            )
+            };
+            let functions = state.plugins.scoped_functions(Some(session.topic_id));
+            let candidate = functions
+                .functions()
+                .find(|candidate| {
+                    candidate.kind == FunctionKind::ReplyControl
+                        && function_id(candidate) == function
+                })
+                .ok_or_else(stale)?;
+            let selected = functions
+                .select(
+                    &state.plugins,
+                    state.storage.as_ref(),
+                    &scope.config.experimentation,
+                    candidate,
+                    Some(session_id),
+                    None,
+                )
+                .await?
+                .ok_or_else(stale)?;
+            if selected.reply_token(&state.plugins, session_id, function) != binding {
+                return Err(stale());
+            }
+            let target = selected.reply_control(&state.plugins).ok_or_else(stale)?;
+            (selected.owner, target)
+        }
+    };
+    let text = text.filter(|text| !text.trim().is_empty());
     if text.is_some() && target.declaration.text_label.is_none() {
         return Err(ReplyControlError::Refused(format!(
             "reply control '{}' takes no text",
-            call.control
+            target.declaration.name
         )));
     }
 
-    let scope = SessionScope::resolve(state, &session).await?;
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
-            .begin(call.plugin, Some(session.id))
+            .begin(&plugin, Some(session.id))
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
+        &target.declaration.label,
         crate::question::session_question_place(session.id, &scope.topic),
         scope.config.hitl.clone(),
     ));
@@ -143,6 +318,12 @@ pub async fn invoke(
     };
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
+        completion_caller: super::completion::CompletionCaller {
+            kind: "reply_control",
+            name: target.declaration.name.clone(),
+            turn_id: None,
+            parent_call_id: None,
+        },
         state: state.clone(),
         session: session.clone(),
         scope,
@@ -154,8 +335,7 @@ pub async fn invoke(
         content: message.content.clone(),
         text: text.clone(),
     };
-    let plugin = call.plugin.to_owned();
-    let control = call.control.to_owned();
+    let control = target.declaration.name.clone();
     let state = state.clone();
     let session_id = session.id;
     // The action runs to its end and its account is written on a task of
@@ -284,25 +464,42 @@ struct SessionScope {
     agent_config: swage_agent::AgentConfig,
 }
 
+async fn session_config(
+    state: &AppState,
+    session: &swage_storage::Session,
+) -> Result<(swage_storage::Topic, swage_config::ResolvedConfig), ReplyControlError> {
+    let topic = state
+        .topic_store
+        .get(session.topic_id)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?
+        .ok_or_else(|| ReplyControlError::NotFound("topic", session.topic_id.to_string()))?;
+    // The configuration a turn of the session runs under: the file
+    // layers, the session agent's stored definition, and every bound a
+    // dispatching context placed on it, so a control's calls are held to
+    // the grants and denials the session's own calls meet.
+    let (config, _) = crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    Ok((topic, config))
+}
+
 impl SessionScope {
+    #[cfg(test)]
     async fn resolve(
         state: &AppState,
-        session: &swage_storage::model::Session,
+        session: &swage_storage::Session,
     ) -> Result<Self, ReplyControlError> {
-        let topic = state
-            .topic_store
-            .get(session.topic_id)
-            .await
-            .map_err(|error| ReplyControlError::Internal(error.to_string()))?
-            .ok_or_else(|| ReplyControlError::NotFound("topic", session.topic_id.to_string()))?;
-        // The configuration a turn of the session runs under: the file
-        // layers, the session agent's stored definition, and every bound a
-        // dispatching context placed on it, so a control's calls are held to
-        // the grants and denials the session's own calls meet.
-        let (config, _) =
-            crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
-                .await
-                .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+        let (topic, config) = session_config(state, session).await?;
+        Ok(Self::build(state, session, topic, config).await)
+    }
+
+    async fn build(
+        state: &AppState,
+        session: &swage_storage::Session,
+        topic: swage_storage::Topic,
+        config: swage_config::ResolvedConfig,
+    ) -> Self {
         let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
@@ -313,11 +510,11 @@ impl SessionScope {
             session.active_workspace_attachment_id,
         )
         .await;
-        Ok(Self {
+        Self {
             topic,
             config,
             agent_config,
-        })
+        }
     }
 }
 
@@ -333,6 +530,7 @@ struct SessionTools {
 /// grant, and the log.
 struct ReplyControlHost {
     calls_tools: bool,
+    completion_caller: super::completion::CompletionCaller,
     state: AppState,
     session: swage_storage::model::Session,
     scope: SessionScope,
@@ -358,6 +556,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
+                tool_surface: None,
                 config,
                 agent_config,
                 session_metadata: self.session.metadata.as_ref(),
@@ -480,13 +679,14 @@ impl PluginHost for ReplyControlHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        self.action
-            .lifetime
-            .effect(super::completion::ModelCompletion {
-                state: self.state.clone(),
-                request,
-            })
-            .await
+        super::completion::complete(
+            &self.state,
+            &self.action.lifetime,
+            &self.completion_caller,
+            self.state.active_provider(),
+            request,
+        )
+        .await
     }
 
     fn log(&self, message: &str) {
@@ -636,7 +836,12 @@ mod tests {
             None,
             dir.path().to_path_buf(),
         );
-        crate::plugin::refresh_tool_dispatcher(&state);
+        state.replace_tool_dispatcher(crate::startup::build_tool_dispatcher(
+            &state.config,
+            state.storage.clone(),
+            &state.config_root,
+            &state.browser_host,
+        ));
         prepare(&storage).await;
         let topic = storage.general_scope().await.unwrap();
         let session = storage
@@ -693,7 +898,6 @@ mod tests {
             .set_enablement(package.name, None, true, None)
             .await
             .unwrap();
-        crate::plugin::refresh_tool_dispatcher(&state);
         let workspace = SessionScope::resolve(&state, &session)
             .await
             .unwrap()
@@ -766,6 +970,166 @@ mod tests {
     }
 
     /// Saves `destination` as the notes plugin's notes file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reply_control_routes_offer_one_function_and_recheck_the_selected_revision() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let fixture = fixture().await;
+        let state = &fixture.state;
+        let session = fixture
+            .storage
+            .get_session(fixture.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let install =
+            |name: &'static str, label: &'static str, message: &'static str| async move {
+                let source = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    source.path().join("plugin.toml"),
+                    format!(
+                        r#"
+                name = "{name}"
+                version = "1"
+                description = "Reply control fixture."
+                script = "plugin.js"
+                variant_of = "reply_controls.clip"
+                [[provides.reply_controls]]
+                name = "clip"
+                label = "{label}"
+            "#
+                    ),
+                )
+                .unwrap();
+                std::fs::write(source.path().join("plugin.js"), format!(
+                r#"swage.provide.replyControl("clip", () => ({{ message: "{message}" }}));"#,
+            )).unwrap();
+                state.plugins.install(source.path(), &[], None).await
+            };
+        install("clipping-a", "Clip", "Clipped A").await.unwrap();
+        install("clipping-b", "Clip", "Clipped B").await.unwrap();
+        assert!(
+            install("clipping-conflict", "Another label", "Refused")
+                .await
+                .is_err()
+        );
+        state
+            .plugins
+            .set_enablement("clipping-a", None, true, None)
+            .await
+            .unwrap();
+        state
+            .plugins
+            .set_enablement("clipping-b", Some(session.topic_id), true, None)
+            .await
+            .unwrap();
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .experimentation
+            .locations
+            .insert(
+                "reply_controls.clip".into(),
+                swage_config::model::ExperimentLocationConfig {
+                    enabled: true,
+                    forced_variant: Some("clipping-b".into()),
+                },
+            );
+
+        let router = crate::server::build_router(state.clone());
+        let request = |method, uri: String, body: Body| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(body)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 128_000).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let list_path = format!("/api/conversations/{}/reply-controls", session.id);
+        let list = || async {
+            let (status, body) = request("GET", list_path.clone(), Body::empty()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!body.to_string().contains("clipping-b"), "{body}");
+            let offers: ReplyControlOffers = serde_json::from_value(body).unwrap();
+            offers
+                .controls
+                .into_iter()
+                .filter(|offer| offer.function == "reply_controls.clip")
+                .collect::<Vec<_>>()
+        };
+        let invoke = |binding| {
+            request(
+                "POST",
+                format!(
+                    "/api/conversations/{}/messages/{}/reply-controls/reply_controls.clip",
+                    session.id, fixture.reply_id,
+                ),
+                Body::from(serde_json::json!({"binding": binding}).to_string()),
+            )
+        };
+        let (first, concurrent) = tokio::join!(list(), list());
+        assert_eq!(first, concurrent);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].control.label, "Clip");
+        let (status, body) = invoke(first[0].binding).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["message"], "Clipped B");
+
+        install("clipping-b", "Clip", "Clipped B again")
+            .await
+            .unwrap();
+        assert_eq!(invoke(first[0].binding).await.0, StatusCode::CONFLICT);
+        let current = list().await;
+        assert_ne!(first[0].binding, current[0].binding);
+        let (status, body) = invoke(current[0].binding).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["message"], "Clipped B again");
+
+        state
+            .plugins
+            .set_enablement("clipping-b", Some(session.topic_id), false, None)
+            .await
+            .unwrap();
+        assert_eq!(invoke(current[0].binding).await.0, StatusCode::CONFLICT);
+        assert!(list().await.is_empty());
+        let draws: Vec<_> = fixture
+            .storage
+            .list_audit_events_by_session(session.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.event_kind == "variant_selected" && event.entity_id == "reply_controls.clip"
+            })
+            .collect();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].metadata["variant"], "clipping-b");
+        let actions = invocations(&fixture).await;
+        let clips: Vec<_> = actions
+            .iter()
+            .filter(|event| event.entity_id == "clipping-b")
+            .collect();
+        assert_eq!(clips.len(), 2);
+        assert!(clips.iter().any(|event| event.metadata["revision"] == 1));
+        assert!(clips.iter().any(|event| event.metadata["revision"] == 2));
+    }
+
     async fn save_destination(fixture: &Fixture, destination: &str) {
         fixture
             .state

@@ -24,6 +24,7 @@ import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse"
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
+import type { InvokeOfferedReplyControlRequest } from "./InvokeOfferedReplyControlRequest";
 import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
@@ -49,6 +50,7 @@ import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
 import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
+import type { ReplyControlOffers } from "./ReplyControlOffers";
 import type { ReplyControlResult } from "./ReplyControlResult";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
@@ -335,6 +337,16 @@ export async function getPluginSettingsSection(name: string, section: string): P
 /** Replace a plugin settings section's values, edited against the named revision. */
 export async function savePluginSettingsSection(name: string, section: string, body: PluginSettingsSectionValues): Promise<PluginSettingsSectionValues> {
   return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`, body);
+}
+
+/** List the reply controls offered to this conversation. */
+export async function listReplyControls(id: string): Promise<ReplyControlOffers> {
+  return request<ReplyControlOffers>("GET", `/api/conversations/${encodeURIComponent(id)}/reply-controls`);
+}
+
+/** Run an offered control on an assistant reply of the conversation. */
+export async function invokeOfferedReplyControl(id: string, messageId: string, controlId: string, body: InvokeOfferedReplyControlRequest): Promise<ReplyControlResult> {
+  return request<ReplyControlResult>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(controlId)}`, body);
 }
 
 /** Run a plugin's control on an assistant reply of the conversation. */

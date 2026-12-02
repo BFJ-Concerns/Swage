@@ -17,6 +17,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod function;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
@@ -44,6 +45,7 @@ use swage_storage::store::Storage;
 use uuid::Uuid;
 
 use crate::state::AppState;
+#[cfg(test)]
 use crate::tool::Tool;
 
 /// The directory under the data root that holds installed packages, one
@@ -162,6 +164,14 @@ impl InstalledPlugin {
             Some(topic) if self.enabled_topics.contains(&topic) => true,
             Some(topic) if self.disabled_topics.contains(&topic) => false,
             _ => self.enabled_for_install,
+        }
+    }
+
+    fn eligible_execution(&self, topic_id: Option<Uuid>) -> Option<&Execution> {
+        if self.enabled_for(topic_id) {
+            self.execution.as_ref().ok()
+        } else {
+            None
         }
     }
 
@@ -302,6 +312,8 @@ pub struct PluginService {
     /// the copy, the load and the record are one decision, and two installs
     /// deciding together would each claim the other's revision.
     install_lock: tokio::sync::Mutex<()>,
+    function_selection: tokio::sync::Mutex<()>,
+    reply_binding_key: [u8; 32],
     /// Records every process start, stop and exit; flushed at shutdown.
     observer: Arc<process::AuditingObserver>,
 }
@@ -316,6 +328,8 @@ impl PluginService {
             storage,
             installed: RwLock::new(BTreeMap::new()),
             install_lock: tokio::sync::Mutex::new(()),
+            function_selection: tokio::sync::Mutex::new(()),
+            reply_binding_key: rand::random(),
             observer,
         }
     }
@@ -618,30 +632,7 @@ impl PluginService {
         }
         let next_revision = {
             let installed = self.read();
-            for tool in &package.manifest.provides.tools {
-                if reserved_tool_names.contains(&tool.name)
-                    || swage_tool::registry::is_built_in_name(&tool.name)
-                {
-                    return Err(PluginServiceError::Refused(format!(
-                        "tool '{}' is the name of a built-in tool; a plugin cannot provide it",
-                        tool.name
-                    )));
-                }
-                if let Some((other, _)) = installed.iter().find(|(other, plugin)| {
-                    **other != name
-                        && plugin
-                            .manifest
-                            .provides
-                            .tools
-                            .iter()
-                            .any(|provided| provided.name == tool.name)
-                }) {
-                    return Err(PluginServiceError::Refused(format!(
-                        "tool '{}' is already provided by plugin '{other}'",
-                        tool.name
-                    )));
-                }
-            }
+            function::validate_functions(&package.manifest, &installed, reserved_tool_names)?;
             installed
                 .get(&name)
                 .and_then(|plugin| {
@@ -919,6 +910,12 @@ impl PluginService {
         let plugin = installed
             .get(name)
             .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+        let shared_location = function::FunctionKind::ReplyControl.location(control);
+        if plugin.manifest.variant_of.as_deref() == Some(shared_location.as_str()) {
+            return Err(PluginServiceError::Refused(format!(
+                "Use the offered control '{control}' in this conversation"
+            )));
+        }
         if !plugin.enabled_for(topic_id) {
             return Err(PluginServiceError::Refused(format!(
                 "plugin '{name}' is not enabled for this conversation's topic"
@@ -975,10 +972,8 @@ impl PluginService {
         self.read().get(name).map(InstalledPlugin::summary)
     }
 
-    /// The tools every serving plugin provides, for the dispatcher's
-    /// registry. Enablement does not apply here: a scope that does not
-    /// enable a plugin withholds its tools at the turn
-    /// ([`Self::withheld_tool_names`]).
+    /// Direct tool instances for isolated plugin host tests.
+    #[cfg(test)]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.read()
             .values()
@@ -1007,23 +1002,6 @@ impl PluginService {
             .collect()
     }
 
-    /// The plugin tools a session in `topic_id` (none: the general scope)
-    /// must not see: every tool of a plugin the scope does not enable.
-    pub fn withheld_tool_names(&self, topic_id: Option<Uuid>) -> Vec<String> {
-        self.read()
-            .values()
-            .filter(|plugin| !plugin.enabled_for(topic_id))
-            .flat_map(|plugin| {
-                plugin
-                    .manifest
-                    .provides
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.clone())
-            })
-            .collect()
-    }
-
     /// Whether `plugin` is installed, serving, and provides the slot `slot`.
     pub fn provides_slot(&self, plugin: &str, slot: &str) -> bool {
         self.read().get(plugin).is_some_and(|installed| {
@@ -1037,34 +1015,15 @@ impl PluginService {
         })
     }
 
-    /// The mode `plugin` declares for its hook at `point`, when it is
-    /// installed, serving, and attaches one there.
-    pub fn hook_mode(&self, plugin: &str, point: &str) -> Option<String> {
-        self.read().get(plugin).and_then(|installed| {
-            if installed.execution.is_err() {
-                return None;
-            }
-            installed
-                .manifest
-                .provides
-                .hooks
-                .iter()
-                .find(|declared| declared.point == point)
-                .map(|declared| declared.mode.clone())
-        })
-    }
-
     /// How `plugin` runs for a session in `topic_id` (none: the general
     /// scope), when it is installed, serving, and enabled for that scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
     pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<Execution> {
-        self.read().get(plugin).and_then(|installed| {
-            if !installed.enabled_for(topic_id) {
-                return None;
-            }
-            installed.execution.as_ref().ok().cloned()
-        })
+        self.read()
+            .get(plugin)?
+            .eligible_execution(topic_id)
+            .cloned()
     }
 
     /// Whether `tool_name` is provided by an installed plugin.
@@ -1160,24 +1119,8 @@ pub(crate) fn built_in_tool_names(state: &AppState) -> Vec<String> {
         .registry()
         .list()
         .into_iter()
-        .filter(|name| !state.plugins.provides_tool(name))
         .map(str::to_owned)
         .collect()
-}
-
-/// Rebuild the live tool dispatcher so the plugins' current tools are in
-/// it: after an install, and after any change that adds or removes a
-/// plugin tool. Enablement needs no rebuild — it is read at each turn.
-pub(crate) fn refresh_tool_dispatcher(state: &AppState) {
-    let config = state.active_config();
-    let dispatcher = crate::startup::build_tool_dispatcher(
-        &config,
-        state.storage.clone(),
-        &state.config_root,
-        &state.browser_host,
-        state.plugins.tools(),
-    );
-    state.replace_tool_dispatcher(dispatcher);
 }
 
 #[cfg(test)]
@@ -1550,7 +1493,7 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "echo");
         assert!(service.provides_tool("echo"));
-        assert_eq!(service.withheld_tool_names(None), vec!["echo"]);
+        assert!(service.scoped_functions(None).functions().next().is_none());
 
         let events = storage.list_audit_events_by_session(session).await.unwrap();
         assert_eq!(events.len(), 1);
@@ -1649,23 +1592,56 @@ mod tests {
             .await
             .expect("enables for the topic");
         assert_eq!(summary.enabled_topics, vec![topic]);
-        assert!(service.withheld_tool_names(Some(topic)).is_empty());
-        assert_eq!(service.withheld_tool_names(Some(other)), vec!["echo"]);
-        assert_eq!(service.withheld_tool_names(None), vec!["echo"]);
+        assert_eq!(
+            service
+                .scoped_functions(Some(topic))
+                .functions()
+                .next()
+                .map(|f| f.name.as_str()),
+            Some("echo")
+        );
+        assert!(
+            service
+                .scoped_functions(Some(other))
+                .functions()
+                .next()
+                .is_none()
+        );
+        assert!(service.scoped_functions(None).functions().next().is_none());
 
         service
             .set_enablement("echo", None, true, None)
             .await
             .unwrap();
-        assert!(service.withheld_tool_names(Some(other)).is_empty());
-        assert!(service.withheld_tool_names(None).is_empty());
+        assert_eq!(
+            service
+                .scoped_functions(Some(other))
+                .functions()
+                .next()
+                .map(|f| f.name.as_str()),
+            Some("echo")
+        );
+        assert_eq!(
+            service
+                .scoped_functions(None)
+                .functions()
+                .next()
+                .map(|f| f.name.as_str()),
+            Some("echo")
+        );
 
         let summary = service
             .set_enablement("echo", Some(other), false, None)
             .await
             .expect("a topic opts out over the install");
         assert_eq!(summary.disabled_topics, vec![other]);
-        assert_eq!(service.withheld_tool_names(Some(other)), vec!["echo"]);
+        assert!(
+            service
+                .scoped_functions(Some(other))
+                .functions()
+                .next()
+                .is_none()
+        );
 
         let kinds: Vec<String> = storage
             .list_audit_events()

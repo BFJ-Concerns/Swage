@@ -332,26 +332,60 @@ impl TurnGraphService {
                 missing.as_str()
             ));
         }
+        let kernel_order = TurnSlot::ALL
+            .into_iter()
+            .filter(|slot| slots.contains(slot));
+        if kernel_order
+            .clone()
+            .ne(graph.steps.iter().map(|step| step.slot))
+        {
+            let order = kernel_order
+                .map(TurnSlot::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "live steps must follow the kernel's order: {order}"
+            ));
+        }
         let mut attachments = std::collections::HashSet::new();
         for hook in &graph.hooks {
-            if !attachments.insert((hook.plugin.as_str(), hook.point)) {
+            if let Some(function) = &hook.function
+                && !crate::plugin::function::valid_hook_function(function)
+            {
                 return Err(format!(
-                    "hook at '{}': plugin '{}' is attached there twice",
+                    "invalid hook function name '{function}' at '{}'",
+                    hook.point.as_str()
+                ));
+            }
+            let (kind, name) = hook
+                .function
+                .as_deref()
+                .map_or(("plugin", hook.plugin.as_str()), |name| ("function", name));
+            if !attachments.insert((kind, name, hook.point)) {
+                return Err(format!(
+                    "hook at '{}': {kind} '{name}' is attached there twice",
                     hook.point.as_str(),
-                    hook.plugin
+                ));
+            }
+            if matches!(hook.point, HookPoint::TurnStart | HookPoint::TurnEnd)
+                && hook.mode != HookMode::Observe
+            {
+                return Err(format!(
+                    "hook at '{}' supports observe mode",
+                    hook.point.as_str()
                 ));
             }
             let declared = self
                 .plugins
-                .hook_mode(&hook.plugin, hook.point.as_str())
+                .attached_hook_mode(hook)
                 .ok_or_else(|| {
                     format!(
-                        "hook at '{}': plugin '{}' is not installed and serving with a hook there",
+                        "hook at '{}': plugin '{}' is not installed and serving with a declaration for this attachment",
                         hook.point.as_str(),
                         hook.plugin
                     )
                 })?;
-            if mode_rank(hook.mode) > mode_rank_of(&declared) {
+            if !hook.mode.accepts_declaration(&declared) {
                 return Err(format!(
                     "hook at '{}': plugin '{}' declares mode '{}', which does not allow '{}'",
                     hook.point.as_str(),
@@ -560,22 +594,6 @@ fn revision_view(record: &TurnGraphRevisionRecord) -> Result<TurnGraphRevision, 
     })
 }
 
-fn mode_rank(mode: HookMode) -> u8 {
-    match mode {
-        HookMode::Observe => 0,
-        HookMode::Rewrite => 1,
-        HookMode::Veto => 2,
-    }
-}
-
-fn mode_rank_of(declared: &str) -> u8 {
-    match declared {
-        "rewrite" => 1,
-        "veto" => 2,
-        _ => 0,
-    }
-}
-
 fn mode_name(mode: HookMode) -> &'static str {
     match mode {
         HookMode::Observe => "observe",
@@ -763,6 +781,84 @@ mod tests {
         assert!(refused.failure.as_deref().unwrap().contains("no steps"));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reordered_live_steps_cannot_replace_the_active_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, _, _) = service(dir.path()).await;
+        let original = graph.active();
+        let mut reordered = original.graph.clone();
+        reordered.steps.swap(0, 1);
+
+        let refused = graph.propose(reordered.clone(), None).await.unwrap();
+        assert_eq!(refused.activation, RevisionActivation::Failed);
+        assert_eq!(refused.graph, reordered);
+        assert!(refused.failure.as_deref().unwrap().contains("order"));
+        let reactivated = graph.activate(refused.revision, None).await.unwrap();
+        assert_eq!(reactivated.activation, RevisionActivation::Failed);
+        assert_eq!(graph.list().unwrap().active, original.revision);
+        assert_eq!(graph.active().graph, original.graph);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_turn_boundary_hooks_can_only_be_attached_as_observers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, _, plugins) = service(dir.path()).await;
+        let package = dir.path().join("boundary");
+        write_plugin(
+            &package,
+            "boundary",
+            r#"
+            [[provides.hooks]]
+            point = "turn_start"
+            mode = "veto"
+            [[provides.hooks]]
+            point = "turn_end"
+            mode = "veto"
+            "#,
+            r#"
+            swage.provide.hook("turn_start", () => ({ action: "continue" }));
+            swage.provide.hook("turn_end", () => ({ action: "continue" }));
+            "#,
+        );
+        plugins.install(&package, &[], None).await.unwrap();
+
+        let mut observed = graph.active().graph.clone();
+        observed.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
+            .map(|point| HookAttachment {
+                function: None,
+                point,
+                plugin: "boundary".into(),
+                mode: HookMode::Observe,
+            })
+            .to_vec();
+        let serving = graph.propose(observed.clone(), None).await.unwrap();
+        assert_eq!(
+            serving.activation,
+            RevisionActivation::Active,
+            "{serving:?}"
+        );
+
+        for (index, hook) in observed.hooks.iter().enumerate() {
+            let point = hook.point.as_str();
+            for mode in [HookMode::Rewrite, HookMode::Veto] {
+                let mut invalid = observed.clone();
+                invalid.hooks[index].mode = mode;
+                let refused = graph.propose(invalid, None).await.unwrap();
+                assert_eq!(
+                    refused.activation,
+                    RevisionActivation::Failed,
+                    "{refused:?}"
+                );
+                let reason = refused.failure.as_deref().unwrap();
+                assert!(
+                    reason.contains(point) && reason.contains("observe"),
+                    "{reason}"
+                );
+                assert_eq!(graph.active().revision, serving.revision);
+            }
+        }
+    }
+
     /// The succession step can be left off the live path; a step the
     /// kernel cannot run a turn without cannot, and the record says which.
     #[tokio::test(flavor = "multi_thread")]
@@ -937,6 +1033,7 @@ mod tests {
             name: "curate".into(),
         });
         proposed.hooks.push(HookAttachment {
+            function: None,
             point: HookPoint::ToolCall,
             plugin: "guard".into(),
             mode: HookMode::Rewrite,
@@ -1009,6 +1106,7 @@ mod tests {
         let mut twice = TurnGraph::shipped();
         for _ in 0..2 {
             twice.hooks.push(HookAttachment {
+                function: None,
                 point: HookPoint::ToolCall,
                 plugin: "guard".into(),
                 mode: HookMode::Observe,
@@ -1085,6 +1183,7 @@ mod tests {
 
         let mut too_strong = TurnGraph::shipped();
         too_strong.hooks.push(HookAttachment {
+            function: None,
             point: HookPoint::ToolCall,
             plugin: "guard".into(),
             mode: HookMode::Veto,

@@ -30,6 +30,13 @@ fn repo_root() -> PathBuf {
 fn typescript_bindings_are_regenerated() {
     let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
 
+    use plugin::isolate::{
+        PluginCompletionReply, PluginCompletionRequest, PluginHandlerContext, ReplyControlInput,
+    };
+    PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
+    ReplyControlInput::export_all(&cfg).expect("export reply control input");
+    PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
+    PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
@@ -102,6 +109,9 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
+    client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
+        .expect("export offered reply control request");
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
     client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");
@@ -291,6 +301,7 @@ fn surface_schemas() -> Vec<serde_json::Value> {
         schema::<channel::ChannelSurface>(),
         schema::<hosting::HostingSurface>(),
         schema::<plugin::PluginProcessSurface>(),
+        schema::<plugin::isolate::PluginIsolateSurface>(),
         schema::<plugin::provider::PluginProviderSurface>(),
     ]
 }
@@ -500,6 +511,11 @@ fn hosting_schema_is_regenerated() {
 fn plugin_process_schema_is_regenerated() {
     write_schema::<plugin::PluginProcessSurface>("plugin-process.json");
 }
+#[test]
+fn plugin_isolate_schema_is_regenerated() {
+    write_schema::<plugin::isolate::PluginIsolateSurface>("plugin-isolate.json");
+}
+
 #[test]
 fn plugin_provider_schema_is_regenerated() {
     write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");

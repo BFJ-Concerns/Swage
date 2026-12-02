@@ -389,7 +389,7 @@ pub(super) async fn succeed_over_threshold(
     site: SuccessionSite<'_>,
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
-    assemble: impl Fn(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    mut assemble: impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
 ) -> AssemblyOutput {
     let mut output = output;
 
@@ -450,7 +450,7 @@ pub(super) async fn succeed_over_threshold(
                 return reassemble(
                     elements,
                     succession,
-                    &assemble,
+                    &mut assemble,
                     std::mem::take(&mut output.report.compaction_applied),
                 );
             }
@@ -553,7 +553,7 @@ pub(super) async fn succeed_over_threshold(
             reassemble(
                 elements,
                 succession,
-                &assemble,
+                &mut assemble,
                 output.report.compaction_applied,
             )
         }
@@ -603,7 +603,7 @@ fn carried_context(
 fn reassemble(
     elements: Vec<Box<dyn ContextElement>>,
     succession: succession::Succession,
-    assemble: &impl Fn(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assemble: &mut impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
     prior_records: Vec<CompactionRecord>,
 ) -> AssemblyOutput {
     let mut successor: Vec<Box<dyn ContextElement>> = elements

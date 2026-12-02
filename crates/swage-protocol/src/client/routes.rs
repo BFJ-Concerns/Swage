@@ -32,8 +32,9 @@ use super::{
     },
     page_token::PageTokenResponse,
     plugin::{
-        InstallPluginRequest, InvokeReplyControlRequest, PluginEnablementRequest,
-        PluginListResponse, PluginSettingsSectionValues, PluginSummary, ReplyControlResult,
+        InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
+        PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
+        ReplyControlOffers, ReplyControlResult,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -903,6 +904,50 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginSettingsSectionValues>(),
+            },
+        },
+        Route {
+            operation_id: "list_reply_controls",
+            method: Method::Get,
+            path: "/api/conversations/{id}/reply-controls",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the reply controls offered to this conversation.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ReplyControlOffers>(),
+            },
+        },
+        Route {
+            operation_id: "invoke_offered_reply_control",
+            method: Method::Post,
+            path: "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}",
+            path_parameters: vec![
+                Parameter {
+                    name: "id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "message_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "control_id",
+                    kind: ParameterType::String,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Run an offered control on an assistant reply of the conversation.",
+            request_optional: false,
+            request: schema::<InvokeOfferedReplyControlRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ReplyControlResult>(),
             },
         },
         Route {
