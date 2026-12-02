@@ -673,11 +673,31 @@ pub(crate) fn build_sandbox_config(
 
     let active_grant = workspace_policy
         .and_then(|policy| policy.active_workspace.as_ref())
-        .filter(|grant| sandbox_path(&grant.path) == working_directory);
+        .filter(|grant| sandbox_path(&grant.path) == working_directory)
+        .map(|grant| grant.can_write);
+    // A working directory the active workspace does not name is still
+    // granted where an attachment or a remembered location covers it with
+    // no private place between them; the deepest such grant decides its
+    // write.
+    let covering_grant = || {
+        workspace_policy?
+            .attachments
+            .iter()
+            .filter(|grant| grant.is_trusted && (grant.can_read || grant.can_write))
+            .map(|grant| (sandbox_path(&grant.path), grant.can_write))
+            .filter(|(root, _)| {
+                working_directory.starts_with(root)
+                    && !masked.iter().any(|private| {
+                        working_directory.starts_with(private) && !root.starts_with(private)
+                    })
+            })
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(_, can_write)| can_write)
+    };
     let managed_scratch =
         agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch);
-    let active_can_write = match active_grant {
-        Some(grant) => grant.can_write,
+    let active_can_write = match active_grant.or_else(covering_grant) {
+        Some(can_write) => can_write,
         None if managed_scratch => true,
         None => {
             return Err(swage_core::SandboxError::Unavailable {
@@ -3175,6 +3195,75 @@ mod tests {
         assert_eq!(
             expand_ssh_environment("${SWAGE_SURELY_UNSET_VARIABLE}/x"),
             None
+        );
+    }
+
+    #[test]
+    fn a_working_directory_another_grant_covers_runs_under_that_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let data_root = home.join(".swage");
+        let active = dir.path().join("active");
+        let attached = dir.path().join("attached");
+        let reference = dir.path().join("reference");
+        let elsewhere = dir.path().join("elsewhere");
+        for path in [
+            &data_root,
+            &active,
+            &attached.join("crate"),
+            &reference,
+            &elsewhere,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: sandbox_path(&data_root),
+            environment: LocationEnvironment::default(),
+        };
+        let grant = |path: &Path, can_write| TrustedWorkspacePath {
+            path: path.to_path_buf(),
+            is_trusted: true,
+            can_read: true,
+            can_write,
+        };
+        let policy = TrustedWorkspacePolicy {
+            active_workspace: Some(grant(&active, true)),
+            attachments: vec![grant(&attached, true), grant(&reference, false)],
+            ..Default::default()
+        };
+        let sandbox_in = |cwd: &Path| {
+            let agent_config = AgentConfig::new("worker").with_tool_root(
+                cwd,
+                vec![cwd.to_path_buf()],
+                crate::turn::ToolRootSource::AttachedWorkspace,
+            );
+            build_sandbox_config(
+                &agent_config,
+                Some(&policy),
+                &roots,
+                &swage_config::ResolvedConfig::default(),
+            )
+        };
+
+        let within_attachment = sandbox_in(&attached.join("crate")).unwrap();
+        assert!(
+            within_attachment
+                .write_paths
+                .contains(&sandbox_path(&attached.join("crate"))),
+            "{:?}",
+            within_attachment.write_paths
+        );
+        let read_only = sandbox_in(&reference).unwrap();
+        assert!(!read_only.write_paths.contains(&sandbox_path(&reference)));
+        assert!(
+            read_only
+                .read_only_paths
+                .contains(&sandbox_path(&reference))
+        );
+        assert!(
+            sandbox_in(&elsewhere).is_err(),
+            "a directory no grant covers is refused"
         );
     }
 
