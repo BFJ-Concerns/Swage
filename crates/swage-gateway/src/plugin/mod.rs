@@ -17,6 +17,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod function;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
@@ -162,6 +163,14 @@ impl InstalledPlugin {
             Some(topic) if self.enabled_topics.contains(&topic) => true,
             Some(topic) if self.disabled_topics.contains(&topic) => false,
             _ => self.enabled_for_install,
+        }
+    }
+
+    fn eligible_execution(&self, topic_id: Option<Uuid>) -> Option<&Execution> {
+        if self.enabled_for(topic_id) {
+            self.execution.as_ref().ok()
+        } else {
+            None
         }
     }
 
@@ -1059,12 +1068,10 @@ impl PluginService {
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
     pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<Execution> {
-        self.read().get(plugin).and_then(|installed| {
-            if !installed.enabled_for(topic_id) {
-                return None;
-            }
-            installed.execution.as_ref().ok().cloned()
-        })
+        self.read()
+            .get(plugin)?
+            .eligible_execution(topic_id)
+            .cloned()
     }
 
     /// Whether `tool_name` is provided by an installed plugin.
