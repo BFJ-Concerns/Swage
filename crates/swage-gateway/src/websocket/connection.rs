@@ -12,7 +12,7 @@ use uuid::Uuid;
 use swage_protocol::client::error::ErrorCode;
 use swage_storage::store::SecretStore;
 
-use crate::answer_masking::mask_answer_text;
+use crate::answer_masking::server_event_text;
 use crate::{error::ApiError, state::AppState, subscription::SubscriptionState};
 
 use super::{ServerEvent, dispatch_client_message};
@@ -249,9 +249,8 @@ async fn forward_events<S>(
                         let is_shutdown = matches!(event, ServerEvent::Shutdown { .. });
                         let mut disconnected = false;
                         for event in held_back_stream(&mut streamed, event, &store.registered_secret_values()) {
-                            match serde_json::to_string(&event) {
-                                Ok(mut json) => {
-                                    mask_answer_text(store.as_ref(), &mut json).await;
+                            match server_event_text(store.as_ref(), event).await {
+                                Ok(json) => {
                                     if ws_sink.send(Message::Text(json.into())).await.is_err() {
                                         disconnected = true;
                                         break;
@@ -279,9 +278,8 @@ async fn forward_events<S>(
                             continue;
                         }
                         let is_shutdown = matches!(event, ServerEvent::Shutdown { .. });
-                        match serde_json::to_string(&event) {
-                            Ok(mut json) => {
-                                mask_answer_text(store.as_ref(), &mut json).await;
+                        match server_event_text(store.as_ref(), event).await {
+                            Ok(json) => {
                                 // Attempt the send; ignore the result for broadcast events.
                                 let _ = ws_sink.send(Message::Text(json.into())).await;
                                 if is_shutdown {

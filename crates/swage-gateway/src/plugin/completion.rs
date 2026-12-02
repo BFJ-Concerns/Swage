@@ -13,6 +13,11 @@ use uuid::Uuid;
 use super::invocation::{EffectError, InvocationCall, InvocationEffect};
 use crate::state::AppState;
 
+tokio::task_local! {
+    /// The succession slot records the provider exchange for each host call.
+    pub(super) static SUMMARY_CAPTURE: std::sync::Arc<swage_context::succession::SummaryCapture>;
+}
+
 /// Ask the gateway's active provider for a completion on a plugin's
 /// behalf and record it as the plugin's: `request` is
 /// `{ messages: [{ role, content }], model?, max_tokens?, temperature? }`.
@@ -201,7 +206,13 @@ async fn request_completion(
     // plugin was invoked from, so the provider serves it as the session's —
     // a plugin adapter under the topic's enablement — and the completion is
     // recorded against it.
-    let completion = super::provider::completion_for_plugin(plugin, provider.complete(completion));
+    let observe = |observation| {
+        let _ = SUMMARY_CAPTURE.try_with(|capture| capture.observe(observation));
+    };
+    let completion = super::provider::completion_for_plugin(
+        plugin,
+        provider.complete_reporting(completion, &observe),
+    );
     let response = match (current_attribution(), session_id) {
         (None, Some(session_id)) => {
             COMPLETION_ATTRIBUTION

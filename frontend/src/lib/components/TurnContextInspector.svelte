@@ -243,6 +243,7 @@
               <div>{attempt.provider} · {attempt.model_id} · route {attempt.route_id}</div>
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
+              {#if attempt.usage}<div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>{/if}
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
               {#if attempt.destination?.url}<div>Endpoint: {attempt.destination.url}</div>{/if}
               {#if attempt.request}
@@ -316,7 +317,7 @@
             {:else}
               succession: {fillerLabel(turnGraph.succession.filler)}; {turnGraph.succession.served
                 ? `served by ${turnGraph.succession.served}`
-                : "not run this turn"}{turnGraph.succession.fallback
+                : turnGraph.succession.summary_failed ? "summary failed" : "not run this turn"}{turnGraph.succession.fallback
                 ? ` — fell back: ${turnGraph.succession.fallback}`
                 : ""}
             {/if}
@@ -361,13 +362,15 @@
                 <ol class="calls">
                   {#each record.calls as call}
                     <li>
-                      {call.stage} · {call.model} · {call.input_tokens} in, {call.output_tokens} out
+                      {call.stage} · {call.model} · {call.input_tokens != null && call.output_tokens != null
+                        ? `${call.input_tokens} in, ${call.output_tokens} out`
+                        : "usage not reported"}
                       {#if call.failure_reason}<div class="error">{call.failure_reason}</div>{/if}
                       {#if call.provider_stop_reason}<div>Provider said: {call.provider_stop_reason}</div>{/if}
                       {#if call.request != null}
                         <details>
                           <summary>{call.stage} request</summary>
-                          <pre>{JSON.stringify(call.request, null, 2)}</pre>
+                          <pre>{JSON.stringify(blind(call.request), null, 2)}</pre>
                         </details>
                       {/if}
                       {#if call.response != null}

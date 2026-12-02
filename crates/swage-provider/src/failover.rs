@@ -17,7 +17,7 @@ use swage_core::{
 use tokio::time::Instant;
 
 use crate::provider::{
-    LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
+    CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
     spawn_stream_forwarder,
 };
 
@@ -251,6 +251,14 @@ impl LlmProvider for FailoverProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
         let order = self.compute_try_order(request.model.as_deref());
 
         if order.is_empty() {
@@ -262,7 +270,10 @@ impl LlmProvider for FailoverProvider {
         let mut last_error: Option<ProviderError> = None;
 
         for idx in order {
-            match self.providers[idx].complete(request.clone()).await {
+            match self.providers[idx]
+                .complete_reporting(request.clone(), report)
+                .await
+            {
                 Ok(response) => {
                     // Success — clear any prior cooldown and return.
                     self.clear_cooldown(idx);
@@ -292,6 +303,14 @@ impl LlmProvider for FailoverProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
         let order = self.compute_try_order(request.model.as_deref());
 
         if order.is_empty() {
@@ -304,7 +323,7 @@ impl LlmProvider for FailoverProvider {
 
         for idx in order {
             match self.providers[idx]
-                .complete_with_tools(request.clone())
+                .complete_with_tools_reporting(request.clone(), report)
                 .await
             {
                 Ok(response) => {
