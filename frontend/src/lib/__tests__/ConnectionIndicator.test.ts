@@ -17,11 +17,12 @@ function store(status: ConnectionStore["status"]): ConnectionStore {
   return {
     get status() { return status; },
     get errorMessage() { return "Gateway refused the connection"; },
+    hasLocalStream: () => false,
     connectTo: () => {},
     disconnect: () => {},
     sendMessage: () => {},
     onServerEvent: () => {},
-  } as ConnectionStore;
+  };
 }
 
 describe("ConnectionIndicator", () => {

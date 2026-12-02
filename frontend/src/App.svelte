@@ -91,6 +91,24 @@
     }
   }
 
+  async function refreshObservedConversation(): Promise<void> {
+    const conversationId = conversationStore.activeConversation?.id;
+    if (!conversationId) return;
+    if (recoveringTurn(conversationId)) {
+      await refreshOpenConversation();
+      return;
+    }
+
+    // A session signal can arrive before a locally sent request reaches the
+    // gateway. Its transcript may still be empty while the socket opens.
+    const stream = streamingStore.streamFor?.(conversationId);
+    const generation = stream?.activeTurnGeneration;
+    const isObserving = () => connectionStore.status !== "connected" &&
+      !connectionStore.hasLocalStream(conversationId) &&
+      stream?.activeTurnGeneration === generation;
+    if (isObserving()) await conversationStore.refreshActiveConversation(isObserving);
+  }
+
   async function refreshRecoveringConversation(conversationId: string): Promise<void> {
     const recovery = recoveringTurn(conversationId);
     try {
@@ -327,8 +345,8 @@
       conversationStore.appendQueuedMessage(queued, conversationId),
     clearQueuedMessages: (conversationId, queuedIds) =>
       conversationStore.clearQueuedMessages(conversationId, queuedIds),
-    refreshActiveConversation: () =>
-      conversationStore.refreshActiveConversation(),
+    refreshActiveConversation: (shouldInstall) =>
+      conversationStore.refreshActiveConversation(shouldInstall),
     selectThread: (threadId) => conversationStore.selectThread!(threadId),
     branchFrom: (messageId) => conversationStore.branchFrom!(messageId),
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),
@@ -530,7 +548,7 @@
         const id = conversationStore.activeConversation?.id;
         return connectionStore.status === "connected" && (id === undefined || recoveringTurn(id) === undefined);
       },
-      refresh: refreshOpenConversation,
+      refresh: refreshObservedConversation,
     }),
   );
 

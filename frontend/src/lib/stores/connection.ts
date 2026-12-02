@@ -15,6 +15,8 @@ export interface ConnectionStore {
   readonly status: ConnectionStatus;
   readonly errorMessage: string | null;
   connectTo(conversationId: string): void;
+  /** Whether this tab is following a live turn through this conversation's client. */
+  hasLocalStream(conversationId: string): boolean;
   /** Mark whether a conversation needs its client retained off-screen. */
   setStreamActive?(conversationId: string, active: boolean): void;
   /** Release the selected client if it is not retained by an active stream. */
@@ -128,6 +130,10 @@ export function createConnectionStore(
       statusStore.set("disconnected");
       clientFor(conversationId).connect(conversationId);
       releaseInactiveClients();
+    },
+
+    hasLocalStream(conversationId: string): boolean {
+      return streamingConversations.has(conversationId);
     },
 
     setStreamActive(conversationId: string, active: boolean): void {

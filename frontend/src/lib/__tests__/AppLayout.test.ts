@@ -161,6 +161,7 @@ function mockConnectionStore(): ConnectionStore {
     get errorMessage() {
       return null;
     },
+    hasLocalStream: () => false,
     connectTo: () => {},
     disconnect: () => {},
     sendMessage: () => {},

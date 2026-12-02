@@ -88,7 +88,8 @@ export interface ConversationStore {
   ): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
-  refreshActiveConversation(): Promise<void>;
+  /** Re-read the selected thread, allowing the caller to reject an obsolete read. */
+  refreshActiveConversation(shouldInstall?: () => boolean): Promise<void>;
 
   // ---- Threads and branches ------------------------------------------------
   // A conversation starts on its root thread. Branching at an earlier message
@@ -486,22 +487,21 @@ export function createConversationStore(): ConversationStore {
       replaceActiveConversationIfCurrent(conversation);
     },
 
-    async refreshActiveConversation() {
-      // Called after WebSocket reconnect to reconcile any state changes
-      // that happened while the connection was down. A branch in view is
-      // re-read as that thread, so the reconciliation lands on what the
-      // person is looking at.
+    async refreshActiveConversation(shouldInstall = () => true) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation) return;
       const activeThreadId = get(activeThreadIdStore);
-      if (activeThreadId !== null) {
+      const canInstall = () => get(activeConversationStore)?.id === activeConversation.id &&
+        get(activeThreadIdStore) === activeThreadId && shouldInstall();
+      if (activeThreadId === null) {
+        const detail = await api.getConversation(activeConversation.id);
+        if (canInstall()) replaceActiveConversationIfCurrent(detail);
+      } else {
         const thread = await api.getThread(activeThreadId);
-        if (get(activeConversationStore)?.id === activeConversation.id) {
-          activeConversationStore.set({ ...activeConversation, messages: thread.messages });
+        if (canInstall()) {
+          activeConversationStore.update((current) => current && { ...current, messages: thread.messages });
         }
-        return;
       }
-      replaceActiveConversationIfCurrent(await api.getConversation(activeConversation.id));
     },
 
     async selectThread(threadId) {
