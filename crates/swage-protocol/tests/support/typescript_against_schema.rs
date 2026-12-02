@@ -1,7 +1,10 @@
 //! Holds each generated TypeScript object type to the canonical JSON Schema
 //! of the same name: a property the schema lets a producer leave out is
-//! optional in TypeScript, and a property whose schema admits null admits
-//! null in TypeScript. Where the two disagree, a value the wire contract
+//! optional in TypeScript, a property whose schema admits null admits null
+//! in TypeScript, and a property whose schema accepts any JSON accepts any
+//! value in TypeScript; each arm of a tagged union is compared with the
+//! TypeScript arm carrying the same tag. Narrower views of free-form values
+//! belong to consumers, after they check the value. Where the two disagree, a value the wire contract
 //! accepts is a type error to a TypeScript consumer, and the schema wins.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,15 +16,21 @@ use serde_json::Value;
 struct SchemaProperty {
     required: bool,
     nullable: bool,
-    /// The schema accepts any JSON: a provider-native or free-form payload,
-    /// whose TypeScript may name the shape its consumers read.
-    arbitrary: bool,
+    /// The schema accepts any JSON value.
+    any_json: bool,
+    /// The single value the schema allows, as TypeScript writes it as a
+    /// literal type: the tag that names a union arm.
+    literal: Option<String>,
 }
 
 /// One member of a TypeScript object literal.
 struct TypeScriptMember {
     optional: bool,
     nullable: bool,
+    /// The member's type accepts any JSON value.
+    any_json: bool,
+    /// The member's type, as written.
+    ty: String,
 }
 
 /// Every disagreement between the `documents`' object types and the
@@ -40,11 +49,14 @@ pub fn disagreements(documents: &[Value], bindings: &Path) -> Vec<String> {
                 continue;
             };
             for shape in object_shapes(definition, definitions) {
-                let Some(members) = alternatives.iter().find(|members| {
-                    shape
-                        .keys()
-                        .all(|property| members.contains_key(property.as_str()))
-                }) else {
+                let Some(members) = alternatives
+                    .iter()
+                    .find(|members| corresponds(&shape, members))
+                else {
+                    offenders.insert(format!(
+                        "{name}: no TypeScript arm has the properties and tag of {{{}}}",
+                        shape.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ));
                     continue;
                 };
                 for (property, stated) in &shape {
@@ -54,7 +66,12 @@ pub fn disagreements(documents: &[Value], bindings: &Path) -> Vec<String> {
                             "{name}.{property}: the schema lets a producer leave it out"
                         ));
                     }
-                    if stated.nullable && !stated.arbitrary && !member.nullable {
+                    if stated.any_json && !member.any_json {
+                        offenders.insert(format!(
+                            "{name}.{property}: the schema accepts any JSON value"
+                        ));
+                    }
+                    if stated.nullable && !member.nullable {
                         offenders.insert(format!("{name}.{property}: the schema admits null"));
                     }
                 }
@@ -62,6 +79,23 @@ pub fn disagreements(documents: &[Value], bindings: &Path) -> Vec<String> {
         }
     }
     offenders.into_iter().collect()
+}
+
+/// Whether a TypeScript arm is the one a schema shape projects to: it has
+/// every property the shape has, and each property the shape fixes to one
+/// value — a union's tag — carries that value as its literal type.
+fn corresponds(
+    shape: &BTreeMap<String, SchemaProperty>,
+    members: &BTreeMap<String, TypeScriptMember>,
+) -> bool {
+    shape.iter().all(|(property, stated)| {
+        members.get(property.as_str()).is_some_and(|member| {
+            stated
+                .literal
+                .as_ref()
+                .is_none_or(|literal| member.ty == *literal)
+        })
+    })
 }
 
 /// The object shapes a definition describes: its own properties, or each
@@ -102,11 +136,24 @@ fn shape(
                 SchemaProperty {
                     required: required.contains(name.as_str()),
                     nullable: admits_null(schema, definitions, 0),
-                    arbitrary: unconstrained(schema),
+                    any_json: unconstrained(schema),
+                    literal: single_value(schema).map(Value::to_string),
                 },
             )
         })
         .collect()
+}
+
+/// The one value a schema allows, where it allows exactly one.
+fn single_value(schema: &Value) -> Option<&Value> {
+    let object = schema.as_object()?;
+    if let Some(value) = object.get("const") {
+        return Some(value);
+    }
+    match object.get("enum").and_then(Value::as_array)?.as_slice() {
+        [value] => Some(value),
+        _ => None,
+    }
 }
 
 /// Whether a schema places no constraint on the value it accepts.
@@ -178,9 +225,18 @@ fn typescript_alternatives(
     let alternatives = split_top_level(body, '|')
         .into_iter()
         .filter_map(|alternative| {
-            let alternative = alternative.trim();
-            let inner = alternative.strip_prefix('{')?.strip_suffix('}')?;
-            Some(object_members(inner))
+            // An arm may intersect its own literal with a named type, as a
+            // tagged arm wrapping a struct does: `{ "kind": "x" } & Inner`.
+            // The literal's members are this arm's; the named type's are
+            // held to its own schema definition.
+            let literals = split_top_level(alternative, '&')
+                .into_iter()
+                .filter_map(|part| {
+                    let part = part.trim();
+                    Some(object_members(part.strip_prefix('{')?.strip_suffix('}')?))
+                })
+                .collect::<Vec<_>>();
+            (!literals.is_empty()).then(|| literals.into_iter().flatten().collect())
         })
         .collect::<Vec<_>>();
     (!alternatives.is_empty()).then_some(alternatives)
@@ -197,10 +253,20 @@ fn object_members(inner: &str) -> BTreeMap<String, TypeScriptMember> {
                 None => (name, false),
             };
             let name = name.trim_matches('"');
-            let nullable = split_top_level(ty, '|')
+            let parts = split_top_level(ty, '|');
+            let any_json = parts
                 .iter()
-                .any(|part| matches!(part.trim(), "null" | "unknown" | "any"));
-            Some((name.to_owned(), TypeScriptMember { optional, nullable }))
+                .any(|part| matches!(part.trim(), "unknown" | "any"));
+            let nullable = any_json || parts.iter().any(|part| part.trim() == "null");
+            Some((
+                name.to_owned(),
+                TypeScriptMember {
+                    optional,
+                    nullable,
+                    any_json,
+                    ty: ty.trim().to_owned(),
+                },
+            ))
         })
         .collect()
 }
@@ -244,4 +310,69 @@ fn without_comments(source: &str) -> String {
         .filter(|line| !line.trim_start().starts_with("//") && !line.starts_with("import "))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The disagreements one schema definition and its binding have, compared
+    /// in a directory of their own named by `case`.
+    fn disagreements_for(case: &str, schema: Value, binding: &str) -> Vec<String> {
+        let directory = std::env::temp_dir().join(format!(
+            "swage-ts-against-schema-{}-{case}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("Probe.ts"), binding).unwrap();
+        let found = disagreements(
+            &[serde_json::json!({ "$defs": { "Probe": schema } })],
+            &directory,
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+        found
+    }
+
+    #[test]
+    fn a_union_arm_is_compared_with_the_typescript_arm_of_its_own_tag() {
+        let schema = serde_json::json!({ "oneOf": [
+            { "type": "object", "required": ["kind", "value"], "properties": {
+                "kind": { "type": "string", "const": "a" }, "value": { "type": "string" } } },
+            { "type": "object", "required": ["kind"], "properties": {
+                "kind": { "type": "string", "const": "b" }, "value": { "type": ["string", "null"] } } },
+        ] });
+        let found = disagreements_for(
+            "tagged",
+            schema,
+            r#"export type Probe = { "kind": "a", value: string | null, } | { "kind": "b", value: string, };"#,
+        );
+        assert_eq!(
+            found,
+            vec![
+                "Probe.value: the schema admits null".to_owned(),
+                "Probe.value: the schema lets a producer leave it out".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_free_form_property_must_accept_any_json() {
+        let schema = serde_json::json!({ "type": "object", "required": ["result"],
+            "properties": { "result": true } });
+        assert_eq!(
+            disagreements_for(
+                "narrowed",
+                schema.clone(),
+                "export type Probe = { result: Record<string, unknown>, };"
+            ),
+            vec![
+                "Probe.result: the schema accepts any JSON value".to_owned(),
+                "Probe.result: the schema admits null".to_owned(),
+            ]
+        );
+        assert!(
+            disagreements_for("any", schema, "export type Probe = { result: unknown, };")
+                .is_empty()
+        );
+    }
 }

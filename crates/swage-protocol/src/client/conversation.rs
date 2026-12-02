@@ -250,9 +250,9 @@ pub struct ToolCallView {
     pub execution: Option<ToolExecution>,
     pub call_id: String,
     pub tool: String,
-    #[ts(type = "Record<string, unknown>")]
+    #[ts(type = "unknown")]
     pub arguments: Value,
-    #[ts(optional, type = "string | Record<string, unknown> | null")]
+    #[ts(optional, type = "unknown")]
     pub result: Option<Value>,
     pub status: Option<String>,
     #[ts(optional, type = "number | null")]

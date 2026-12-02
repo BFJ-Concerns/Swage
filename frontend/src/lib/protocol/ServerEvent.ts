@@ -13,7 +13,7 @@ import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
 /**
  * Events sent by the server to the client over the WebSocket connection.
  */
-export type ServerEvent = { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: Record<string, unknown>,
+export type ServerEvent = { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *
@@ -25,7 +25,7 @@ parent_call_id?: string | null,
  * One-line headline for the call, from the tool's declared display
  * hints. Omitted when the tool declares none.
  */
-summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution | null, call_id: string, tool: string, result: string | Record<string, unknown> | null,
+summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
 /**
  * "success" or "error".
  */
@@ -106,7 +106,7 @@ tool_name?: string | null,
 /**
  * That call's parsed arguments, for display with the question.
  */
-tool_arguments?: Record<string, unknown>,
+tool_arguments?: unknown,
 /**
  * Human-readable description of the action to be approved.
  */
@@ -114,7 +114,7 @@ prompt: string,
 /**
  * Additional context the client may render to assist the decision.
  */
-context?: Record<string, unknown>,
+context?: unknown,
 /**
  * ISO 8601 timestamp at which the question's timer runs out; absent
  * where it has none and waits until answered.

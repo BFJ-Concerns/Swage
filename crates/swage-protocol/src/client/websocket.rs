@@ -90,7 +90,7 @@ pub enum ServerEvent {
     ToolStart {
         call_id: String,
         tool: String,
-        #[ts(type = "Record<string, unknown>")]
+        #[ts(type = "unknown")]
         arguments: serde_json::Value,
         /// call_id of the enclosing tool if this is a sub-tool invocation.
         ///
@@ -110,7 +110,7 @@ pub enum ServerEvent {
         execution: Option<super::conversation::ToolExecution>,
         call_id: String,
         tool: String,
-        #[ts(type = "string | Record<string, unknown> | null")]
+        #[ts(type = "unknown")]
         result: serde_json::Value,
         /// "success" or "error".
         status: String,
@@ -349,13 +349,13 @@ pub enum ServerEvent {
         tool_name: Option<String>,
         /// That call's parsed arguments, for display with the question.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "Record<string, unknown>")]
+        #[ts(optional, type = "unknown")]
         tool_arguments: Option<serde_json::Value>,
         /// Human-readable description of the action to be approved.
         prompt: String,
         /// Additional context the client may render to assist the decision.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "Record<string, unknown>")]
+        #[ts(optional, type = "unknown")]
         context: Option<serde_json::Value>,
         /// ISO 8601 timestamp at which the question's timer runs out; absent
         /// where it has none and waits until answered.
