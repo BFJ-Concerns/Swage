@@ -18549,6 +18549,7 @@ fn sandbox_config_skips_missing_trusted_workspace_paths() {
         .with_workspace(&working_directory, vec![working_directory.clone()]);
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -18810,6 +18811,7 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
     // reopens it read-only beside its mask, and writes nothing.
     let read_only_policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: false,
@@ -19360,6 +19362,7 @@ fn worker_placement_replaces_other_filesystem_authority() {
         AgentConfig::new("worker").with_workspace(&placement, vec![placement.clone()]);
     let mut policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -19460,6 +19463,7 @@ fn agent_workspace_uses_active_workspace_and_attachment_grants() {
 
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -20164,6 +20168,7 @@ fn operator_guidance_reads_global_before_trusted_workspace() {
 
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), true)),
         ..Default::default()
     };
@@ -20189,6 +20194,7 @@ fn operator_guidance_ignores_untrusted_workspace() {
 
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), false)),
         ..Default::default()
     };
@@ -20211,6 +20217,7 @@ fn operator_guidance_absent_files_contribute_nothing() {
 
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), true)),
         ..Default::default()
     };
@@ -20230,6 +20237,7 @@ fn operator_guidance_includes_trusted_attachments_once() {
 
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(active.path(), true)),
         attachments: vec![
             guidance_workspace(active.path(), true),
@@ -25426,6 +25434,7 @@ async fn orientation_environment_includes_subdirectory_placement_with_its_write_
     let mut session = storage.create_session(new_session(topic.id)).await.unwrap();
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         attachments: vec![TrustedWorkspacePath {
             path: parent,
             is_trusted: true,

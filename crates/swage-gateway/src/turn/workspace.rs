@@ -21,6 +21,7 @@ pub(crate) struct TrustedWorkspacePolicy {
     /// that writes over one holds it read-only, as the file tools refuse a
     /// write there; a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
+    pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,29 +102,41 @@ pub(crate) async fn load_trusted_workspace_policy(
         }
     };
 
-    let mut policy = TrustedWorkspacePolicy::default();
-    let default_workspace_attachment_id = active_workspace_attachment_id.or_else(|| {
-        attachments
-            .iter()
-            .find(|access| access.attachment.is_default)
-            .map(|access| access.attachment.id)
-    });
+    TrustedWorkspacePolicy::from_attachments(attachments, active_workspace_attachment_id)
+}
 
-    for WorkspaceAttachmentAccess { attachment, grant } in attachments {
-        policy.permissions.has_read |= grant.is_trusted && grant.can_read;
-        policy.permissions.has_write |= grant.is_trusted && grant.can_write;
-        // Selecting a working folder does not grant access to an untrusted
-        // attachment. Every execution root follows the same trust gate.
-        if !grant.is_trusted || !(grant.can_read || grant.can_write) {
-            continue;
+impl TrustedWorkspacePolicy {
+    pub(super) fn from_attachments(
+        attachments: Vec<WorkspaceAttachmentAccess>,
+        active_workspace_attachment_id: Option<Uuid>,
+    ) -> Self {
+        let mut policy = Self::default();
+        let default_workspace_attachment_id = active_workspace_attachment_id.or_else(|| {
+            attachments
+                .iter()
+                .find(|access| access.attachment.is_default)
+                .map(|access| access.attachment.id)
+        });
+
+        for WorkspaceAttachmentAccess { attachment, grant } in attachments {
+            policy.permissions.has_read |= grant.is_trusted && grant.can_read;
+            policy.permissions.has_write |= grant.is_trusted && grant.can_write;
+            if !grant.can_write {
+                policy.read_only_limits.push(grant.path.clone());
+            }
+            // Selecting a working folder does not grant access to an untrusted
+            // attachment. Every execution root follows the same trust gate.
+            if !grant.is_trusted || !(grant.can_read || grant.can_write) {
+                continue;
+            }
+            if Some(attachment.id) == default_workspace_attachment_id {
+                policy.active_workspace = Some(grant);
+            } else {
+                policy.attachments.push(grant);
+            }
         }
-        if Some(attachment.id) == default_workspace_attachment_id {
-            policy.active_workspace = Some(grant);
-        } else {
-            policy.attachments.push(grant);
-        }
+        policy
     }
-    policy
 }
 
 /// Resolve a worker placement without widening the dispatching context's

@@ -3518,10 +3518,14 @@ impl Agent {
                 timeout_secs,
                 timeout_policy,
                 ..
-            }) if !reached_ctx
-                .allowed_paths
-                .iter()
-                .any(|reached| std::path::Path::new(&path).starts_with(reached)) =>
+            }) if !reached_ctx.allowed_paths.iter().any(|reached| {
+                use std::path::Path;
+                swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                    reached,
+                    Path::new(&path),
+                    within_private.as_deref().map(Path::new),
+                )
+            }) =>
             {
                 Box::pin(self.handle_location_approval_and_dispatch(
                     dispatcher,

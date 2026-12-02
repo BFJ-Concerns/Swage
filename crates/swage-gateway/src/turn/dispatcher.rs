@@ -1,3 +1,6 @@
+use swage_protocol::client::question::LocationAccess;
+use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
+
 use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, HostLlmHandler, LeakDetector, Mutex,
@@ -667,119 +670,149 @@ pub(crate) fn build_sandbox_config(
         .working_directory(&working_directory)
         .tool_runtime(runtime)
         .host_network(host_network);
-    let mut granted: Vec<PathBuf> = Vec::new();
     let masked = masked_paths(roots);
-    let mut writable: Vec<PathBuf> = Vec::new();
-
-    let active_grant = workspace_policy
-        .and_then(|policy| policy.active_workspace.as_ref())
-        .filter(|grant| sandbox_path(&grant.path) == working_directory)
-        .map(|grant| grant.can_write);
-    // A working directory the active workspace does not name is still
-    // granted where an attachment or a remembered location covers it with
-    // no private place between them; the deepest such grant decides its
-    // write.
-    let covering_grant = || {
-        workspace_policy?
-            .attachments
-            .iter()
-            .filter(|grant| grant.is_trusted && (grant.can_read || grant.can_write))
-            .map(|grant| (sandbox_path(&grant.path), grant.can_write))
-            .filter(|(root, _)| {
-                working_directory.starts_with(root)
-                    && !masked.iter().any(|private| {
-                        working_directory.starts_with(private) && !root.starts_with(private)
-                    })
-            })
-            .max_by_key(|(root, _)| root.components().count())
-            .map(|(_, can_write)| can_write)
-    };
-    let managed_scratch =
-        agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch);
-    let active_can_write = match active_grant.or_else(covering_grant) {
-        Some(can_write) => can_write,
-        None if managed_scratch => true,
-        None => {
-            return Err(swage_core::SandboxError::Unavailable {
-                message: format!(
-                    "no current workspace grant for the turn's working directory {}",
-                    working_directory.display()
-                ),
-            });
-        }
-    };
-    granted.push(working_directory.clone());
-    if active_can_write {
-        builder = builder.write_path(&working_directory);
+    let policy = workspace_policy.into_iter();
+    let mut attachments: Vec<_> = policy
+        .clone()
+        .flat_map(|policy| policy.active_workspace.iter().chain(&policy.attachments))
+        .filter_map(|grant| match grant.path.try_exists() {
+            Ok(true) => Some(TrustedWorkspacePath {
+                path: sandbox_path(&grant.path),
+                ..grant.clone()
+            }),
+            Ok(false) => {
+                tracing::warn!(path = %grant.path.display(), "workspace path missing from sandbox configuration");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(path = %grant.path.display(), %error, "cannot check the workspace path for sandbox configuration");
+                None
+            }
+        })
+        .collect();
+    attachments.extend(
+        policy
+            .clone()
+            .flat_map(|policy| &policy.read_only_limits)
+            .filter(|path| path.exists())
+            .map(|path| TrustedWorkspacePath {
+                path: sandbox_path(path),
+                is_trusted: false,
+                can_read: false,
+                can_write: false,
+            }),
+    );
+    let remembered: Vec<_> = policy
+        .flat_map(|policy| &policy.remembered_locations)
+        .filter(|(path, _)| path.exists())
+        .map(|(path, access)| (sandbox_path(path), *access))
+        .collect();
+    let mut writable = Vec::new();
+    if agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch) {
         writable.push(working_directory.clone());
-        for path in git_metadata_outside(&working_directory) {
-            if !path.exists() {
-                continue;
-            }
-            // The pointer is read from the workspace, which the sandbox
-            // writes, so it is never the operator's deliberate reach into a
-            // private path (C64): metadata under a mask stays masked, and
-            // a directory above one is not granted over it.
-            if let Some(private) = masked
-                .iter()
-                .find(|private| path.starts_with(private) || private.starts_with(&path))
-            {
-                tracing::warn!(
-                    path = %path.display(),
-                    private = %private.display(),
-                    "ignoring workspace git metadata under a masked private path"
-                );
-                continue;
-            }
-            builder = builder.write_path(&path);
-            writable.push(path.clone());
-            granted.push(path);
-        }
+    }
+    let workspace_authority = FilesystemAuthority {
+        writable_roots: &writable,
+        attachments: &attachments,
+        remembered: &remembered,
+        masked_paths: &masked,
+    };
+    // Extra mounts for execution do not grant a choice of working directory.
+    let preset = config.permission_preset;
+    if workspace_authority
+        .sandbox_access(&working_directory, preset)
+        .is_none()
+    {
+        return Err(swage_core::SandboxError::Unavailable {
+            message: format!(
+                "no current workspace grant for the turn's working directory {}",
+                working_directory.display()
+            ),
+        });
+    }
+
+    let mut write_roots = writable.clone();
+    if preset.allows_changes()
+        && let LocationDecision::Granted(root) =
+            workspace_authority.resolve(&working_directory, LocationAccess::Write)
+    {
+        write_roots.extend(
+            std::iter::once(working_directory.as_path())
+                .chain((root != working_directory).then_some(root))
+                .flat_map(git_metadata_outside)
+                .filter(|path| path.exists())
+                // The workspace's git pointer cannot reopen a private path.
+                .filter(|path| {
+                    if let Some(private) = masked
+                        .iter()
+                        .find(|private| path.starts_with(private) || private.starts_with(path))
+                    {
+                        tracing::warn!(
+                            path = %path.display(),
+                            private = %private.display(),
+                            "ignoring workspace git metadata under a masked private path"
+                        );
+                        return false;
+                    }
+                    true
+                }),
+        );
+    }
+
+    let mut writable_for_discovery: Vec<_> = workspace_authority
+        .sandbox_mounts(preset)
+        .into_iter()
+        .filter(|(_, access)| *access == LocationAccess::Write)
+        .map(|(path, _)| path.to_path_buf())
+        .collect();
+    writable_for_discovery.extend(write_roots.iter().cloned());
+    let caches = shared_caches(roots, &writable_for_discovery, on_path);
+    writable_for_discovery.extend(caches.iter().cloned());
+    write_roots.extend(caches);
+    write_roots.extend(temporary_directory(roots, &writable_for_discovery));
+    if let Some(directory) = &agent_config.tool_output_directory {
+        let directory = sandbox_path(directory);
+        write_roots.push(directory.clone());
+        builder = builder.tool_output_directory(directory);
+    }
+
+    let authority = FilesystemAuthority {
+        writable_roots: &write_roots,
+        ..workspace_authority
+    };
+    // The child uses the exact cwd mount to determine whether it can
+    // write there. Resolve it again with every write root in view.
+    if authority.sandbox_access(&working_directory, preset) == Some(LocationAccess::Write) {
+        builder = builder.write_path(&working_directory);
     } else {
         builder = builder.read_only_path(&working_directory);
     }
-
-    // Read-only grants are mounted once every writable mount is known.
-    let mut read_only: Vec<PathBuf> = Vec::new();
-    if let Some(policy) = workspace_policy {
-        for grant in &policy.attachments {
-            let path = sandbox_path(&grant.path);
-            match path.try_exists() {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(
-                        path = %grant.path.display(),
-                        "skipping missing trusted workspace path in sandbox config"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        path = %grant.path.display(),
-                        %error,
-                        "skipping trusted workspace path that could not be checked for sandbox config"
-                    );
-                    continue;
-                }
+    for (path, access) in authority.sandbox_mounts(preset) {
+        match access {
+            // A read answer inside a writable mount keeps the write
+            // without opening a separate writable bind of its own.
+            LocationAccess::Write
+                if authority.resolve(path, LocationAccess::Write)
+                    == LocationDecision::Granted(path) =>
+            {
+                builder = builder.write_path(path);
             }
-            if grant.can_write {
-                builder = builder.write_path(&path);
-                writable.push(path.clone());
-                granted.push(path);
-            } else if grant.can_read {
-                read_only.push(path.clone());
-                granted.push(path);
+            // A restriction needs its own bind only where it caps a write
+            // through the root that already shows it.
+            LocationAccess::Read
+                if let LocationDecision::Granted(root) =
+                    authority.resolve(path, LocationAccess::Read)
+                    && (root == path
+                        || (preset.allows_changes()
+                            && matches!(
+                                authority.resolve(root, LocationAccess::Write),
+                                LocationDecision::Granted(_)
+                            ))) =>
+            {
+                builder = builder.read_only_path(path);
             }
+            LocationAccess::Read | LocationAccess::Write => {}
         }
-    }
-
-    for cache in shared_caches(roots, &writable, on_path) {
-        builder = builder.write_path(&cache);
-        writable.push(cache);
-    }
-    if let Some(directory) = temporary_directory(roots, &writable) {
-        builder = builder.write_path(&directory);
-        writable.push(directory);
     }
     for private in &masked {
         builder = builder.masked_path(private);
@@ -806,49 +839,6 @@ pub(crate) fn build_sandbox_config(
     let shipped_skills = crate::shipped_skill_projection::root(&roots.data_root);
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
-    }
-    tracing::debug!(?granted, "sandbox policy grants");
-
-    if let Some(directory) = &agent_config.tool_output_directory {
-        let directory = sandbox_path(directory);
-        writable.push(directory.clone());
-        builder = builder
-            .write_path(&directory)
-            .tool_output_directory(directory);
-    }
-    // Every writable mount is now known — the workspace, its git metadata,
-    // the caches, temporary space and output storage. A read answer within
-    // one keeps its write; a read-only attachment within one holds there.
-    let limits: Vec<PathBuf> = workspace_policy
-        .map(|policy| {
-            policy
-                .read_only_limits
-                .iter()
-                .map(|path| sandbox_path(path))
-                .collect()
-        })
-        .unwrap_or_default();
-    let limited = |path: &Path| limits.iter().any(|limit| path.starts_with(limit));
-    for path in &read_only {
-        if within_writable(path, writable.iter()) && !limited(path) {
-            continue;
-        }
-        builder = builder.read_only_path(path);
-    }
-    let shown_through = |root: &Path, path: &Path| {
-        path.starts_with(root)
-            && path != root
-            && !masked
-                .iter()
-                .any(|mask| path.starts_with(mask) && !root.starts_with(mask))
-    };
-    for limit in &limits {
-        if read_only.contains(limit) || !limit.exists() {
-            continue;
-        }
-        if writable.iter().any(|root| shown_through(root, limit)) {
-            builder = builder.read_only_path(limit);
-        }
     }
     let mut policy = builder
         .build()
@@ -1152,116 +1142,22 @@ pub(crate) fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
     masked
 }
 
-/// The locations the person has allowed for this session reach the turn's
-/// sandbox as the file tools reach them (`FilesystemAuthority`): each is
-/// mounted for reading where an answer or attachment opens it for reading,
-/// and writable only where one opens it for writing and no read-only
-/// attachment at least as specific holds it. An answer for a parent never
-/// opens a private place inside it, whose mask stays between them; an
-/// answer naming the private place opens it. `attachments` are every current
-/// attachment, trusted or not; where they could not be read, no answer is
-/// mounted writable. A placed worker's directory is its whole filesystem
-/// authority, so it takes none.
+/// Keep each answer at the level the person allowed. A placed worker
+/// takes none. If attachment restrictions could not be read, an answer
+/// may open a read but cannot confer a write.
 pub(super) fn grant_remembered_locations(
-    workspace_policy: &mut Option<TrustedWorkspacePolicy>,
+    policy: &mut TrustedWorkspacePolicy,
     answers: &crate::question::SessionAnswers,
     session_metadata: Option<&serde_json::Value>,
-    attachments: Option<&[TrustedWorkspacePath]>,
-    masked_paths: &[PathBuf],
+    attachments_known: bool,
 ) {
     if worker_placement_metadata_present(session_metadata) {
         return;
     }
-    let locations = answers.locations();
-    if locations.is_empty() {
-        return;
-    }
-    use swage_protocol::client::question::LocationAccess;
-    use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
-    let authority = FilesystemAuthority {
-        writable_roots: &[],
-        attachments: attachments.unwrap_or_default(),
-        remembered: &locations,
-        masked_paths,
-    };
-    let opens = |path: &Path, access| {
-        matches!(
-            authority.resolve(path, access),
-            LocationDecision::Granted(_)
-        )
-    };
-    let mut granted: Vec<TrustedWorkspacePath> = Vec::new();
-    for (path, _) in &locations {
-        if granted.iter().any(|kept| &kept.path == path) || !opens(path, LocationAccess::Read) {
-            continue;
-        }
-        granted.push(TrustedWorkspacePath {
-            path: path.clone(),
-            is_trusted: true,
-            can_read: true,
-            can_write: attachments.is_some() && opens(path, LocationAccess::Write),
-        });
-    }
-    workspace_policy
-        .get_or_insert_with(TrustedWorkspacePolicy::default)
-        .attachments
-        .extend(granted);
-}
-
-/// Every read-only attachment inside a writable mount of the policy is
-/// mounted read-only over it, trusted or not, as the file tools refuse a
-/// write there (`require_attachment_write_access`). An untrusted attachment
-/// grants nothing, so it reaches the sandbox only this way: read-only, and
-/// only where the writable mount already shows it, with no private place
-/// between them whose mask would hide it. Every read-only attachment is also
-/// kept as a limit, for the writable mounts the sandbox adds of its own —
-/// caches, temporary space, output storage (`build_sandbox_config`).
-pub(super) fn hold_read_only_attachments(
-    workspace_policy: &mut Option<TrustedWorkspacePolicy>,
-    attachments: &[TrustedWorkspacePath],
-    masked_paths: &[PathBuf],
-) {
-    let Some(policy) = workspace_policy.as_mut() else {
-        return;
-    };
-    policy.read_only_limits = attachments
-        .iter()
-        .filter(|attachment| !attachment.can_write)
-        .map(|attachment| attachment.path.clone())
-        .collect();
-    let writable: Vec<PathBuf> = policy
-        .active_workspace
-        .iter()
-        .chain(&policy.attachments)
-        .filter(|grant| grant.is_trusted && grant.can_write)
-        .map(|grant| grant.path.clone())
-        .collect();
-    let shown_through = |root: &Path, path: &Path| {
-        path.starts_with(root)
-            && path != root
-            && !masked_paths
-                .iter()
-                .any(|mask| path.starts_with(mask) && !root.starts_with(mask))
-    };
-    for attachment in attachments
-        .iter()
-        .filter(|attachment| !attachment.can_write)
-    {
-        let held = policy
-            .attachments
-            .iter()
-            .any(|grant| grant.path == attachment.path && !grant.can_write);
-        if !held
-            && writable
-                .iter()
-                .any(|root| shown_through(root, &attachment.path))
-        {
-            policy.attachments.push(TrustedWorkspacePath {
-                path: attachment.path.clone(),
-                is_trusted: true,
-                can_read: true,
-                can_write: false,
-            });
+    policy.remembered_locations = answers.locations();
+    if !attachments_known {
+        for (_, access) in &mut policy.remembered_locations {
+            *access = LocationAccess::Read;
         }
     }
 }
@@ -3158,17 +3054,11 @@ mod tests {
             vec![workspace.clone()],
             crate::turn::ToolRootSource::ManagedScratch,
         );
-        let mut workspace_policy = None;
-        grant_remembered_locations(
-            &mut workspace_policy,
-            &answers,
-            None,
-            Some(&[]),
-            &masked_paths(&roots),
-        );
+        let mut workspace_policy = TrustedWorkspacePolicy::default();
+        grant_remembered_locations(&mut workspace_policy, &answers, None, true);
         let policy = build_sandbox_config(
             &agent_config,
-            workspace_policy.as_ref(),
+            Some(&workspace_policy),
             &roots,
             &swage_config::ResolvedConfig::default(),
         )
@@ -3199,17 +3089,16 @@ mod tests {
         );
 
         // A placed worker takes none of them.
-        let mut placed = None;
+        let mut placed = TrustedWorkspacePolicy::default();
         grant_remembered_locations(
             &mut placed,
             &answers,
             Some(
                 &serde_json::json!({ (crate::turn::configuration::WORKER_PLACEMENT_CWD_METADATA_KEY): workspace }),
             ),
-            Some(&[]),
-            &[],
+            true,
         );
-        assert!(placed.is_none());
+        assert!(placed.remembered_locations.is_empty());
     }
 
     /// A remembered answer reaches a command as it reaches the file tools:
@@ -3266,33 +3155,6 @@ mod tests {
         };
         let masks = masked_paths(&roots);
         assert!(masks.contains(&sandbox_path(&keys)), "{masks:?}");
-        let mut workspace_policy = Some(TrustedWorkspacePolicy {
-            read_only_limits: Vec::new(),
-            attachments: attachments.to_vec(),
-            ..TrustedWorkspacePolicy::default()
-        });
-        grant_remembered_locations(
-            &mut workspace_policy,
-            &answers,
-            None,
-            Some(&attachments),
-            &masks,
-        );
-        let granted = |path: &Path| {
-            workspace_policy
-                .as_ref()
-                .unwrap()
-                .attachments
-                .iter()
-                .find(|grant| grant.path == path)
-                .cloned()
-                .unwrap_or_else(|| panic!("{path:?} is granted"))
-        };
-        assert!(!granted(&read_only.join("private")).can_write);
-        assert!(granted(&writable.join("notes")).can_write);
-        assert!(granted(&home).can_write);
-        assert!(!granted(&keys).can_write);
-
         // An untrusted read-only attachment beneath a writable answer is held
         // read-only for commands, as the file tools refuse a write there; one
         // behind a private place stays hidden by its mask.
@@ -3301,25 +3163,12 @@ mod tests {
         for path in [&untrusted, &behind_mask] {
             std::fs::create_dir_all(path).unwrap();
         }
-        let restricting = |path: &Path| TrustedWorkspacePath {
-            path: path.to_path_buf(),
-            is_trusted: false,
-            can_read: true,
-            can_write: false,
-        };
-        let declared = [
-            attachments[0].clone(),
-            attachments[1].clone(),
-            restricting(&untrusted),
-            restricting(&behind_mask),
-        ];
-        let mut held = Some(TrustedWorkspacePolicy {
-            read_only_limits: Vec::new(),
+        let mut policy = TrustedWorkspacePolicy {
+            read_only_limits: vec![untrusted.clone(), behind_mask.clone()],
             attachments: attachments.to_vec(),
-            ..TrustedWorkspacePolicy::default()
-        });
-        grant_remembered_locations(&mut held, &answers, None, Some(&declared), &masks);
-        hold_read_only_attachments(&mut held, &declared, &masks);
+            ..Default::default()
+        };
+        grant_remembered_locations(&mut policy, &answers, None, true);
         let agent_config = AgentConfig::new("worker").with_tool_root(
             &writable,
             vec![writable.clone()],
@@ -3327,7 +3176,7 @@ mod tests {
         );
         let sandbox = build_sandbox_config(
             &agent_config,
-            held.as_ref(),
+            Some(&policy),
             &roots,
             &swage_config::ResolvedConfig::default(),
         )
@@ -3350,16 +3199,23 @@ mod tests {
             sandbox.read_only_paths
         );
 
-        // Where the attachments cannot be read, no answer is written through.
-        let mut unread = None;
-        grant_remembered_locations(&mut unread, &answers, None, None, &masks);
-        assert!(
-            unread
-                .unwrap()
-                .attachments
-                .iter()
-                .all(|grant| !grant.can_write)
-        );
+        assert!(sandbox.read_only_paths.contains(&read_only.join("private")));
+        assert!(sandbox.read_only_paths.contains(&keys));
+        assert!(!sandbox.write_paths.contains(&keys));
+        assert!(!sandbox.read_only_paths.contains(&writable.join("notes")));
+
+        // Where the attachments cannot be read, no answer conveys write.
+        let mut unread = TrustedWorkspacePolicy::default();
+        grant_remembered_locations(&mut unread, &answers, None, false);
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            Some(&unread),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+        assert!(sandbox.read_only_paths.contains(&home));
+        assert!(!sandbox.write_paths.contains(&home));
     }
 
     #[test]
@@ -3445,6 +3301,128 @@ mod tests {
     }
 
     #[test]
+    fn retained_working_directories_keep_their_other_workspace_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let active = dir.path().join("active");
+        let retained = dir.path().join("retained");
+        for path in [&active.join("crate"), &retained] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let roots = PolicyRoots {
+            data_root: home.join(".swage"),
+            home,
+            environment: LocationEnvironment::default(),
+        };
+        let grant = |path: &Path| TrustedWorkspacePath {
+            path: path.to_path_buf(),
+            is_trusted: true,
+            can_read: true,
+            can_write: true,
+        };
+        let policy = TrustedWorkspacePolicy {
+            active_workspace: Some(grant(&active)),
+            attachments: vec![grant(&retained)],
+            ..Default::default()
+        };
+        for cwd in [active.join("crate"), retained.clone()] {
+            let agent = AgentConfig::new("worker").with_tool_root(
+                &cwd,
+                vec![active.clone(), retained.clone()],
+                crate::turn::ToolRootSource::AttachedWorkspace,
+            );
+            let sandbox = build_sandbox_config(
+                &agent,
+                Some(&policy),
+                &roots,
+                &swage_config::ResolvedConfig::default(),
+            )
+            .unwrap_or_else(|error| panic!("retain {}: {error}", cwd.display()));
+            assert!(sandbox.working_directory_is_writable());
+            assert!(sandbox.write_paths.contains(&sandbox_path(&active)));
+            assert!(sandbox.write_paths.contains(&sandbox_path(&retained)));
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_write_mounts_obey_read_only_attachments_at_and_above_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        let reference = dir.path().join("reference");
+        let cache = reference.join("cache");
+        let temporary = dir.path().join("temporary");
+        let output = reference.join("output");
+        for path in [&workspace, &cache, &temporary, &output] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let roots = PolicyRoots {
+            data_root: home.join(".swage"),
+            home,
+            environment: [
+                ("XDG_CACHE_HOME", cache.clone()),
+                ("TMPDIR", temporary.clone()),
+            ]
+            .into(),
+        };
+        let mut agent = AgentConfig::new("worker").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        agent.tool_output_directory = Some(output.clone());
+        let policy = TrustedWorkspacePolicy {
+            read_only_limits: vec![reference, temporary.clone()],
+            ..Default::default()
+        };
+        let sandbox = build_sandbox_config(
+            &agent,
+            Some(&policy),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+
+        if let Ok(bwrap) = swage_sandbox::find_bwrap() {
+            let mut command =
+                swage_sandbox::policy_command(&bwrap, &sandbox, &[], &[], None).unwrap();
+            let result = command
+                .arg("--chdir")
+                .arg(&workspace)
+                .args([
+                    "--",
+                    "sh",
+                    "-c",
+                    r#"touch workspace-marker || exit 10
+                        for dir do
+                            test -r "$dir" || exit 11
+                            if touch "$dir/marker" 2>/dev/null; then exit 12; fi
+                        done"#,
+                    "sh",
+                ])
+                .args([&cache, &temporary, &output])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}: {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr),
+            );
+        }
+        assert!(sandbox.working_directory_is_writable());
+        for path in [&cache, &temporary, &output] {
+            assert!(
+                !sandbox.write_paths.contains(&sandbox_path(path)),
+                "read-only attachment must hold over {}: {:?}",
+                path.display(),
+                sandbox.write_paths,
+            );
+        }
+    }
+
+    #[test]
     fn a_read_answer_keeps_a_cache_writable_and_a_read_only_attachment_holds_within_it() {
         use swage_protocol::client::question::{
             LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
@@ -3480,16 +3458,11 @@ mod tests {
             data_root: sandbox_path(&data_root),
             environment: LocationEnvironment::default(),
         };
-        let declared = [TrustedWorkspacePath {
-            path: reference.clone(),
-            is_trusted: false,
-            can_read: true,
-            can_write: false,
-        }];
-        let masks = masked_paths(&roots);
-        let mut policy = None;
-        grant_remembered_locations(&mut policy, &answers, None, Some(&declared), &masks);
-        hold_read_only_attachments(&mut policy, &declared, &masks);
+        let mut policy = TrustedWorkspacePolicy {
+            read_only_limits: vec![reference.clone()],
+            ..Default::default()
+        };
+        grant_remembered_locations(&mut policy, &answers, None, true);
         let agent_config = AgentConfig::new("worker").with_tool_root(
             &workspace,
             vec![workspace.clone()],
@@ -3497,7 +3470,7 @@ mod tests {
         );
         let sandbox = build_sandbox_config(
             &agent_config,
-            policy.as_ref(),
+            Some(&policy),
             &roots,
             &swage_config::ResolvedConfig::default(),
         )

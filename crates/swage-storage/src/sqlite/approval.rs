@@ -1083,7 +1083,10 @@ mod tests {
             .find(|event| event.event_kind == "question_asked")
             .expect("an audit event for the waiting question");
         assert_eq!(asked.entity_id, approval.id.to_string());
-        assert!(asked.session_id.is_some());
+        let session_id = approval.session_id.expect("question's session");
+        let session = storage.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(asked.session_id, Some(session_id));
+        assert_eq!(asked.metadata["topic_id"], session.topic_id.to_string());
         assert_eq!(asked.metadata["kind"], "tool_call");
         assert_eq!(asked.metadata["subject"]["tool"], "shell");
         assert_eq!(
@@ -1094,6 +1097,37 @@ mod tests {
         assert_eq!(asked.metadata["prompt"], "Approve shell command?");
         assert_eq!(asked.metadata["context"]["hook_reason"], "touches /tmp");
         assert!(asked.metadata["timeout_at"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn granting_and_forgetting_report_the_same_scope() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic_id, session_id) = make_session(&storage, "research").await;
+        let place = QuestionPlace {
+            session_id,
+            topic_id: Some(topic_id),
+        };
+        for scope in [
+            AnswerScope::Session,
+            AnswerScope::Topic,
+            AnswerScope::Everywhere,
+        ] {
+            let answer = RememberedAnswer::given(read_of("/srv/notes"), scope, &place).unwrap();
+            let expected = serde_json::to_value(&answer.remembered_for).unwrap();
+            let stored = storage.remember_answer(answer, None).await.unwrap();
+            assert!(storage.forget_answer(stored.id).await.unwrap());
+
+            let events = storage.list_audit_events().await.unwrap();
+            for kind in ["answer_remembered", "answer_forgotten"] {
+                let event = events
+                    .iter()
+                    .find(|event| {
+                        event.event_kind == kind && event.entity_id == stored.id.to_string()
+                    })
+                    .unwrap_or_else(|| panic!("missing {kind} for {scope:?}"));
+                assert_eq!(event.metadata["remembered_for"], expected, "{kind}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

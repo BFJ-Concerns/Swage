@@ -2266,6 +2266,97 @@ async fn file_search_justification_reaches_the_judge() {
     reaching_tool_justification("file_search").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_edits_answer_each_location_before_writing() {
+    let files = tempfile::tempdir().unwrap();
+    let workspace = files.path().join("project");
+    let private = workspace.join("swage-data");
+    let first = files.path().join("first");
+    let second = files.path().join("second");
+    let locations = [&first, &second, &private];
+    for directory in locations {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("notes.txt"), "original").unwrap();
+    }
+    let changes: Vec<_> = locations
+        .into_iter()
+        .map(|directory| {
+            json!({
+                "path": directory.join("notes.txt"),
+                "edits": [{"type": "replace", "old_text": "original", "new_text": "edited"}],
+            })
+        })
+        .collect();
+    let provider = MockProvider::new(vec![
+        native_call("edit", "file_edit", json!({"changes": changes})),
+        native_done(),
+    ]);
+    let mut config = ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    let mut tools = native_file_tools();
+    tools.push(Arc::new(swage_gateway::tool::file_edit::FileEditTool));
+    let (router, addr, storage) =
+        start_test_server_with_tools_at(provider, config, tools, &private).await;
+    allow_tools_everywhere(&storage, FILE_WRITERS).await;
+    let (status, conversation) = http(&router, "POST", "/api/conversations").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = conversation["id"].as_str().unwrap();
+    attach_native_workspace(&storage, id, &workspace).await;
+
+    let (mut sink, mut stream) = connect_ws(addr, id).await;
+    ws_send(
+        &mut sink,
+        json!({"type":"send_message", "content":"Edit the three notes"}),
+    )
+    .await;
+    let complete = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut asked = 0;
+        loop {
+            let event = ws_recv_lenient(&mut stream)
+                .await
+                .expect("conversation event");
+            match event["type"].as_str() {
+                Some("approval_required") => {
+                    assert_eq!(event["subject"]["kind"], "location", "{event}");
+                    assert_eq!(event["subject"]["access"], "write", "{event}");
+                    assert_eq!(event["subject"]["path"], json!(locations[asked]));
+                    for directory in locations {
+                        assert_eq!(
+                            std::fs::read_to_string(directory.join("notes.txt")).unwrap(),
+                            "original"
+                        );
+                    }
+                    let (status, body) = live_http_json(
+                        addr,
+                        reqwest::Method::POST,
+                        &format!("/api/approvals/{}", event["approval_id"].as_str().unwrap()),
+                        Some(json!({"decision":"approved","scope":"once"})),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    asked += 1;
+                }
+                Some("turn_complete") => {
+                    assert_eq!(asked, locations.len(), "one question per location");
+                    break event;
+                }
+                Some("error" | "turn_failed") => panic!("{event}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("edit turn completes");
+    let call = native_result(&storage, &complete, "edit").await;
+    assert_eq!(call.status.as_deref(), Some("success"), "{:?}", call.result);
+    for directory in locations {
+        assert_eq!(
+            std::fs::read_to_string(directory.join("notes.txt")).unwrap(),
+            "edited"
+        );
+    }
+}
+
 async fn attended_repeated_reads(confident: bool) {
     let _guard = SwageHomeGuard::isolate();
     let files = tempfile::TempDir::new().unwrap();

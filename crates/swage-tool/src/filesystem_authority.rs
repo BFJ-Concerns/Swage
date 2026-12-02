@@ -57,20 +57,29 @@ impl<'a> FilesystemAuthority<'a> {
             .map(|attachment| attachment.path.as_path())
             .chain(self.remembered.iter().map(|(path, _)| path.as_path()))
             .chain(self.writable_roots.iter().map(PathBuf::as_path));
-        let granted = |path: &Path, access| {
-            matches!(self.resolve(path, access), LocationDecision::Granted(_))
-        };
         roots
             .filter_map(|path| {
-                if preset.allows_changes() && granted(path, LocationAccess::Write) {
-                    Some((path, LocationAccess::Write))
-                } else if granted(path, LocationAccess::Read) {
-                    Some((path, LocationAccess::Read))
-                } else {
-                    None
-                }
+                self.sandbox_access(path, preset)
+                    .map(|access| (path, access))
             })
             .collect()
+    }
+
+    /// Access at one mount point, including the command's working directory.
+    pub fn sandbox_access(&self, path: &Path, preset: PermissionPreset) -> Option<LocationAccess> {
+        let granted = |access| matches!(self.resolve(path, access), LocationDecision::Granted(_));
+        if preset.allows_changes() && granted(LocationAccess::Write) {
+            Some(LocationAccess::Write)
+        } else if granted(LocationAccess::Read) {
+            Some(LocationAccess::Read)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a previously opened root covers the request and its private boundary.
+    pub fn root_covers(root: &Path, target: &Path, private: Option<&Path>) -> bool {
+        target.starts_with(root) && private.is_none_or(|mask| root.starts_with(mask))
     }
 
     /// The root through which this consumer reaches the target for this access.
@@ -112,8 +121,7 @@ impl<'a> FilesystemAuthority<'a> {
         workspaces
             .chain(answers)
             .chain(self.writable_roots.iter().map(PathBuf::as_path))
-            .filter(|root| target.starts_with(root))
-            .filter(|root| private.is_none_or(|mask| root.starts_with(mask)))
+            .filter(|root| Self::root_covers(root, target, private.map(PathBuf::as_path)))
             .max_by_key(|root| root.components().count())
             .map_or(LocationDecision::Unanswered, LocationDecision::Granted)
     }

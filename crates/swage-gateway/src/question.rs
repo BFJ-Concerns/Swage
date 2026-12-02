@@ -133,13 +133,23 @@ pub(crate) async fn list_remembered_answers(
     remembered_answer_list(&state, |_| true).await
 }
 
-/// The answers remembered for one topic.
+/// The answers remembered for the topic and for its individual sessions.
 pub(crate) async fn list_topic_remembered_answers(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(topic_id): axum::extract::Path<Uuid>,
 ) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
-    remembered_answer_list(&state, |remembered_for| {
-        *remembered_for == RememberedFor::Topic { topic_id }
+    let sessions: std::collections::HashSet<_> = state
+        .storage
+        .list_by_topic(topic_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    remembered_answer_list(&state, |remembered_for| match remembered_for {
+        RememberedFor::Topic { topic_id: id } => *id == topic_id,
+        RememberedFor::Session { session_id } => sessions.contains(session_id),
+        RememberedFor::Everywhere => false,
     })
     .await
 }
@@ -394,6 +404,34 @@ mod tests {
             )
             .await
             .unwrap();
+        let topic_session = storage
+            .create_session(swage_storage::fixtures::new_session(topic_id))
+            .await
+            .unwrap();
+        let session_answer = storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: read_of("/srv/session-notes"),
+                    remembered_for: RememberedFor::Session {
+                        session_id: topic_session.id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: read_of("/srv/general-notes"),
+                    remembered_for: RememberedFor::Session {
+                        session_id: session.id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let place = QuestionPlace {
             session_id: session.id,
             topic_id: None,
@@ -410,7 +448,7 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(every.answers.len(), 2);
+        assert_eq!(every.answers.len(), 4);
         let topic = list_topic_remembered_answers(
             axum::extract::State(state.clone()),
             axum::extract::Path(topic_id),
@@ -418,14 +456,34 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(
-            topic
-                .answers
-                .iter()
-                .map(|entry| entry.subject.clone())
-                .collect::<Vec<_>>(),
-            [read_of("/srv/notes")]
-        );
+        assert_eq!(topic.answers.len(), 2);
+        assert!(topic.answers.iter().any(|entry| {
+            entry.subject == read_of("/srv/notes")
+                && entry.remembered_for == (RememberedFor::Topic { topic_id })
+        }));
+        assert!(topic.answers.iter().any(|entry| {
+            entry.id == session_answer.id
+                && entry.remembered_for
+                    == (RememberedFor::Session {
+                        session_id: topic_session.id,
+                    })
+        }));
+
+        forget_remembered_answer(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(session_answer.id),
+        )
+        .await
+        .unwrap();
+        let remaining = list_topic_remembered_answers(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(topic_id),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(remaining.answers.len(), 1);
+        assert_eq!(remaining.answers[0].subject, read_of("/srv/notes"));
 
         forget_remembered_answer(
             axum::extract::State(state.clone()),

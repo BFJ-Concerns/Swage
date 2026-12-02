@@ -532,6 +532,11 @@ CREATE TRIGGER trg_approval_asked_audit
             'question asked: ' || json_extract(NEW.subject, '$.kind'),
             json_object(
                 'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
                 'agent_id', NEW.agent_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
@@ -565,6 +570,11 @@ CREATE TRIGGER trg_approval_state_audit
                 'from_state', OLD.state,
                 'to_state', NEW.state,
                 'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
@@ -599,6 +609,11 @@ CREATE TRIGGER trg_remembered_answer_audit
                 'subject', json(NEW.subject),
                 'session_id', NEW.session_id,
                 'topic_id', NEW.topic_id,
+                'remembered_for', json(CASE
+                    WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
+                    WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)
+                    ELSE json_object('scope', 'everywhere')
+                END),
                 'approval_id', NEW.approval_id
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')

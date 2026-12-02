@@ -2,9 +2,8 @@
   The answers the person asked to be remembered — what Swage now does
   without asking — each with a way to forget it, after which it is asked
   about again. Shown for the install (every remembered answer) or for one
-  topic (those given for that topic). An answer kept for one session names
-  that session by its opening message, so the person can tell which
-  conversation's allowance they are forgetting.
+  topic (answers for the topic and its sessions). A session answer shows
+  its opening message when available and its ID otherwise.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -38,8 +37,7 @@
     }
   });
 
-  /** Each session an answer is kept for, named by its opening message. A
-   *  session that cannot be read keeps the general wording. */
+  /** The opening message names each session the list can read. */
   async function namesOfSessions(list: RememberedAnswerEntry[]): Promise<Map<string, string>> {
     const ids = [...new Set(list.flatMap((answer) =>
       answer.remembered_for.scope === "session" ? [answer.remembered_for.session_id] : []))];
@@ -47,7 +45,7 @@
       try {
         const detail = await getConversation(id);
         const opening = detail.messages.find((message) => isPersonsMessage(message) && message.content.trim());
-        return [id, messagePreview(opening?.content ?? "New conversation")] as const;
+        return opening ? [id, messagePreview(opening.content)] as const : null;
       } catch {
         return null;
       }
@@ -72,30 +70,28 @@
 <section aria-label="Remembered answers">
   <h2>Allowed without asking</h2>
   <p>
-    Answers you chose to have remembered{topicId ? " for this topic" : ""}. Forget one and Swage
-    asks again from the next turn.
+    Answers you chose to remember{topicId ? " in this topic" : ""}. Forgetting an answer
+    removes its allowance.
   </p>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if answers}
     <ul>
       {#each answers as answer (answer.id)}
+        {@const reach = topicId && answer.remembered_for.scope === "topic"
+          ? "in this topic"
+          : rememberedForWords(answer.remembered_for, (id) => topicNames.get(id), (id) => sessionNames.get(id))}
+        {@const description = `${allowedWords(answer.subject)} ${reach}`}
         <li>
-          <span>
-            {allowedWords(answer.subject)}
-            {#if !topicId || answer.remembered_for.scope === "session"}{rememberedForWords(
-              answer.remembered_for,
-              (id) => topicNames.get(id),
-              (id) => sessionNames.get(id),
-            )}{/if}
-          </span>
+          <span>{description}</span>
           <button
             type="button"
+            aria-label={`Forget “${description}”`}
             onclick={() => forget(answer.id)}
             disabled={forgetting !== null}
           >{forgetting === answer.id ? "Forgetting…" : "Forget"}</button>
         </li>
       {:else}
-        <li>Nothing{topicId ? " for this topic" : ""}: every question is asked.</li>
+        <li>No remembered answers{topicId ? " in this topic" : ""}.</li>
       {/each}
     </ul>
   {:else if !error}<p>Loading…</p>{/if}

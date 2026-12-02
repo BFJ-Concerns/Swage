@@ -40,7 +40,7 @@ it("lists a topic's own answers", async () => {
   component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });
   await settle();
   expect(generated.listTopicRememberedAnswers).toHaveBeenCalledWith("t1");
-  expect(document.body.textContent).toContain("Nothing for this topic: every question is asked.");
+  expect(document.body.textContent).toContain("No remembered answers in this topic.");
 });
 
 it("names the session an answer is kept for, in the install's list and the topic's", async () => {
@@ -57,7 +57,7 @@ it("names the session an answer is kept for, in the install's list and the topic
   await settle();
   expect(lines()).toEqual([
     "Run commands without the sandbox in the session “Tidy the release notes”",
-    "Run commands without the sandbox in one session",
+    "Run commands without the sandbox in session s2",
   ]);
   unmount(component);
 
@@ -65,4 +65,25 @@ it("names the session an answer is kept for, in the install's list and the topic
   component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });
   await settle();
   expect(lines()).toEqual(["Run commands without the sandbox in the session “Tidy the release notes”"]);
+});
+
+it("identifies each grant before its session name loads", async () => {
+  vi.mocked(generated.listTopicRememberedAnswers).mockResolvedValue({ answers: [
+    { id: "a", subject: { kind: "unsandboxed" }, remembered_for: { scope: "session", session_id: "s1" }, remembered_at: "2026-11-29T10:00:00Z" },
+    { id: "b", subject: { kind: "unsandboxed" }, remembered_for: { scope: "session", session_id: "s2" }, remembered_at: "2026-11-29T10:01:00Z" },
+    { id: "c", subject: { kind: "unsandboxed" }, remembered_for: { scope: "topic", topic_id: "t1" }, remembered_at: "2026-11-29T10:02:00Z" },
+  ] } as never);
+  vi.mocked(generated.getConversation).mockImplementation(() => new Promise(() => {}));
+  component = mount(RememberedAnswers, { target: document.body, props: { topicId: "t1" } });
+  await settle();
+
+  expect(lines()).toEqual([
+    "Run commands without the sandbox in session s1",
+    "Run commands without the sandbox in session s2",
+    "Run commands without the sandbox in this topic",
+  ]);
+  const targets = Array.from(document.querySelectorAll("li button"), (button) =>
+    button.getAttribute("aria-label"),
+  );
+  expect(targets).toEqual(lines().map(line => `Forget “${line}”`));
 });

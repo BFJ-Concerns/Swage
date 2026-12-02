@@ -407,9 +407,14 @@ impl NestedToolRuntime {
                     // A location an answer here already opened and still refused
                     // is not asked about again; a private place inside a granted
                     // one is, like any other.
-                }) if !opened
-                    .iter()
-                    .any(|root| std::path::Path::new(&path).starts_with(root)) =>
+                }) if !opened.iter().any(|root| {
+                    use std::path::Path;
+                    swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                        root,
+                        Path::new(&path),
+                        within_private.as_deref().map(Path::new),
+                    )
+                }) =>
                 {
                     let refusal = swage_core::ToolError::RequiresLocationApproval {
                         name,
@@ -766,6 +771,81 @@ mod tests {
             "{}",
             write.message
         );
+
+        // Two separately remembered writable places can both be reached by
+        // one ordinary edit. Neither is in the starting Python context.
+        let second = dir.join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("notes.txt"), "reference").unwrap();
+        for allowed in [&outside, &second] {
+            storage
+                .remember_answer(
+                    RememberedAnswer {
+                        subject: QuestionSubject::Location {
+                            path: allowed.to_string_lossy().into_owned(),
+                            access: LocationAccess::Write,
+                        },
+                        remembered_for: RememberedFor::Session { session_id },
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let changes: Vec<_> = [&outside, &second]
+            .map(|directory| {
+                json!({
+                    "path": directory.join("notes.txt"),
+                    "edits": [{"type": "replace", "old_text": "reference", "new_text": "edited"}],
+                })
+            })
+            .into();
+        runtime()
+            .dispatch_tool("file_edit", json!({ "changes": changes }))
+            .await
+            .expect("both remembered write grants reach the nested edit");
+        for directory in [&outside, &second] {
+            assert_eq!(
+                std::fs::read_to_string(directory.join("notes.txt")).unwrap(),
+                "edited"
+            );
+        }
+
+        // Opening a parent on retry still leaves a separately masked
+        // descendant to be resolved by its own answer.
+        let outside_note = dir.join("parent.txt");
+        let private_note = data_root.join("private-note.txt");
+        for path in [&outside_note, &private_note] {
+            std::fs::write(path, "reference").unwrap();
+        }
+        for allowed in [dir.as_path(), &data_root] {
+            storage
+                .remember_answer(
+                    RememberedAnswer {
+                        subject: QuestionSubject::Location {
+                            path: allowed.to_string_lossy().into_owned(),
+                            access: LocationAccess::Write,
+                        },
+                        remembered_for: RememberedFor::Session { session_id },
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let changes = [&outside_note, &private_note].map(|path| {
+            json!({
+                "path": path,
+                "edits": [{"type": "replace", "old_text": "reference", "new_text": "edited"}],
+            })
+        });
+        runtime()
+            .dispatch_tool("file_edit", json!({ "changes": changes }))
+            .await
+            .expect("the separately answered private path also reaches the nested edit");
+        for path in [&outside_note, &private_note] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "edited");
+        }
 
         // A placed worker's directory is its whole filesystem authority: its
         // program's calls reach no location the session was allowed.

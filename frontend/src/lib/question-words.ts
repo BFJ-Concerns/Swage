@@ -57,11 +57,11 @@ export function rememberedForWords(
   switch (rememberedFor.scope) {
     case "session": {
       const name = sessionName(rememberedFor.session_id);
-      return name ? `in the session “${name}”` : "in one session";
+      return name ? `in the session “${name}”` : `in session ${rememberedFor.session_id}`;
     }
     case "topic": {
       const name = topicName(rememberedFor.topic_id);
-      return name ? `in the topic ${name}` : "in one topic";
+      return name ? `in the topic ${name}` : `in topic ${rememberedFor.topic_id}`;
     }
     case "everywhere":
       return "everywhere";

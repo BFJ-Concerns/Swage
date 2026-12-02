@@ -262,8 +262,8 @@ pub struct ToolPermissionConfig {
     /// Tools that require explicit human approval before execution.
     ///
     /// Each entry is either a plain tool name (uses global HITL defaults) or
-    /// an object with per-tool timeout and policy overrides. Defaults to the
-    /// high-risk tools; an operator removes an entry to stop prompting for it.
+    /// an object with per-tool timeout and policy overrides. The list starts
+    /// empty. An entry can require review of a tool the session already has.
     #[serde(default)]
     pub require_approval: Vec<RequireApprovalEntry>,
 }
