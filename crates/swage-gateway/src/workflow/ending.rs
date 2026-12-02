@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use super::cancellation::recorded_cancellation;
 use super::journal::{
-    agent_call_attempt_turns, interrupt_outstanding_rounds, journal_result_from_storage,
-    recorded_dispatch_attempts,
+    agent_call_attempt_turns, interrupt_outstanding_rounds, is_agent_call_admission_refusal,
+    journal_result_from_storage, recorded_dispatch_attempts,
 };
 
 /// The error written over every journal entry a cancellation caught in
@@ -321,7 +321,10 @@ pub(super) fn terminal_account_from_journal(
     let placements = provisioned_placements(journal);
     let mut workers = WorkflowWorkerPartition::default();
     let mut recovered = Vec::new();
-    for entry in journal.iter().filter(|entry| entry.kind == "agent_call") {
+    for entry in journal
+        .iter()
+        .filter(|entry| entry.kind == "agent_call" && !is_agent_call_admission_refusal(entry))
+    {
         if entry.status == "started"
             && !matches!(ending, WorkflowRunEnding::InterruptedWithoutResume { .. })
         {

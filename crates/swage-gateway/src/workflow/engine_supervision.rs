@@ -25,7 +25,7 @@ use super::handover::{degraded_failed_run_handover, durable_failed_agent_call_ha
 use super::held_worker::close_open_held_workers;
 use super::host::{ChannelWorkflowHost, HostCommandAdmission};
 use super::internal;
-use super::journal::is_positional_journal_entry;
+use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
 use super::run_projection::{budget_wire, run_wire};
 use super::worker_placement::runtime_worker_placement;
 
@@ -125,11 +125,12 @@ pub(super) async fn launch_existing_run(
         .into_iter()
         .filter(is_positional_journal_entry)
         .collect::<Vec<_>>();
-    // These prefixes are produced by the budget-refusal paths in the host-command loop.
+    // Admission and budget refusals use no call allowance.
     let initial_agent_calls = replay
         .iter()
         .filter(|entry| {
             entry.kind == "agent_call"
+                && !is_agent_call_admission_refusal(entry)
                 && !entry.error_message.as_deref().is_some_and(|error| {
                     error.starts_with("BudgetExceededError:")
                         || error.starts_with("BudgetUsageUnavailableError:")

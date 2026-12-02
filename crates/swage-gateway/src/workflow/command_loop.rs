@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::agent_call::{
-    classify_agent_call_failure, complete_agent_entry, resolve_agent_budget_route,
-    validate_agent_call,
+    AgentCallRouteError, classify_agent_call_failure, complete_agent_entry,
+    resolve_agent_budget_route, validate_agent_call,
 };
 use super::budget::{
     RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
@@ -40,7 +40,7 @@ use super::held_worker::{
 };
 use super::hold::{replay_has_answered_concurrent_hold, settle_answered_hold};
 use super::host::{HostCommand, HostCommandAdmission};
-use super::journal::recorded_call;
+use super::journal::{is_agent_call_admission_refusal, record_agent_call_refusal, recorded_call};
 use super::parking::RunParking;
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
@@ -523,6 +523,17 @@ async fn run_host_commands_inner(
                     matches!(entry.kind.as_str(), "agent_call" | "wind_down")
                         && entry.args_hash == request_hash
                 });
+                if let Some(entry) =
+                    matching_call.filter(|entry| is_agent_call_admission_refusal(entry))
+                {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                    let error = entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded agent admission refusal".into());
+                    let _ = reply.send(Err(WorkflowHostError::Message(error)));
+                    continue;
+                }
                 let recorded_route = matching_call
                     .and_then(|entry| entry.request.get("provider_route"))
                     .and_then(Value::as_str)
@@ -539,15 +550,48 @@ async fn run_host_commands_inner(
                     match resolve_agent_budget_route(&state, topic_id, &request).await {
                         Ok(route) => route,
                         Err(error) => {
-                            // Admission can refuse a call without a journal row.
-                            // Leave the slot available for the next command.
-                            let _ = reply.send(Err(WorkflowHostError::Message(format!(
-                                "AgentCallError: {error}"
-                            ))));
+                            let named_agent_refused =
+                                matches!(error, AgentCallRouteError::NamedAgentRefused(_));
+                            let error = format!("AgentCallError: {error}");
+                            let result = if named_agent_refused && existing_call.is_none() {
+                                // The script can catch this refusal and issue
+                                // another call. Persist the outcome first so
+                                // replay takes the same branch after a change
+                                // to the agent catalogue.
+                                let mut refused_request = request_json;
+                                refused_request["admission_refused"] = Value::Bool(true);
+                                match record_agent_call_refusal(
+                                    &state,
+                                    run_id,
+                                    current_seq,
+                                    refused_request,
+                                    request_hash,
+                                    &error,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        seq.fetch_add(1, Ordering::SeqCst);
+                                        Err(error)
+                                    }
+                                    Err(storage_error) => Err(storage_error),
+                                }
+                            } else {
+                                Err(error)
+                            };
+                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
                             continue;
                         }
                     }
                 };
+                // A caught argument mismatch leaves the occupied position
+                // available to the call that matches its recorded arguments.
+                if existing_call.is_some_and(|entry| entry.args_hash != request_hash) {
+                    let _ = reply.send(Err(WorkflowHostError::Message(
+                        "NondeterministicReplayError".into(),
+                    )));
+                    continue;
+                }
                 let route_limit = budget_route
                     .as_ref()
                     .and_then(|route| budget.per_route.get(route).cloned());
@@ -564,9 +608,7 @@ async fn run_host_commands_inner(
                     if let Some(route_limit) = route_limit.as_ref()
                         && let Some(route) = budget_route.as_deref()
                     {
-                        let result = if entry.args_hash != request_hash {
-                            Err("NondeterministicReplayError".into())
-                        } else if entry.status == "completed" {
+                        let result = if entry.status == "completed" {
                             let mut accounting = token_budget.lock().await;
                             let ledger = accounting.ledger_mut(route);
                             ledger.closing_limit = entry
@@ -615,9 +657,7 @@ async fn run_host_commands_inner(
                         let _ = reply.send(result.map_err(WorkflowHostError::Message));
                         continue;
                     }
-                    let result = if entry.args_hash != request_hash {
-                        Err("NondeterministicReplayError".into())
-                    } else if entry.status == "completed" {
+                    let result = if entry.status == "completed" {
                         winding_down = true;
                         let mut accounting = token_budget.lock().await;
                         if accounting.closing_limit.is_none() {
@@ -678,7 +718,6 @@ async fn run_host_commands_inner(
                         .max_agent_calls
                         .is_some_and(|limit| agent_calls.load(Ordering::SeqCst) >= limit)
                 {
-                    // Replay admission counting recognises this prefix in `launch_existing_run`.
                     let error = "BudgetExceededError: agent call limit reached";
                     seq.fetch_add(1, Ordering::SeqCst);
                     let result =
@@ -895,7 +934,6 @@ async fn run_host_commands_inner(
                             .saturating_sub(accounting.spent.saturating_add(reserved));
                         if available < reservation {
                             drop(accounting);
-                            // Replay admission counting recognises this prefix in `launch_existing_run`.
                             let error = "BudgetExceededError: token limit reached";
                             seq.fetch_add(1, Ordering::SeqCst);
                             let result = record_agent_budget_refusal(
@@ -973,14 +1011,7 @@ async fn run_host_commands_inner(
                     };
                     let (journal_entry_id, result) = if let Some(entry) = existing {
                         let journal_entry_id = entry.id;
-                        if entry.args_hash != hash {
-                            (
-                                Some(journal_entry_id),
-                                Err(WorkflowHostError::Message(
-                                    "NondeterministicReplayError".into(),
-                                )),
-                            )
-                        } else if entry.status == "failed" {
+                        if entry.status == "failed" {
                             // The original run observed this failure (and may
                             // have caught it); replay returns the recorded
                             // error rather than re-executing the call.

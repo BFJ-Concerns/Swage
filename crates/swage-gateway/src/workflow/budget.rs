@@ -508,23 +508,8 @@ pub(super) async fn record_agent_budget_refusal(
     error: &str,
 ) -> Result<(), String> {
     let request = serde_json::to_value(request).expect("agent request serialises");
-    state
-        .create_failed_workflow_journal_entry(
-            NewWorkflowJournalIntent {
-                run_id,
-                seq,
-                kind: "agent_call".into(),
-                args_hash: journal_args_hash(&request),
-                request,
-                effect_kind: None,
-                idempotency_key: None,
-                target_kind: None,
-            },
-            error,
-        )
-        .await
-        .map_err(|problem| problem.to_string())?;
-    Ok(())
+    let args_hash = journal_args_hash(&request);
+    super::journal::record_agent_call_refusal(state, run_id, seq, request, args_hash, error).await
 }
 
 #[cfg(test)]

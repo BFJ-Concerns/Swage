@@ -1417,7 +1417,13 @@ async fn replayed_started_closing_call_keeps_its_reserved_partition() {
 async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    let source = "try { await agent('must not execute', {agent: 'gateway'}); } catch (_) {} return await agent('does execute', {agent: 'gateway'});";
+    let source = "try {
+            await agent('must not execute', {agent: 'gateway', maxAttempts: 1});
+            throw new Error('the recorded refusal was lost');
+        } catch (error) {
+            if (error.name !== 'BudgetExceededError') throw error;
+        }
+        return await agent('does execute', {agent: 'gateway'});";
     let budget = WorkflowBudget {
         max_agent_calls: Some(1),
         per_route: Default::default(),

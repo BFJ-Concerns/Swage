@@ -952,13 +952,27 @@ async fn run_ephemeral_agent_call_with_admission(
 /// resolves here, as does any provider the budget does not split out.
 const FALLBACK_PROVIDER_ROUTE: &str = "default";
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AgentCallRouteError {
+    #[error("{0}")]
+    NamedAgentRefused(String),
+    #[error("{0}")]
+    Configuration(String),
+}
+
+impl From<String> for AgentCallRouteError {
+    fn from(message: String) -> Self {
+        Self::Configuration(message)
+    }
+}
+
 /// Resolve the allowance route before admission and carry its provider id to
 /// settlement. A continued worker inherits its session's selected model.
 pub(super) async fn resolve_agent_budget_route(
     state: &AppState,
     topic_id: Uuid,
     request: &AgentCallRequest,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, AgentCallRouteError> {
     let config = resolve_agent_call_config(state, topic_id, request).await?;
     if let Some(route) = swage_config::resolve_provider_route(
         &config.models,
@@ -990,7 +1004,7 @@ pub(super) async fn resolve_agent_budget_route(
             request.model.as_deref().expect("checked above"),
         )
         .map(|_| None)
-        .map_err(|error| error.to_string());
+        .map_err(|error| AgentCallRouteError::Configuration(error.to_string()));
     }
     Ok(Some(FALLBACK_PROVIDER_ROUTE.into()))
 }
@@ -1002,12 +1016,19 @@ pub(super) async fn admitted_call_agent(
     state: &AppState,
     topic_id: Uuid,
     agent: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, AgentCallRouteError> {
     match agent {
         Some(agent) => {
             crate::service::admit_named_agent(state.storage.as_ref(), agent, topic_id)
                 .await
-                .map_err(|error| format!("AgentCallError: {error}"))?;
+                .map_err(|error| {
+                    let message = format!("AgentCallError: {error}");
+                    if matches!(error, GatewayError::ValidationError(_)) {
+                        AgentCallRouteError::NamedAgentRefused(message)
+                    } else {
+                        AgentCallRouteError::Configuration(message)
+                    }
+                })?;
             Ok(agent.to_owned())
         }
         None => Ok(BARE_WORKFLOW_AGENT_ID.to_owned()),
@@ -1018,7 +1039,7 @@ async fn resolve_agent_call_config(
     state: &AppState,
     topic_id: Uuid,
     request: &AgentCallRequest,
-) -> Result<swage_config::ResolvedConfig, String> {
+) -> Result<swage_config::ResolvedConfig, AgentCallRouteError> {
     let (agent_id, selected_model, task_id) = match request.session.as_ref() {
         Some(session_ref) => {
             let session = state

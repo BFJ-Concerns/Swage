@@ -122,8 +122,9 @@ pub(super) async fn resolve_held_worker_open(
     topic_id: Uuid,
     mut open: HeldWorkerOpen,
 ) -> Result<HeldWorkerOpen, String> {
-    let agent_id =
-        &super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref()).await?;
+    let agent_id = &super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
+        .await
+        .map_err(|error| error.to_string())?;
     let topic = state
         .topic_store
         .get(topic_id)

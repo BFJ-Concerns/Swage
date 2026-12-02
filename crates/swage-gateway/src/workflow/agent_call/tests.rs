@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
-    StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage, WorkflowRouteBudget,
-    WorkflowWorkerPlacementRecord, WorkflowWorkerTermination,
+    StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage, WorkflowJournalEntryKind,
+    WorkflowRouteBudget, WorkflowWorkerPlacementRecord, WorkflowWorkerTermination,
 };
 use swage_storage::{
     AgentDefinitionStore, AuditStore, ContextSnapshotStore, NewWorkflowRun, SessionStore,
@@ -3162,11 +3162,126 @@ async fn a_caught_named_agent_refusal_preserves_journal_replay() {
 
     let call = journal
         .iter()
-        .find(|entry| entry.kind == "agent_call")
+        .find(|entry| entry.kind == "agent_call" && entry.status == "completed")
         .expect("recorded valid call");
-    assert_eq!(call.seq, 0);
+    assert_eq!(call.seq, 1);
     assert_eq!(call.status, "completed");
     assert_eq!(call.request["provider_route"], "primary-route");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_named_agent_refusal_replays_after_definition_creation() {
+    let (state, storage, provider, topic_id) = fallback_test_state(vec![
+        scripted_text_output("recorded fallback"),
+        scripted_text_output("duplicate fallback"),
+    ])
+    .await;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                try {
+                    return await agent("primary", { agent: "created-later", model: "pinned" });
+                } catch (error) {
+                    return {
+                        caught: error.name,
+                        fallback: await agent("fallback", { model: "pinned" }),
+                    };
+                }
+            "#
+            .into(),
+            args: Value::Null,
+            budget: Some(WorkflowBudget {
+                max_agent_calls: Some(2),
+                ..Default::default()
+            }),
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let expected = serde_json::json!({
+        "caught": "AgentCallError", "fallback": "recorded fallback"
+    });
+    let original = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+    let original_call_ids = original
+        .iter()
+        .filter(|entry| entry.kind == "agent_call")
+        .map(|entry| entry.id)
+        .collect::<Vec<_>>();
+    for install_definition in [false, true] {
+        if install_definition {
+            storage
+                .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    id: "created-later".into(),
+                    topic_id: Some(topic_id),
+                    display_name: "Created later".into(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    model_id: None,
+                    tool_permissions: None,
+                    skills: Vec::new(),
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .expect("create the previously missing agent definition");
+        }
+        storage
+            .update_workflow_run_state(started.id, "interrupted", None, None, None)
+            .await
+            .expect("simulate interruption after the fallback completed");
+        resume_run(State(state.clone()), Path(started.id))
+            .await
+            .expect("resume workflow");
+        wait_for_terminal(&state, started.id).await;
+
+        let run = storage
+            .get_workflow_run(started.id)
+            .await
+            .expect("read workflow")
+            .expect("workflow exists");
+        assert_eq!(run.state, "completed", "{:?}", run.error_message);
+        assert_eq!(run.final_output, Some(expected.clone()));
+        assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+
+        let Json(detail) = get_run(State(state.clone()), Path(started.id))
+            .await
+            .expect("read workflow detail");
+        let calls = detail
+            .journal
+            .iter()
+            .filter(|entry| entry.kind == WorkflowJournalEntryKind::AgentCall)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            original_call_ids
+        );
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].seq, 0);
+        assert!(
+            calls[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|error| error.contains("no agent definition named 'created-later'"))
+        );
+        assert_eq!(calls[1].seq, 1);
+        let workers = detail
+            .run
+            .terminal_account
+            .expect("terminal account")
+            .workers;
+        assert!(
+            workers.failed.is_empty(),
+            "the refusal dispatched no worker"
+        );
+        assert_eq!(workers.done.len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

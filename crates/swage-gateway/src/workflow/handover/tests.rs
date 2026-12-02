@@ -236,6 +236,12 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
     let source = r#"
         await postEvent("operator.escalation", { decisionQueued: true });
         const grounding = await deliverEvents(1);
+        try {
+            await agent("select the lead", {agent: "missing-lead"});
+            throw new Error("the missing lead was admitted");
+        } catch (error) {
+            if (error.name !== "AgentCallError") throw error;
+        }
         await agent(`make the lead decision from ${JSON.stringify(grounding)}`, {
             agent: "gateway",
             label: "lead segment 3",
@@ -288,7 +294,7 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         .expect("journal");
     let failed_call = journal
         .iter()
-        .find(|entry| entry.kind == "agent_call")
+        .find(|entry| entry.request["label"] == "lead segment 3")
         .expect("failed agent call");
     assert_eq!(failed_call.status, "failed");
     assert_eq!(
