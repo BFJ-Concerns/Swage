@@ -5,6 +5,7 @@
 //! module as implementation detail.
 
 mod render;
+mod session_pages;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,10 +36,12 @@ use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, tail_truncate};
+use session_pages::SessionPages;
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
@@ -97,18 +100,18 @@ pub struct BrowserActionAudit {
 
 pub struct BrowserHost {
     config: BrowserConfig,
-    inner: Mutex<BrowserState>,
-    /// The Chromium process on the gateway's shared process lifecycle:
-    /// started on the first navigation, stopped after `process_idle`
-    /// without a page in use and at gateway stop.
+    lifecycle: Mutex<BrowserState>,
+}
+
+/// Process selection and page reservation change together under this lock.
+/// A browser action carries its reservation outside the lock.
+struct BrowserState {
+    sessions: SessionPages,
     processes: ProcessKeeper<BrowserProcess>,
 }
 
-struct BrowserState {
-    sessions: HashMap<String, PageSession>,
-}
-
 struct BrowserProcess {
+    closed: CancellationToken,
     pid: u32,
     child: Mutex<ChildProcessManager>,
     browser: Mutex<Browser>,
@@ -118,10 +121,17 @@ struct BrowserProcess {
 #[async_trait]
 impl Held for BrowserProcess {
     async fn stop(&self, reason: PluginProcessStopReason) {
+        self.closed.cancel();
         if let Err(error) = self.browser.lock().await.close().await {
             debug!(%error, ?reason, "browser CDP close failed");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+        self.reap().await;
+    }
+}
+
+impl BrowserProcess {
+    async fn reap(&self) {
         if let Some(handler) = self
             .handler
             .lock()
@@ -137,7 +147,7 @@ impl Held for BrowserProcess {
             .graceful_shutdown(Duration::from_secs(2))
             .await
         {
-            warn!(%error, ?reason, "browser process did not shut down cleanly");
+            warn!(%error, "browser process did not shut down cleanly");
         }
     }
 }
@@ -148,7 +158,6 @@ struct PageSession {
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
     snapshot_seq: u64,
-    last_used: Instant,
 }
 
 impl BrowserHost {
@@ -156,23 +165,28 @@ impl BrowserHost {
         let process_idle = config.process_idle;
         Arc::new(Self {
             config,
-            inner: Mutex::new(BrowserState {
-                sessions: HashMap::new(),
+            lifecycle: Mutex::new(BrowserState {
+                sessions: SessionPages::default(),
+                processes: ProcessKeeper::new(process_idle),
             }),
-            processes: ProcessKeeper::new(process_idle),
         })
     }
 
     pub async fn shutdown(&self) {
-        self.inner.lock().await.sessions.clear();
-        self.processes
+        let mut state = self.lifecycle.lock().await;
+        state.sessions = SessionPages::default();
+        state
+            .processes
             .stop_all(PluginProcessStopReason::GatewayStopping)
             .await;
     }
 
     #[doc(hidden)]
     pub async fn browser_pid_for_tests(&self) -> Option<u32> {
-        self.processes
+        self.lifecycle
+            .lock()
+            .await
+            .processes
             .current(INSTALL_SCOPE)
             .await
             .map(|process| process.pid)
@@ -182,23 +196,48 @@ impl BrowserHost {
     /// Chromium unused for `process_idle` stops.
     pub async fn sweep_idle(&self) {
         let now = Instant::now();
-        let no_pages = {
-            let mut state = self.inner.lock().await;
-            state
-                .sessions
-                .retain(|_, session| now.duration_since(session.last_used) < self.config.page_idle);
-            state.sessions.is_empty()
+        let expired = {
+            let mut state = self.lifecycle.lock().await;
+            let expired = state.sessions.take_idle(now, self.config.page_idle);
+            if state.sessions.is_empty() {
+                state.processes.sweep_idle(now).await;
+            }
+            expired
         };
-        if no_pages {
-            self.processes.sweep_idle(now).await;
+        for session in expired {
+            if let Err(error) = session.page.close().await {
+                debug!(%error, "failed to close an expired browser page");
+            }
         }
     }
 
+    /// Run a non-navigation action on the session's existing page.
+    async fn with_existing_page<R>(
+        &self,
+        session_id: &str,
+        action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
+    ) -> Result<Option<R>, ToolError> {
+        let reservation = self.lifecycle.lock().await.sessions.existing(session_id);
+        let Some(reservation) = reservation else {
+            return Ok(None);
+        };
+        reservation
+            .run(async |slot| match slot.as_mut() {
+                Some(page) => action(page).await.map(Some),
+                None => Ok(None),
+            })
+            .await
+    }
+}
+
+impl BrowserState {
     /// The install's Chromium, started on first use. A Chromium that died
     /// since takes every page with it: the pages are dropped, the next
     /// navigation starts afresh, and this call says so.
-    async fn ensure_process(&self) -> Result<Arc<BrowserProcess>, ToolError> {
-        let config = &self.config;
+    async fn ensure_process(
+        &mut self,
+        config: &BrowserConfig,
+    ) -> Result<Arc<BrowserProcess>, ToolError> {
         let process = self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
@@ -220,17 +259,11 @@ impl BrowserHost {
                 message: "the gateway is stopping; no browser starts now".to_string(),
             })
             .await?;
-        if !process.child.lock().await.is_running() {
-            if let Some(handler) = process
-                .handler
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
-                handler.abort();
-            }
+        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
+            process.closed.cancel();
+            process.reap().await;
+            self.sessions = SessionPages::default();
             self.processes.forget(INSTALL_SCOPE, &process).await;
-            self.inner.lock().await.sessions.clear();
             return Err(ToolError::ExecutionFailed {
                 name: "browser".to_string(),
                 message: "the browser restarted and page state was lost — navigate again"
@@ -239,7 +272,9 @@ impl BrowserHost {
         }
         Ok(process)
     }
+}
 
+impl BrowserHost {
     pub async fn navigate(
         &self,
         session_id: &str,
@@ -248,18 +283,29 @@ impl BrowserHost {
         let parsed = parse_browser_url(url)?;
         self.ensure_navigation_is_allowed(&parsed).await?;
 
-        let process = self.ensure_process().await?;
-        let mut state = self.inner.lock().await;
-        let page = state.ensure_page(session_id, &process).await?;
-        page.page
-            .goto(NavigateParams::new(parsed.as_str()))
+        let (process, reservation) = {
+            let mut state = self.lifecycle.lock().await;
+            let process = state.ensure_process(&self.config).await?;
+            let reservation = state.sessions.reserve(session_id, &process.closed);
+            (process, reservation)
+        };
+        reservation
+            .run(async |slot| {
+                let page = match slot {
+                    Some(page) => page,
+                    None => slot.insert(PageSession::open(&process).await?),
+                };
+                page.page
+                    .goto(NavigateParams::new(parsed.as_str()))
+                    .await
+                    .map_err(browser_error("browser_navigate", "failed to navigate"))?;
+                tokio::time::sleep(LOAD_SETTLE).await;
+                page.refs.clear();
+                page.masked_backend_nodes.clear();
+                page.masked_selectors.clear();
+                self.observe_locked(page, BrowserActionKind::Read).await
+            })
             .await
-            .map_err(browser_error("browser_navigate", "failed to navigate"))?;
-        tokio::time::sleep(LOAD_SETTLE).await;
-        page.refs.clear();
-        page.masked_backend_nodes.clear();
-        page.masked_selectors.clear();
-        self.observe_locked(page, BrowserActionKind::Read).await
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<BrowserObservation, ToolError> {
@@ -621,7 +667,6 @@ impl BrowserHost {
         page: &mut PageSession,
         kind: BrowserActionKind,
     ) -> Result<BrowserObservation, ToolError> {
-        page.last_used = Instant::now();
         page.snapshot_seq += 1;
         page.page
             .execute(EnableParams::default())
@@ -703,40 +748,24 @@ impl BrowserHost {
     }
 }
 
-impl BrowserState {
-    async fn ensure_page(
-        &mut self,
-        session_id: &str,
-        process: &BrowserProcess,
-    ) -> Result<&mut PageSession, ToolError> {
-        if !self.sessions.contains_key(session_id) {
-            let page = process
-                .browser
-                .lock()
-                .await
-                .new_page("about:blank")
-                .await
-                .map_err(browser_error("browser", "failed to create browser page"))?;
-            self.sessions.insert(
-                session_id.to_string(),
-                PageSession {
-                    page,
-                    refs: HashMap::new(),
-                    masked_backend_nodes: HashSet::new(),
-                    masked_selectors: HashSet::new(),
-                    snapshot_seq: 0,
-                    last_used: Instant::now(),
-                },
-            );
-        }
-        Ok(self
-            .sessions
-            .get_mut(session_id)
-            .expect("session just inserted"))
-    }
-}
-
 impl PageSession {
+    async fn open(process: &BrowserProcess) -> Result<Self, ToolError> {
+        let page = process
+            .browser
+            .lock()
+            .await
+            .new_page("about:blank")
+            .await
+            .map_err(browser_error("browser", "failed to create browser page"))?;
+        Ok(Self {
+            page,
+            refs: HashMap::new(),
+            masked_backend_nodes: HashSet::new(),
+            masked_selectors: HashSet::new(),
+            snapshot_seq: 0,
+        })
+    }
+
     async fn mask_ref_target(&mut self, target: &RefEntry) {
         // AX and DOM fallback snapshots use different native identifiers. Keep
         // both populated where possible so a masked field stays masked when the
@@ -817,7 +846,10 @@ async fn spawn_browser(
             return Err(error);
         }
     };
+    let closed = CancellationToken::new();
+    let connection = closed.clone().drop_guard();
     let handler = tokio::spawn(async move {
+        let _connection = connection;
         while let Some(event) = handler.next().await {
             if let Err(error) = event {
                 debug!(%error, "browser CDP handler event failed");
@@ -825,6 +857,7 @@ async fn spawn_browser(
         }
     });
     Ok(Arc::new(BrowserProcess {
+        closed,
         pid: child.pid(),
         child: Mutex::new(child),
         browser: Mutex::new(browser),
