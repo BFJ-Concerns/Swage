@@ -3,8 +3,10 @@
   import type { SettingsResponse } from "../../types";
 
   // refusal says which presets the page will not send as they stand.
-  interface Props { settings: SettingsResponse; refusal?: string; }
-  let { settings = $bindable(), refusal }: Props = $props();
+  // metadataDrafts holds each preset's metadata text that does not yet parse.
+  interface Props { settings: SettingsResponse; refusal?: string; metadataDrafts?: Record<string, string>; }
+  let { settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
+  const id = $props.id();
   let selectedPreset = $state(Object.keys(settings.generation_presets)[0] ?? "");
   const presetIds = $derived(Object.keys(settings.generation_presets));
   const modelIds = $derived(Object.keys(settings.models));
@@ -25,7 +27,27 @@
     settings.generation_presets[id] = $state.snapshot(currentPreset);
     selectedPreset = id; changed();
   }
+  function metadataText(presetId: string): string {
+    if (presetId in metadataDrafts) return metadataDrafts[presetId];
+    const metadata = settings.generation_presets[presetId]?.metadata;
+    return metadata == null ? "" : JSON.stringify(metadata, null, 2);
+  }
+  // Metadata is any JSON value, passed through to the provider as written;
+  // empty text clears it. Text that does not parse stays a draft.
+  function updateMetadata(presetId: string, text: string): void {
+    const preset = settings.generation_presets[presetId];
+    try {
+      preset.metadata = text.trim() ? JSON.parse(text) : null;
+      const { [presetId]: _dropped, ...rest } = metadataDrafts;
+      metadataDrafts = rest;
+      changed();
+    } catch {
+      metadataDrafts = { ...metadataDrafts, [presetId]: text };
+    }
+  }
   function deletePreset(): void {
+    const { [selectedPreset]: _dropped, ...rest } = metadataDrafts;
+    metadataDrafts = rest;
     for (const model of Object.values(settings.models)) if (model.generation_preset === selectedPreset) model.generation_preset = null;
     delete settings.generation_presets[selectedPreset];
     selectedPreset = Object.keys(settings.generation_presets)[0] ?? ""; changed();
@@ -42,6 +64,7 @@
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.max_tokens"]}<small>Upper bound on generated output length.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.max_tokens} oninput={changed} min="0" step="1" placeholder="—" /></div></div>
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.temperature"]}<small>0 is deterministic, 2 is most varied. Provider default if blank.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.temperature} oninput={changed} min="0" max="2" step="0.1" placeholder="—" /></div></div>
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.stop_sequences"]}<small>One per line. Generation halts as soon as any sequence is produced.</small></div><div class="val"><textarea class="text" rows="4" value={(currentPreset.stop_sequences ?? []).join("\n")} oninput={(event) => { currentPreset.stop_sequences = event.currentTarget.value.split("\n").filter(Boolean); changed(); }} placeholder="One stop sequence per line"></textarea></div></div>
+  <div class="field"><div class="key"><label for={`${id}-metadata`}>{SETTINGS_LABELS["generation_presets.*.metadata"]}</label><small>Any JSON value, passed with each request to a provider that reads request metadata, such as a plugin model provider. Leave empty for none.</small></div><div class="val val-stack"><textarea class="text" rows="4" id={`${id}-metadata`} aria-invalid={selectedPreset in metadataDrafts ? "true" : undefined} aria-describedby={selectedPreset in metadataDrafts ? `${id}-metadata-error` : undefined} value={metadataText(selectedPreset)} oninput={(event) => updateMetadata(selectedPreset, event.currentTarget.value)} placeholder={'{ "tier": "fast" }'}></textarea>{#if selectedPreset in metadataDrafts}<small id={`${id}-metadata-error`} role="alert">Metadata must be JSON; it stays as last saved until it parses.</small>{/if}</div></div>
 {:else}
   <div class="field"><div class="key">No preset selected<small>Pick a preset above, or create one.</small></div><div class="val"><p class="empty">Models without a preset use the provider's defaults.</p></div></div>
 {/if}

@@ -91,9 +91,12 @@
   // Tool bundles text that does not parse, held here so it outlives the
   // Automation page and counts toward what is not saved.
   let bundlesDraft = $state<string | null>(null);
+  // Preset metadata text that does not parse as JSON, by preset: held, like
+  // the bundles draft, so the save state counts it.
+  let metadataDrafts = $state<Record<string, string>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null);
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     if (!editsPending && !isPersisting) return;
@@ -620,7 +623,7 @@
           bind:error
         />
       {:else if tab === "generation"}
-        <GenerationSettingsPanel bind:settings refusal={refusals.generation_presets} />
+        <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
       {:else if tab === "automation"}
         <ScheduleAutomationPanel {topicId} {topics} sessionId={null} />
         <section aria-label="Automation settings">

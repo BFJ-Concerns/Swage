@@ -1442,6 +1442,27 @@ describe("SettingsPage", () => {
     expect(editor.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Tool bundle entries must not be empty.");
   });
 
+  it("edits a generation preset's metadata as JSON and holds text that does not parse", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, temperature: null, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const metadata = document.querySelector<HTMLTextAreaElement>("textarea[id$='-metadata']")!;
+    metadata.value = '{"tier":';
+    metadata.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(metadata.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Metadata must be JSON");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+    metadata.value = '{"tier": "fast"}';
+    metadata.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast" });
+  });
+
   it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();

@@ -31,4 +31,5 @@ export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
   "generation_presets.*.max_tokens": "Max tokens",
   "generation_presets.*.temperature": "Temperature",
   "generation_presets.*.stop_sequences": "Stop sequences",
+  "generation_presets.*.metadata": "Metadata",
 };
