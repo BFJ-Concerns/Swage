@@ -323,8 +323,11 @@ field is refused before saving.
 
 ### Resolution order
 
-When a tool call is attempted, `check_permission` evaluates the resolved
-permission config in a fixed order:
+With [permission bypass](#permission-bypass) off, the dispatcher combines
+the turn's deny list with the gateway's startup deny list. To clear a
+startup denial, remove it from the configuration and restart the gateway.
+A Settings save or an override for a topic or agent is insufficient on its
+own. The dispatcher checks permissions in this order:
 
 1. **Deny list.** If the tool appears in `deny`, the call is rejected
    outright — deny always wins.
@@ -669,10 +672,13 @@ answer covers the directory you were asked about and everything inside it,
 for commands the agent runs in the sandbox as well as for its file tools,
 with two limits. A private place inside it (Swage's own data root, or a
 store of keys and credentials) is asked about on its own; allowing that
-place itself opens it. And it never writes through a folder attached
-read-only: commands and file tools alike can only read there. A question
-about a single file outside the granted locations asks about the folder
-that holds it, so allowing it allows that whole folder; a private file the
+place itself opens it. A read-only attachment blocks a remembered write
+grant where that attachment governs the path, even when the attachment is
+untrusted. Swage checks the deepest covering attachment that is trusted or
+read-only. A more specific trusted writable attachment can grant writes
+inside its own folder. A question about a single file outside the granted
+locations asks about the folder that holds it, so allowing it allows that
+whole folder; a private file the
 folder's answer would not open, such as `~/.netrc`, is asked about by its
 own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.

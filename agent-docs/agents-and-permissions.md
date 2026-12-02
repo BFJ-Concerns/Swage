@@ -316,8 +316,11 @@ turn's normal rules.
 
 ### Resolution order
 
-`check_permission` (`swage-tool/src/permission.rs`) evaluates in strict
-order:
+With permission bypass off, the dispatcher unions the resolved turn's
+`deny` list with the startup `deny` list. A Settings save or scoped
+override cannot clear a startup entry. Remove it from startup
+configuration and restart the gateway. `check_permission`
+(`swage-tool/src/permission.rs`) evaluates in this order:
 
 1. **Deny wins.** If the tool is in `deny`, return `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
@@ -669,8 +672,9 @@ location is resolved as the file tools resolve it
 (`grant_remembered_locations`, through
 `swage_tool::filesystem_authority::FilesystemAuthority`): mounted for
 reading, and writable only where a write answer or writable attachment
-reaches it and no read-only attachment at least as specific holds it; an
-answer for a parent never reopens a masked place inside it, while one naming
+reaches it and no read-only attachment at least as specific holds it. A
+deeper trusted writable attachment can grant writes inside a read-only
+parent. An answer for a parent never reopens a masked place inside it, while one naming
 the masked place does; a placed worker takes none. Every read-only
 attachment, trusted or not, inside a writable mount is then mounted
 read-only over it (`hold_read_only_attachments`), as the file tools refuse

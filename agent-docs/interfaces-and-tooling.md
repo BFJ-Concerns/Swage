@@ -572,6 +572,27 @@ instances. Each surface belongs to one session (`session_id` on
 `GET/POST /api/sessions/{session_id}/surfaces` list and create a session's
 surfaces.
 
+### Module maintenance
+
+Read the module and its `revision` from `GET /api/surfaces/{surface_id}`.
+Write through `POST /api/surfaces/{surface_id}/modules` with
+`WriteSurfaceModuleRequest`.
+
+- To append, send `{source}`. The default `kind` is `document`.
+- To replace, send `{module_id, source, expected_revision}`. Set
+  `expected_revision` to the revision you read. The server requires it
+  when replacing an existing module.
+- A successful write returns `{outcome: "written", module}`. If the
+  revision changed, the server returns `{outcome: "stale", current}`
+  without applying the edit. Review `current` before deciding whether to
+  write again using `current.revision`.
+
+Move a module with `POST /api/surfaces/{surface_id}/modules/{module_id}/position`
+and `{position}`. Position 0 is first and a position past the end moves
+it to the end. The response is the reordered surface. Use
+`DELETE /api/surfaces/{surface_id}/modules/{module_id}` to remove a module
+and its notes. The response gives `deleted` and `annotations_removed`.
+
 ### The shared library
 
 `POST /api/surfaces/{surface_id}/save` (`SaveSurfaceToLibraryRequest`: `name`,
@@ -623,14 +644,20 @@ door, removal is available and adding a surface requires an open session.
 Annotations are notes hung on individual modules of a surface, anchored at
 module grain — there is no per-surface or intra-module positioning.
 `CreateSurfaceAnnotationRequest` takes `module_id`, `body`, and optional
-`tags`. `UpdateSurfaceAnnotationRequest` replaces body and tags together; the
-displaced text survives in the surface's provenance trail.
+`tags` for `POST /api/surfaces/{surface_id}/annotations`. To update,
+send `{body, tags?}` to `POST /api/surface-annotations/{annotation_id}`.
+The update replaces both fields, with omitted `tags` defaulting to an
+empty list. The displaced text survives in the surface's provenance trail.
 
-Deleting an annotation returns `DeleteSurfaceAnnotationResponse { deleted:
-true }` and removes the live annotation. The `surface_annotation_deleted`
-audit event retains `prior_body` and `prior_tags`. The surfaces pane
-(`SurfacesPane.svelte`) exposes create, update
-(`store.updateAnnotation` → `PUT /api/surface-annotations/{id}`) and delete.
+To close a note and keep it in the record, send
+`POST /api/surfaces/{surface_id}/annotations/{annotation_id}/resolve`
+without a body. It returns `SurfaceAnnotationView` with `resolved_at` set.
+The working view hides resolved notes.
+
+`DELETE /api/surface-annotations/{annotation_id}` removes the live
+annotation and returns `{deleted: true}`. The
+`surface_annotation_deleted` audit event retains `prior_body` and
+`prior_tags`.
 
 ### Surface addresses
 
@@ -666,7 +693,7 @@ target kinds:
 |---|---|---|
 | `channel` | `integration`, `account`, `conversation` | An external channel (Telegram). The development `dev_dm`/`dev_thread` integrations send nothing and record `not_sent` |
 | `local_storage` | — | The gateway's local store, as a log record |
-| `surface` | `surface_id` | A surface owned by the continuing session (schedules) or by a session in the run's topic (workflows) |
+| `surface` | `surface_id` | For a workflow, a surface owned by a session in the run's topic. For a schedule, a surface owned by the session it continues. A fresh-session schedule cannot target an existing surface. |
 | `webhook` | `url` | An HTTP endpoint |
 
 `store_local_output` on the routing request adds a `local_storage` target

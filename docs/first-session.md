@@ -74,9 +74,9 @@ The attachment appears in the list, showing the directory path and a trust
 indicator and configured read/write access. Unless you selected trust
 during attachment, the workspace is untrusted; its configured permissions
 activate only when it is trusted. An untrusted attachment grants no file
-access and does not load its `AGENTS.md`, but a read-only attachment stays
-read-only even while untrusted: nothing else, such as a remembered location
-answer, can write inside it.
+access or load its `AGENTS.md`. A read-only attachment still blocks
+writes unless a more specific trusted writable attachment governs the
+path. A remembered answer cannot override the read-only restriction.
 
 ## Trust the workspace
 

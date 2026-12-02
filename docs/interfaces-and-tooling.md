@@ -541,6 +541,17 @@ above the module, so repeated deliveries read apart, and a module written
 by hand carries none. A run that refreshes a standing module records the
 new delivery; an edit by hand keeps the one the module has.
 
+### Edit, move or delete a module
+
+Open the surface in the surfaces pane. On a document module, click
+**Edit**, change the text and click **Save**. If the module changed while
+you were editing, the pane shows the current version. Review it, then
+choose **Keep the current version** or **Replace it with my edit**.
+
+Click **Move up** or **Move down** to reorder a module. **Delete** removes
+the module and its notes from the surface. Their content remains in the
+surface's provenance trail.
+
 ### The shared library
 
 Either party can preserve a useful surface in the shared library, giving it a
@@ -589,9 +600,11 @@ user or an agent — reaches every open catalogue live, without a reload.
 Annotations are notes attached to individual modules of a surface. Each note
 carries a body and optional tags. Updating an annotation replaces its body
 and tags together; the prior text is preserved in the surface's provenance
-trail. **Remove** deletes the live annotation. The audit event for the
-deletion retains its prior body and tags. The surfaces pane has **Add note**
-on each module and **Edit** and **Remove** on each note.
+trail. In the surfaces pane, use **Add note** on a module or **Edit**
+on an existing note. When a note has been addressed, click **Resolve**
+to hide it from the working view and retain it in the surface's record.
+**Remove** deletes the live annotation. The deletion audit event retains
+its prior body and tags.
 
 ### Surface addresses
 
@@ -625,9 +638,13 @@ A run's output can be routed to one or more destinations. The four target
 kinds are: an external channel (Telegram; the development DM and thread
 channels accept a target but send nothing, recording each delivery as not
 sent), the gateway's
-local store (as a log record), a surface owned by a session in the run's
-topic, and a webhook URL. Setting `store_local_output` on the routing request adds a
-local-storage target alongside any explicit targets. When sending a schedule
+local store (as a log record), a surface, and a webhook URL. A workflow
+can target a surface owned by a session in its topic. A schedule can
+target a surface only if it continues the session that owns it. A schedule
+that starts a fresh session cannot target an existing surface.
+
+Set `store_local_output` on the routing request to add a local-storage
+target alongside any explicit targets. When sending a schedule
 routing object through the API, set `deliver_to_origin: false`. The API
 defaults it to `true`, and a schedule has no originating channel. The
 `schedule` tool defaults this field to `false`.

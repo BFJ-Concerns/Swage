@@ -84,9 +84,11 @@ attachment the topic's default.
 
 Trust enables the configured grants and workspace guidance for later
 turns. An untrusted attachment grants no file access and contributes no
-`AGENTS.md`. Its read-only restriction still applies. Revocation keeps the
-access mode and attachment. Detach clears active references to it. Later
-turns use the remaining default attachment if eligible, or session scratch
+`AGENTS.md`. A read-only attachment still blocks writes where it governs
+the path. A deeper trusted writable attachment can grant writes inside
+its own root. Revocation keeps the access mode and attachment. Detach
+clears active references to it. Later turns use the remaining default
+attachment if eligible, or session scratch
 if none is eligible. A running turn whose working attachment is revoked or
 detached has its next sandboxed command refused.
 
