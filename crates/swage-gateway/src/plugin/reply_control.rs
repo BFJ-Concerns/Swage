@@ -492,6 +492,10 @@ impl PluginHost for ReplyControlHost {
     fn log(&self, message: &str) {
         tracing::info!(plugin = %self.action.lifetime.plugin, "{message}");
     }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.action.lifetime.execution_token())
+    }
 }
 
 #[cfg(test)]

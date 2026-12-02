@@ -126,6 +126,17 @@ impl InvocationLifetime {
         })?
     }
 
+    /// Hold the invocation open for work that settles off the effect path —
+    /// a call the handler awaits directly, whose account may be written
+    /// after the handler is gone. `finish` and the gateway drain wait for
+    /// every ticket to drop.
+    pub fn settlement_ticket(&self) -> SettlementTicket {
+        SettlementTicket {
+            _effect: self.effects.token(),
+            _admission: self.admission.clone(),
+        }
+    }
+
     /// A child for an execution engine or wait that accepts a cancellation token.
     pub fn execution_token(&self) -> CancellationToken {
         self.stop.child_token()
@@ -139,6 +150,13 @@ impl InvocationLifetime {
         self.effects.wait().await;
         self.interruption()
     }
+}
+
+/// Keeps an invocation's settlement open; see
+/// [`InvocationLifetime::settlement_ticket`].
+pub(crate) struct SettlementTicket {
+    _effect: TaskTrackerToken,
+    _admission: TaskTrackerToken,
 }
 
 pub(crate) struct InvocationCall {
@@ -168,7 +186,7 @@ pub(crate) trait InvocationEffect: Send + 'static {
     ) -> Result<(), HostCallFailure>;
 }
 
-fn interrupted(message: &str) -> HostCallFailure {
+pub(crate) fn interrupted(message: &str) -> HostCallFailure {
     HostCallFailure {
         name: "InterruptedError".into(),
         message: message.into(),

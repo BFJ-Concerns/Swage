@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use swage_storage::ApprovalStore;
 use swage_storage::model::{NewThread, NewToolCall, NewTurn, TurnState};
 use swage_storage::store::{AuditStore, MessageStore, ThreadStore, ToolCallStore, TurnStore};
 use uuid::Uuid;
@@ -333,8 +334,8 @@ async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::test
 }
 
 /// A question that runs out under the interrupt policy ends the action as
-/// it would end a turn: a handler that catches the failed call runs nothing
-/// more, and the action is recorded interrupted, not succeeded.
+/// it would end a turn: the handler that would catch the failed call is
+/// ended with it, and the action is recorded interrupted, not succeeded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
     let mut config = swage_config::ResolvedConfig::default();
@@ -361,17 +362,17 @@ async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
     assert!(
         !events
             .iter()
-            .any(|event| event.event_kind == "plugin_completion"
-                && event.metadata["outcome"] != "interrupted"),
+            .any(|event| event.event_kind == "plugin_completion"),
         "a caught failure cannot reach the model after an interrupt"
     );
-    let read = invoked.metadata["tool_calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|call| call["tool"] == "file_read")
-        .expect("the refused read is in the account");
-    assert_eq!(read["status"], "error");
+    assert!(
+        !invoked.metadata["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|call| call["tool"] == "file_read"),
+        "the handler ended with the interrupt, before its read"
+    );
     assert!(
         !events
             .iter()
@@ -897,4 +898,147 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
     })
     .await;
     assert!(settled.is_ok(), "the call's settlement is written");
+}
+
+/// A Python program whose call is interrupted — its location question ran
+/// out under the interrupt policy — is ended with the action: catching the
+/// failure buys it nothing, and nothing it would do afterwards happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval.clear();
+    config.tools.python_execute.require_sandbox = false;
+    config.hitl.timeout = Some(1);
+    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-tools",
+            manifest: TOOLS_MANIFEST,
+            script: TOOLS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    let outside = tempfile::tempdir().unwrap();
+    let asked = outside.path().join("asked.txt");
+    let marker = tempfile::tempdir().unwrap();
+    let after = marker.path().join("after.txt");
+    let program = format!(
+        "import time\n\
+         try:\n    swage.write_file({asked:?}, 'x')\n\
+         except swage.ToolError:\n    pass\n\
+         time.sleep(1)\n\
+         open({after:?}, 'w').write('ran on')\n\
+         print('carried on')",
+        asked = asked.to_str().unwrap(),
+        after = after.to_str().unwrap(),
+    );
+    let error = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program)),
+    )
+    .await
+    .expect_err("the interrupt ends the action");
+    assert!(
+        matches!(&error, ReplyControlError::Failed(message) if message.contains("interrupted")),
+        "{error}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!after.exists(), "the program ran on after the interrupt");
+    assert!(!asked.exists());
+
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    let program_call = invoked.metadata["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["tool"] == "python_execute")
+        .expect("the program's call is in the account")
+        .clone();
+    assert_eq!(program_call["status"], "error");
+    assert!(
+        events.iter().any(|event| {
+            event.event_kind == "plugin_reply_control_call_settled"
+                && event.metadata["call_id"] == program_call["call_id"]
+                && event.metadata["status"] == "error"
+        }),
+        "the program's call is settled before the action's account"
+    );
+}
+
+/// A question with no timer does not hold a gateway shutdown open: the
+/// shutdown ends the action, the question is expired and its listeners
+/// told, and the drain completes with the action's account written.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "write_then_read", 1, None);
+    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (approval_id, _, _, _) = super::tests::next_question(&mut listened).await;
+    let question = fixture
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        question.timeout_at.is_none(),
+        "the question waits until answered"
+    );
+
+    fixture.state.plugin_invocations.stop();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.state.plugin_invocations.drained(),
+    )
+    .await
+    .expect("shutdown drains the waiting action");
+
+    let error = pressed.await.unwrap().expect_err("the action was stopped");
+    assert!(
+        matches!(&error, ReplyControlError::Failed(message) if message.contains("shutting down")),
+        "{error}"
+    );
+    let question = fixture
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Expired);
+    let mut told = false;
+    while let Ok(event) = listened.try_recv() {
+        told |= matches!(
+            event,
+            crate::websocket::ServerEvent::ApprovalExpired { approval_id: expired, .. }
+                if expired == approval_id
+        );
+    }
+    assert!(told, "the listeners are told the question ended");
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account is written before the drain ends");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_kind == "plugin_completion"),
+        "the stopped handler reaches nothing more"
+    );
 }

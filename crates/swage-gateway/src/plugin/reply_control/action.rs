@@ -13,6 +13,7 @@ use swage_protocol::client::{
 };
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 
+use crate::plugin::invocation::{EffectError, InvocationCall, InvocationEffect};
 use crate::websocket::ServerEvent;
 use swage_tool::output::ToolOutput;
 use uuid::Uuid;
@@ -78,6 +79,9 @@ impl ReplyAction {
         F: Future<Output = Result<ToolOutput, HostCallFailure>>,
     {
         let call_id = format!("{}:{}", self.reference.invocation_id, Uuid::new_v4());
+        // The action is not over until this call is on the record, even
+        // where the handler awaiting it is terminated first.
+        let mut ticket = Some(self.lifetime.settlement_ticket());
         if let Some(reason) = self.lifetime.interruption() {
             let message = format!("'{tool}' was not run: {reason}");
             self.calls
@@ -121,7 +125,7 @@ impl ReplyAction {
                 // Dropped part-way — the execution running the call ended
                 // first — the call is still settled and accounted for.
                 let mut unfinished = UnfinishedCall {
-                    finished: false,
+                    ticket: ticket.take(),
                     action: self,
                     storage,
                     call_id: &call_id,
@@ -129,8 +133,23 @@ impl ReplyAction {
                     tool,
                     arguments,
                 };
-                let outcome = dispatch(call_id.clone()).await;
-                unfinished.finished = true;
+                // A stopped action stops its calls where they are: a Python
+                // program is ended with its worker, a waiting question is
+                // settled, and the call is accounted as not finished.
+                let stop = self.lifetime.execution_token();
+                let outcome = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => Err(HostCallFailure {
+                        name: "InterruptedError".into(),
+                        message: format!(
+                            "'{tool}' did not finish: {}",
+                            self.lifetime.interruption().unwrap_or("the action ended")
+                        ),
+                    }),
+                    outcome = dispatch(call_id.clone()) => outcome,
+                };
+                // Settled below, while the ticket is still held.
+                ticket = unfinished.ticket.take();
                 outcome
             }
             Err(error) => Err(HostCallFailure {
@@ -183,6 +202,7 @@ impl ReplyAction {
                 status: if error.is_some() { "error" } else { "success" },
                 result: result.clone(),
             });
+        drop(ticket);
         match error {
             Some(error) => Err(error),
             None => Ok(result),
@@ -229,8 +249,9 @@ impl ReplyAction {
 /// call joins the action's account as an error and its settlement is
 /// written, so no started call is left without an outcome.
 struct UnfinishedCall<'a> {
-    /// Set once the dispatch returns; the call is then settled as usual.
-    finished: bool,
+    /// Held until the dispatch returns, when the call is settled as usual;
+    /// still held at drop, it keeps the action open for the settlement.
+    ticket: Option<crate::plugin::invocation::SettlementTicket>,
     action: &'a ReplyAction,
     storage: &'a Arc<dyn Storage>,
     call_id: &'a str,
@@ -241,9 +262,9 @@ struct UnfinishedCall<'a> {
 
 impl Drop for UnfinishedCall<'_> {
     fn drop(&mut self) {
-        if self.finished {
+        let Some(ticket) = self.ticket.take() else {
             return;
-        }
+        };
         let result = Value::String(format!(
             "'{}' did not finish: what was running it ended first",
             self.tool
@@ -270,63 +291,12 @@ impl Drop for UnfinishedCall<'_> {
         let storage = Arc::clone(self.storage);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                let _ticket = ticket;
                 if let Err(error) = storage.create_audit_event(settlement).await {
                     tracing::warn!(%error, "cannot record the end of an unfinished reply action call");
                 }
             });
         }
-    }
-}
-
-/// A question of the action still waiting for its answer. Dropped so — the
-/// execution that asked it ended first — the question is expired and its
-/// listeners told, so it is not left waiting with nothing to answer.
-struct WaitingQuestion {
-    /// Set once the question's row is settled by its answer or its timer.
-    settled: bool,
-    state: crate::state::AppState,
-    approval_id: Uuid,
-    session_id: Uuid,
-    timeout_policy: String,
-}
-
-impl Drop for WaitingQuestion {
-    fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let (state, approval_id, session_id, timeout_policy) = (
-            self.state.clone(),
-            self.approval_id,
-            self.session_id,
-            std::mem::take(&mut self.timeout_policy),
-        );
-        runtime.spawn(async move {
-            if let Err(error) = state
-                .storage
-                .update_approval_state(
-                    approval_id,
-                    swage_storage::ApprovalState::Expired,
-                    Some("what asked the question ended before it was answered"),
-                )
-                .await
-            {
-                tracing::warn!(%approval_id, %error, "cannot expire an abandoned reply action question");
-            }
-            state
-                .send_to_session(
-                    session_id,
-                    &ServerEvent::ApprovalExpired {
-                        approval_id,
-                        timeout_policy,
-                    },
-                )
-                .await;
-            crate::service::announce_session_updated(&state.broadcast, session_id);
-        });
     }
 }
 
@@ -471,11 +441,18 @@ impl ReplyAction {
                     },
                 )
                 .await
-                .map_err(|error| {
-                    refuse(
+                .map_err(|failure| match self.lifetime.interruption() {
+                    Some(reason) => refuse(
+                        "InterruptedError",
+                        format!("'{name}' was not run: {reason}"),
+                    ),
+                    None => refuse(
                         "HostUnavailableError",
-                        format!("'{name}' was not run: its question could not be asked ({error})"),
-                    )
+                        format!(
+                            "'{name}' was not run: its question could not be asked ({})",
+                            failure.message
+                        ),
+                    ),
                 })?;
             match answer {
                 ActionAnswer::Allowed => match location {
@@ -505,7 +482,7 @@ impl ReplyAction {
         &self,
         state: &crate::state::AppState,
         question: ActionQuestion<'_>,
-    ) -> Result<ActionAnswer, swage_core::StorageError> {
+    ) -> Result<ActionAnswer, HostCallFailure> {
         let session_id = self.place.session_id;
         // A location's remembered answers are the shared filesystem
         // authority's to weigh (`dispatch_asking`): an answer for a place
@@ -518,10 +495,91 @@ impl ReplyAction {
             return Ok(ActionAnswer::Allowed);
         }
         let offered = question.subject.offered_scopes(&self.place);
-        let timeout_at = question.timer.as_ref().and_then(|timer| {
+        let timeout_policy = question
+            .timer
+            .as_ref()
+            .map(|timer| timer.policy.clone())
+            .unwrap_or_default();
+        // The wait is an effect of the action's invocation: an interrupted
+        // or stopped action, or a gateway shutting down, ends it and settles
+        // the stored question, as the question's answer or timer would.
+        let waited = self
+            .lifetime
+            .effect(QuestionWait {
+                state: state.clone(),
+                owner: self.reference,
+                session_id,
+                agent_id: question.agent_id.to_owned(),
+                subject: question.subject,
+                offered,
+                tool_name: question.tool_name,
+                tool_arguments: question.tool_arguments,
+                prompt: question.prompt,
+                context: json!({ "plugin": self.lifetime.plugin }),
+                timer: question.timer,
+                open: None,
+            })
+            .await?;
+        Ok(match waited {
+            Waited::Answered(decision) if decision.is_approved() => ActionAnswer::Allowed,
+            Waited::Answered(decision) => ActionAnswer::Refused(match decision.reason {
+                Some(reason) => format!("the person declined: {reason}"),
+                None => "the person declined".to_owned(),
+            }),
+            Waited::Lapsed => {
+                let reason = "the question was not answered in time".to_owned();
+                // Under the interrupt policy a lapsed question ends the whole
+                // action, as it ends a turn; under reject only this call fails.
+                if timeout_policy == swage_core::ApprovalTimeoutPolicy::Interrupt {
+                    self.lifetime
+                        .interrupt(format!("the action was interrupted: {reason}"));
+                }
+                ActionAnswer::Refused(reason)
+            }
+        })
+    }
+}
+
+/// How an action's question ended while the action still ran.
+enum Waited {
+    Answered(swage_agent::ApprovalDecision),
+    /// Its timer ran out.
+    Lapsed,
+}
+
+/// An action's question, from being stored and offered to its settlement.
+struct QuestionWait {
+    state: crate::state::AppState,
+    owner: ReplyActionRef,
+    session_id: Uuid,
+    agent_id: String,
+    subject: QuestionSubject,
+    offered: Vec<swage_protocol::client::question::AnswerScope>,
+    tool_name: Option<String>,
+    tool_arguments: Option<Value>,
+    prompt: String,
+    context: Value,
+    timer: Option<swage_core::QuestionTimer>,
+    /// The stored question and its timeout policy while it waits; taken
+    /// once its answer or timer has settled it.
+    open: Option<(Uuid, String)>,
+}
+
+#[async_trait::async_trait]
+impl InvocationEffect for QuestionWait {
+    type Output = Waited;
+
+    async fn run(&mut self, _call: &InvocationCall) -> Result<Waited, HostCallFailure> {
+        let unrecorded = |error: swage_core::StorageError| HostCallFailure {
+            name: "HostUnavailableError".into(),
+            message: error.to_string(),
+        };
+        let state = self.state.clone();
+        let session_id = self.session_id;
+        let timeout_at = self.timer.as_ref().and_then(|timer| {
             chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
         });
-        let timeout_policy = question
+        let timeout_policy = self
             .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
@@ -529,26 +587,21 @@ impl ReplyAction {
         let approval = state
             .storage
             .create_approval(NewApprovalRequest {
-                owner: QuestionOwner::ReplyAction(self.reference),
-                agent_id: question.agent_id.to_owned(),
-                subject: question.subject.clone(),
-                offered: offered.clone(),
-                tool_name: question.tool_name.clone(),
-                tool_arguments: question.tool_arguments.clone(),
+                owner: QuestionOwner::ReplyAction(self.owner),
+                agent_id: self.agent_id.clone(),
+                subject: self.subject.clone(),
+                offered: self.offered.clone(),
+                tool_name: self.tool_name.clone(),
+                tool_arguments: self.tool_arguments.clone(),
                 hook_name: None,
-                prompt: question.prompt.clone(),
-                context: Some(json!({ "plugin": self.lifetime.plugin })),
+                prompt: self.prompt.clone(),
+                context: Some(self.context.clone()),
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
             })
-            .await?;
-        let mut waiting = WaitingQuestion {
-            settled: false,
-            state: state.clone(),
-            approval_id: approval.id,
-            session_id,
-            timeout_policy: timeout_policy.to_string(),
-        };
+            .await
+            .map_err(unrecorded)?;
+        self.open = Some((approval.id, timeout_policy.to_string()));
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
         let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
             approval.id,
@@ -561,11 +614,11 @@ impl ReplyAction {
                     approval_id: approval.id,
                     owner: approval.owner,
                     agent_id: approval.agent_id.clone(),
-                    subject: question.subject,
-                    offered,
-                    tool_name: question.tool_name,
-                    tool_arguments: question.tool_arguments,
-                    prompt: question.prompt,
+                    subject: self.subject.clone(),
+                    offered: self.offered.clone(),
+                    tool_name: self.tool_name.clone(),
+                    tool_arguments: self.tool_arguments.clone(),
+                    prompt: self.prompt.clone(),
                     context: approval.context.clone(),
                     timeout_at: timeout_at.map(|at| at.to_rfc3339()),
                     timeout_policy: timeout_policy.to_string(),
@@ -574,39 +627,37 @@ impl ReplyAction {
             .await;
         crate::service::announce_session_updated(&state.broadcast, session_id);
 
+        let after = self.timer.as_ref().map(|timer| timer.after);
         let decision = tokio::select! {
             decision = decision_rx => decision.ok(),
             () = async {
-                match &question.timer {
-                    Some(timer) => tokio::time::sleep(timer.after).await,
+                match after {
+                    Some(after) => tokio::time::sleep(after).await,
                     None => std::future::pending().await,
                 }
             } => None,
         };
-        let answer = match decision {
+        let waited = match decision {
             // The decision route settled the row and kept any remembered
             // answer before handing the decision over.
             Some(decision) => {
-                waiting.settled = true;
-                let approved = decision.is_approved();
+                self.open = None;
                 state
                     .send_to_session(
                         session_id,
                         &ServerEvent::ApprovalConfirmed {
                             approval_id: approval.id,
-                            decision: if approved { "approved" } else { "rejected" }.to_owned(),
+                            decision: if decision.is_approved() {
+                                "approved"
+                            } else {
+                                "rejected"
+                            }
+                            .to_owned(),
                             reason: decision.reason.clone(),
                         },
                     )
                     .await;
-                if approved {
-                    ActionAnswer::Allowed
-                } else {
-                    ActionAnswer::Refused(match decision.reason {
-                        Some(reason) => format!("the person declined: {reason}"),
-                        None => "the person declined".to_owned(),
-                    })
-                }
+                Waited::Answered(decision)
             }
             None => {
                 state
@@ -616,8 +667,9 @@ impl ReplyAction {
                         swage_storage::ApprovalState::Expired,
                         Some("approval timed out"),
                     )
-                    .await?;
-                waiting.settled = true;
+                    .await
+                    .map_err(unrecorded)?;
+                self.open = None;
                 state
                     .send_to_session(
                         session_id,
@@ -627,18 +679,47 @@ impl ReplyAction {
                         },
                     )
                     .await;
-                let reason = "the question was not answered in time".to_owned();
-                // Under the interrupt policy a lapsed question ends the whole
-                // action, as it ends a turn; under reject only this call fails.
-                if timeout_policy == swage_core::ApprovalTimeoutPolicy::Interrupt {
-                    self.lifetime
-                        .interrupt(format!("the action was interrupted: {reason}"));
-                }
-                ActionAnswer::Refused(reason)
+                Waited::Lapsed
             }
         };
         crate::service::announce_session_updated(&state.broadcast, session_id);
-        Ok(answer)
+        Ok(waited)
+    }
+
+    /// A question still open here was neither answered nor timed out: what
+    /// asked it ended first. It is expired and its listeners told, so it is
+    /// not left offered with nothing to answer it.
+    async fn settle(
+        &mut self,
+        _call: &InvocationCall,
+        _result: &Result<Waited, EffectError>,
+    ) -> Result<(), HostCallFailure> {
+        let Some((approval_id, timeout_policy)) = self.open.take() else {
+            return Ok(());
+        };
+        let state = &self.state;
+        if let Err(error) = state
+            .storage
+            .update_approval_state(
+                approval_id,
+                swage_storage::ApprovalState::Expired,
+                Some("what asked the question ended before it was answered"),
+            )
+            .await
+        {
+            tracing::warn!(%approval_id, %error, "cannot expire an ended reply action's question");
+        }
+        state
+            .send_to_session(
+                self.session_id,
+                &ServerEvent::ApprovalExpired {
+                    approval_id,
+                    timeout_policy,
+                },
+            )
+            .await;
+        crate::service::announce_session_updated(&state.broadcast, self.session_id);
+        Ok(())
     }
 }
 
