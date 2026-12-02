@@ -320,11 +320,13 @@ pub struct ToolRuntimeSettings {
     pub search: Option<SearchProviderConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalTimeoutPolicy {
-    Reject,
-    Interrupt,
+super::settings_section::settings_choice! {
+    #[derive(Default)]
+    pub enum ApprovalTimeoutPolicy {
+        #[default]
+        Reject => "reject",
+        Interrupt => "interrupt",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -536,19 +538,21 @@ pub struct ObservabilityConfig {
     pub force_on: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferMode {
-    None,
-    Explicit,
-    Summary,
+super::settings_section::settings_choice! {
+    #[derive(Default)]
+    pub enum ContextTransferMode {
+        #[default]
+        None => "none",
+        Explicit => "explicit",
+        Summary => "summary",
+    }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferField {
-    System,
-    User,
-    Assistant,
+super::settings_section::settings_choice! {
+    pub enum ContextTransferField {
+        System => "system",
+        User => "user",
+        Assistant => "assistant",
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
