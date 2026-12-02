@@ -207,7 +207,7 @@ async fn handle_inbound(
             ..routing.clone()
         },
     )?;
-    let result = if state.active_turns.lock().await.contains_key(&session_id)
+    let result = if state.turn_ownership.session(session_id).is_held().await
         || crate::turn_queue::has_queued_input(state, session_id).await?
     {
         Err(GatewayError::TurnInProgress { session_id })
@@ -627,8 +627,7 @@ async fn run_channel_turn(
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         crate::turn::TurnAttendance::Unattended,
     ))
     .await?;
@@ -1068,10 +1067,8 @@ mod tests {
             );
         }
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session_id, tokio_util::sync::CancellationToken::new());
+            .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+            .await;
         let dm = handle_dev_dm_inbound(
             &state,
             DevDmInboundRequest {
@@ -1242,10 +1239,8 @@ mod tests {
             .await
             .unwrap();
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session, tokio_util::sync::CancellationToken::new());
+            .occupy_session(session, tokio_util::sync::CancellationToken::new())
+            .await;
         let mut inbox = Vec::new();
         for (conversation, content) in [("one", "hello"), ("two", "BLOCK this")] {
             state
@@ -1292,7 +1287,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        state.active_turns.lock().await.remove(&session);
+        state.vacate_session(session).await;
         let ran = crate::turn_queue::drain_queue(&state, session)
             .await
             .unwrap()
@@ -1384,10 +1379,8 @@ mod tests {
             .await
             .unwrap();
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session, tokio_util::sync::CancellationToken::new());
+            .occupy_session(session, tokio_util::sync::CancellationToken::new())
+            .await;
         for conversation in ["one", "two"] {
             state
                 .storage
@@ -1432,7 +1425,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        state.active_turns.lock().await.remove(&session);
+        state.vacate_session(session).await;
         crate::turn_queue::drain_queue(&state, session)
             .await
             .unwrap();
@@ -1513,10 +1506,8 @@ mod tests {
             .await
             .unwrap();
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session, tokio_util::sync::CancellationToken::new());
+            .occupy_session(session, tokio_util::sync::CancellationToken::new())
+            .await;
         state
             .storage
             .ingest_channel_inbound(

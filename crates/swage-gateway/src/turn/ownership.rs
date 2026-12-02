@@ -13,6 +13,15 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(crate) struct TurnOwnership {
     sessions: IndexLock<HashMap<Uuid, Weak<Mutex<Slot>>>>,
+    /// Sessions a test holds as a running turn would (`AppState::occupy_session`).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    occupied: tokio::sync::Mutex<HashMap<Uuid, OwnedTurn>>,
+}
+
+/// A turn holding its session, as shutdown and the session listings see it.
+pub(crate) struct HeldTurn {
+    pub session_id: Uuid,
+    pub token: CancellationToken,
 }
 
 impl TurnOwnership {
@@ -29,16 +38,53 @@ impl TurnOwnership {
             });
         SessionTurns { id, slot }
     }
+
+    /// Every session whose turn is running or still delivering its ending.
+    pub async fn held(&self) -> Vec<HeldTurn> {
+        let slots: Vec<(Uuid, Arc<Mutex<Slot>>)> = self
+            .sessions
+            .lock()
+            .expect("turn ownership index poisoned")
+            .iter()
+            .filter_map(|(id, slot)| slot.upgrade().map(|slot| (*id, slot)))
+            .collect();
+        let mut held = Vec::new();
+        for (session_id, slot) in slots {
+            if let Slot::Running { token, .. } | Slot::Ending { token, .. } = &*slot.lock().await {
+                held.push(HeldTurn {
+                    session_id,
+                    token: token.clone(),
+                });
+            }
+        }
+        held
+    }
+
+    /// The sessions `held` lists, by id.
+    pub async fn held_sessions(&self) -> std::collections::HashSet<Uuid> {
+        self.held()
+            .await
+            .into_iter()
+            .map(|held| held.session_id)
+            .collect()
+    }
 }
 
 enum Slot {
+    /// Free, naming the turn that last released it: only that turn's
+    /// drain permission may claim it before anything else does.
     Available(Option<Uuid>),
     Running {
         turn_id: Uuid,
         token: CancellationToken,
         stop_requested: bool,
     },
-    Ending,
+    /// The owner has chosen its terminal state and is delivering it. Stop
+    /// is no longer acknowledged; the session is not yet free.
+    Ending {
+        turn_id: Uuid,
+        token: CancellationToken,
+    },
 }
 
 #[derive(Clone)]
@@ -74,6 +120,38 @@ impl SessionTurns {
         token.cancel();
         Some(*turn_id)
     }
+
+    /// Whether a turn holds this session, running or delivering its ending.
+    pub async fn is_held(&self) -> bool {
+        !matches!(*self.slot.lock().await, Slot::Available(_))
+    }
+
+    /// Choose the terminal state `turn_id` records. While that turn holds
+    /// the session, an acknowledged Stop turns any ending but a shutdown's
+    /// interruption into cancellation, and from here on Stop is refused.
+    /// A turn that does not hold the session records what it proposed.
+    pub async fn conclude(&self, turn_id: Uuid, proposed: TurnState) -> TurnState {
+        let mut slot = self.slot.lock().await;
+        match &*slot {
+            Slot::Running {
+                turn_id: running,
+                token,
+                stop_requested,
+            } if *running == turn_id => {
+                let state = if *stop_requested && proposed != TurnState::Interrupted {
+                    TurnState::Cancelled
+                } else {
+                    proposed
+                };
+                *slot = Slot::Ending {
+                    turn_id,
+                    token: token.clone(),
+                };
+                state
+            }
+            _ => proposed,
+        }
+    }
 }
 
 pub(crate) struct TurnClaim {
@@ -96,23 +174,20 @@ impl TurnClaim {
             session: self.session,
             turn_id,
             token,
+            released: false,
         }
     }
 }
 
 /// Unique authority to settle the claimed turn. Its token is shared with
 /// execution and shutdown, while only a person's Stop sets stop_requested.
+/// An owner dropped without releasing — its task panicked or was dropped —
+/// frees the session without draining its queue.
 pub(crate) struct OwnedTurn {
     session: SessionTurns,
     turn_id: Uuid,
     token: CancellationToken,
-}
-
-/// Identity and state used for both the terminal write and its live events.
-pub(crate) struct TurnEnding {
-    pub session_id: Uuid,
-    pub turn_id: Uuid,
-    pub state: TurnState,
+    released: bool,
 }
 
 impl OwnedTurn {
@@ -120,44 +195,105 @@ impl OwnedTurn {
         self.turn_id
     }
 
+    pub fn session_id(&self) -> Uuid {
+        self.session.id
+    }
+
     pub fn cancellation(&self) -> &CancellationToken {
         &self.token
     }
 
-    /// Decide the ending before its first terminal write. Deliver all of its
-    /// events inside publish. Once they reach listeners, a new submission can
-    /// claim the session even while the old turn is still observing turn_end.
-    pub async fn finish<E>(
-        self,
-        proposed: TurnState,
-        publish: impl AsyncFnOnce(TurnEnding) -> Result<(), E>,
-    ) -> Result<Option<DrainPermission>, E> {
-        assert!(proposed.is_terminal());
-        let state = {
-            let mut slot = self.session.slot.lock().await;
-            let Slot::Running { stop_requested, .. } = *slot else {
-                unreachable!("only the owner can finish its turn")
-            };
-            *slot = Slot::Ending;
-            if stop_requested && proposed != TurnState::Interrupted {
-                TurnState::Cancelled
-            } else {
-                proposed
+    /// See `SessionTurns::conclude`.
+    pub async fn conclude(&self, proposed: TurnState) -> TurnState {
+        self.session.conclude(self.turn_id, proposed).await
+    }
+
+    /// Free the session once the ending `recorded` has reached its views.
+    /// A new submission can claim it at once, even while this turn is still
+    /// observing `turn_end`; the returned permission drains the queue only
+    /// if nothing has claimed the session since.
+    pub async fn release(mut self, recorded: TurnState) -> Option<DrainPermission> {
+        self.released = true;
+        *self.session.slot.lock().await = Slot::Available(Some(self.turn_id));
+        crate::turn_queue::drains_queue_after(recorded).then(|| DrainPermission {
+            session: self.session.clone(),
+            turn_id: self.turn_id,
+        })
+    }
+}
+
+impl Drop for OwnedTurn {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let turn_id = self.turn_id;
+        let free = move |slot: &mut Slot| {
+            if let Slot::Running { turn_id: held, .. } | Slot::Ending { turn_id: held, .. } = slot
+                && *held == turn_id
+            {
+                *slot = Slot::Available(Some(turn_id));
             }
         };
-        let drains = crate::turn_queue::drains_queue_after(state.clone());
-        let result = publish(TurnEnding {
-            session_id: self.session.id,
-            turn_id: self.turn_id,
-            state,
-        })
-        .await;
-        *self.session.slot.lock().await = Slot::Available(Some(self.turn_id));
-        result?;
-        Ok(drains.then_some(DrainPermission {
-            session: self.session,
-            turn_id: self.turn_id,
-        }))
+        if let Ok(mut slot) = self.session.slot.try_lock() {
+            free(&mut slot);
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let slot = self.session.slot.clone();
+            std::mem::drop(runtime.spawn(async move { free(&mut *slot.lock().await) }));
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl crate::state::AppState {
+    /// Hold the session as a running turn would, with `token` as the one
+    /// Stop and shutdown cancel, until `vacate_session`.
+    pub async fn occupy_session(&self, session_id: Uuid, token: CancellationToken) {
+        let owner = self
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .expect("the session to occupy is free")
+            .start(Uuid::new_v4(), token);
+        self.turn_ownership
+            .occupied
+            .lock()
+            .await
+            .insert(session_id, owner);
+    }
+
+    /// Free a session `occupy_session` held, without draining its queue.
+    pub async fn vacate_session(&self, session_id: Uuid) {
+        let owner = self
+            .turn_ownership
+            .occupied
+            .lock()
+            .await
+            .remove(&session_id);
+        if let Some(owner) = owner {
+            let _ = owner.release(TurnState::Cancelled).await;
+        }
+    }
+
+    /// Whether a turn holds the session.
+    pub async fn session_is_occupied(&self, session_id: Uuid) -> bool {
+        self.turn_ownership.session(session_id).is_held().await
+    }
+
+    /// Every session a turn holds.
+    pub async fn occupied_sessions(&self) -> std::collections::HashSet<Uuid> {
+        self.turn_ownership.held_sessions().await
+    }
+
+    /// The cancellation token of the turn holding the session.
+    pub async fn session_turn_token(&self, session_id: Uuid) -> Option<CancellationToken> {
+        self.turn_ownership
+            .held()
+            .await
+            .into_iter()
+            .find(|held| held.session_id == session_id)
+            .map(|held| held.token)
     }
 }
 
@@ -168,6 +304,10 @@ pub(crate) struct DrainPermission {
 }
 
 impl DrainPermission {
+    pub fn session_id(&self) -> Uuid {
+        self.session.id
+    }
+
     /// Keep the comparison and the durable drain inside one claim. A newer
     /// owner invalidates this permission even after that owner has left.
     pub async fn claim(self) -> Option<TurnClaim> {
@@ -195,21 +335,18 @@ mod tests {
             async move { claim_person_turn(state, session_id, None, &TurnInput::text(text)).await }
         };
         let (first, owner) = submit("first").await.unwrap();
-        let delayed_drain = owner
-            .finish(TurnState::Completed, async |ending| {
-                state
-                    .storage
-                    .update_turn_state(ending.turn_id, ending.state)
-                    .await?;
-                assert!(matches!(
-                    submit("while delivering").await,
-                    Err(GatewayError::TurnInProgress { .. })
-                ));
-                Ok::<_, GatewayError>(())
-            })
+        let ending = owner.conclude(TurnState::Completed).await;
+        state
+            .storage
+            .update_turn_state(first.id, ending.clone())
             .await
-            .unwrap()
             .unwrap();
+        // Until the ending has reached the views, the session is still held.
+        assert!(matches!(
+            submit("while delivering").await,
+            Err(GatewayError::TurnInProgress { .. })
+        ));
+        let delayed_drain = owner.release(ending).await.unwrap();
 
         // turn_end can still be observing the completion as another request
         // enters admission. Its Stop is acknowledged before admission refuses.
@@ -253,32 +390,26 @@ mod tests {
         )
         .await
         .expect_err("admission refused the attachment");
-        let permission = owner
-            .finish(TurnState::Failed, async |ending| {
-                assert_eq!((ending.session_id, ending.turn_id), (session_id, second.id));
-                let event = match ending.state {
-                    TurnState::Cancelled => ServerEvent::Cancelled {
-                        turn_id: ending.turn_id,
-                    },
-                    TurnState::Failed => {
-                        let (code, message) = crate::websocket::classify_gateway_error(&refusal);
-                        ServerEvent::TurnFailed {
-                            turn_id: ending.turn_id,
-                            code,
-                            message,
-                        }
-                    }
-                    other => panic!("unexpected admission outcome {other}"),
-                };
-                state
-                    .storage
-                    .update_turn_state(ending.turn_id, ending.state)
-                    .await?;
-                state.send_to_session(ending.session_id, &event).await;
-                Ok::<_, GatewayError>(())
-            })
+        let ending = owner.conclude(TurnState::Failed).await;
+        let event = match ending {
+            TurnState::Cancelled => ServerEvent::Cancelled { turn_id: second.id },
+            TurnState::Failed => {
+                let (code, message) = crate::websocket::classify_gateway_error(&refusal);
+                ServerEvent::TurnFailed {
+                    turn_id: second.id,
+                    code,
+                    message,
+                }
+            }
+            ref other => panic!("unexpected admission outcome {other}"),
+        };
+        state
+            .storage
+            .update_turn_state(second.id, ending.clone())
             .await
             .unwrap();
+        state.send_to_session(session_id, &event).await;
+        let permission = owner.release(ending).await;
         assert_eq!(
             state
                 .storage

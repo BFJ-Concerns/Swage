@@ -522,15 +522,11 @@ mod tests {
                     structured_output: None,
                 })
                 .unwrap();
-            state
-                .active_turns
-                .lock()
-                .await
-                .insert(session_id, Default::default());
+            state.occupy_session(session_id, Default::default()).await;
             crate::turn_queue::queue_input(&state, session_id, thread.id, TurnInput::text("next"))
                 .await
                 .unwrap();
-            state.active_turns.lock().await.remove(&session_id);
+            state.vacate_session(session_id).await;
             crate::turn_queue::drain_queue(&state, session_id)
                 .await
                 .unwrap();

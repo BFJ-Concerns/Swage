@@ -753,11 +753,7 @@ async fn cancel_conversation_turn_stops_the_running_turn_without_a_socket() {
     );
     let session_id = Uuid::new_v4();
     let token = tokio_util::sync::CancellationToken::new();
-    state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, token.clone());
+    state.occupy_session(session_id, token.clone()).await;
 
     let resp = build_router(state)
         .oneshot(

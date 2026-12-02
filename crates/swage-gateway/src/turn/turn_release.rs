@@ -1,92 +1,103 @@
-//! Releasing the turn's active-turn guard, and the records a turn writes on
-//! its way out before the agent has taken it over.
+//! Settling a turn's ending: its terminal record, the hand-off of its
+//! session, and the records a turn writes on its way out before the agent
+//! has taken it over.
 //!
 //! Placed here because it has one responsibility a reader can hold without
-//! the coordinator: every pre-agent failure path marks the turn terminal and
-//! frees the session's active-turn slot the same way, and the agent-call
+//! the coordinator: every pre-agent failure path marks the turn terminal the
+//! same way, the turn's owner hands its session on once, and the agent-call
 //! attempt is recorded before either runtime may execute. The coordinator
 //! decides when a path fails; these helpers are how it fails.
 //!
 //! The turn-state writes and the agent-call attempt are constitutive records
 //! (record_durability.rs): each propagates its storage error.
 
+use super::ownership::{DrainPermission, OwnedTurn};
 use super::{
     AppState, GatewayError, SandboxGuard, TurnState, Uuid, WorkflowAttemptResolution,
     shutdown_sandbox_guard,
 };
 
-/// How a finished turn's release leaves its session.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SessionRelease {
-    /// The turn told the session how it ended through its own events: the
-    /// session is free once they are delivered.
-    Free,
-    /// The coordinator is returning an error its turn's owner has still to
-    /// tell the session: an owned turn's session stays occupied until the
-    /// owner hands it on (`turn_queue::hand_off_session`), so that nothing
-    /// started after the turn can be taken for the one that failed.
-    HoldForOwner,
+/// Hand the session on from the turn `owner` holds. A turn still open is
+/// failed first. Its relayed events then reach the session's views, and
+/// `error`, the coordinator's, follows them as that turn's failure — while
+/// the session is still the turn's, so that nothing started after it can be
+/// taken for the one that ended. Only then is the session freed. The
+/// returned permission drains the queue unless the turn was stopped or
+/// interrupted; a turn whose state cannot be read drains it, as the safe
+/// default, since a queue held for a stop nobody recorded would wait on a
+/// person who may not be there.
+pub(crate) async fn hand_off(
+    state: &AppState,
+    owner: OwnedTurn,
+    error: Option<&GatewayError>,
+) -> Option<DrainPermission> {
+    let (session_id, turn_id) = (owner.session_id(), owner.id());
+    let recorded = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) if turn.state.is_terminal() => turn.state,
+        Ok(Some(_)) => {
+            let ending = owner.conclude(TurnState::Failed).await;
+            if let Err(error) = state.storage.update_turn_state(turn_id, ending).await {
+                tracing::error!(%session_id, %turn_id, %error, "a turn its coordinator left open could not be failed");
+            }
+            match state.storage.get_turn(turn_id).await {
+                Ok(Some(turn)) => turn.state,
+                _ => TurnState::Failed,
+            }
+        }
+        Ok(None) => TurnState::Failed,
+        Err(read_error) => {
+            tracing::warn!(%session_id, %turn_id, error = %read_error, "the ended turn's state could not be read; its queue drains");
+            TurnState::Failed
+        }
+    };
+    let relayed = flush_turn_events(state, turn_id).await;
+    state.turn_event_deliveries.lock().await.remove(&turn_id);
+    if relayed && let Some(error) = error {
+        crate::turn_queue::announce_turn_error(state, session_id, Some(turn_id), error).await;
+    }
+    let permission = owner.release(recorded).await;
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    permission
 }
 
-/// Release the session from its finished turn. A turn whose events a
-/// delivery carries to the session — a person's turn, or one a drained queue
-/// started — has its buffered events enter the session's listeners first.
-/// Returns whether the session was freed here; an owned turn released with
-/// `HoldForOwner` is freed by its owner.
-pub(super) async fn release_active_turn(
-    state: &AppState,
-    session_id: Uuid,
-    turn_id: Uuid,
-    release: SessionRelease,
-) -> Result<bool, GatewayError> {
+/// Deliver the events a turn sent through its session relay
+/// (`turn_queue::deliver_turn_to_session`) to the session's views, and close
+/// the relay to further sends. Returns whether the turn's events go through
+/// a relay; flushing it again is a no-op.
+pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     let delivery = state
         .turn_event_deliveries
         .lock()
         .await
         .get(&turn_id)
         .cloned();
-    if let Some(delivery) = delivery {
-        // Settlement serialises releases for this turn without holding the registry.
-        let relay = delivery.lock().await.take();
-        let delivered = match relay {
-            Some(relay) => relay.finish().await,
-            None => Ok(()),
-        };
-        if release == SessionRelease::HoldForOwner {
-            delivered?;
-            return Ok(false);
-        }
-        state.turn_event_deliveries.lock().await.remove(&turn_id);
-        state.active_turns.lock().await.remove(&session_id);
-        crate::service::announce_session_updated(&state.broadcast, session_id);
-        delivered?;
-        Ok(true)
-    } else {
-        state.active_turns.lock().await.remove(&session_id);
-        crate::service::announce_session_updated(&state.broadcast, session_id);
-        Ok(true)
+    let Some(delivery) = delivery else {
+        return false;
+    };
+    let relay = delivery.lock().await.take();
+    if let Some(relay) = relay
+        && let Err(error) = relay.finish().await
+    {
+        tracing::warn!(%turn_id, %error, "a turn's events could not all reach its session");
     }
+    true
 }
 
-/// Record the turn's terminal state and release the session. Every path a
-/// turn ends on — before or after its agent ran — comes through here, so
-/// this is also where a session nobody owns is handed to its queue: a turn
-/// that fails at settlement drains what waited behind it as a completed one
-/// does. An owned turn's session is handed on by its owner.
-pub(crate) async fn record_terminal_state_and_release(
+/// Record the turn's terminal state. While the turn holds its session, an
+/// acknowledged Stop makes the ending a cancellation (`ownership::conclude`).
+/// The session itself is handed on by the turn's owner (`hand_off`).
+pub(crate) async fn record_terminal_state(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     turn_state: TurnState,
 ) -> Result<(), GatewayError> {
-    let drains_queue = crate::turn_queue::drains_queue_after(turn_state.clone());
-    let recorded = state.storage.update_turn_state(turn_id, turn_state).await;
-    let freed =
-        release_active_turn(state, session_id, turn_id, SessionRelease::HoldForOwner).await?;
-    recorded?;
-    if drains_queue && freed {
-        crate::turn_queue::spawn_drain(state.clone(), session_id);
-    }
+    let turn_state = state
+        .turn_ownership
+        .session(session_id)
+        .conclude(turn_id, turn_state)
+        .await;
+    state.storage.update_turn_state(turn_id, turn_state).await?;
     Ok(())
 }
 
@@ -99,7 +110,7 @@ const REFUSED_INBOUND_ACCOUNT: &str = "Your message was refused before it reache
 /// recorded, so a platform account stands in the conversation where it would
 /// have been, and carries the turn's failed state and `explanation` — the
 /// error the open view was sent.
-pub(super) async fn record_inbound_refusal_and_release(
+pub(super) async fn record_inbound_refusal(
     state: &AppState,
     session_id: Uuid,
     thread_id: Uuid,
@@ -112,11 +123,17 @@ pub(super) async fn record_inbound_refusal_and_release(
     {
         tracing::error!(%reason, %turn_id, "turn record integrity lost");
     }
-    // The account's view is read from the turn, so the turn is failed first.
-    // A write that fails here is retried, and reported, by the release below.
+    // The account's view is read from the turn, so the turn is failed
+    // first — or cancelled, where a Stop was acknowledged before the refusal.
+    // A write that fails here is retried, and reported, by the one below.
+    let ending = state
+        .turn_ownership
+        .session(session_id)
+        .conclude(turn_id, TurnState::Failed)
+        .await;
     if state
         .storage
-        .update_turn_state(turn_id, TurnState::Failed)
+        .update_turn_state(turn_id, ending.clone())
         .await
         .is_ok()
         && let Err(error) = crate::service::append_platform_message(
@@ -142,7 +159,7 @@ pub(super) async fn record_inbound_refusal_and_release(
         )
         .await;
     }
-    record_terminal_state_and_release(state, session_id, turn_id, TurnState::Failed).await
+    record_terminal_state(state, session_id, turn_id, ending).await
 }
 
 /// Settle one queued message refused at admission while the turn that
@@ -217,7 +234,7 @@ pub(super) async fn refuse_queued_message(
 
 /// Settle a turn whose coordinator returned `error`, so that what the turn
 /// leaves reads after a reload, on a branch and in the API's poll as it did
-/// when it happened. A turn still open is failed and its session released;
+/// when it happened. A turn still open is failed;
 /// a failed turn keeps `error` as its explanation unless one was recorded
 /// already, and the text it was asked, `input`, when it ended before that
 /// message was recorded — a turn refused at admission, say — as a message
@@ -225,7 +242,7 @@ pub(super) async fn refuse_queued_message(
 /// ended in any other state was settled by its own path and is left alone.
 ///
 /// `TurnInProgress` is not this turn's failure: the session belongs to the
-/// turn already running, whose slot this must not release.
+/// turn already running.
 pub(crate) async fn settle_failed_turn(
     state: &AppState,
     session_id: Uuid,
@@ -254,7 +271,7 @@ async fn settle_failed_turn_records(
         return Ok(());
     };
     if !turn.state.is_terminal() {
-        record_terminal_state_and_release(state, session_id, turn_id, TurnState::Failed).await?;
+        record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
         turn.state = TurnState::Failed;
     }
     if turn.state != TurnState::Failed {
@@ -434,14 +451,13 @@ pub(super) async fn record_agent_call_attempt_before_execution(
             "failed to shut down sandbox after agent call attempt recording failure",
         )
         .await;
-        record_terminal_state_and_release(state, session_id, prepared_turn_id, TurnState::Failed)
-            .await?;
+        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
         return Err(error);
     }
     Ok(())
 }
 
-pub(super) async fn record_failed_turn_and_release_on_error<T>(
+pub(super) async fn record_failed_turn_on_error<T>(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
@@ -450,8 +466,7 @@ pub(super) async fn record_failed_turn_and_release_on_error<T>(
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            record_terminal_state_and_release(state, session_id, turn_id, TurnState::Failed)
-                .await?;
+            record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
             Err(error)
         }
     }

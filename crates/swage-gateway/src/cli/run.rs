@@ -160,7 +160,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             Some(ServerEvent::Error { message, .. }) => {
                 return Err(ClientError::RunFailed { reason: message });
             }
-            Some(ServerEvent::Cancelled {}) => {
+            Some(ServerEvent::Cancelled { .. }) => {
                 return Err(ClientError::GatewayNotRunning {
                     reason: "turn was cancelled before completion".to_string(),
                 });

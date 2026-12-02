@@ -190,7 +190,8 @@ impl SubscriptionState {
             // Baseline events are always delivered — subscription cannot suppress them.
             ServerEvent::Token { .. }
             | ServerEvent::Error { .. }
-            | ServerEvent::Cancelled {}
+            | ServerEvent::TurnFailed { .. }
+            | ServerEvent::Cancelled { .. }
             | ServerEvent::SkillActivated { .. }
             | ServerEvent::SkillAlreadyActive { .. }
             | ServerEvent::SkillDeactivated { .. }
@@ -362,7 +363,9 @@ mod tests {
     #[test]
     fn cancelled_always_delivered() {
         let state = unsubscribed();
-        let event = ServerEvent::Cancelled {};
+        let event = ServerEvent::Cancelled {
+            turn_id: Uuid::new_v4(),
+        };
         assert!(state.should_deliver(&event));
     }
 

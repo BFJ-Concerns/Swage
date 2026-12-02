@@ -54,7 +54,7 @@ pub async fn list_recent_sessions(
             (topic.id, (topic.client_topic_id(), name))
         })
         .collect();
-    let running: HashSet<Uuid> = state.active_turns.lock().await.keys().copied().collect();
+    let running: HashSet<Uuid> = state.turn_ownership.held_sessions().await;
     let project = |activity: &SessionActivity| -> RecentSession {
         let (topic_id, topic_name) = scopes
             .get(&activity.session.topic_id)
@@ -454,10 +454,8 @@ mod tests {
             .await
             .unwrap();
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session, tokio_util::sync::CancellationToken::new());
+            .occupy_session(session, tokio_util::sync::CancellationToken::new())
+            .await;
         let row = |response: &RecentSessionsResponse| {
             serde_json::to_value(&response.entries[0].source).unwrap()["session"].clone()
         };

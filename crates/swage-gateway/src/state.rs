@@ -467,7 +467,8 @@ impl AppState {
             ServerEvent::TurnComplete { .. }
             | ServerEvent::OutputSchemaFailed { .. }
             | ServerEvent::Error { .. }
-            | ServerEvent::Cancelled {} => session.queue_started = None,
+            | ServerEvent::TurnFailed { .. }
+            | ServerEvent::Cancelled { .. } => session.queue_started = None,
             _ => {}
         }
         session

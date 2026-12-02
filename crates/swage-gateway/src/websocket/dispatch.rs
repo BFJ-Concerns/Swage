@@ -82,7 +82,7 @@ fn spawn_person_turn(
         let queued_copy = input.clone();
         // The session owns the running turn. Its queue holds this message
         // for the selected thread, including a sibling of the running one.
-        let running = state.active_turns.lock().await.contains_key(&session_id);
+        let running = state.turn_ownership.session(session_id).is_held().await;
         let must_queue = if running {
             Ok(true)
         } else {

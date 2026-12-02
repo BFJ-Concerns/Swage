@@ -153,7 +153,7 @@ pub async fn sessions_due_for_curation(
         return Ok(Vec::new());
     };
     let quiet_since = now - idle;
-    let executing = state.active_turns.lock().await;
+    let executing = state.turn_ownership.held_sessions().await;
     let listed = state
         .storage
         .list_recent_sessions(SessionListing {
@@ -167,7 +167,7 @@ pub async fn sessions_due_for_curation(
         .filter(|activity| {
             matches!(activity.session.origin, SessionOrigin::Direct)
                 && activity.session.agent_id != MEMORY_CURATOR_AGENT_ID
-                && !executing.contains_key(&activity.session.id)
+                && !executing.contains(&activity.session.id)
                 && activity.last_activity <= quiet_since
         })
         .map(|activity| activity.session)
@@ -1076,10 +1076,8 @@ mod tests {
 
         // A conversation with a turn executing is left alone.
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(attended.id, tokio_util::sync::CancellationToken::new());
+            .occupy_session(attended.id, tokio_util::sync::CancellationToken::new())
+            .await;
         assert!(
             sessions_due_for_curation(&state, later)
                 .await

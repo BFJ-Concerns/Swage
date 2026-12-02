@@ -9,8 +9,8 @@
 
 use super::{
     AppState, Arc, CancellationToken, DispatchContextComposition, GatewayError, Mutex,
-    ProviderFailureObserver, ServerEvent, SubscriptionState, TurnAttendance, TurnInput, Uuid, mpsc,
-    process_turn_with_composition_and_focus,
+    ProviderFailureObserver, ServerEvent, SubscriptionState, TurnAttendance, TurnAuthority,
+    TurnInput, Uuid, mpsc, process_turn_with_composition_and_focus,
 };
 
 /// Orchestrate a complete agent turn: user message → provider stream → storage.
@@ -26,7 +26,7 @@ use super::{
 /// 8. On Done: store the reply and any output-limit account, settle the turn, send TurnComplete.
 /// 9. On Cancel: store any partial response, mark the turn Interrupted, send Cancelled.
 /// 10. On provider Error: mark the turn Failed, send an Error event.
-/// 11. Cleanup: remove the CancellationToken from active_turns.
+/// 11. Cleanup: hand the session on, draining its queue unless the turn was stopped.
 pub async fn process_turn(
     state: &AppState,
     session_id: Uuid,
@@ -47,8 +47,7 @@ pub async fn process_turn(
         output_schema_override,
         None,
         None,
-        None,
-        None,
+        TurnAuthority::New(None),
         TurnAttendance::Attended,
     ))
     .await
@@ -67,15 +66,15 @@ pub(crate) async fn process_person_turn(
     input: TurnInput,
     subscription: Arc<Mutex<SubscriptionState>>,
 ) -> Result<(), GatewayError> {
-    let turn = match create_person_turn(state, session_id, target_thread_id, &input).await {
-        Ok(turn) => turn,
+    let (turn, owner) = match claim_person_turn(state, session_id, target_thread_id, &input).await {
+        Ok(claimed) => claimed,
         Err(error) => {
             crate::turn_queue::announce_turn_error(state, session_id, None, &error).await;
             return Err(error);
         }
     };
     let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
-    let result = Box::pin(process_turn_with_existing_turn(
+    Box::pin(process_turn_with_existing_turn(
         state,
         session_id,
         Some(turn.thread_id),
@@ -85,13 +84,10 @@ pub(crate) async fn process_person_turn(
         None,
         None,
         None,
-        None,
-        Some(turn.id),
+        TurnAuthority::Owned(owner),
         TurnAttendance::Attended,
     ))
-    .await;
-    crate::turn_queue::hand_off_session(state, session_id, turn.id, &result).await;
-    result
+    .await
 }
 
 /// Reserve the session across creation of the pending row. The returned
@@ -162,8 +158,7 @@ pub(crate) async fn process_turn_with_existing_turn(
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
-    cancellation_override: Option<CancellationToken>,
-    existing_turn_id: Option<Uuid>,
+    authority: TurnAuthority,
     attendance: TurnAttendance,
 ) -> Result<(), GatewayError> {
     process_turn_with_existing_turn_and_focus(
@@ -176,8 +171,7 @@ pub(crate) async fn process_turn_with_existing_turn(
         output_schema_override,
         max_output_retries_override,
         effort_override,
-        cancellation_override,
-        existing_turn_id,
+        authority,
         attendance,
         None,
     )
@@ -195,8 +189,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus(
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
-    cancellation_override: Option<CancellationToken>,
-    existing_turn_id: Option<Uuid>,
+    authority: TurnAuthority,
     attendance: TurnAttendance,
     compaction_focus: Option<String>,
 ) -> Result<(), GatewayError> {
@@ -210,8 +203,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus(
         output_schema_override,
         max_output_retries_override,
         effort_override,
-        cancellation_override,
-        existing_turn_id,
+        authority,
         attendance,
         compaction_focus,
         None,
@@ -230,8 +222,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus_and_model(
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
-    cancellation_override: Option<CancellationToken>,
-    existing_turn_id: Option<Uuid>,
+    authority: TurnAuthority,
     attendance: TurnAttendance,
     compaction_focus: Option<String>,
     requested_model: Option<String>,
@@ -246,8 +237,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus_and_model(
         output_schema_override,
         max_output_retries_override,
         effort_override,
-        cancellation_override,
-        existing_turn_id,
+        authority,
         attendance,
         DispatchContextComposition::default(),
         None,
@@ -272,8 +262,7 @@ pub(crate) async fn process_turn_with_composition(
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
-    cancellation_override: Option<CancellationToken>,
-    existing_turn_id: Option<Uuid>,
+    authority: TurnAuthority,
     attendance: TurnAttendance,
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
@@ -288,8 +277,7 @@ pub(crate) async fn process_turn_with_composition(
         output_schema_override,
         max_output_retries_override,
         effort_override,
-        cancellation_override,
-        existing_turn_id,
+        authority,
         attendance,
         composition,
         agent_call_scope,
@@ -316,8 +304,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
-    cancellation_override: Option<CancellationToken>,
-    existing_turn_id: Option<Uuid>,
+    authority: TurnAuthority,
     attendance: TurnAttendance,
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
@@ -336,8 +323,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
         output_schema_override,
         max_output_retries_override,
         effort_override,
-        cancellation_override,
-        existing_turn_id,
+        authority,
         attendance,
         composition,
         agent_call_scope,
