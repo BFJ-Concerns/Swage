@@ -12572,6 +12572,91 @@ async fn assert_delegation_fails_before_child_creation(
     );
 }
 
+/// A delegated child executes without a session of its own, so a build
+/// refused because its sandbox cannot be set up is recorded under the
+/// sender's session and turn, where a session filter over the trail finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create sender thread");
+    let sender_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create sender turn");
+    let swage_home = SwageHomeGuard::new();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    state.fail_next_dispatcher_builds(1);
+
+    let result = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "agent-b",
+            "This must not start",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "refused-setup-delegate",
+            "gateway",
+            sender_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await;
+    let error = result
+        .err()
+        .expect("a delegated build whose sandbox fails is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("failed to build delegated sandbox"),
+        "{error}"
+    );
+
+    let failure = state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "sandbox_setup_failed")
+        .expect("the refused setup is recorded");
+    assert_eq!(failure.session_id, Some(session.id));
+    assert_eq!(failure.entity_kind, "turn");
+    assert_eq!(failure.entity_id, sender_turn.id.to_string());
+    assert_eq!(failure.metadata["agent_id"], "agent-b");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));

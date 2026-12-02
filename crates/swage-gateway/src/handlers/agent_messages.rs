@@ -154,8 +154,10 @@ async fn execute_external_delegate_message(
     );
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
 
-    let active_workspace_attachment_id =
-        active_workspace_attachment_for_sender_turn(&state, sender_turn_id).await?;
+    let sender_session = sender_turn_session(&state, sender_turn_id).await?;
+    let active_workspace_attachment_id = sender_session
+        .as_ref()
+        .and_then(|session| session.active_workspace_attachment_id);
     let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
         &state,
         delegate_msg.recipient_agent_id.clone(),
@@ -189,6 +191,14 @@ async fn execute_external_delegate_message(
             call_hook: None,
         },
         "external delegated turn",
+        // The child executes without a session; its build's audit belongs to
+        // the sender's session and turn, or, sent without a sender turn, to
+        // this message.
+        external_delegate_audit_owner(
+            sender_session.as_ref().map(|session| session.id),
+            sender_turn_id,
+            delegate_msg.id,
+        ),
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -262,10 +272,12 @@ async fn execute_external_delegate_message(
     Ok(())
 }
 
-async fn active_workspace_attachment_for_sender_turn(
+/// The session the sender turn belongs to; none when the request named no
+/// sender turn or the turn's session is gone.
+async fn sender_turn_session(
     state: &AppState,
     sender_turn_id: Option<Uuid>,
-) -> Result<Option<Uuid>, ApiError> {
+) -> Result<Option<swage_storage::model::Session>, ApiError> {
     let Some(turn_id) = sender_turn_id else {
         return Ok(None);
     };
@@ -283,15 +295,25 @@ async fn active_workspace_attachment_for_sender_turn(
     else {
         return Ok(None);
     };
-    let Some(session) = state
+    state
         .storage
         .get_session(thread.session_id)
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-    else {
-        return Ok(None);
-    };
-    Ok(session.active_workspace_attachment_id)
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+fn external_delegate_audit_owner(
+    sender_session_id: Option<Uuid>,
+    sender_turn_id: Option<Uuid>,
+    message_id: Uuid,
+) -> crate::turn::BuildAuditOwner {
+    match sender_turn_id {
+        Some(turn_id) => crate::turn::BuildAuditOwner::turn(sender_session_id, turn_id),
+        None => crate::turn::BuildAuditOwner {
+            session_id: None,
+            subject: crate::turn::BuildAuditSubject::AgentMessage(message_id),
+        },
+    }
 }
 
 async fn deliver_external_delegate_completion(

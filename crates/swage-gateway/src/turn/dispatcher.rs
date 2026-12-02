@@ -1691,6 +1691,44 @@ pub(crate) struct BuildScopes<'a> {
     pub(crate) agent_id: &'a str,
 }
 
+/// Whom the audit a build leaves belongs to, which is not always the session
+/// the build executes in: a delegated child runs with no session of its own,
+/// yet its build's records belong to the session and turn that asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BuildAuditOwner {
+    /// The session the records are filed under — the one a session filter
+    /// over the trail finds them by. None only for an external request no
+    /// turn of any session stands behind.
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) subject: BuildAuditSubject,
+}
+
+/// The entity a build's audit records are about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildAuditSubject {
+    /// The turn the build was made for; for a delegated child, the sender's.
+    Turn(Uuid),
+    /// The agent message that asked for the build, where no turn did: an
+    /// external delegate request sent without a sender turn.
+    AgentMessage(Uuid),
+}
+
+impl BuildAuditOwner {
+    pub(crate) fn turn(session_id: Option<Uuid>, turn_id: Uuid) -> Self {
+        Self {
+            session_id,
+            subject: BuildAuditSubject::Turn(turn_id),
+        }
+    }
+
+    fn entity(self) -> (&'static str, String) {
+        match self.subject {
+            BuildAuditSubject::Turn(id) => ("turn", id.to_string()),
+            BuildAuditSubject::AgentMessage(id) => ("agent_message", id.to_string()),
+        }
+    }
+}
+
 /// The audit a build leaves before anything runs in it: a degraded
 /// sandbox's event, and any change the configuration files of the scopes it
 /// runs under hold that the trail does not yet record.
@@ -1698,11 +1736,10 @@ pub(crate) async fn record_build_audit(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    owner: BuildAuditOwner,
     scopes: BuildScopes<'_>,
 ) -> Result<(), swage_core::GatewayError> {
-    record_degraded_execution(state, isolation, execution_context, session_id, turn_id).await?;
+    record_degraded_execution(state, isolation, execution_context, owner).await?;
     crate::security_settings::record_relaxations_set_in_files(
         state,
         scopes.topic_id,
@@ -1721,26 +1758,17 @@ pub(crate) async fn record_degraded_execution(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    owner: BuildAuditOwner,
 ) -> Result<(), swage_core::GatewayError> {
     let ExecutionIsolation::Degraded { reason } = isolation else {
         return Ok(());
     };
-    let (entity_kind, entity_id) = turn_id.map_or_else(
-        || {
-            (
-                "session",
-                session_id.map_or_else(|| execution_context.into(), |id| id.to_string()),
-            )
-        },
-        |id| ("turn", id.to_string()),
-    );
+    let (entity_kind, entity_id) = owner.entity();
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: format!("sandbox-degradation-{}", Uuid::new_v4()),
-            session_id,
+            session_id: owner.session_id,
             entity_kind: entity_kind.into(),
             entity_id,
             event_kind: "execution_isolation_degraded".into(),
@@ -1755,34 +1783,26 @@ pub(crate) async fn record_degraded_execution(
 }
 
 /// Record in the audit trail that a build's sandbox could not be set up:
-/// `sandbox_setup_failed` with the error and the agent the build was for, on
-/// the turn it was made for — for a delegated child, the sender's — or else
-/// on its session. It claims no execution: a turn the person then lets run
-/// without the sandbox records `execution_isolation_degraded` when its
-/// unsandboxed dispatcher is built, and one that is refused, declined,
-/// expires unanswered or is cancelled records nothing more here.
+/// `sandbox_setup_failed` with the error and the agent the build was for,
+/// under the build's owner — for a delegated child, the sender's session and
+/// turn, or the external message that asked for it. It claims no execution:
+/// a turn the person then lets run without the sandbox records
+/// `execution_isolation_degraded` when its unsandboxed dispatcher is built,
+/// and one that is refused, declined, expires unanswered or is cancelled
+/// records nothing more here.
 pub(crate) async fn record_sandbox_setup_failure(
     state: &AppState,
     error: &swage_core::SandboxError,
     execution_context: &'static str,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    owner: BuildAuditOwner,
     agent_id: &str,
 ) -> Result<(), swage_core::GatewayError> {
-    let (entity_kind, entity_id) = turn_id.map_or_else(
-        || {
-            (
-                "session",
-                session_id.map_or_else(|| execution_context.into(), |id| id.to_string()),
-            )
-        },
-        |id| ("turn", id.to_string()),
-    );
+    let (entity_kind, entity_id) = owner.entity();
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: format!("sandbox-setup-failure-{}", Uuid::new_v4()),
-            session_id,
+            session_id: owner.session_id,
             entity_kind: entity_kind.into(),
             entity_id,
             event_kind: "sandbox_setup_failed".into(),
@@ -1868,13 +1888,18 @@ pub(crate) async fn turn_offered_tools(
     registry.offered(names)
 }
 
+/// Build a dispatcher for a turn nobody attends — a delegated child — whose
+/// audit belongs to `audit_owner` rather than to the session it executes in.
+/// A build refused because its sandbox cannot be set up records
+/// `sandbox_setup_failed`; one that runs without the sandbox, as the
+/// configuration allows, records `execution_isolation_degraded`.
 pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     state: &AppState,
     request: GatewayDispatcherRequest<'_>,
     execution_context: &'static str,
+    audit_owner: BuildAuditOwner,
 ) -> Result<GatewayDispatcherBuild, swage_core::GatewayError> {
     let session_id = request.session_id;
-    let turn_id = request.turn_id;
     let topic_id = request.topic_id;
     let agent_id = request.agent_config.agent_id.clone();
     // A build made on a turn's behalf takes the revision serving now: it
@@ -1902,28 +1927,20 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     let build = match build_gateway_dispatcher(state, request).await {
         Ok(build) => build,
         Err(error) => {
-            record_sandbox_setup_failure(
-                state,
-                &error,
-                execution_context,
-                session_id,
-                turn_id,
-                &agent_id,
-            )
-            .await?;
+            record_sandbox_setup_failure(state, &error, execution_context, audit_owner, &agent_id)
+                .await?;
             return Err(swage_core::GatewayError::ConfigError(error.to_string()));
         }
     };
-    // The request's turn is the one the audit attributes the build to — for a
-    // delegated child, the sender's — so no turn row is stamped here: a turn's
-    // own boundary is written where its dispatcher settles for it
-    // (dispatcher_settlement.rs), never from a build made on its behalf.
+    // The audit owner's turn is the sender's, not the child's, so no turn row
+    // is stamped here: a turn's own boundary is written where its dispatcher
+    // settles for it (dispatcher_settlement.rs), never from a build made on
+    // its behalf.
     record_build_audit(
         state,
         &build.isolation,
         execution_context,
-        session_id,
-        turn_id,
+        audit_owner,
         BuildScopes {
             topic_id,
             agent_id: &agent_id,
@@ -2378,8 +2395,7 @@ mod tests {
                 reason: "fallback_sandbox_without_namespace_isolation".into(),
             },
             "scheduled turn",
-            Some(session_id),
-            Some(turn_id),
+            BuildAuditOwner::turn(Some(session_id), turn_id),
         )
         .await
         .expect("degradation audit should be durable before execution proceeds");
@@ -2486,8 +2502,7 @@ mod tests {
             &state,
             &build.isolation,
             "scheduled turn",
-            Some(session_id),
-            Some(turn_id),
+            BuildAuditOwner::turn(Some(session_id), turn_id),
         )
         .await
         .expect("fallback selection should be recorded before execution");
@@ -2520,11 +2535,12 @@ mod tests {
                 topic_id: None,
                 active_workspace_attachment_id: None,
                 ws_tx,
-                session_id: Some(session_id),
+                session_id: None,
                 turn_id: Some(sender_turn),
                 call_hook: None,
             },
             "delegated turn",
+            BuildAuditOwner::turn(Some(session_id), sender_turn),
         )
         .await
         .err()
@@ -2572,6 +2588,7 @@ mod tests {
                 call_hook: None,
             },
             "delegated turn",
+            BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),
         )
         .await;
 

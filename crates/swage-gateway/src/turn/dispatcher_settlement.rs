@@ -12,7 +12,7 @@
 //! once the dispatcher has settled stays the coordinator's.
 
 use super::{
-    AgentConfig, AppState, BuildScopes, CancellationToken, GatewayDispatcherBuild,
+    AgentConfig, AppState, BuildAuditOwner, BuildScopes, CancellationToken, GatewayDispatcherBuild,
     GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
     build_gateway_dispatcher, mpsc, record_build_audit, record_failed_turn_and_release_on_error,
@@ -94,8 +94,7 @@ pub(super) async fn settle_turn_dispatcher(
                 state,
                 &error,
                 execution_context,
-                Some(session_id),
-                Some(prepared_turn_id),
+                BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
                 &agent_config.agent_id,
             )
             .await
@@ -264,8 +263,7 @@ pub(super) async fn settle_turn_dispatcher(
                 state,
                 &error,
                 execution_context,
-                Some(session_id),
-                Some(prepared_turn_id),
+                BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
                 &agent_config.agent_id,
             )
             .await?;
@@ -278,8 +276,7 @@ pub(super) async fn settle_turn_dispatcher(
         state,
         &dispatcher_build.isolation,
         execution_context,
-        Some(session_id),
-        Some(prepared_turn_id),
+        BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
         BuildScopes {
             topic_id: Some(topic_id),
             agent_id: &agent_config.agent_id,
