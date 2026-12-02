@@ -194,7 +194,6 @@ impl CompletionAccount {
         self.input_tokens = response.usage_reported.then_some(response.input_tokens);
         self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
-        self.sent_request = response.sent_request.clone();
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
@@ -203,7 +202,6 @@ impl CompletionAccount {
         self.input_tokens = response.usage_reported.then_some(response.input_tokens);
         self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
-        self.sent_request = response.sent_request.clone();
         self.tool_calls = response
             .tool_calls
             .iter()
@@ -425,8 +423,18 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         ));
-        let mut result = self.inner.complete(request).await;
+        let reported = std::sync::Mutex::new(Vec::new());
+        let report = |chunk: StreamChunk| {
+            reported
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(chunk);
+        };
+        let mut result = self.inner.complete_reporting(request, &report).await;
         if let Some(account) = pending.account() {
+            for chunk in reported.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                account.take_chunk(&chunk);
+            }
             match &mut result {
                 Ok(response) => {
                     account.take_response(response);
@@ -449,8 +457,21 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         ));
-        let mut result = self.inner.complete_with_tools(request).await;
+        let reported = std::sync::Mutex::new(Vec::new());
+        let report = |chunk: StreamChunk| {
+            reported
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(chunk);
+        };
+        let mut result = self
+            .inner
+            .complete_with_tools_reporting(request, &report)
+            .await;
         if let Some(account) = pending.account() {
+            for chunk in reported.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                account.take_chunk(&chunk);
+            }
             match &mut result {
                 Ok(response) => {
                     account.take_tool_response(response);
@@ -525,7 +546,6 @@ mod tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
-                sent_request: None,
             })
         }
 

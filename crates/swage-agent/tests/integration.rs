@@ -101,7 +101,6 @@ impl LlmProvider for CompactionStreamingProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
-            sent_request: None,
         })
     }
 
@@ -196,7 +195,6 @@ impl LlmProvider for NativeCountCompactionProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
-            sent_request: None,
         })
     }
 

@@ -554,7 +554,17 @@ async fn host_call_under(
 ) -> (Result<Value, String>, Vec<Value>, AppState, Uuid) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_endpoint(Arc::clone(&seen), counts, "echo").await;
-    let (state, storage, session_id) = gateway_with_plugin_provider(&base_url).await;
+    host_call_against(&base_url, seen, answers).await
+}
+
+/// As [`host_call_under`], against an endpoint already serving at
+/// `base_url` that notes its requests in `seen`.
+async fn host_call_against(
+    base_url: &str,
+    seen: Arc<Mutex<Seen>>,
+    answers: Answers,
+) -> (Result<Value, String>, Vec<Value>, AppState, Uuid) {
+    let (state, storage, session_id) = gateway_with_plugin_provider(base_url).await;
     let topic_id = storage
         .get_session(session_id)
         .await
@@ -658,6 +668,71 @@ async fn a_host_completion_the_endpoint_gave_no_counts_for_says_so() {
         completion.metadata["usage_unavailable_reason"],
         "The provider did not report token usage."
     );
+}
+
+/// An endpoint whose generation route answers every request with `status`
+/// and `answer`, noting each body it receives in `seen`.
+async fn spawn_fixed_endpoint(
+    seen: Arc<Mutex<Seen>>,
+    status: axum::http::StatusCode,
+    answer: Value,
+) -> String {
+    let app = Router::new().route(
+        "/v1/generate",
+        post(move |Json(body): Json<Value>| async move {
+            seen.lock().unwrap().bodies.push(body);
+            (status, Json(answer))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}/v1")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_host_completion_keeps_the_body_sent_and_the_usage_reported() {
+    let empty =
+        json!({ "pieces": [], "ending": "complete", "tokens": { "read": 17, "written": 0 } });
+    let cases = [
+        (axum::http::StatusCode::OK, empty, Some(17)),
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            json!({ "error": "unknown key" }),
+            None,
+        ),
+    ];
+    for (status, answer, input_tokens) in cases {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base_url = spawn_fixed_endpoint(Arc::clone(&seen), status, answer).await;
+        let (reply, requests, state, session_id) = host_call_against(
+            &base_url,
+            seen,
+            Answers {
+                install: true,
+                topic: None,
+            },
+        )
+        .await;
+
+        assert!(reply.is_err(), "{status}: {reply:?}");
+        // The retry layer may send the request again; each attempt is
+        // recorded beneath it as a completion of its own.
+        assert!(!requests.is_empty(), "{status}");
+        let completions = recorded(&state, session_id, "completion").await;
+        for completion in &completions {
+            assert!(completion.metadata["error"].is_string(), "{status}");
+            assert_eq!(
+                completion.metadata["request"]["body"], requests[0],
+                "{status}: the record holds the body the endpoint received"
+            );
+            assert_eq!(
+                completion.metadata["input_tokens"],
+                json!(input_tokens),
+                "{status}: the record holds the usage the endpoint reported"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

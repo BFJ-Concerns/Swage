@@ -250,11 +250,6 @@ pub struct CompletionResponse {
     /// failover reads the serving model here rather than the chain's first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The provider-native body the adapter sent, when it prepares the body
-    /// as it sends and no request snapshot can reproduce it; absent for an
-    /// adapter whose snapshot is exact.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_request: Option<serde_json::Value>,
 }
 
 /// A completion request that includes tool definitions for function calling.
@@ -305,11 +300,6 @@ pub struct ToolCompletionResponse {
     /// failover reads the serving model here rather than the chain's first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The provider-native body the adapter sent, when it prepares the body
-    /// as it sends and no request snapshot can reproduce it; absent for an
-    /// adapter whose snapshot is exact.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_request: Option<serde_json::Value>,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.
@@ -558,7 +548,6 @@ mod tests {
             provider_stop_reason: None,
             cost: Some(0.001),
             model: None,
-            sent_request: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -582,7 +571,6 @@ mod tests {
             provider_stop_reason: None,
             cost: None,
             model: None,
-            sent_request: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -639,7 +627,6 @@ mod tests {
                 arguments: serde_json::json!({"location": "London"}),
             }],
             model: None,
-            sent_request: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();

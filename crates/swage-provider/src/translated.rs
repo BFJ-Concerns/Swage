@@ -24,7 +24,9 @@ use swage_core::{
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
 use crate::http::{map_http_error, provider_client_builder, request_destination};
-use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{
+    CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder,
+};
 
 /// The two translations an endpoint's adapter supplies.
 #[async_trait]
@@ -137,18 +139,27 @@ impl TranslatedProvider {
         })
     }
 
-    /// One whole completion, for the callers that do not stream, with the
-    /// record's account of the body sent.
+    /// One whole completion, for the callers that do not stream. The body is
+    /// reported as it is sent and the usage as it is read, before the reply
+    /// is judged, so a call that fails still accounts for both.
     async fn complete_once(
         &self,
         request: CompletionRequest,
-    ) -> Result<(Exchange, Value), ProviderError> {
+        report: &CallReport<'_>,
+    ) -> Result<ProviderReply, ProviderError> {
         let url = self.completion_url()?;
         let model = self.model_for(&request);
         let body = self.translator.prepare(&model, &request).await?;
-        let exchange = Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await?;
-        let sent = request_document(self.translator.label(), &model, body);
-        Ok((exchange, sent))
+        report(StreamChunk::ProviderRequestSent {
+            request: request_document(self.translator.label(), &model, body.clone()),
+        });
+        let Exchange { reply, .. } =
+            Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await?;
+        if let Some(usage) = &reply.usage {
+            report(StreamChunk::Usage(usage.clone()));
+        }
+        reject_empty_reply(&reply)?;
+        Ok(reply)
     }
 }
 
@@ -311,8 +322,22 @@ impl LlmProvider for TranslatedProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let (Exchange { reply, .. }, sent) = self.complete_once(request).await?;
-        reject_empty_reply(&reply)?;
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let reply = self.complete_once(request, report).await?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.unwrap_or_default();
         Ok(CompletionResponse {
@@ -324,27 +349,29 @@ impl LlmProvider for TranslatedProvider {
             provider_stop_reason: reply.provider_stop_reason,
             cost: None,
             model: None,
-            sent_request: Some(sent),
         })
     }
 
-    async fn complete_with_tools(
+    async fn complete_with_tools_reporting(
         &self,
         request: ToolCompletionRequest,
+        report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let (Exchange { reply, .. }, sent) = self
-            .complete_once(CompletionRequest {
-                messages: request.messages,
-                model: request.model,
-                effort: None,
-                max_tokens: request.max_tokens,
-                temperature: request.temperature,
-                stop_sequences: request.stop_sequences,
-                metadata: request.metadata,
-                tool_definitions: request.tool_definitions,
-            })
+        let reply = self
+            .complete_once(
+                CompletionRequest {
+                    messages: request.messages,
+                    model: request.model,
+                    effort: None,
+                    max_tokens: request.max_tokens,
+                    temperature: request.temperature,
+                    stop_sequences: request.stop_sequences,
+                    metadata: request.metadata,
+                    tool_definitions: request.tool_definitions,
+                },
+                report,
+            )
             .await?;
-        reject_empty_reply(&reply)?;
         let usage_reported = reply.usage.is_some();
         let usage = reply.usage.clone().unwrap_or_default();
         let content = text_of(&reply.output);
@@ -365,7 +392,6 @@ impl LlmProvider for TranslatedProvider {
             cost: None,
             tool_calls,
             model: None,
-            sent_request: Some(sent),
         })
     }
 

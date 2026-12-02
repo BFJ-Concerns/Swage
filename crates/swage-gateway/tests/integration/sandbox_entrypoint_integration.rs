@@ -18,7 +18,6 @@ fn test_llm_handler() -> HostLlmHandler {
             provider_stop_reason: None,
             cost: None,
             model: None,
-            sent_request: None,
         })
     })
 }

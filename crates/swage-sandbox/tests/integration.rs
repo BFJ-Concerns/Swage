@@ -98,7 +98,6 @@ async fn llm_proxy_completion_through_ipc() {
             provider_stop_reason: None,
             cost: Some(0.001),
             model: None,
-            sent_request: None,
         })
     });
 

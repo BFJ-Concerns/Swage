@@ -370,7 +370,6 @@ mod tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
-                sent_request: None,
             })
         }
         async fn complete_with_tools(

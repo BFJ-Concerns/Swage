@@ -321,6 +321,9 @@ fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
 /// The trait is object-safe: all async methods return boxed futures (via
 /// `async_trait`) and `stream` returns a boxed stream. Implementations must
 /// be `Send + Sync` so they can be shared across async tasks.
+/// Where a non-streamed call reports what it learns as it goes.
+pub type CallReport<'a> = dyn Fn(StreamChunk) + Send + Sync + 'a;
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// The model identifier this provider is configured to use.
@@ -431,6 +434,33 @@ pub trait LlmProvider: Send + Sync {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError>;
+
+    /// [`complete`](Self::complete), reporting through `report` what the
+    /// call learns as it goes — the body it sent
+    /// ([`StreamChunk::ProviderRequestSent`]) and the usage the endpoint
+    /// reported ([`StreamChunk::Usage`]) — so a caller keeps them even when
+    /// the call then fails. The default reports nothing. The
+    /// `Arc<dyn LlmProvider>` forwarder and the builder's `ArcProvider` must
+    /// delegate explicitly, as for `count_tokens`.
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let _ = report;
+        self.complete(request).await
+    }
+
+    /// [`complete_with_tools`](Self::complete_with_tools), reporting as
+    /// [`complete_reporting`](Self::complete_reporting) does.
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        let _ = report;
+        self.complete_with_tools(request).await
+    }
 
     /// Send a completion request and return a stream of chunks for progressive
     /// rendering.
@@ -579,6 +609,24 @@ impl LlmProvider for Arc<dyn LlmProvider> {
         (**self).complete_with_tools(request).await
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        (**self).complete_reporting(request, report).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        (**self)
+            .complete_with_tools_reporting(request, report)
+            .await
+    }
+
     fn stream(
         &self,
         request: CompletionRequest,
@@ -625,7 +673,6 @@ mod tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
-                sent_request: None,
             })
         }
 
@@ -646,7 +693,6 @@ mod tests {
                     arguments: serde_json::json!({}),
                 }],
                 model: None,
-                sent_request: None,
             })
         }
 

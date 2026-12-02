@@ -72,7 +72,6 @@ impl IpcCompletionProvider {
             provider_stop_reason: None,
             cost: None, // cost information is not forwarded over IPC
             model: None,
-            sent_request: None,
         })
     }
 
@@ -118,7 +117,6 @@ impl IpcCompletionProvider {
             // tool_calls is None when the model responded with text only.
             tool_calls: response.tool_calls.unwrap_or_default(),
             model: None,
-            sent_request: None,
         })
     }
 }

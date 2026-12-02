@@ -105,7 +105,6 @@ impl LlmProvider for CountingMockProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
-            sent_request: None,
         })
     }
 
@@ -124,7 +123,6 @@ impl LlmProvider for CountingMockProvider {
             cost: None,
             tool_calls: vec![],
             model: None,
-            sent_request: None,
         })
     }
 

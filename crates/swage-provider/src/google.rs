@@ -882,7 +882,6 @@ impl LlmProvider for GoogleProvider {
             provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
             model: None,
-            sent_request: None,
         })
     }
 
@@ -926,7 +925,6 @@ impl LlmProvider for GoogleProvider {
             cost: None,
             tool_calls,
             model: None,
-            sent_request: None,
         })
     }
 
