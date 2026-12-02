@@ -910,6 +910,7 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         step.filler = StepFiller::Builtin;
     }
     graph.hooks.push(HookAttachment {
+        function: None,
         point: HookPoint::MessageInbound,
         plugin: "refuser".into(),
         mode: HookMode::Veto,

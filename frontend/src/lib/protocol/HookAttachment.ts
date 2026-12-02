@@ -3,6 +3,19 @@ import type { HookMode } from "./HookMode";
 import type { HookPoint } from "./HookPoint";
 
 /**
- * A plugin's hook attached at a point.
+ * One position in the ordered hook chain at a point.
  */
-export type HookAttachment = { point: HookPoint, plugin: string, mode: HookMode, };
+export type HookAttachment = { point: HookPoint,
+/**
+ * The package to run for a direct attachment, or the default for a shared function.
+ */
+plugin: string,
+/**
+ * The most the selected hook may do at this position.
+ */
+mode: HookMode,
+/**
+ * A function name unique at this point, matching `[a-z][a-z0-9_]*`.
+ * Omit it to attach the named plugin directly.
+ */
+function?: string | null, };

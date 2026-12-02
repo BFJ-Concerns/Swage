@@ -351,7 +351,7 @@ impl TurnGraphService {
                         hook.plugin
                     )
                 })?;
-            if mode_rank(hook.mode) > mode_rank_of(&declared) {
+            if !hook.mode.accepts_declaration(&declared) {
                 return Err(format!(
                     "hook at '{}': plugin '{}' declares mode '{}', which does not allow '{}'",
                     hook.point.as_str(),
@@ -558,22 +558,6 @@ fn revision_view(record: &TurnGraphRevisionRecord) -> Result<TurnGraphRevision, 
         failure: record.failure.clone(),
         created_at: record.created_at.to_rfc3339(),
     })
-}
-
-fn mode_rank(mode: HookMode) -> u8 {
-    match mode {
-        HookMode::Observe => 0,
-        HookMode::Rewrite => 1,
-        HookMode::Veto => 2,
-    }
-}
-
-fn mode_rank_of(declared: &str) -> u8 {
-    match declared {
-        "rewrite" => 1,
-        "veto" => 2,
-        _ => 0,
-    }
 }
 
 fn mode_name(mode: HookMode) -> &'static str {
@@ -937,6 +921,7 @@ mod tests {
             name: "curate".into(),
         });
         proposed.hooks.push(HookAttachment {
+            function: None,
             point: HookPoint::ToolCall,
             plugin: "guard".into(),
             mode: HookMode::Rewrite,
@@ -1009,6 +994,7 @@ mod tests {
         let mut twice = TurnGraph::shipped();
         for _ in 0..2 {
             twice.hooks.push(HookAttachment {
+                function: None,
                 point: HookPoint::ToolCall,
                 plugin: "guard".into(),
                 mode: HookMode::Observe,
@@ -1085,6 +1071,7 @@ mod tests {
 
         let mut too_strong = TurnGraph::shipped();
         too_strong.hooks.push(HookAttachment {
+            function: None,
             point: HookPoint::ToolCall,
             plugin: "guard".into(),
             mode: HookMode::Veto,
