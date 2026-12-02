@@ -790,7 +790,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
                     &session_variables,
                     &tokeniser,
                     &assembly_name,
-                    &config.context,
+                    &config.runtime.context,
                     kernel,
                 ) {
                     Ok(output) => {
@@ -1000,7 +1000,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let activity_tracker = state.activity_tracker.clone();
-    let pricing_config = state.active_config().pricing.clone();
+    let pricing_config = state.active_config().runtime.pricing.clone();
     let requested_effort = requested_effort(
         effort_override,
         session.metadata.as_ref(),

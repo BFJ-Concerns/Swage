@@ -146,8 +146,6 @@ fn settings_from_config(
         tool_permissions: try_wire_from_config(config.tools.permissions.clone())?,
         hitl: try_wire_from_config(config.hitl.clone())?,
         sandbox: config.sandbox.clone(),
-        context: config.context.clone(),
-        pricing: config.pricing.clone(),
         communication: try_wire_from_config(config.communication)?,
         runtime: config.runtime,
         restart_required,
@@ -209,7 +207,7 @@ pub async fn save_settings(
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
     validate_settings_request(&request)?;
-    if let Some(context) = &request.context {
+    if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
     let prior_settings = settings_audit_snapshot(&load_settings(state).await?)?;
@@ -222,8 +220,6 @@ pub async fn save_settings(
         tool_runtime,
         tool_permissions,
         hitl,
-        context,
-        pricing,
         communication,
         runtime,
     } = request;
@@ -304,8 +300,6 @@ pub async fn save_settings(
             tool_runtime: tool_runtime.clone(),
             tool_permissions: tool_permissions.clone(),
             hitl: hitl.clone(),
-            context: context.clone(),
-            pricing: pricing.clone(),
             communication: communication.clone(),
         },
     )?;
@@ -383,8 +377,6 @@ pub async fn save_settings(
         runtime_config.tools.permissions.bundles = grants.bundles.into_iter().collect();
     }
     runtime_config.hitl = hitl.unwrap_or_else(|| runtime_config.hitl.clone());
-    runtime_config.context = context.unwrap_or_else(|| runtime_config.context.clone());
-    runtime_config.pricing = pricing.unwrap_or_else(|| runtime_config.pricing.clone());
     runtime_config.communication =
         communication.unwrap_or_else(|| runtime_config.communication.clone());
     runtime.apply(&mut runtime_config.runtime);
@@ -648,7 +640,6 @@ fn settings_response_from_saved_config(
     tool_permissions: swage_config::ToolPermissionConfig,
     hitl: swage_config::HitlConfig,
     sandbox: swage_config::SandboxConfig,
-    context: swage_config::ContextConfig,
 ) -> SettingsResponse {
     let active_config = state.active_config();
     let providers = providers
@@ -685,8 +676,6 @@ fn settings_response_from_saved_config(
         tool_permissions: wire_from_config(tool_permissions),
         hitl: wire_from_config(hitl),
         sandbox: wire_from_config(sandbox),
-        context: wire_from_config(context),
-        pricing: wire_from_config(active_config.pricing),
         communication: wire_from_config(active_config.communication),
         runtime: active_config.runtime,
         restart_required: true,
@@ -837,36 +826,7 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
             "hitl timeout must be positive; leave it out for no timer".to_string(),
         ));
     }
-    if let Some(context) = &request.context {
-        if context.assembly.trim().is_empty() {
-            return Err(ApiError::validation(
-                "context assembly must not be empty".to_string(),
-            ));
-        }
-        if context.timeout == 0 {
-            return Err(ApiError::validation(
-                "context timeout must be positive".to_string(),
-            ));
-        }
-        if matches!(context.budget, Some(0)) {
-            return Err(ApiError::validation(
-                "context budget must be positive when set".to_string(),
-            ));
-        }
-        if let Some(threshold) = context.compaction_threshold {
-            use swage_protocol::client::settings::CompactionThresholdConfig;
-            let (unit, count) = match threshold {
-                CompactionThresholdConfig::Messages(count) => ("messages", i64::from(count)),
-                CompactionThresholdConfig::Tokens(count) => {
-                    ("tokens", i64::try_from(count).unwrap_or(0))
-                }
-            };
-            if !swage_config::validation::valid_compaction_threshold(unit, count) {
-                return Err(ApiError::validation(
-                    "context.compaction_threshold must have a positive count".to_string(),
-                ));
-            }
-        }
+    if let Some(context) = &request.runtime.context {
         let catalogue = swage_config::ModelCatalogConfig {
             default: request.default_model.clone(),
             entries: request
@@ -923,8 +883,6 @@ struct RuntimeSectionUpdates {
     tool_runtime: Option<ToolRuntimeSettings>,
     tool_permissions: Option<swage_protocol::client::settings::ToolGrantSettings>,
     hitl: Option<swage_config::HitlConfig>,
-    context: Option<swage_config::ContextConfig>,
-    pricing: Option<swage_config::PricingConfig>,
     communication: Option<swage_config::CommunicationConfig>,
 }
 
@@ -936,8 +894,6 @@ fn apply_runtime_settings_to_partial(
         tool_runtime,
         tool_permissions,
         hitl,
-        context,
-        pricing,
         communication,
     } = updates;
     if let Some(tool_runtime) = tool_runtime {
@@ -972,22 +928,6 @@ fn apply_runtime_settings_to_partial(
             tool_call: hitl.tool_call,
             location: hitl.location,
             unsandboxed: hitl.unsandboxed,
-        });
-    }
-    if let Some(context) = context {
-        partial.context = Some(swage_config::merge::PartialContextConfig {
-            assembly: Some(context.assembly),
-            alternatives: Some(context.alternatives),
-            timeout: Some(context.timeout),
-            budget: Some(context.budget),
-            compaction_threshold: Some(context.compaction_threshold),
-            diagnosis_reader_model: Some(context.diagnosis_reader_model),
-            diagnosis_synthesis_model: Some(context.diagnosis_synthesis_model),
-        });
-    }
-    if let Some(pricing) = pricing {
-        partial.pricing = Some(swage_config::merge::PartialPricingConfig {
-            models: Some(pricing.models),
         });
     }
     if let Some(communication) = communication {
@@ -1553,7 +1493,7 @@ mod tests {
         );
         assert!(error.message().contains("missing-assembly"), "{error:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), prior_config);
-        assert_eq!(state.active_config().context.assembly, "default");
+        assert_eq!(state.active_config().runtime.context.assembly, "default");
         assert_eq!(
             storage.list_audit_events().await.unwrap().len(),
             prior_events
@@ -1578,7 +1518,7 @@ mod tests {
                 .unwrap_or_else(|error| {
                     panic!("assembly under {}: {error:?}", directory.display())
                 });
-            assert_eq!(saved.context.assembly, "missing-assembly");
+            assert_eq!(saved.runtime.context.assembly, "missing-assembly");
             assert!(!saved.restart_required);
             std::fs::remove_file(assembly).unwrap();
         }
@@ -2083,15 +2023,15 @@ mod tests {
         )
         .expect("saved config reloads");
         assert_eq!(
-            loaded.context.diagnosis_reader_model.as_deref(),
+            loaded.runtime.context.diagnosis_reader_model.as_deref(),
             Some("kept")
         );
         assert_eq!(
-            loaded.context.diagnosis_synthesis_model.as_deref(),
+            loaded.runtime.context.diagnosis_synthesis_model.as_deref(),
             Some("kept")
         );
         assert_eq!(
-            loaded.context.compaction_threshold,
+            loaded.runtime.context.compaction_threshold,
             Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(1000))
         );
     }
@@ -2413,7 +2353,6 @@ mod tests {
             wire_from_config(swage_config::ToolPermissionConfig::default()),
             wire_from_config(swage_config::HitlConfig::default()),
             wire_from_config(swage_config::SandboxConfig::default()),
-            wire_from_config(swage_config::ContextConfig::default()),
         );
 
         let provider = response.providers.get("llama-cpp").expect("provider");
@@ -2518,18 +2457,15 @@ mod tests {
                 bundles: Default::default(),
             }),
             hitl: Some(wire_from_config(swage_config::HitlConfig::default())),
-            context: Some(swage_protocol::client::settings::ContextConfig {
-                assembly: "default".to_string(),
-                alternatives: Vec::new(),
-                timeout: 7,
-                budget: Some(2048),
-                compaction_threshold: None,
-                diagnosis_reader_model: None,
-                diagnosis_synthesis_model: None,
-            }),
-            pricing: None,
             communication: None,
-            runtime: Default::default(),
+            runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
+                context: Some(swage_protocol::client::settings::ContextConfig {
+                    timeout: 7,
+                    budget: Some(2048),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         };
 
         let response = save_settings(&state, request)
@@ -2544,7 +2480,7 @@ mod tests {
                 .capabilities
                 .reasoning_replay
         );
-        assert_eq!(state.active_config().context.timeout, 7);
+        assert_eq!(state.active_config().runtime.context.timeout, 7);
         assert_eq!(state.active_config().tools.permissions.deny, vec!["shell"]);
         assert!(!state.restart_required());
         let events = state.storage.list_audit_events().await.unwrap();
@@ -2737,8 +2673,6 @@ mod tests {
             tool_runtime: None,
             tool_permissions: None,
             hitl: None,
-            context: None,
-            pricing: None,
             communication: None,
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 voice,
@@ -3022,8 +2956,6 @@ mod tests {
             tool_runtime: None,
             tool_permissions: None,
             hitl: None,
-            context: None,
-            pricing: None,
             communication: None,
             runtime: Default::default(),
         };
@@ -3137,8 +3069,6 @@ mod tests {
             }),
             tool_permissions: None,
             hitl: None,
-            context: None,
-            pricing: None,
             communication: None,
             runtime: Default::default(),
         };
@@ -3296,11 +3226,10 @@ mod tests {
             tool_runtime: None,
             tool_permissions: None,
             hitl: None,
-            context: None,
-            pricing: Some(wire_from_config(pricing)),
             communication: Some(wire_from_config(communication.clone())),
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
                 observability: Some(observability),
+                pricing: Some(pricing),
                 ..Default::default()
             },
         };
@@ -3313,6 +3242,7 @@ mod tests {
         assert_eq!(
             state
                 .active_config()
+                .runtime
                 .pricing
                 .compute_cost("fast-wire", 1_000_000, 2_000_000),
             Some(60)
@@ -3341,10 +3271,11 @@ mod tests {
                 bundles: Default::default(),
             }),
             hitl: Some(wire_from_config(swage_config::HitlConfig::default())),
-            context: Some(wire_from_config(swage_config::ContextConfig::default())),
-            pricing: None,
             communication: None,
-            runtime: Default::default(),
+            runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
+                context: Some(Default::default()),
+                ..Default::default()
+            },
         };
 
         let error = validate_settings_request(&request).expect_err("empty deny rule is invalid");
@@ -3366,20 +3297,19 @@ mod tests {
         assert!(error.message().contains("hitl timeout"));
 
         request.hitl = Some(wire_from_config(swage_config::HitlConfig::default()));
-        request.context = Some(swage_protocol::client::settings::ContextConfig {
-            assembly: "default".into(),
-            alternatives: Vec::new(),
+        request.runtime.context = Some(swage_protocol::client::settings::ContextConfig {
             timeout: 0,
-            budget: None,
-            compaction_threshold: None,
-            diagnosis_reader_model: None,
-            diagnosis_synthesis_model: None,
+            ..Default::default()
         });
         let error =
             validate_settings_request(&request).expect_err("zero context timeout is invalid");
-        assert!(error.message().contains("context timeout"));
+        assert!(
+            error
+                .message()
+                .contains("context.timeout: must be at least 1")
+        );
 
-        request.context = Some(wire_from_config(swage_config::ContextConfig::default()));
+        request.runtime.context = Some(wire_from_config(swage_config::ContextConfig::default()));
         request.tool_runtime = Some(ToolRuntimeSettings {
             shell_timeout_secs: 0,
             python_execute: wire_from_config(swage_config::PythonExecuteToolConfig::default()),
@@ -3437,8 +3367,6 @@ mod tests {
             tool_runtime: None,
             tool_permissions: None,
             hitl: None,
-            context: None,
-            pricing: None,
             communication: None,
             runtime: Default::default(),
         };
@@ -3491,7 +3419,11 @@ mod tests {
         };
 
         let runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
-            serde_json::from_value(json!({"memory": {"curator_idle_minutes": 25}})).unwrap();
+            serde_json::from_value(json!({
+                "memory": {"curator_idle_minutes": 25},
+                "context": {"assembly": "compact", "timeout": 10, "budget": 8192}
+            }))
+            .unwrap();
         runtime.write_to(&mut partial.runtime);
         apply_runtime_settings_to_partial(
             &mut partial,
@@ -3501,15 +3433,6 @@ mod tests {
                     timeout: Some(600),
                     timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
                     ..Default::default()
-                }),
-                context: Some(swage_config::ContextConfig {
-                    assembly: "compact".into(),
-                    alternatives: Vec::new(),
-                    timeout: 10,
-                    budget: Some(8192),
-                    compaction_threshold: None,
-                    diagnosis_reader_model: None,
-                    diagnosis_synthesis_model: None,
                 }),
                 ..RuntimeSectionUpdates::default()
             },

@@ -206,10 +206,6 @@
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
     const approvalTimeout = nullableNumber(current.hitl.timeout);
     if (approvalTimeout != null && !wholeNumberAtLeastOne(approvalTimeout)) found.hitl_timeout = "Approval timeout must be a whole number of seconds, at least 1.";
-    if (!wholeNumberAtLeastOne(current.context.timeout)) found.context_timeout = "Context assembly timeout must be a whole number of seconds, at least 1.";
-    const budget = nullableNumber(current.context.budget);
-    if (budget != null && !wholeNumberAtLeastOne(budget)) found.context_budget = "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.";
-    if (!current.context.assembly.trim()) found.context_assembly = "Context assembly needs a name; default is the built-in one.";
     const search = current.tool_runtime.search;
     if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
     else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found.search_provider = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
@@ -276,13 +272,6 @@
       tool_runtime: { ...current.tool_runtime, search: refused.search || refused.search_provider ? last.tool_runtime.search : current.tool_runtime.search },
       tool_permissions: grants,
       hitl: { ...current.hitl, timeout: refused.hitl_timeout ? last.hitl.timeout : nullableNumber(current.hitl.timeout) },
-      context: {
-        ...current.context,
-        assembly: refused.context_assembly ? last.context.assembly : current.context.assembly,
-        timeout: refused.context_timeout ? last.context.timeout : current.context.timeout,
-        budget: refused.context_budget ? last.context.budget : nullableNumber(current.context.budget),
-      },
-      pricing: current.pricing,
       communication: current.communication,
       ...runtimeSettingsForSave(current, last, refused),
     } satisfies SettingsPayload)) as SettingsPayload;

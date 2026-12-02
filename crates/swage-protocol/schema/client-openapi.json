@@ -860,8 +860,10 @@
       },
       "ContextConfig": {
         "additionalProperties": false,
+        "description": "How a turn's context is assembled and when it is compacted. A field\nwithout a label has no Settings control: the file sets it and a\ngeneral save carries it unchanged.",
         "properties": {
           "alternatives": {
+            "default": [],
             "description": "Named context assemblies registered as hidden alternatives to the\nconfigured default. Selection records the chosen name locally.",
             "items": {
               "type": "string"
@@ -869,14 +871,33 @@
             "type": "array"
           },
           "assembly": {
-            "type": "string"
+            "default": "default",
+            "description": "Name of the assembly that builds each turn's context; default is the built-in one.",
+            "minLength": 1,
+            "title": "Context assembly",
+            "type": "string",
+            "x-input-label": "Context assembly",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           },
           "budget": {
+            "default": null,
+            "description": "Most tokens a turn's context may hold. Leave empty to use the model's limit.",
             "format": "uint",
-            "minimum": 0,
+            "minimum": 1,
+            "title": "Context token budget",
             "type": [
               "integer",
               "null"
+            ],
+            "x-input-label": "Context token budget",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
             ]
           },
           "compaction_threshold": {
@@ -905,16 +926,27 @@
             ]
           },
           "timeout": {
+            "default": 5,
+            "description": "Seconds context assembly may take before the turn stops waiting.",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 1,
+            "title": "Context assembly timeout",
+            "type": "integer",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
           }
         },
         "required": [
           "assembly",
           "timeout"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "automation",
+        "x-settings-save-route": "general"
       },
       "ContextTransferConfig": {
         "additionalProperties": false,
@@ -3199,14 +3231,30 @@
         "type": "object"
       },
       "ModelPricing": {
+        "additionalProperties": false,
+        "description": "What one model's tokens cost.",
         "properties": {
           "input_price_per_mtok": {
+            "default": 0,
+            "description": "Price of a million input tokens, in microcents.",
             "format": "int64",
-            "type": "integer"
+            "minimum": 0,
+            "title": "Input price per million tokens",
+            "type": "integer",
+            "x-settings-levels": [
+              "Global"
+            ]
           },
           "output_price_per_mtok": {
+            "default": 0,
+            "description": "Price of a million output tokens, in microcents.",
             "format": "int64",
-            "type": "integer"
+            "minimum": 0,
+            "title": "Output price per million tokens",
+            "type": "integer",
+            "x-settings-levels": [
+              "Global"
+            ]
           }
         },
         "required": [
@@ -3857,18 +3905,27 @@
       },
       "PricingConfig": {
         "additionalProperties": false,
+        "description": "Model prices, by model name, for the cost recorded with each call.\nIt has no Settings control; the file sets it and a general save\ncarries it unchanged.",
         "properties": {
           "models": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelPricing"
             },
-            "type": "object"
+            "default": {},
+            "description": "Prices by model name.",
+            "title": "Model prices",
+            "type": "object",
+            "x-settings-levels": [
+              "Global"
+            ]
           }
         },
         "required": [
           "models"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "none",
+        "x-settings-save-route": "general"
       },
       "PromoteMaterialRequest": {
         "properties": {
@@ -7199,14 +7256,14 @@
           "tool_permissions",
           "hitl",
           "sandbox",
-          "context",
-          "pricing",
           "communication",
           "judge",
           "memory",
           "attachments",
           "voice",
           "observability",
+          "context",
+          "pricing",
           "sessions",
           "restart_required",
           "can_restart"

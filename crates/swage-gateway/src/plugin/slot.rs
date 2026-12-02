@@ -1887,7 +1887,7 @@ mod tests {
         let kernel = || {
             swage_context::assembly::default_assembly_with_variables(
                 &elements,
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 &tokeniser,
                 &variables,
             )
@@ -1898,7 +1898,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect("composes");
@@ -1936,7 +1936,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect_err("refused");
@@ -1962,7 +1962,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect_err("refused");
@@ -1990,7 +1990,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 || unreachable!(),
             )
             .expect_err("declines");

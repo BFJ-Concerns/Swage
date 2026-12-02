@@ -30,6 +30,120 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "alternatives": {
+        "default": [],
+        "description": "Named context assemblies registered as hidden alternatives to the\nconfigured default. Selection records the chosen name locally.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "assembly": {
+        "default": "default",
+        "description": "Name of the assembly that builds each turn's context; default is the built-in one.",
+        "minLength": 1,
+        "title": "Context assembly",
+        "type": "string",
+        "x-input-label": "Context assembly",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      },
+      "budget": {
+        "default": null,
+        "description": "Most tokens a turn's context may hold. Leave empty to use the model's limit.",
+        "format": "uint",
+        "minimum": 1,
+        "title": "Context token budget",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "x-input-label": "Context token budget",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      },
+      "compaction_threshold": {
+        "anyOf": [
+          {
+            "description": "The size past which a turn's context is compacted, counted in messages or\nin tokens.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "messages": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "messages"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tokens": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "tokens"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "When a turn's context is too large and the turn continues on a\nsuccessor: a message count or a token count. Unset, a turn compacts\nonce its thread holds more than 100 messages."
+      },
+      "diagnosis_reader_model": {
+        "description": "The model entry (a catalogue name or alias) that reads the history\nfor where things went wrong when a session keeps hitting walls.\nUnset, the session's own model reads it.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "diagnosis_synthesis_model": {
+        "description": "The model entry (a catalogue name or alias) that writes the diagnosis\na stalled session continues from, out of the readers' reports. Unset,\nthe session's own model writes it.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "timeout": {
+        "default": 5,
+        "description": "Seconds context assembly may take before the turn stops waiting.",
+        "format": "uint64",
+        "minimum": 1,
+        "title": "Context assembly timeout",
+        "type": "integer",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ],
+        "x-unit": "seconds"
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "context"
+  },
+  {
+    "fields": {
       "model": {
         "default": "",
         "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
@@ -81,6 +195,55 @@ export const settingsControls = [
     "panel": "none",
     "saveRoute": "general",
     "section": "observability"
+  },
+  {
+    "fields": {
+      "models": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "description": "What one model's tokens cost.",
+          "properties": {
+            "input_price_per_mtok": {
+              "default": 0,
+              "description": "Price of a million input tokens, in microcents.",
+              "format": "int64",
+              "minimum": 0,
+              "title": "Input price per million tokens",
+              "type": "integer",
+              "x-settings-levels": [
+                "Global"
+              ]
+            },
+            "output_price_per_mtok": {
+              "default": 0,
+              "description": "Price of a million output tokens, in microcents.",
+              "format": "int64",
+              "minimum": 0,
+              "title": "Output price per million tokens",
+              "type": "integer",
+              "x-settings-levels": [
+                "Global"
+              ]
+            }
+          },
+          "required": [
+            "input_price_per_mtok",
+            "output_price_per_mtok"
+          ],
+          "type": "object"
+        },
+        "default": {},
+        "description": "Prices by model name.",
+        "title": "Model prices",
+        "type": "object",
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "none",
+    "saveRoute": "general",
+    "section": "pricing"
   },
   {
     "fields": {

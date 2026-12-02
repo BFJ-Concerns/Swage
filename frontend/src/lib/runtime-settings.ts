@@ -21,7 +21,7 @@ type IntegerField = FieldLabels & {
   type: ScalarType<"integer">; minimum?: number; maximum?: number; default: number | null;
 };
 type TextField = FieldLabels & {
-  type: ScalarType<"string">; enum?: readonly (string | null)[]; default: string | null;
+  type: ScalarType<"string">; enum?: readonly (string | null)[]; minLength?: number; default: string | null;
 };
 type ListField = FieldLabels & {
   type: "array"; items: { type: "string"; pattern?: string }; minItems?: number; default: readonly string[];
@@ -48,11 +48,17 @@ export function scalarInputValue(field: Field, input: HTMLInputElement | HTMLSel
 
 const generalSections = settingsControls.filter(({ saveRoute }) => saveRoute === "general");
 
-export const runtimeControls = generalSections.flatMap(({ section, panel, fields }) =>
-  Object.entries<Field>(fields).map(([name, schema]) => ({
-    section, panel, name, schema, path: `${section}.${name}` as const,
-  })),
-);
+// A field the declaration leaves unlabelled, and every field of a section on
+// no panel, has no Settings control: the file sets it and a save carries it.
+const isControl = (schema: object): schema is Field => "x-settings-levels" in schema;
+
+export const runtimeControls = generalSections
+  .filter(({ panel }) => panel !== "none")
+  .flatMap(({ section, panel, fields }) =>
+    Object.entries<object>(fields).filter((entry): entry is [string, Field] => isControl(entry[1])).map(([name, schema]) => ({
+      section, panel, name, schema, path: `${section}.${name}` as const,
+    })),
+  );
 
 export type RuntimeFieldPath = `${keyof RuntimeSettings}.${string}`;
 export type RuntimeRefusals = Partial<Record<RuntimeFieldPath, string>>;
@@ -70,7 +76,7 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
         const quantity = schema["x-quantity"] ?? schema.title;
         const unit = schema["x-unit"] ? ` of ${schema["x-unit"]}` : "";
         const bounds = minimum != null && maximum != null ? ` from ${minimum} to ${maximum}`
-          : minimum != null ? ` of at least ${minimum}` : maximum != null ? ` of at most ${maximum}` : "";
+          : minimum != null ? `${unit ? "," : " of"} at least ${minimum}` : maximum != null ? ` of at most ${maximum}` : "";
         refusals[path] = `${quantity} must be a whole number${unit}${bounds}.`;
       }
     } else if (schema.type === "boolean") {
@@ -87,6 +93,8 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
       }
     } else if (typeof value !== "string") {
       refusals[path] = `${schema.title} must be text.`;
+    } else if (value.length < (schema.minLength ?? 0)) {
+      refusals[path] = `${schema.title} needs a value.`;
     } else if (schema.enum && !schema.enum.includes(value)) {
       refusals[path] = `${schema.title} must be one of ${schema.enum.join(", ")}.`;
     }

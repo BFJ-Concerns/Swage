@@ -286,7 +286,7 @@ pub(crate) fn compaction_threshold(
 ) -> swage_agent::config::CompactionThreshold {
     use swage_agent::config::CompactionThreshold;
     use swage_protocol::client::settings::CompactionThresholdConfig;
-    match config.context.compaction_threshold {
+    match config.runtime.context.compaction_threshold {
         Some(CompactionThresholdConfig::Messages(count)) => {
             CompactionThreshold::MessageCount(count)
         }

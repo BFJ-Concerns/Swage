@@ -931,10 +931,6 @@ pub struct ResolvedConfig {
     pub sandbox: SandboxConfig,
     pub logging: LoggingConfig,
     pub tools: ToolConfig,
-    pub context: ContextConfig,
-    /// Per-model pricing data for cost derivation. Empty by default — cost
-    /// computation returns None for any model absent from the map.
-    pub pricing: PricingConfig,
     /// Experimentation settings — controls hidden runtime variants.
     pub experimentation: ExperimentationConfig,
     /// Output schema validation settings — JSON Schema and retry limits.
@@ -1215,9 +1211,9 @@ mod tests {
     #[test]
     fn resolved_config_includes_context() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(cfg.context.assembly, "default");
-        assert_eq!(cfg.context.timeout, 5);
-        assert_eq!(cfg.context.budget, None);
+        assert_eq!(cfg.runtime.context.assembly, "default");
+        assert_eq!(cfg.runtime.context.timeout, 5);
+        assert_eq!(cfg.runtime.context.budget, None);
     }
 
     // --- PricingConfig tests ---
@@ -1269,7 +1265,7 @@ mod tests {
     #[test]
     fn resolved_config_includes_empty_pricing() {
         let cfg = ResolvedConfig::default();
-        assert!(cfg.pricing.models.is_empty());
+        assert!(cfg.runtime.pricing.models.is_empty());
     }
 
     // --- ObservabilityConfig tests ---

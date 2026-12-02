@@ -133,11 +133,6 @@ fn validate_declared_section(
     problems
 }
 
-/// The threshold's unit and count rule, shared by file loading and settings saves.
-pub fn valid_compaction_threshold(unit: &str, count: i64) -> bool {
-    matches!(unit, "messages" | "tokens") && count > 0
-}
-
 /// A diagnosis model may name either a catalogue entry or one of its aliases.
 pub fn model_catalogue_contains(catalogue: &crate::model::ModelCatalogConfig, name: &str) -> bool {
     catalogue
@@ -158,8 +153,6 @@ const KNOWN_SECTIONS: &[&str] = &[
     "sandbox",
     "logging",
     "tools",
-    "context",
-    "pricing",
     "generation",
     "experimentation",
     "output",
@@ -220,18 +213,6 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "bundles",
             "require_approval",
         ],
-        "context" => &[
-            "assembly",
-            "alternatives",
-            "timeout",
-            "budget",
-            "compaction_threshold",
-            "diagnosis_reader_model",
-            "diagnosis_synthesis_model",
-        ],
-        // pricing.models is a dynamic table of model-name → pricing entry;
-        // field-level validation is skipped for the per-model sub-tables.
-        "pricing" => &["models"],
         "generation" => &["presets"],
         // `locations` is a dynamic table of location-id → controls; nested
         // fields are validated by `validate_experimentation_locations_table`.
@@ -245,7 +226,7 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "unsandboxed",
         ],
         // context_transfer is a dynamic sub-table — field-level validation
-        // skipped for its contents, same as pricing.models.
+        // is skipped for its contents.
         "communication" => &[
             "context_transfer",
             "message_ttl_secs",
@@ -332,16 +313,6 @@ fn check_field_type(
         ("tools", "max_output_bytes") => ("integer", matches!(value, Value::Integer(_))),
         ("tools", "search") => ("table", matches!(value, Value::Table(_))),
         ("tools", "browser") => ("table", matches!(value, Value::Table(_))),
-        ("context", "assembly") => ("string", matches!(value, Value::String(_))),
-        ("context", "alternatives") => ("array", matches!(value, Value::Array(_))),
-        ("context", "timeout") => ("integer", matches!(value, Value::Integer(_))),
-        ("context", "budget") => ("integer", matches!(value, Value::Integer(_))),
-        ("context", "compaction_threshold") => ("table", matches!(value, Value::Table(_))),
-        ("context", "diagnosis_reader_model" | "diagnosis_synthesis_model") => {
-            ("string", matches!(value, Value::String(_)))
-        }
-        // pricing.models is a dynamic map — validate only that it is a table.
-        ("pricing", "models") => ("table", matches!(value, Value::Table(_))),
         // generation.presets is a dynamic map of preset name → preset config.
         ("generation", "presets") => ("table", matches!(value, Value::Table(_))),
         ("experimentation", "enabled") => ("boolean", matches!(value, Value::Boolean(_))),
@@ -485,51 +456,6 @@ fn check_field_semantics(
                     Some(field_path.to_string()),
                     ConfigProblemKind::SemanticError {
                         message: "models.default_model_id must not be empty".to_string(),
-                    },
-                ));
-            }
-        }
-        ("context", "timeout") => {
-            if let Value::Integer(t) = value
-                && *t < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("context.timeout must be a positive integer, got {t}"),
-                    },
-                ));
-            }
-        }
-        ("context", "budget") => {
-            if let Value::Integer(b) = value
-                && *b < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("context.budget must be a positive integer, got {b}"),
-                    },
-                ));
-            }
-        }
-        ("context", "compaction_threshold") => {
-            // Exactly one of `messages` or `tokens`, a positive integer.
-            let well_formed = matches!(
-                value.as_table().map(|t| t.iter().collect::<Vec<_>>()).as_deref(),
-                Some([(unit, Value::Integer(n))])
-                    if valid_compaction_threshold(unit, *n)
-            );
-            if !well_formed {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: "context.compaction_threshold must be { messages = N } or \
-                                  { tokens = N } with N a positive integer"
-                            .to_string(),
                     },
                 ));
             }
@@ -1325,11 +1251,11 @@ pub fn validate_resolved_catalog_references(
     for (field, model) in [
         (
             "diagnosis_reader_model",
-            &config.context.diagnosis_reader_model,
+            &config.runtime.context.diagnosis_reader_model,
         ),
         (
             "diagnosis_synthesis_model",
-            &config.context.diagnosis_synthesis_model,
+            &config.runtime.context.diagnosis_synthesis_model,
         ),
     ] {
         if let Some(model) = model
@@ -1743,6 +1669,7 @@ max_tokens = 1024
         .expect("the threshold is a known [context] field");
         assert_eq!(
             config
+                .runtime
                 .context
                 .and_then(|c| c.compaction_threshold)
                 .flatten(),
@@ -2522,23 +2449,26 @@ allowed_fields = ["user"]
 
     #[test]
     fn a_layer_sets_only_what_the_running_consumer_reads_at_its_level() {
-        // The delegation bound is read from a session's own scope layers;
-        // the archive delay and the judge are read from the running gateway.
+        // The delegation bound and context assembly are read from a
+        // session's own scope layers; the archive delay, the judge and model
+        // pricing are read from the running gateway.
         for level in [HierarchyLevel::Topic, HierarchyLevel::Agent] {
-            assert!(
-                parse_and_validate_at_level(
-                    "[sessions]\nmax_delegation_depth = 2\n",
-                    &path("config.toml"),
-                    &level,
-                )
-                .is_ok()
-            );
+            for body in [
+                "[sessions]\nmax_delegation_depth = 2\n",
+                "[context]\ntimeout = 9\ncompaction_threshold = { messages = 6 }\n",
+            ] {
+                assert!(parse_and_validate_at_level(body, &path("config.toml"), &level).is_ok());
+            }
             for (body, field) in [
                 (
                     "[sessions]\narchive_after_days = 3\n",
                     "sessions.archive_after_days",
                 ),
                 ("[judge]\nmodel = \"haiku\"\n", "judge.model"),
+                (
+                    "[pricing.models.fast]\ninput_price_per_mtok = 1\n",
+                    "pricing.models",
+                ),
             ] {
                 let problems =
                     parse_and_validate_at_level(body, &path("config.toml"), &level).unwrap_err();
@@ -2833,7 +2763,7 @@ message_ttl_secs = 86400
             &path("config.toml"),
         )
         .expect("the diagnosis models are known [context] fields");
-        let context = config.context.expect("context");
+        let context = config.runtime.context.expect("context");
         assert_eq!(context.diagnosis_reader_model, Some(Some("quick".into())));
         assert_eq!(context.diagnosis_synthesis_model, Some(Some("deep".into())));
 
@@ -2852,8 +2782,8 @@ message_ttl_secs = 86400
             .providers
             .entries
             .insert("p".into(), crate::ProviderEndpointConfig::default());
-        config.context.diagnosis_reader_model = Some("quick".into());
-        config.context.diagnosis_synthesis_model = Some("deep".into());
+        config.runtime.context.diagnosis_reader_model = Some("quick".into());
+        config.runtime.context.diagnosis_synthesis_model = Some("deep".into());
         let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
         let fields: Vec<_> = problems
             .iter()

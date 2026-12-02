@@ -2,13 +2,12 @@ use crate::model::AccessGateMode;
 #[cfg(test)]
 use crate::model::Protocol;
 use crate::model::{
-    BrowserScreenshotPolicy, BrowserToolConfig, ChannelsConfig, ContextConfig,
-    ExperimentLocationConfig, ExperimentationConfig, GenerationConfig, GenerationPresetConfig,
-    HitlConfig, LogLevel, LoggingConfig, ModelCapabilitiesConfig, ModelCatalogConfig,
-    ModelEndpointConfig, ModelPricing, OutputConfig, PricingConfig, ProviderCatalogConfig,
-    ProviderEndpointConfig, PythonExecuteToolConfig, PythonRuntimePolicy, RequireApprovalEntry,
-    ResolvedConfig, SandboxConfig, SchedulingConfig, SearchProviderConfig, ServerConfig,
-    TelegramChannelConfig, ToolConfig, ToolPermissionConfig,
+    BrowserScreenshotPolicy, BrowserToolConfig, ChannelsConfig, ExperimentLocationConfig,
+    ExperimentationConfig, GenerationConfig, GenerationPresetConfig, HitlConfig, LogLevel,
+    LoggingConfig, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, OutputConfig,
+    ProviderCatalogConfig, ProviderEndpointConfig, PythonExecuteToolConfig, PythonRuntimePolicy,
+    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SchedulingConfig, SearchProviderConfig,
+    ServerConfig, TelegramChannelConfig, ToolConfig, ToolPermissionConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -60,33 +59,6 @@ pub struct PartialSandboxConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartialLoggingConfig {
     pub level: Option<LogLevel>,
-}
-
-/// Partial mirror of `ContextConfig`.
-///
-/// `budget` uses a double-option to distinguish "field not present" (outer `None`)
-/// from "field explicitly set to None" (`Some(None)`) from "field set to N"
-/// (`Some(Some(n))`). The outer option controls inheritance; the inner mirrors
-/// the `Option<usize>` in the resolved type.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialContextConfig {
-    pub assembly: Option<String>,
-    pub alternatives: Option<Vec<String>>,
-    pub timeout: Option<u64>,
-    pub budget: Option<Option<usize>>,
-    pub compaction_threshold:
-        Option<Option<swage_protocol::client::settings::CompactionThresholdConfig>>,
-    pub diagnosis_reader_model: Option<Option<String>>,
-    pub diagnosis_synthesis_model: Option<Option<String>>,
-}
-
-/// Partial mirror of `PricingConfig`.
-///
-/// When present, model entries from the overlay are merged into the base map
-/// (overlay entry wins per model name). Absent base entries survive.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialPricingConfig {
-    pub models: Option<HashMap<String, ModelPricing>>,
 }
 
 /// Partial mirror of `GenerationConfig`.
@@ -250,8 +222,6 @@ pub struct PartialConfig {
     pub models: Option<PartialModelCatalogConfig>,
     pub sandbox: Option<PartialSandboxConfig>,
     pub logging: Option<PartialLoggingConfig>,
-    pub context: Option<PartialContextConfig>,
-    pub pricing: Option<PartialPricingConfig>,
     pub experimentation: Option<PartialExperimentationConfig>,
     pub tools: Option<PartialToolConfig>,
     pub output: Option<PartialOutputConfig>,
@@ -288,8 +258,6 @@ impl From<ResolvedConfig> for PartialConfig {
             sandbox,
             logging,
             tools,
-            context,
-            pricing,
             experimentation,
             output,
             declared_skills: _,
@@ -334,26 +302,6 @@ impl From<ResolvedConfig> for PartialConfig {
             }),
             logging: Some(PartialLoggingConfig {
                 level: Some(logging.level),
-            }),
-            context: Some(PartialContextConfig {
-                assembly: Some(context.assembly),
-                alternatives: if context.alternatives.is_empty() {
-                    None
-                } else {
-                    Some(context.alternatives)
-                },
-                timeout: Some(context.timeout),
-                budget: Some(context.budget),
-                compaction_threshold: Some(context.compaction_threshold),
-                diagnosis_reader_model: Some(context.diagnosis_reader_model),
-                diagnosis_synthesis_model: Some(context.diagnosis_synthesis_model),
-            }),
-            pricing: Some(PartialPricingConfig {
-                models: if pricing.models.is_empty() {
-                    None
-                } else {
-                    Some(pricing.models)
-                },
             }),
             experimentation: Some(PartialExperimentationConfig {
                 enabled: Some(experimentation.enabled),
@@ -518,15 +466,6 @@ impl_merge_overlay!(PartialSandboxConfig {
     environment_passthrough,
 });
 impl_merge_overlay!(PartialLoggingConfig { level });
-impl_merge_overlay!(PartialContextConfig {
-    assembly,
-    alternatives,
-    timeout,
-    budget,
-    compaction_threshold,
-    diagnosis_reader_model,
-    diagnosis_synthesis_model,
-});
 impl_merge_overlay!(PartialPythonExecuteToolConfig {
     enabled,
     timeout_secs,
@@ -638,17 +577,6 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
         }),
         sandbox: merge_overlay_section(base.sandbox, overlay.sandbox),
         logging: merge_overlay_section(base.logging, overlay.logging),
-        context: merge_overlay_section(base.context, overlay.context),
-        pricing: merge_section(base.pricing, overlay.pricing, |b, o| {
-            // Overlay model entries win; base entries absent from the overlay survive.
-            let mut merged = b.models.unwrap_or_default();
-            if let Some(overlay_models) = o.models {
-                merged.extend(overlay_models);
-            }
-            PartialPricingConfig {
-                models: Some(merged),
-            }
-        }),
         experimentation: merge_section(base.experimentation, overlay.experimentation, |b, o| {
             let locations = match (b.locations, o.locations) {
                 (Some(mut base_locations), Some(overlay_locations)) => {
@@ -885,28 +813,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                     require_approval: t.require_approval.unwrap_or(dp.require_approval),
                 },
             }
-        },
-        context: {
-            let dc = ContextConfig::default();
-            let c = partial.context.unwrap_or_default();
-            ContextConfig {
-                assembly: c.assembly.unwrap_or(dc.assembly),
-                alternatives: c.alternatives.unwrap_or(dc.alternatives),
-                timeout: c.timeout.unwrap_or(dc.timeout),
-                // Double-option: outer None → inherit default (None), Some(x) → use x.
-                budget: c.budget.unwrap_or(dc.budget),
-                compaction_threshold: c.compaction_threshold.unwrap_or(dc.compaction_threshold),
-                diagnosis_reader_model: c
-                    .diagnosis_reader_model
-                    .unwrap_or(dc.diagnosis_reader_model),
-                diagnosis_synthesis_model: c
-                    .diagnosis_synthesis_model
-                    .unwrap_or(dc.diagnosis_synthesis_model),
-            }
-        },
-        pricing: {
-            let models = partial.pricing.and_then(|p| p.models).unwrap_or_default();
-            PricingConfig { models }
         },
         generation: {
             let presets = partial
@@ -1396,90 +1302,64 @@ mod tests {
         assert_eq!(resolved.server.port, 9000);
     }
 
-    // --- PartialContextConfig tests ---
+    // --- context tests ---
 
-    fn partial_with_context_assembly(assembly: &str) -> PartialConfig {
-        PartialConfig {
-            context: Some(PartialContextConfig {
-                assembly: Some(assembly.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
+    fn partial(toml: &str) -> PartialConfig {
+        toml::from_str(toml).expect("test config parses")
     }
 
     #[test]
     fn context_overlay_wins_over_base() {
-        let base = partial_with_context_assembly("base-assembly");
-        let overlay = partial_with_context_assembly("overlay-assembly");
-        let merged = merge_partial(base, overlay);
-        assert_eq!(
-            merged.context.unwrap().assembly.as_deref(),
-            Some("overlay-assembly"),
-        );
+        let base = partial("[context]\nassembly = \"base-assembly\"\n");
+        let overlay = partial("[context]\nassembly = \"overlay-assembly\"\n");
+        let resolved = resolve(merge_partial(base, overlay));
+        assert_eq!(resolved.runtime.context.assembly, "overlay-assembly");
     }
 
     #[test]
     fn context_fields_are_independent() {
         // base sets assembly, overlay only sets timeout — both should survive
-        let base = partial_with_context_assembly("base-assembly");
-        let overlay = PartialConfig {
-            context: Some(PartialContextConfig {
-                timeout: Some(30),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let merged = merge_partial(base, overlay);
-        let ctx = merged.context.unwrap();
-        assert_eq!(
-            ctx.assembly.as_deref(),
-            Some("base-assembly"),
-            "assembly from base survives"
-        );
-        assert_eq!(ctx.timeout, Some(30), "timeout from overlay present");
-    }
-
-    #[test]
-    fn context_missing_section_passes_through() {
-        // base has context, overlay does not — base context should survive
-        let base = partial_with_context_assembly("base-assembly");
-        let overlay = PartialConfig::default();
-        let merged = merge_partial(base, overlay);
-        assert_eq!(
-            merged.context.unwrap().assembly.as_deref(),
-            Some("base-assembly"),
-        );
+        let base = partial("[context]\nassembly = \"base-assembly\"\n");
+        let overlay = partial("[context]\ntimeout = 30\n");
+        let resolved = resolve(merge_partial(base.clone(), overlay));
+        assert_eq!(resolved.runtime.context.assembly, "base-assembly");
+        assert_eq!(resolved.runtime.context.timeout, 30);
+        let resolved = resolve(merge_partial(base, PartialConfig::default()));
+        assert_eq!(resolved.runtime.context.assembly, "base-assembly");
     }
 
     #[test]
     fn resolve_context_uses_partial_values() {
-        let partial = PartialConfig {
-            context: Some(PartialContextConfig {
-                assembly: Some("custom".to_string()),
-                alternatives: Some(vec!["alternate".to_string()]),
-                timeout: Some(15),
-                budget: Some(Some(8192)),
-                compaction_threshold: None,
-                diagnosis_reader_model: None,
-                diagnosis_synthesis_model: None,
-            }),
-            ..Default::default()
-        };
-        let resolved = resolve(partial);
-        assert_eq!(resolved.context.assembly, "custom");
-        assert_eq!(resolved.context.alternatives, vec!["alternate"]);
-        assert_eq!(resolved.context.timeout, 15);
-        assert_eq!(resolved.context.budget, Some(8192));
+        let resolved = resolve(partial(
+            "[context]\nassembly = \"custom\"\nalternatives = [\"alternate\"]\ntimeout = 15\nbudget = 8192\n",
+        ));
+        assert_eq!(resolved.runtime.context.assembly, "custom");
+        assert_eq!(resolved.runtime.context.alternatives, vec!["alternate"]);
+        assert_eq!(resolved.runtime.context.timeout, 15);
+        assert_eq!(resolved.runtime.context.budget, Some(8192));
     }
 
     #[test]
     fn resolve_context_uses_defaults_when_absent() {
         let resolved = resolve(PartialConfig::default());
-        let default = ContextConfig::default();
-        assert_eq!(resolved.context.assembly, default.assembly);
-        assert_eq!(resolved.context.timeout, default.timeout);
-        assert_eq!(resolved.context.budget, default.budget);
+        let default = crate::model::ContextConfig::default();
+        assert_eq!(resolved.runtime.context.assembly, default.assembly);
+        assert_eq!(resolved.runtime.context.timeout, default.timeout);
+        assert_eq!(resolved.runtime.context.budget, default.budget);
+    }
+
+    #[test]
+    fn a_cleared_context_budget_masks_the_parent_budget() {
+        let base = partial("[context]\nbudget = 8192\n");
+        let mut overlay = PartialConfig::default();
+        overlay.runtime.context = Some(
+            swage_protocol::client::runtime_settings::PartialContextConfig {
+                budget: Some(None),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve(merge_partial(base, overlay));
+        assert_eq!(resolved.runtime.context.budget, None);
     }
 
     #[test]
@@ -1493,28 +1373,14 @@ mod tests {
                 .expect("topic config parses");
         let resolved = resolve(merge_partial(global.clone(), topic));
         assert_eq!(
-            resolved.context.compaction_threshold,
+            resolved.runtime.context.compaction_threshold,
             Some(CompactionThresholdConfig::Messages(6))
         );
         let resolved = resolve(merge_partial(global, PartialConfig::default()));
         assert_eq!(
-            resolved.context.compaction_threshold,
+            resolved.runtime.context.compaction_threshold,
             Some(CompactionThresholdConfig::Tokens(50000))
         );
-    }
-
-    #[test]
-    fn resolve_context_budget_explicit_none() {
-        // budget: Some(None) means "explicitly unset" — should resolve to None
-        let partial = PartialConfig {
-            context: Some(PartialContextConfig {
-                budget: Some(None),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let resolved = resolve(partial);
-        assert_eq!(resolved.context.budget, None);
     }
 
     // --- PartialToolConfig / permission cascade tests ---
@@ -2184,36 +2050,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut base_pricing = HashMap::new();
-        base_pricing.insert(
-            "base".to_string(),
-            ModelPricing {
-                input_price_per_mtok: 1,
-                output_price_per_mtok: 2,
-            },
-        );
-        base_pricing.insert(
-            "shared".to_string(),
-            ModelPricing {
-                input_price_per_mtok: 5,
-                output_price_per_mtok: 6,
-            },
-        );
-        let mut overlay_pricing = HashMap::new();
-        overlay_pricing.insert(
-            "overlay".to_string(),
-            ModelPricing {
-                input_price_per_mtok: 3,
-                output_price_per_mtok: 4,
-            },
-        );
-        overlay_pricing.insert(
-            "shared".to_string(),
-            ModelPricing {
-                input_price_per_mtok: 7,
-                output_price_per_mtok: 8,
-            },
-        );
         let mut base_presets = HashMap::new();
         base_presets.insert(
             "base".to_string(),
@@ -2259,9 +2095,11 @@ mod tests {
                     entries: Some(base_providers),
                     ..Default::default()
                 }),
-                pricing: Some(PartialPricingConfig {
-                    models: Some(base_pricing),
-                }),
+                runtime: partial(
+                    "[pricing.models.base]\ninput_price_per_mtok = 1\noutput_price_per_mtok = 2\n\
+                     [pricing.models.shared]\ninput_price_per_mtok = 5\noutput_price_per_mtok = 6\n",
+                )
+                .runtime,
                 generation: Some(PartialGenerationConfig {
                     presets: Some(base_presets),
                 }),
@@ -2272,9 +2110,11 @@ mod tests {
                     entries: Some(overlay_providers),
                     ..Default::default()
                 }),
-                pricing: Some(PartialPricingConfig {
-                    models: Some(overlay_pricing),
-                }),
+                runtime: partial(
+                    "[pricing.models.overlay]\ninput_price_per_mtok = 3\noutput_price_per_mtok = 4\n\
+                     [pricing.models.shared]\ninput_price_per_mtok = 7\noutput_price_per_mtok = 8\n",
+                )
+                .runtime,
                 generation: Some(PartialGenerationConfig {
                     presets: Some(overlay_presets),
                 }),
@@ -2282,15 +2122,16 @@ mod tests {
             },
         );
 
+        let pricing = resolve(merged.clone()).runtime.pricing.models;
+        assert_eq!(pricing.len(), 3);
+        assert_eq!(pricing["shared"].input_price_per_mtok, 7);
+        assert_eq!(pricing["shared"].output_price_per_mtok, 8);
         let providers = merged.providers.unwrap().entries.unwrap();
         assert_eq!(providers.len(), 3);
         assert_eq!(
             providers["shared"].base_url.as_deref(),
             Some("https://overlay.invalid")
         );
-        let pricing = merged.pricing.unwrap().models.unwrap();
-        assert_eq!(pricing.len(), 3);
-        assert_eq!(pricing["shared"].input_price_per_mtok, 7);
         let presets = merged.generation.unwrap().presets.unwrap();
         assert_eq!(presets.len(), 3);
         assert_eq!(presets["shared"].max_tokens, Some(400));

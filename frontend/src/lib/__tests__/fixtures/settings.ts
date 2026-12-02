@@ -42,6 +42,7 @@ export function emptySettings(): SettingsResponse {
     },
     context: {
       assembly: "default",
+      alternatives: [],
       timeout: 5,
       budget: null,
     },

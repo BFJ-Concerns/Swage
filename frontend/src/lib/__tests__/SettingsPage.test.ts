@@ -1710,9 +1710,10 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
     const field = (label: string) => Array.from(document.querySelectorAll<HTMLInputElement>("label input")).find((input) => input.parentElement?.textContent?.startsWith(label))!;
-    const assembly = field("Context assembly");
-    const timeout = field("Context assembly timeout");
-    const budget = field("Context token budget");
+    const named = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    const assembly = named("Context assembly");
+    const timeout = named("Context assembly timeout");
+    const budget = named("Context token budget");
     const approval = field("Approval timeout");
     for (const [input, value] of [[approval, approvalTimeout], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
       input.value = value;
@@ -1723,10 +1724,10 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     const said = Array.from(document.querySelectorAll('[role="alert"]')).map((alert) => alert.textContent);
     expect(said).toEqual([
-      "Approval timeout must be a whole number of seconds, at least 1.",
-      "Context assembly needs a name; default is the built-in one.",
+      "Context assembly needs a value.",
+      "Context token budget must be a whole number of at least 1.",
       "Context assembly timeout must be a whole number of seconds, at least 1.",
-      "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.",
+      "Approval timeout must be a whole number of seconds, at least 1.",
     ]);
     for (const input of [approval, assembly, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");

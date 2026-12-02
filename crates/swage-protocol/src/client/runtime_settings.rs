@@ -3,9 +3,11 @@
 //! `via scoped_security` after its panel. Scoped sections appear in the
 //! control schema and retain the scope and clear semantics of the Security API.
 
-use super::settings_section::{SettingsProblem, SettingsSection};
+use super::settings::CompactionThresholdConfig;
+use super::settings_section::{SettingsField, SettingsFieldKind, SettingsProblem, SettingsSection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use ts_rs::TS;
 
 macro_rules! runtime_settings {
@@ -134,6 +136,57 @@ pub fn is_uri_scheme(scheme: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
+/// A compaction threshold is one table (`{ messages = N }` or
+/// `{ tokens = N }`): a layer that sets it replaces it whole.
+impl SettingsField for CompactionThresholdConfig {
+    const KIND: SettingsFieldKind = SettingsFieldKind::Table;
+    type Layer = Self;
+    fn into_layer(self) -> Self {
+        self
+    }
+    fn resolve(layer: Self, _: Self) -> Self {
+        layer
+    }
+}
+
+/// The runtime's own threshold when none is configured: 100 messages.
+impl Default for CompactionThresholdConfig {
+    fn default() -> Self {
+        Self::Messages(100)
+    }
+}
+
+crate::settings_section! {
+    /// What one model's tokens cost.
+    section "pricing.models" as ModelPricing / PartialModelPricing {
+        /// Price of a million input tokens, in microcents.
+        #[ts(type = "number")]
+        input_price_per_mtok: i64 = 0 => {
+            label: "Input price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
+        /// Price of a million output tokens, in microcents.
+        #[ts(type = "number")]
+        output_price_per_mtok: i64 = 0 => {
+            label: "Output price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
+    }
+}
+
+impl PricingConfig {
+    /// The cost of a call in microcents, or `None` for a model with no price.
+    pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {
+        let pricing = self.models.get(model)?;
+        Some(
+            (input_tokens as i64) * pricing.input_price_per_mtok / 1_000_000
+                + (output_tokens as i64) * pricing.output_price_per_mtok / 1_000_000,
+        )
+    }
+}
+
 runtime_settings! {
     /// The judging model: who answers for a request a session's grants do
     /// not cover — alone in an unattended turn, and first in an attended one,
@@ -223,6 +276,82 @@ runtime_settings! {
         /// Every connection receives every observability channel without subscribing.
         force_on: bool = false => {
             label: "Observability for every connection",
+            levels: [Global],
+        },
+    }
+
+    /// How a turn's context is assembled and when it is compacted. A field
+    /// without a label has no Settings control: the file sets it and a
+    /// general save carries it unchanged.
+    section context in "automation" as ContextConfig / PartialContextConfig {
+        /// Name of the assembly that builds each turn's context; default is the built-in one.
+        #[schemars(length(min = 1))]
+        assembly: String = "default".into() => {
+            label: "Context assembly",
+            levels: [Global, Topic, Agent],
+            input_label: "Context assembly",
+        },
+        /// Named context assemblies registered as hidden alternatives to the
+        /// configured default. Selection records the chosen name locally.
+        #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
+        alternatives: Vec<String> = Vec::new(),
+        /// Seconds context assembly may take before the turn stops waiting.
+        #[ts(type = "number")]
+        timeout: u64 = 5 => {
+            label: "Context assembly timeout",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            unit: "seconds",
+        },
+        /// Most tokens a turn's context may hold. Leave empty to use the model's limit.
+        #[ts(as = "Option<u32>")]
+        budget: Option<usize> = None => {
+            label: "Context token budget",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            input_label: "Context token budget",
+        },
+        /// When a turn's context is too large and the turn continues on a
+        /// successor: a message count or a token count. Unset, a turn compacts
+        /// once its thread holds more than 100 messages.
+        compaction_threshold: Option<CompactionThresholdConfig> = None,
+        /// The model entry (a catalogue name or alias) that reads the history
+        /// for where things went wrong when a session keeps hitting walls.
+        /// Unset, the session's own model reads it.
+        diagnosis_reader_model: Option<String> = None,
+        /// The model entry (a catalogue name or alias) that writes the diagnosis
+        /// a stalled session continues from, out of the readers' reports. Unset,
+        /// the session's own model writes it.
+        diagnosis_synthesis_model: Option<String> = None,
+    }
+    problems(section) {
+        let mut problems = Vec::new();
+        if section.assembly.trim().is_empty() {
+            problems.push(SettingsProblem {
+                field: "assembly".into(),
+                message: "a context assembly needs a name; default is the built-in one".into(),
+            });
+        }
+        if matches!(
+            section.compaction_threshold,
+            Some(CompactionThresholdConfig::Messages(0) | CompactionThresholdConfig::Tokens(0))
+        ) {
+            problems.push(SettingsProblem {
+                field: "compaction_threshold".into(),
+                message: "must be { messages = N } or { tokens = N } with N a positive integer".into(),
+            });
+        }
+        problems
+    }
+
+    /// Model prices, by model name, for the cost recorded with each call.
+    /// It has no Settings control; the file sets it and a general save
+    /// carries it unchanged.
+    section pricing in "none" as PricingConfig / PartialPricingConfig {
+        /// Prices by model name.
+        models: HashMap<String, ModelPricing> = HashMap::new() => {
+            label: "Model prices",
             levels: [Global],
         },
     }

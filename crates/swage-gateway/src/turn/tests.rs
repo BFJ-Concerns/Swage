@@ -1080,7 +1080,7 @@ async fn a_turn_within_its_room_records_no_summary_instruction_selection() {
 async fn token_threshold_triggers_succession_for_a_turn() {
     let storage = Arc::new(MockStorage::new());
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
     let (state, session_id) =
         make_state_with_config_and_storage(provider_witness_chunks(), config, Arc::clone(&storage))
@@ -1589,7 +1589,7 @@ async fn a_turn_whose_walls_changed_is_diagnosed_afresh_on_the_configured_models
             ..Default::default()
         },
     );
-    config.context.diagnosis_reader_model = Some("reader".to_string());
+    config.runtime.context.diagnosis_reader_model = Some("reader".to_string());
     state.replace_runtime(
         config,
         state.active_provider(),
@@ -2059,7 +2059,7 @@ async fn a_configured_message_threshold_succeeds_a_short_thread() {
     let (state, session_id) =
         make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
     let mut config = state.active_config();
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(6));
     state.replace_runtime(
         config,
@@ -2163,7 +2163,7 @@ async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
     let mut config = state.active_config();
     // Leave room for the baseline, briefing, summary and retained input.
     // A six-message limit is smaller than that minimum once the clock is present.
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(16));
     state.replace_runtime(
         config,
@@ -16239,7 +16239,7 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let runtime_config = swage_config::ResolvedConfig {
+    let mut runtime_config = swage_config::ResolvedConfig {
         models: swage_config::ModelCatalogConfig {
             default: "fast".to_string(),
             entries: [(
@@ -16270,15 +16270,11 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
             .into_iter()
             .collect(),
         },
-        context: swage_config::ContextConfig {
-            assembly: "default".to_string(),
-            alternatives: Vec::new(),
-            timeout: 7,
-            budget: Some(2048),
-            compaction_threshold: None,
-            diagnosis_reader_model: None,
-            diagnosis_synthesis_model: None,
-        },
+        ..Default::default()
+    };
+    runtime_config.runtime.context = swage_config::ContextConfig {
+        timeout: 7,
+        budget: Some(2048),
         ..Default::default()
     };
     state.replace_runtime(
@@ -16491,7 +16487,7 @@ async fn session_variant_registered_context_assembly_alternative_can_be_selected
     let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let session_id = Uuid::from_u128(1);
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.alternatives = vec!["candidate".to_owned()];
+    config.runtime.context.alternatives = vec!["candidate".to_owned()];
 
     let choices = select_context_assembly(&state, &config, session_id, Uuid::nil(), None)
         .await
@@ -16650,7 +16646,7 @@ async fn session_variant_working_norms_honours_disabled_forced_and_seeded_choice
 async fn session_variant_context_assembly_survives_control_and_candidate_changes() {
     let (state, session_id) = make_state_with_session(vec![]).await;
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.alternatives = vec!["candidate".into()];
+    config.runtime.context.alternatives = vec!["candidate".into()];
     config.experimentation.locations.insert(
         crate::experimentation::LOCATION_CONTEXT_ASSEMBLY.to_owned(),
         swage_config::model::ExperimentLocationConfig {
@@ -16679,7 +16675,7 @@ async fn session_variant_context_assembly_survives_control_and_candidate_changes
     );
 
     config.experimentation.enabled = false;
-    config.context.alternatives.clear();
+    config.runtime.context.alternatives.clear();
     config
         .experimentation
         .locations
@@ -19817,7 +19813,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
     .expect("save delegated session value");
 
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.assembly = "default".into();
+    config.runtime.context.assembly = "default".into();
     config.instructions = "Task: {{task}}; owner: {{owner}}".into();
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
@@ -20259,7 +20255,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
         );
         let output = swage_context::assembly::assemble(
             &elements,
-            &config.context,
+            &config.runtime.context,
             &swage_context::tokeniser::TiktokenTokeniser::new("gpt-test-model"),
         );
         let prompts = output

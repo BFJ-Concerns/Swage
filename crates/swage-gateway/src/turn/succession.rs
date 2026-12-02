@@ -365,11 +365,11 @@ pub(crate) fn diagnosis_models(
     };
     let (reader_entry, reader) = resolve(
         "diagnosis_reader_model",
-        &config.context.diagnosis_reader_model,
+        &config.runtime.context.diagnosis_reader_model,
     )?;
     let (synthesis_entry, synthesis) = resolve(
         "diagnosis_synthesis_model",
-        &config.context.diagnosis_synthesis_model,
+        &config.runtime.context.diagnosis_synthesis_model,
     )?;
     Ok(DiagnosisModels {
         reader,
@@ -2411,8 +2411,8 @@ mod tests {
             }),
             "unset, both are the session's model"
         );
-        config.context.diagnosis_reader_model = Some("reader".to_string());
-        config.context.diagnosis_synthesis_model = Some("cheap".to_string());
+        config.runtime.context.diagnosis_reader_model = Some("reader".to_string());
+        config.runtime.context.diagnosis_synthesis_model = Some("cheap".to_string());
         assert_eq!(
             diagnosis_models(&config),
             Ok(DiagnosisModels {
@@ -2423,7 +2423,7 @@ mod tests {
             }),
             "by alias or by entry key"
         );
-        config.context.diagnosis_synthesis_model = Some("absent".to_string());
+        config.runtime.context.diagnosis_synthesis_model = Some("absent".to_string());
         assert!(diagnosis_models(&config).is_err());
     }
 

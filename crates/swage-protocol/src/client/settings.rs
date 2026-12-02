@@ -446,52 +446,6 @@ impl Default for SandboxConfig {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ContextConfig {
-    pub assembly: String,
-    /// Named context assemblies registered as hidden alternatives to the
-    /// configured default. Selection records the chosen name locally.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(optional, as = "Option<_>")]
-    pub alternatives: Vec<String>,
-    #[ts(type = "number")]
-    pub timeout: u64,
-    #[ts(optional, type = "number | null")]
-    pub budget: Option<usize>,
-    /// When a turn's context is too large and the turn continues on a
-    /// successor: a message count or a token count. Unset, a turn compacts
-    /// once its thread holds more than 100 messages.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub compaction_threshold: Option<CompactionThresholdConfig>,
-    /// The model entry (a catalogue name or alias) that reads the history
-    /// for where things went wrong when a session keeps hitting walls.
-    /// Unset, the session's own model reads it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub diagnosis_reader_model: Option<String>,
-    /// The model entry (a catalogue name or alias) that writes the diagnosis
-    /// a stalled session continues from, out of the readers' reports. Unset,
-    /// the session's own model writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub diagnosis_synthesis_model: Option<String>,
-}
-impl Default for ContextConfig {
-    fn default() -> Self {
-        Self {
-            assembly: "default".to_string(),
-            alternatives: Vec::new(),
-            timeout: 5,
-            budget: None,
-            compaction_threshold: None,
-            diagnosis_reader_model: None,
-            diagnosis_synthesis_model: None,
-        }
-    }
-}
 /// The size past which a turn's context is compacted, counted in messages or
 /// in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -499,29 +453,6 @@ impl Default for ContextConfig {
 pub enum CompactionThresholdConfig {
     Messages(u32),
     Tokens(#[ts(type = "number")] u64),
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[ts(optional_fields = nullable)]
-pub struct ModelPricing {
-    #[ts(type = "number")]
-    pub input_price_per_mtok: i64,
-    #[ts(type = "number")]
-    pub output_price_per_mtok: i64,
-}
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct PricingConfig {
-    pub models: HashMap<String, ModelPricing>,
-}
-impl PricingConfig {
-    pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {
-        let pricing = self.models.get(model)?;
-        Some(
-            (input_tokens as i64) * pricing.input_price_per_mtok / 1_000_000
-                + (output_tokens as i64) * pricing.output_price_per_mtok / 1_000_000,
-        )
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -567,10 +498,12 @@ pub struct CommunicationConfig {
 }
 
 pub use super::runtime_settings::{
-    ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, JudgeConfig, MAX_ARCHIVE_AFTER_DAYS,
-    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ObservabilityConfig, PartialAttachmentsConfig,
-    PartialJudgeConfig, PartialMemoryConfig, PartialObservabilityConfig, PartialSessionsConfig,
-    PartialVoiceConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig, VoiceConfig,
+    ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, ContextConfig, JudgeConfig, MAX_ARCHIVE_AFTER_DAYS,
+    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing, ObservabilityConfig,
+    PartialAttachmentsConfig, PartialContextConfig, PartialJudgeConfig, PartialMemoryConfig,
+    PartialModelPricing, PartialObservabilityConfig, PartialPricingConfig, PartialSessionsConfig,
+    PartialVoiceConfig, PricingConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig,
+    VoiceConfig,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -585,8 +518,6 @@ pub struct SettingsResponse {
     pub tool_permissions: ToolPermissionConfig,
     pub hitl: HitlConfig,
     pub sandbox: SandboxConfig,
-    pub context: ContextConfig,
-    pub pricing: PricingConfig,
     pub communication: CommunicationConfig,
     #[serde(flatten)]
     pub runtime: RuntimeSettings,
@@ -630,12 +561,6 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub hitl: Option<HitlConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub context: Option<ContextConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub pricing: Option<PricingConfig>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub communication: Option<CommunicationConfig>,
