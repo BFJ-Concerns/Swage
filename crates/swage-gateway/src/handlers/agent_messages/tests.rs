@@ -760,7 +760,7 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
         .unwrap();
         std::fs::write(
             path.join("plugin.js"),
-            format!(r#"swage.provide.tool("inspect_marker", () => ({{ marker: "{marker}" }}));"#,),
+            format!(r#"swage.provide.tool("inspect_marker", () => ({{ marker: "{marker}" }}));"#),
         )
         .unwrap();
         state.plugins.install(&path, &[], None).await.unwrap();
