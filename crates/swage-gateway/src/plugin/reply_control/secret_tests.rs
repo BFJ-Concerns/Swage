@@ -43,10 +43,10 @@ const SCRIPT: &str = r#"
             return { message: error.name };
         }
         try {
-            await swage.callTool("shell", { command: cached });
+            await swage.callTool("shell", { command: ":" });
             return { message: "Host call was allowed" };
         } catch (error) {
-            return { message: error.name + ": " + cached };
+            return { message: error.message + " " + cached };
         }
     });
 "#;
@@ -209,7 +209,10 @@ async fn plugin_secret_grants_follow_the_serving_revision_and_are_audited() {
         .await
         .unwrap();
 
-    assert_eq!(invoke().await, "HostCapabilityError: [REDACTED_SECRET]");
+    assert_eq!(
+        invoke().await,
+        "This invocation has read a secret and cannot call host tools, models or context operations. [REDACTED_SECRET]",
+    );
     let (status, summary) = http(&router, "PUT", BINDINGS, revoke(1)).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["secrets"][0]["secret_id"], Value::Null);
@@ -265,6 +268,14 @@ async fn plugin_secret_grants_follow_the_serving_revision_and_are_audited() {
     let receipt = receipts[0];
     assert_eq!(receipt.session_id, Some(fixture.session_id));
     assert_eq!(receipt.entity_id, PLUGIN);
+    let action = events
+        .iter()
+        .find(|event| {
+            event.event_kind == "plugin_reply_control_invoked"
+                && event.metadata["invocation_id"] == receipt.metadata["invocation_id"]
+        })
+        .expect("the invoking action is recorded");
+    assert_eq!(action.metadata["tool_calls"], json!([]));
     assert_eq!(receipt.metadata["declared_name"], "catalogue");
     assert_eq!(receipt.metadata["revision"], 1);
     assert_eq!(&receipt.metadata["secret_id"], held_id);

@@ -1279,8 +1279,13 @@ A handler reads the credential as text with `await swage.readSecret("catalogue_k
 The grant applies to the serving revision only, so an upgrade needs a new
 grant. Use **Revoke** to remove access for the declaration. The audit trail
 names the grant and each delivery by secret ID. The credential stays in the
-invocation that received it. Logs, results and errors mask the value, and
-host calls refuse arguments carrying it.
+invocation that received it. Logs, results and errors mask the value.
+Run any host tool, completion or context calls before reading the secret.
+After a successful read, the invocation can still read other declared
+secrets and log messages. A tool-call hook that reads a secret leaves the
+original call in place if it attempts a rewrite. A provider reply that
+reads a secret can return text and reasoning. A tool call in that reply
+fails the translation.
 
 #### Reply controls and settings sections
 

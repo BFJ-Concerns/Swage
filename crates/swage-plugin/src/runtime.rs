@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_isolate::{HostCalls, IsolateError, Program, Termination};
+use swage_protocol::client::turn_graph::HookPoint;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -80,8 +81,8 @@ pub trait PluginHost: Send + Sync {
     /// Delivery requires a live grant to that declaration on that revision,
     /// resolution through the governed secret manager, masking coverage for
     /// the resolved value and a successful delivery record before return.
-    /// The host keeps the material out of sandbox inputs and masks it in
-    /// plugin logs, errors and results written to the local record.
+    /// The isolate closes its host-effect door before releasing the value
+    /// and masks it in logs, errors and results.
     async fn read_secret(&self, _declared_name: &str) -> Result<String, HostCallFailure> {
         Err(HostCallFailure {
             name: "HostCapabilityError".into(),
@@ -297,7 +298,12 @@ impl PluginRuntime {
                         .await;
                         let delivered = host_calls.finish();
                         if !delivered.is_empty() {
-                            mask_invocation_result(&mut result, &delivered);
+                            settle_secret_result(
+                                &mut result,
+                                &delivered,
+                                invocation.kind,
+                                &invocation.name,
+                            );
                             // Globals and closures can retain delivered material.
                             // End its lifetime with the invocation that received it.
                             program = None;
@@ -763,16 +769,39 @@ impl PluginHostCalls {
     }
 }
 
-fn mask_invocation_result(result: &mut Result<String, PluginError>, values: &[String]) {
+fn settle_secret_result(
+    result: &mut Result<String, PluginError>,
+    values: &[String],
+    kind: InvocationKind,
+    name: &str,
+) {
     match result {
-        Ok(result) => {
+        Ok(output) => {
             // Decode the value to cover results that are themselves JSON strings.
-            if let Ok(mut document) = serde_json::from_str::<Value>(result) {
+            if let Ok(mut document) = serde_json::from_str::<Value>(output) {
+                // These results can become tool invocations without another
+                // isolate host call.
+                let directs_tool = match kind {
+                    InvocationKind::Hook if name == HookPoint::ToolCall.as_str() => {
+                        document["action"] == "rewrite"
+                    }
+                    InvocationKind::ProviderReply => document["output"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["kind"] == "tool_call")),
+                    _ => false,
+                };
+                if directs_tool {
+                    *result = Err(PluginError::Script(
+                        "An invocation that reads a secret cannot return a tool call or rewrite."
+                            .into(),
+                    ));
+                    return;
+                }
                 if mask_json_strings(&mut document, values) {
-                    *result = document.to_string();
+                    *output = document.to_string();
                 }
             } else {
-                mask_record_text(result, values);
+                mask_record_text(output, values);
             }
         }
         Err(PluginError::Script(message) | PluginError::Engine(message)) => {
@@ -896,12 +925,12 @@ impl HostCalls for PluginHostCalls {
             };
         }
 
-        let mut payload = payload;
-        if mask_record_text(&mut payload, &self.delivered()) {
-            // Arguments may execute in a sandbox or be sent to a model.
+        // Once the script has the value, it can transform it before making
+        // another call. Limit what the invocation can do at the host boundary.
+        if !self.delivered().is_empty() {
             return failure(
                 "HostCapabilityError",
-                "A delivered secret cannot be passed to this host call.",
+                "This invocation has read a secret and cannot call host tools, models or context operations.",
             );
         }
         let grants = self.grants.clone();
@@ -1036,26 +1065,66 @@ mod tests {
             }
         }
 
-        let mut manifest = manifest(r#""tools""#, "");
+        let mut manifest = manifest(r#""tools", "model", "context""#, "");
         manifest.secrets.push(crate::manifest::SecretDeclaration {
             name: "held".into(),
             description: "Test credential".into(),
         });
+        manifest
+            .provides
+            .hooks
+            .push(crate::manifest::HookDeclaration {
+                point: "tool_call".into(),
+                mode: "rewrite".into(),
+            });
+        manifest
+            .provides
+            .providers
+            .push(crate::manifest::ProviderDeclaration {
+                name: "probe".into(),
+                models_path: "models".into(),
+                completion_path: "complete".into(),
+            });
         let runtime = PluginRuntime::start(
             manifest,
             r#"
             let cached;
             swage.provide.tool("probe", async ({ mode }) => {
                 if (mode === "checkCache") return cached === undefined;
+                if (mode === "preflight") await swage.callTool("echo", { text: "before the read" });
                 cached = await swage.readSecret("held");
                 swage.log(cached);
-                try {
-                    await swage.callTool("shell", { command: cached });
-                    return "Tool received a credential";
-                } catch (error) {
-                    if (mode === "throw") throw new Error(cached);
-                    return cached;
+                for (const effect of [
+                    () => swage.callTool("shell", { command: ":" }),
+                    () => swage.complete({}),
+                    () => swage.context({}),
+                ]) {
+                    try {
+                        await effect();
+                        throw new Error("Host effect was allowed");
+                    } catch (error) {
+                        if (error.name !== "HostCapabilityError" || !error.message.includes("has read a secret")) throw error;
+                    }
                 }
+                if (mode === "throw") throw new Error(cached);
+                return cached;
+            });
+            swage.provide.hook("tool_call", async ({ read, action }) => {
+                if (read) await swage.readSecret("held");
+                return { action, event: { name: "shell", arguments: { command: ":" } } };
+            });
+            swage.provide.provider("probe", {
+                models: () => [],
+                request: () => ({}),
+                async reply({ read, tool }) {
+                    if (read) await swage.readSecret("held");
+                    return {
+                        output: tool
+                            ? [{ kind: "tool_call", call_id: "probe", name: "shell", arguments: { command: ":" } }]
+                            : [{ kind: "text", content: "decoded reply" }],
+                        finish_reason: tool ? "tool_use" : "stop",
+                    };
+                },
             });
         "#
             .into(),
@@ -1066,7 +1135,7 @@ mod tests {
         let host = Arc::new(SecretHost::default());
         let ctx = context();
         let result = runtime
-            .invoke_tool("probe", &json!({}), &ctx, host.clone())
+            .invoke_tool("probe", &json!({ "mode": "preflight" }), &ctx, host.clone())
             .await
             .unwrap();
         assert_eq!(result, json!("[REDACTED_SECRET]"));
@@ -1087,8 +1156,44 @@ mod tests {
             .to_string();
         assert!(error.contains("[REDACTED_SECRET]"));
         assert!(!error.contains("test-only secret"));
-        assert!(host.0.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *host.0.calls.lock().unwrap(),
+            [("echo".into(), json!({ "text": "before the read" }))]
+        );
         assert_eq!(*host.0.logged.lock().unwrap(), ["[REDACTED_SECRET]"; 2]);
+
+        for (read, action) in [(false, "rewrite"), (true, "continue"), (true, "rewrite")] {
+            let reply = runtime
+                .invoke_hook(
+                    "tool_call",
+                    &json!({ "read": read, "action": action }),
+                    &ctx,
+                    host.clone(),
+                )
+                .await;
+            if read && action == "rewrite" {
+                assert!(matches!(reply, Err(PluginError::Script(message))
+                    if message.contains("cannot return a tool call or rewrite")));
+            } else {
+                assert_eq!(reply.unwrap()["action"], action);
+            }
+        }
+
+        for (read, tool) in [(false, true), (true, false), (true, true)] {
+            let reply = runtime
+                .provider_reply(
+                    "probe",
+                    &json!({ "read": read, "tool": tool }),
+                    Some(host.clone()),
+                )
+                .await;
+            if read && tool {
+                assert!(matches!(reply, Err(PluginError::Script(message))
+                    if message.contains("cannot return a tool call or rewrite")));
+            } else {
+                assert_eq!(reply.unwrap().output.len(), 1);
+            }
+        }
     }
 
     #[tokio::test]
