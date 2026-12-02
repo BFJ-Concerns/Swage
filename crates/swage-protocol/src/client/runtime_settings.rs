@@ -189,6 +189,44 @@ runtime_settings! {
         problems
     }
 
+    /// Model routes for voice, served by the default provider's endpoint. An
+    /// unset id leaves that capability unavailable; voice never falls back to
+    /// the default chat model.
+    section voice in "voice" as VoiceConfig / PartialVoiceConfig {
+        /// Model id sent with speech-to-text requests, such as whisper-1.
+        transcription_model: Option<String> = None => {
+            label: "Transcription model",
+            levels: [Global],
+            input_label: "Transcription model",
+        },
+        /// Model id sent with text-to-speech requests, such as tts-1.
+        speech_model: Option<String> = None => {
+            label: "Speech model",
+            levels: [Global],
+            input_label: "Speech model",
+        },
+    }
+    problems(section) {
+        [("transcription_model", &section.transcription_model), ("speech_model", &section.speech_model)]
+            .into_iter()
+            .filter(|(_, model)| model.as_deref().is_some_and(|model| model.trim().is_empty()))
+            .map(|(field, _)| SettingsProblem {
+                field: field.into(),
+                message: "a model id must not be blank; leave it unset to turn the capability off".into(),
+            })
+            .collect()
+    }
+
+    /// Live observability delivery. It has no Settings control; the file
+    /// sets it and a general save carries it unchanged.
+    section observability in "none" as ObservabilityConfig / PartialObservabilityConfig {
+        /// Every connection receives every observability channel without subscribing.
+        force_on: bool = false => {
+            label: "Observability for every connection",
+            levels: [Global],
+        },
+    }
+
     /// Session list housekeeping and delegation bounds.
     section sessions in "automation" as SessionsConfig / PartialSessionsConfig {
         /// Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.

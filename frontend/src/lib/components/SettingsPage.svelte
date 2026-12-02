@@ -281,10 +281,8 @@
         budget: refused.context_budget ? last.context.budget : nullableNumber(current.context.budget),
       },
       pricing: current.pricing,
-      observability: current.observability,
       communication: current.communication,
       ...runtimeSettingsForSave(current, last, refused),
-      voice: current.voice,
     } satisfies SettingsPayload)) as SettingsPayload;
   }
 
@@ -556,7 +554,7 @@
         <InformationalSettingsPanel {tab} />
       {:else if tab === "voice"}
         {#if settings}
-          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} />
+          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
         {/if}
       {:else if tab === "recovery"}
         <RecoverySettingsPanel />

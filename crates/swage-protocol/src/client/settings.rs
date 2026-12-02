@@ -523,12 +523,6 @@ impl PricingConfig {
         )
     }
 }
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ObservabilityConfig {
-    pub force_on: bool,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -574,26 +568,10 @@ pub struct CommunicationConfig {
 
 pub use super::runtime_settings::{
     ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, JudgeConfig, MAX_ARCHIVE_AFTER_DAYS,
-    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, PartialAttachmentsConfig, PartialJudgeConfig,
-    PartialMemoryConfig, PartialSessionsConfig, RuntimeSettings, RuntimeSettingsUpdate,
-    SessionsConfig,
+    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ObservabilityConfig, PartialAttachmentsConfig,
+    PartialJudgeConfig, PartialMemoryConfig, PartialObservabilityConfig, PartialSessionsConfig,
+    PartialVoiceConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig, VoiceConfig,
 };
-
-/// Model routes for voice, served by the default provider's endpoint. An
-/// unset id leaves that capability unavailable.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct VoiceConfig {
-    /// Model id sent with speech-to-text requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub transcription_model: Option<String>,
-    /// Model id sent with text-to-speech requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub speech_model: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
@@ -609,11 +587,9 @@ pub struct SettingsResponse {
     pub sandbox: SandboxConfig,
     pub context: ContextConfig,
     pub pricing: PricingConfig,
-    pub observability: ObservabilityConfig,
     pub communication: CommunicationConfig,
     #[serde(flatten)]
     pub runtime: RuntimeSettings,
-    pub voice: VoiceConfig,
     pub restart_required: bool,
     pub can_restart: bool,
 }
@@ -662,15 +638,9 @@ pub struct SaveSettingsRequest {
     pub pricing: Option<PricingConfig>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
-    pub observability: Option<ObservabilityConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
     pub communication: Option<CommunicationConfig>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub voice: Option<VoiceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

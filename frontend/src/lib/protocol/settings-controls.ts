@@ -68,6 +68,22 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "force_on": {
+        "default": false,
+        "description": "Every connection receives every observability channel without subscribing.",
+        "title": "Observability for every connection",
+        "type": "boolean",
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "none",
+    "saveRoute": "general",
+    "section": "observability"
+  },
+  {
+    "fields": {
       "archive_after_days": {
         "default": 7,
         "description": "Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.",
@@ -101,5 +117,38 @@ export const settingsControls = [
     "panel": "automation",
     "saveRoute": "general",
     "section": "sessions"
+  },
+  {
+    "fields": {
+      "speech_model": {
+        "default": null,
+        "description": "Model id sent with text-to-speech requests, such as tts-1.",
+        "title": "Speech model",
+        "type": [
+          "string",
+          "null"
+        ],
+        "x-input-label": "Speech model",
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "transcription_model": {
+        "default": null,
+        "description": "Model id sent with speech-to-text requests, such as whisper-1.",
+        "title": "Transcription model",
+        "type": [
+          "string",
+          "null"
+        ],
+        "x-input-label": "Transcription model",
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "voice",
+    "saveRoute": "general",
+    "section": "voice"
   }
 ] as const;

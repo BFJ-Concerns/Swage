@@ -2,6 +2,8 @@
 import type { AttachmentsConfig } from "./AttachmentsConfig";
 import type { JudgeConfig } from "./JudgeConfig";
 import type { MemoryConfig } from "./MemoryConfig";
+import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { SessionsConfig } from "./SessionsConfig";
+import type { VoiceConfig } from "./VoiceConfig";
 
-export type RuntimeSettings = { judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, sessions: SessionsConfig, };
+export type RuntimeSettings = { judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, sessions: SessionsConfig, };

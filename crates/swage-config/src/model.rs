@@ -855,22 +855,8 @@ impl Default for SchedulingConfig {
 // type are one definition, with the partial, schema and semantics beside it.
 pub use swage_protocol::client::access::AccessGateMode;
 pub use swage_protocol::client::settings::{
-    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig,
+    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig, VoiceConfig,
 };
-
-/// Model routes for voice. Voice speaks only to the default provider's
-/// endpoint; each id is the model that endpoint serves for that audio API.
-/// An unset id leaves that capability unavailable — voice never falls back
-/// to the default chat model.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceConfig {
-    /// Model id sent with speech-to-text requests (`/audio/transcriptions`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcription_model: Option<String>,
-    /// Model id sent with text-to-speech requests (`/audio/speech`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speech_model: Option<String>,
-}
 
 /// Named generation parameters that can be applied to provider requests.
 ///
@@ -949,8 +935,6 @@ pub struct ResolvedConfig {
     /// Per-model pricing data for cost derivation. Empty by default — cost
     /// computation returns None for any model absent from the map.
     pub pricing: PricingConfig,
-    /// Observability settings — controls channel delivery behaviour.
-    pub observability: ObservabilityConfig,
     /// Experimentation settings — controls hidden runtime variants.
     pub experimentation: ExperimentationConfig,
     /// Output schema validation settings — JSON Schema and retry limits.
@@ -967,12 +951,10 @@ pub struct ResolvedConfig {
     pub communication: CommunicationConfig,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
-    /// The declared runtime sections: `[attachments]`, `[judge]`, `[memory]`
-    /// and `[sessions]`.
+    /// The declared runtime sections, such as `[judge]`, `[voice]` and
+    /// `[sessions]`, collected in `swage_protocol::client::runtime_settings`.
     #[serde(flatten)]
     pub runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
-    /// Model routes for transcription and speech synthesis.
-    pub voice: VoiceConfig,
     /// Named generation parameter presets available to model entries.
     pub generation: GenerationConfig,
     /// External communication channel configuration.
@@ -1301,7 +1283,7 @@ mod tests {
     #[test]
     fn resolved_config_includes_observability_default() {
         let cfg = ResolvedConfig::default();
-        assert!(!cfg.observability.force_on);
+        assert!(!cfg.runtime.observability.force_on);
     }
 
     #[test]

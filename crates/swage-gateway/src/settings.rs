@@ -148,10 +148,8 @@ fn settings_from_config(
         sandbox: config.sandbox.clone(),
         context: config.context.clone(),
         pricing: config.pricing.clone(),
-        observability: config.observability.clone(),
         communication: try_wire_from_config(config.communication)?,
         runtime: config.runtime,
-        voice: try_wire_from_config(config.voice)?,
         restart_required,
         can_restart,
     })
@@ -226,15 +224,12 @@ pub async fn save_settings(
         hitl,
         context,
         pricing,
-        observability,
         communication,
         runtime,
-        voice,
     } = request;
 
     let hitl: Option<swage_config::HitlConfig> = config_from_wire(hitl)?;
     let communication: Option<swage_config::CommunicationConfig> = config_from_wire(communication)?;
-    let voice: Option<swage_config::VoiceConfig> = config_from_wire(voice)?;
 
     let previous_config = state.active_config();
     let mut providers = HashMap::new();
@@ -311,9 +306,7 @@ pub async fn save_settings(
             hitl: hitl.clone(),
             context: context.clone(),
             pricing: pricing.clone(),
-            observability: observability.clone(),
             communication: communication.clone(),
-            voice: voice.clone(),
         },
     )?;
     let body = toml::to_string_pretty(&partial)
@@ -392,12 +385,9 @@ pub async fn save_settings(
     runtime_config.hitl = hitl.unwrap_or_else(|| runtime_config.hitl.clone());
     runtime_config.context = context.unwrap_or_else(|| runtime_config.context.clone());
     runtime_config.pricing = pricing.unwrap_or_else(|| runtime_config.pricing.clone());
-    runtime_config.observability =
-        observability.unwrap_or_else(|| runtime_config.observability.clone());
     runtime_config.communication =
         communication.unwrap_or_else(|| runtime_config.communication.clone());
     runtime.apply(&mut runtime_config.runtime);
-    runtime_config.voice = voice.unwrap_or_else(|| runtime_config.voice.clone());
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     write_config_atomically(&path, &body).await?;
@@ -422,7 +412,7 @@ pub async fn save_settings(
     );
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
-    let voice_provider = if runtime_config.voice == previous_config.voice
+    let voice_provider = if runtime_config.runtime.voice == previous_config.runtime.voice
         && runtime_config.providers == previous_config.providers
         && runtime_config.models == previous_config.models
         && requested_providers
@@ -697,10 +687,8 @@ fn settings_response_from_saved_config(
         sandbox: wire_from_config(sandbox),
         context: wire_from_config(context),
         pricing: wire_from_config(active_config.pricing),
-        observability: wire_from_config(active_config.observability),
         communication: wire_from_config(active_config.communication),
         runtime: active_config.runtime,
-        voice: wire_from_config(active_config.voice),
         restart_required: true,
         can_restart: state.managed_gateway,
     }
@@ -899,17 +887,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     if !problems.is_empty() {
         return Err(ApiError::validation(problems.join("; ")));
     }
-    if let Some(voice) = &request.voice
-        && [&voice.transcription_model, &voice.speech_model]
-            .into_iter()
-            .flatten()
-            .any(|model| model.trim().is_empty())
-    {
-        return Err(ApiError::validation(
-            "voice model ids must not be blank; leave a model unset to turn its capability off"
-                .to_string(),
-        ));
-    }
     Ok(())
 }
 
@@ -922,9 +899,7 @@ struct RuntimeSectionUpdates {
     hitl: Option<swage_config::HitlConfig>,
     context: Option<swage_config::ContextConfig>,
     pricing: Option<swage_config::PricingConfig>,
-    observability: Option<swage_config::ObservabilityConfig>,
     communication: Option<swage_config::CommunicationConfig>,
-    voice: Option<swage_config::VoiceConfig>,
 }
 
 fn apply_runtime_settings_to_partial(
@@ -937,16 +912,8 @@ fn apply_runtime_settings_to_partial(
         hitl,
         context,
         pricing,
-        observability,
         communication,
-        voice,
     } = updates;
-    if let Some(voice) = voice {
-        partial.voice = Some(swage_config::merge::PartialVoiceConfig {
-            transcription_model: voice.transcription_model,
-            speech_model: voice.speech_model,
-        });
-    }
     if let Some(tool_runtime) = tool_runtime {
         let tools = partial.tools.get_or_insert_with(Default::default);
         tools.shell_timeout_secs = Some(tool_runtime.shell_timeout_secs);
@@ -995,11 +962,6 @@ fn apply_runtime_settings_to_partial(
     if let Some(pricing) = pricing {
         partial.pricing = Some(swage_config::merge::PartialPricingConfig {
             models: Some(pricing.models),
-        });
-    }
-    if let Some(observability) = observability {
-        partial.observability = Some(swage_config::merge::PartialObservabilityConfig {
-            force_on: Some(observability.force_on),
         });
     }
     if let Some(communication) = communication {
@@ -2540,10 +2502,8 @@ mod tests {
                 diagnosis_synthesis_model: None,
             }),
             pricing: None,
-            observability: None,
             communication: None,
             runtime: Default::default(),
-            voice: None,
         };
 
         let response = save_settings(&state, request)
@@ -2753,10 +2713,11 @@ mod tests {
             hitl: None,
             context: None,
             pricing: None,
-            observability: None,
             communication: None,
-            runtime: Default::default(),
-            voice,
+            runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
+                voice,
+                ..Default::default()
+            },
         }
     }
 
@@ -2920,7 +2881,10 @@ mod tests {
         )
         .await
         .expect("voice routes should save and hot-apply");
-        assert_eq!(response.voice.speech_model.as_deref(), Some("tts-1"));
+        assert_eq!(
+            response.runtime.voice.speech_model.as_deref(),
+            Some("tts-1")
+        );
         let configured = crate::voice::voice_capabilities(&state).await;
         assert!(configured.transcription);
         assert!(!configured.synthesis);
@@ -2940,7 +2904,7 @@ mod tests {
         )
         .expect("saved voice routes should reload");
         assert_eq!(
-            reloaded.voice.transcription_model.as_deref(),
+            reloaded.runtime.voice.transcription_model.as_deref(),
             Some("whisper-1")
         );
 
@@ -3034,10 +2998,8 @@ mod tests {
             hitl: None,
             context: None,
             pricing: None,
-            observability: None,
             communication: None,
             runtime: Default::default(),
-            voice: None,
         };
         save_settings(&state, request)
             .await
@@ -3151,10 +3113,8 @@ mod tests {
             hitl: None,
             context: None,
             pricing: None,
-            observability: None,
             communication: None,
             runtime: Default::default(),
-            voice: None,
         };
 
         let response = save_settings(&state, request.clone())
@@ -3312,17 +3272,18 @@ mod tests {
             hitl: None,
             context: None,
             pricing: Some(wire_from_config(pricing)),
-            observability: Some(wire_from_config(observability)),
             communication: Some(wire_from_config(communication.clone())),
-            runtime: Default::default(),
-            voice: None,
+            runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
+                observability: Some(observability),
+                ..Default::default()
+            },
         };
 
         let response = save_settings(&state, request)
             .await
             .expect("settings should hot-apply observability and communication");
 
-        assert!(response.observability.force_on);
+        assert!(response.runtime.observability.force_on);
         assert_eq!(
             state
                 .active_config()
@@ -3356,10 +3317,8 @@ mod tests {
             hitl: Some(wire_from_config(swage_config::HitlConfig::default())),
             context: Some(wire_from_config(swage_config::ContextConfig::default())),
             pricing: None,
-            observability: None,
             communication: None,
             runtime: Default::default(),
-            voice: None,
         };
 
         let error = validate_settings_request(&request).expect_err("empty deny rule is invalid");
@@ -3454,10 +3413,8 @@ mod tests {
             hitl: None,
             context: None,
             pricing: None,
-            observability: None,
             communication: None,
             runtime: Default::default(),
-            voice: None,
         };
         validate_settings_request(&request).expect("an empty preset the loader takes saves back");
 

@@ -346,7 +346,7 @@ pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uu
             input,
             events_tx,
             Arc::new(Mutex::new(SubscriptionState::new(
-                state.active_config().observability.force_on,
+                state.active_config().runtime.observability.force_on,
             ))),
             None,
             None,

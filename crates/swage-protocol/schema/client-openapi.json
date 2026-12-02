@@ -3388,15 +3388,24 @@
       },
       "ObservabilityConfig": {
         "additionalProperties": false,
+        "description": "Live observability delivery. It has no Settings control; the file\nsets it and a general save carries it unchanged.",
         "properties": {
           "force_on": {
-            "type": "boolean"
+            "default": false,
+            "description": "Every connection receives every observability channel without subscribing.",
+            "title": "Observability for every connection",
+            "type": "boolean",
+            "x-settings-levels": [
+              "Global"
+            ]
           }
         },
         "required": [
           "force_on"
         ],
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "none",
+        "x-settings-save-route": "general"
       },
       "OrientationCardResult": {
         "properties": {
@@ -7192,13 +7201,13 @@
           "sandbox",
           "context",
           "pricing",
-          "observability",
           "communication",
           "judge",
           "memory",
           "attachments",
-          "sessions",
           "voice",
+          "observability",
+          "sessions",
           "restart_required",
           "can_restart"
         ],
@@ -8859,24 +8868,38 @@
       },
       "VoiceConfig": {
         "additionalProperties": false,
-        "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable.",
+        "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
         "properties": {
           "speech_model": {
-            "description": "Model id sent with text-to-speech requests.",
+            "default": null,
+            "description": "Model id sent with text-to-speech requests, such as tts-1.",
+            "title": "Speech model",
             "type": [
               "string",
               "null"
+            ],
+            "x-input-label": "Speech model",
+            "x-settings-levels": [
+              "Global"
             ]
           },
           "transcription_model": {
-            "description": "Model id sent with speech-to-text requests.",
+            "default": null,
+            "description": "Model id sent with speech-to-text requests, such as whisper-1.",
+            "title": "Transcription model",
             "type": [
               "string",
               "null"
+            ],
+            "x-input-label": "Transcription model",
+            "x-settings-levels": [
+              "Global"
             ]
           }
         },
-        "type": "object"
+        "type": "object",
+        "x-settings-panel": "voice",
+        "x-settings-save-route": "general"
       },
       "WorkerIsolation": {
         "description": "Runtime-managed isolation requested for a dispatched worker.",

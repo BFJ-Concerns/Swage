@@ -580,8 +580,8 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::OpenRouter => Arc::new(swage_provider::OpenAiVoiceProvider::new(
             provider_config,
             swage_provider::VoiceModelRoutes {
-                transcription_model: config.voice.transcription_model.clone(),
-                speech_model: config.voice.speech_model.clone(),
+                transcription_model: config.runtime.voice.transcription_model.clone(),
+                speech_model: config.runtime.voice.speech_model.clone(),
             },
         )),
         swage_config::Protocol::Anthropic

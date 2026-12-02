@@ -5,10 +5,10 @@ use crate::model::{
     BrowserScreenshotPolicy, BrowserToolConfig, ChannelsConfig, ContextConfig,
     ExperimentLocationConfig, ExperimentationConfig, GenerationConfig, GenerationPresetConfig,
     HitlConfig, LogLevel, LoggingConfig, ModelCapabilitiesConfig, ModelCatalogConfig,
-    ModelEndpointConfig, ModelPricing, ObservabilityConfig, OutputConfig, PricingConfig,
-    ProviderCatalogConfig, ProviderEndpointConfig, PythonExecuteToolConfig, PythonRuntimePolicy,
-    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SchedulingConfig, SearchProviderConfig,
-    ServerConfig, TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig,
+    ModelEndpointConfig, ModelPricing, OutputConfig, PricingConfig, ProviderCatalogConfig,
+    ProviderEndpointConfig, PythonExecuteToolConfig, PythonRuntimePolicy, RequireApprovalEntry,
+    ResolvedConfig, SandboxConfig, SchedulingConfig, SearchProviderConfig, ServerConfig,
+    TelegramChannelConfig, ToolConfig, ToolPermissionConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -108,12 +108,6 @@ pub struct PartialTelegramChannelConfig {
     pub bot_token_env: Option<Option<String>>,
     pub api_base_url: Option<String>,
     pub poll_timeout_secs: Option<u64>,
-}
-
-/// Partial mirror of `ObservabilityConfig`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialObservabilityConfig {
-    pub force_on: Option<bool>,
 }
 
 /// Partial mirror of `ExperimentationConfig`.
@@ -247,13 +241,6 @@ pub struct PartialSchedulingConfig {
     pub run_history_max_per_schedule: Option<u32>,
 }
 
-/// Partial mirror of `VoiceConfig`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialVoiceConfig {
-    pub transcription_model: Option<String>,
-    pub speech_model: Option<String>,
-}
-
 /// A single hierarchy level's config contribution — every section and field
 /// is optional so a level need only specify what it wants to override.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -265,7 +252,6 @@ pub struct PartialConfig {
     pub logging: Option<PartialLoggingConfig>,
     pub context: Option<PartialContextConfig>,
     pub pricing: Option<PartialPricingConfig>,
-    pub observability: Option<PartialObservabilityConfig>,
     pub experimentation: Option<PartialExperimentationConfig>,
     pub tools: Option<PartialToolConfig>,
     pub output: Option<PartialOutputConfig>,
@@ -274,7 +260,6 @@ pub struct PartialConfig {
     pub scheduling: Option<PartialSchedulingConfig>,
     #[serde(flatten)]
     pub runtime: PartialRuntimeSettings,
-    pub voice: Option<PartialVoiceConfig>,
     pub generation: Option<PartialGenerationConfig>,
     pub channels: Option<PartialChannelsConfig>,
     /// Top-level bypass for the permission and approval system.
@@ -305,14 +290,12 @@ impl From<ResolvedConfig> for PartialConfig {
             tools,
             context,
             pricing,
-            observability,
             experimentation,
             output,
             declared_skills: _,
             communication,
             scheduling,
             runtime,
-            voice,
             generation,
             channels,
             instructions: _,
@@ -371,9 +354,6 @@ impl From<ResolvedConfig> for PartialConfig {
                 } else {
                     Some(pricing.models)
                 },
-            }),
-            observability: Some(PartialObservabilityConfig {
-                force_on: Some(observability.force_on),
             }),
             experimentation: Some(PartialExperimentationConfig {
                 enabled: Some(experimentation.enabled),
@@ -472,10 +452,6 @@ impl From<ResolvedConfig> for PartialConfig {
                 run_history_max_per_schedule: Some(scheduling.run_history_max_per_schedule),
             }),
             runtime: runtime.into(),
-            voice: Some(PartialVoiceConfig {
-                transcription_model: voice.transcription_model,
-                speech_model: voice.speech_model,
-            }),
             generation: Some(PartialGenerationConfig {
                 presets: if generation.presets.is_empty() {
                     None
@@ -551,7 +527,6 @@ impl_merge_overlay!(PartialContextConfig {
     diagnosis_reader_model,
     diagnosis_synthesis_model,
 });
-impl_merge_overlay!(PartialObservabilityConfig { force_on });
 impl_merge_overlay!(PartialPythonExecuteToolConfig {
     enabled,
     timeout_secs,
@@ -596,10 +571,6 @@ impl MergeOverlay for PartialHitlConfig {
 impl_merge_overlay!(PartialSchedulingConfig {
     run_history_max_age_days,
     run_history_max_per_schedule,
-});
-impl_merge_overlay!(PartialVoiceConfig {
-    transcription_model,
-    speech_model,
 });
 impl_merge_overlay!(PartialTelegramChannelConfig {
     bot_token_secret_ref,
@@ -678,7 +649,6 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
                 models: Some(merged),
             }
         }),
-        observability: merge_overlay_section(base.observability, overlay.observability),
         experimentation: merge_section(base.experimentation, overlay.experimentation, |b, o| {
             let locations = match (b.locations, o.locations) {
                 (Some(mut base_locations), Some(overlay_locations)) => {
@@ -761,7 +731,6 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
         }),
         scheduling: merge_overlay_section(base.scheduling, overlay.scheduling),
         runtime: base.runtime.overlay(overlay.runtime),
-        voice: merge_overlay_section(base.voice, overlay.voice),
         generation: merge_section(base.generation, overlay.generation, |b, o| {
             let mut presets = b.presets.unwrap_or_default();
             if let Some(overlay_presets) = o.presets {
@@ -962,13 +931,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                 }),
             }
         },
-        observability: {
-            let do_ = ObservabilityConfig::default();
-            let o = partial.observability.unwrap_or_default();
-            ObservabilityConfig {
-                force_on: o.force_on.unwrap_or(do_.force_on),
-            }
-        },
         experimentation: {
             let de = ExperimentationConfig::default();
             let e = partial.experimentation.unwrap_or_default();
@@ -1056,13 +1018,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             }
         },
         runtime: partial.runtime.resolve(),
-        voice: {
-            let v = partial.voice.unwrap_or_default();
-            VoiceConfig {
-                transcription_model: v.transcription_model,
-                speech_model: v.speech_model,
-            }
-        },
         // Instructions are assembled separately by the instructions module
         instructions: String::new(),
         instruction_sources: Vec::new(),
@@ -2074,35 +2029,26 @@ mod tests {
 
     #[test]
     fn voice_model_routes_default_unset_and_overlay_per_field() {
-        let unset = resolve(PartialConfig::default()).voice;
+        let unset = resolve(PartialConfig::default()).runtime.voice;
         assert_eq!(unset.transcription_model, None);
         assert_eq!(unset.speech_model, None);
 
-        let base = PartialConfig {
-            voice: Some(PartialVoiceConfig {
-                transcription_model: Some("whisper-1".into()),
-                speech_model: Some("tts-1".into()),
-            }),
-            ..Default::default()
-        };
-        let overlay = PartialConfig {
-            voice: Some(PartialVoiceConfig {
-                transcription_model: None,
-                speech_model: Some("gpt-4o-mini-tts".into()),
-            }),
-            ..Default::default()
-        };
+        let base = toml::from_str(
+            "[voice]\ntranscription_model = \"whisper-1\"\nspeech_model = \"tts-1\"",
+        )
+        .unwrap();
+        let overlay = toml::from_str("[voice]\nspeech_model = \"gpt-4o-mini-tts\"").unwrap();
         let resolved = resolve(merge_partial(base, overlay));
         assert_eq!(
-            resolved.voice.transcription_model.as_deref(),
+            resolved.runtime.voice.transcription_model.as_deref(),
             Some("whisper-1")
         );
         assert_eq!(
-            resolved.voice.speech_model.as_deref(),
+            resolved.runtime.voice.speech_model.as_deref(),
             Some("gpt-4o-mini-tts")
         );
         let restored = resolve(PartialConfig::from(resolved.clone()));
-        assert_eq!(restored.voice, resolved.voice);
+        assert_eq!(restored.runtime.voice, resolved.runtime.voice);
     }
 
     #[test]

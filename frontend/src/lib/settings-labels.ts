@@ -17,8 +17,6 @@ export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
   "tool_permissions.deny": "Tool deny rules",
   "tool_permissions.bundles": "Tool bundles",
   "tool_permissions.require_approval": "Approval-gated tools",
-  "voice.transcription_model": "Transcription model",
-  "voice.speech_model": "Speech model",
   "providers.*.base_url": "Base URL",
   "providers.*.adapter": "Adapter",
   "providers.*.api_key": API_KEY_LABEL,

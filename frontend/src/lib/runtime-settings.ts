@@ -26,7 +26,8 @@ type TextField = FieldLabels & {
 type ListField = FieldLabels & {
   type: "array"; items: { type: "string"; pattern?: string }; minItems?: number; default: readonly string[];
 };
-type Field = IntegerField | TextField | ListField;
+type BooleanField = FieldLabels & { type: "boolean"; default: boolean };
+type Field = IntegerField | TextField | ListField | BooleanField;
 
 export function isIntegerField(field: Field): field is IntegerField {
   return field.type === "integer" || (Array.isArray(field.type) && field.type.includes("integer"));
@@ -37,8 +38,12 @@ function canClear(field: Field): boolean {
 }
 
 export function scalarInputValue(field: Field, input: HTMLInputElement | HTMLSelectElement) {
-  if (input.value === "" && !input.validity.badInput && canClear(field)) return null;
-  return input instanceof HTMLInputElement && input.type === "number" ? input.valueAsNumber : input.value;
+  // Text that is only spaces names nothing, so it clears a nullable field too.
+  if (input.value.trim() === "" && !input.validity.badInput && canClear(field)) return null;
+  if (input instanceof HTMLInputElement && input.type === "number") return input.valueAsNumber;
+  // Declared text settings name things (models, schemes, choices), so the
+  // spaces around a name are not part of it.
+  return input.value.trim();
 }
 
 const generalSections = settingsControls.filter(({ saveRoute }) => saveRoute === "general");
@@ -68,6 +73,8 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
           : minimum != null ? ` of at least ${minimum}` : maximum != null ? ` of at most ${maximum}` : "";
         refusals[path] = `${quantity} must be a whole number${unit}${bounds}.`;
       }
+    } else if (schema.type === "boolean") {
+      if (typeof value !== "boolean") refusals[path] = `${schema.title} must be on or off.`;
     } else if (schema.type === "array") {
       const entries = Array.isArray(value) ? value : [];
       const pattern = schema.items.pattern ? new RegExp(schema.items.pattern) : null;

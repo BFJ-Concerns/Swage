@@ -161,13 +161,11 @@ const KNOWN_SECTIONS: &[&str] = &[
     "context",
     "pricing",
     "generation",
-    "observability",
     "experimentation",
     "output",
     "hitl",
     "communication",
     "scheduling",
-    "voice",
     "channels",
 ];
 
@@ -235,7 +233,6 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
         // field-level validation is skipped for the per-model sub-tables.
         "pricing" => &["models"],
         "generation" => &["presets"],
-        "observability" => &["force_on"],
         // `locations` is a dynamic table of location-id → controls; nested
         // fields are validated by `validate_experimentation_locations_table`.
         "experimentation" => &["enabled", "locations"],
@@ -255,7 +252,6 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "expiry_interval_secs",
         ],
         "scheduling" => &["run_history_max_age_days", "run_history_max_per_schedule"],
-        "voice" => &["transcription_model", "speech_model"],
         // telegram has a fixed nested schema validated by
         // `validate_channels_telegram_table`.
         "channels" => &["telegram"],
@@ -348,7 +344,6 @@ fn check_field_type(
         ("pricing", "models") => ("table", matches!(value, Value::Table(_))),
         // generation.presets is a dynamic map of preset name → preset config.
         ("generation", "presets") => ("table", matches!(value, Value::Table(_))),
-        ("observability", "force_on") => ("boolean", matches!(value, Value::Boolean(_))),
         ("experimentation", "enabled") => ("boolean", matches!(value, Value::Boolean(_))),
         ("experimentation", "locations") => ("table", matches!(value, Value::Table(_))),
         // [tools] permission fields — flat under [tools] in TOML
@@ -376,9 +371,6 @@ fn check_field_type(
         }
         ("scheduling", "run_history_max_per_schedule") => {
             ("integer", matches!(value, Value::Integer(_)))
-        }
-        ("voice", "transcription_model" | "speech_model") => {
-            ("string", matches!(value, Value::String(_)))
         }
         ("channels", "telegram") => ("table", matches!(value, Value::Table(_))),
         // Unknown field — already caught before this call, so no match needed.
@@ -662,21 +654,6 @@ fn check_field_semantics(
                     ConfigProblemKind::SemanticError {
                         message: format!(
                             "scheduling.run_history_max_per_schedule must be a positive integer, got {t}"
-                        ),
-                    },
-                ));
-            }
-        }
-        ("voice", "transcription_model" | "speech_model") => {
-            if let Value::String(model) = value
-                && model.trim().is_empty()
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "{field_path} must be a model id; omit it to leave the capability unavailable"
                         ),
                     },
                 ));
