@@ -21,10 +21,11 @@
   function changed(): void { settings = { ...settings }; }
   // A kind of question with a timer of its own keeps it when the timer for
   // every kind is cleared, so the person is told which kinds still time out.
-  const KIND_TIMER_NAMES = { tool_call: "a tool's call", location: "a location outside the granted ones", unsandboxed: "running without the sandbox" } as const;
-  const kindsKeepingTimers = $derived((Object.keys(KIND_TIMER_NAMES) as (keyof typeof KIND_TIMER_NAMES)[])
-    .filter((kind) => settings.hitl[kind]?.timeout != null)
-    .map((kind) => KIND_TIMER_NAMES[kind]));
+  const kindsKeepingTimers = $derived([
+    { timer: settings.hitl.tool_call, name: "a tool's call" },
+    { timer: settings.hitl.location, name: "a location outside the granted ones" },
+    { timer: settings.hitl.unsandboxed, name: "running without the sandbox" },
+  ].filter(({ timer }) => timer?.timeout != null).map(({ name }) => name));
   function lines(values: string[]): string { return values.join("\n"); }
   function parseLines(value: string): string[] { return value.split("\n").map((line) => line.trim()).filter(Boolean); }
   function parseBundles(value: string): Record<string, string[]> {
