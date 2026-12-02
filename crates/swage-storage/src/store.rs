@@ -176,6 +176,13 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         preset: swage_protocol::client::permission::PermissionPreset,
     ) -> Result<Session, StorageError>;
+    /// Give the session `preset` only where it has none yet, in one write,
+    /// and return the session as stored: a preset set meanwhile stands.
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
         id: Uuid,
@@ -2002,6 +2009,13 @@ mod tests {
             unimplemented!()
         }
         async fn set_session_permission_preset(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::permission::PermissionPreset,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn initialise_session_permission_preset(
             &self,
             _: Uuid,
             _: swage_protocol::client::permission::PermissionPreset,

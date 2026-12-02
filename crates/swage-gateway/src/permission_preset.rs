@@ -24,8 +24,8 @@ use crate::error::ApiError;
 use crate::question::{SessionAnswers, question_place};
 use crate::state::AppState;
 
-/// The session's preset, keeping `default` as it where the session has none
-/// yet.
+/// Resolve the session's preset. When the snapshot has no preset, initialise
+/// it only if storage still has none and use the value returned by storage.
 pub(crate) async fn settle(
     storage: &dyn Storage,
     session: &Session,
@@ -34,10 +34,10 @@ pub(crate) async fn settle(
     if let Some(preset) = session.permission_preset {
         return Ok(preset);
     }
-    storage
-        .set_session_permission_preset(session.id, default)
+    let stored = storage
+        .initialise_session_permission_preset(session.id, default)
         .await?;
-    Ok(default)
+    Ok(stored.permission_preset.unwrap_or(default))
 }
 
 /// The preset `session` runs under, resolving its scope's default where it
@@ -436,6 +436,26 @@ mod tests {
             read(&state, session_id).await.unwrap(),
             current(PermissionPreset::ReadOnly),
             "a changed default does not reach a session that already has a preset"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_read_racing_a_switch_returns_the_switched_preset() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        let snapshot = storage.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(snapshot.permission_preset, None);
+
+        assert_eq!(
+            ask(&state, session_id, PermissionPreset::ReadOnly).await,
+            current(PermissionPreset::ReadOnly)
+        );
+        assert_eq!(
+            session_preset(&state, &snapshot).await.unwrap(),
+            PermissionPreset::ReadOnly
+        );
+        assert_eq!(
+            read(&state, session_id).await.unwrap(),
+            current(PermissionPreset::ReadOnly)
         );
     }
 

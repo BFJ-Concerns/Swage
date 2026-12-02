@@ -4024,6 +4024,23 @@ impl SessionStore for MockStorage {
         Ok(session.clone())
     }
 
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.permission_preset.get_or_insert(preset);
+        Ok(session.clone())
+    }
+
     async fn find_session_by_channel_origin(
         &self,
         integration: &str,

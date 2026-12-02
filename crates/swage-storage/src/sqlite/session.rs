@@ -585,6 +585,28 @@ impl SessionStore for SqliteStorage {
             })
     }
 
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let stored = preset_column(preset);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET permission_preset = ?2 \
+                     WHERE id = ?1 AND permission_preset IS NULL",
+                params![id.to_string(), stored],
+            )
+        })
+        .await?;
+        self.get_session(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })
+    }
+
     async fn find_session_by_channel_origin(
         &self,
         integration: &str,
@@ -1188,6 +1210,30 @@ mod tests {
 
         let fetched = storage.get_session(session.id).await.unwrap().unwrap();
         assert_eq!(fetched.metadata, Some(metadata));
+    }
+
+    /// A first preset is written only where the session has none, so a
+    /// switch made meanwhile is never overwritten by a stale default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialising_a_preset_keeps_one_already_set() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let session = storage.create_session(new_session(topic_id)).await.unwrap();
+        let first = storage
+            .initialise_session_permission_preset(session.id, PermissionPreset::Workspace)
+            .await
+            .unwrap();
+        assert_eq!(first.permission_preset, Some(PermissionPreset::Workspace));
+        storage
+            .set_session_permission_preset(session.id, PermissionPreset::ReadOnly)
+            .await
+            .unwrap();
+        let again = storage
+            .initialise_session_permission_preset(session.id, PermissionPreset::Workspace)
+            .await
+            .unwrap();
+        assert_eq!(again.permission_preset, Some(PermissionPreset::ReadOnly));
     }
 
     #[tokio::test(flavor = "multi_thread")]
