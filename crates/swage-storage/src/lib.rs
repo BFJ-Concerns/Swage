@@ -1,9 +1,9 @@
 //! Storage layer with SQLite persistence.
 
-#[cfg(any(test, feature = "test-fixtures"))]
 mod context_report;
 pub use context_report::mask_context_report;
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
 pub mod sqlite;
