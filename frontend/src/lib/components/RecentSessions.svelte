@@ -497,4 +497,22 @@
     margin-left: 6px;
     color: var(--ink-orange);
   }
+
+  /* A phone-width row cannot share one line between the preview and its
+     topic, state and time without cutting the preview to a few words, so
+     the preview takes the whole first line and the details sit beneath. */
+  @media (max-width: 720px) {
+    .recent-sessions {
+      padding: 24px 16px 0;
+    }
+
+    .session-text {
+      grid-template-columns: minmax(0, 1fr) auto;
+      row-gap: 4px;
+    }
+
+    .preview {
+      grid-column: 1 / -1;
+    }
+  }
 </style>
