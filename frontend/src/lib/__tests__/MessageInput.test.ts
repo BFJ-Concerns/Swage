@@ -91,7 +91,7 @@ describe("MessageInput", () => {
   it.each(["delegation", "schedule"])("offers Stop for an opened processing %s turn and settles its cancellation", async (origin) => {
     vi.mocked(conversationsApi.getConversation).mockResolvedValue({
       id: "external", topic_id: null, created_at: "2026-10-20T00:00:00Z", last_activity: "2026-10-20T00:00:00Z",
-      messages: [{ role: "user", origin, content: "Work in progress", timestamp: "2026-10-20T00:00:00Z", turn_state: "processing" }],
+      messages: [{ role: "user", origin, content: "Work in progress", timestamp: "2026-10-20T00:00:00Z", turn_state: "processing", turn_id: "turn-stopped" }],
     } as ConversationDetail);
     const conversations = createConversationStore();
     await conversations.selectConversation("external");
@@ -103,7 +103,7 @@ describe("MessageInput", () => {
     expect(stop?.textContent?.trim()).toBe("Stop");
     flushSync(() => stop!.click());
     expect(stopTurn).toHaveBeenCalledWith("external");
-    flushSync(() => store.handleServerEvent({ type: "cancelled" }, "external"));
+    flushSync(() => store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" }, "external"));
     expect(conversations.activeConversation?.messages[0].turn_state).toBe("cancelled");
     expect(document.querySelector(".action.stop")).toBeNull();
     expect(document.querySelector(".action.send")).not.toBeNull();

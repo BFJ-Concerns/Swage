@@ -207,7 +207,8 @@ export function createStreamingStore(
     providerRetryState: { current: ProviderRetryState | null };
     pendingApprovalState: { current: PendingApproval | null };
     activeTurnGeneration: number;
-    queuedTurnId: string | null;
+    /** The running turn, once an event has named it. */
+    runningTurnId: string | null;
     pendingRequest?: {
       message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0];
       personMessageCount: number;
@@ -256,7 +257,7 @@ export function createStreamingStore(
       providerRetryState: fromStore(providerRetryStore),
       pendingApprovalState: fromStore(pendingApprovalStore),
       activeTurnGeneration: 0,
-      queuedTurnId: null,
+      runningTurnId: null,
       get threadId() { return threadIdState.current; },
       set threadId(value: string | null) { threadIdStore.set(value); },
     };
@@ -302,7 +303,7 @@ export function createStreamingStore(
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
     if (!active) {
-      stream.queuedTurnId = null;
+      stream.runningTurnId = null;
       stream.pendingRequest = undefined;
     }
     stream.isStreamingStore.set(active);
@@ -310,6 +311,16 @@ export function createStreamingStore(
   }
 
   // ---- Helpers ----------------------------------------------------------------
+
+  /**
+   * Whether `turnId` is the turn this stream is running: the one an event
+   * already named, or, before any has, whatever turn the running stream's
+   * request started.
+   */
+  function ownsTurn(stream: InternalStreamState, turnId: string): boolean {
+    if (!get(stream.isStreamingStore)) return false;
+    return stream.runningTurnId === null || stream.runningTurnId === turnId;
+  }
 
   function pushAssistantMessage(
     conversationId: string | null,
@@ -353,7 +364,8 @@ export function createStreamingStore(
         {
           turn_state: turnState,
           tool_calls: [],
-          ...(stream.queuedTurnId ? { turn_id: stream.queuedTurnId } : {}),
+          ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
+          ...(stream.pendingRequest?.message.client_id ? { client_id: stream.pendingRequest.message.client_id } : {}),
           ...(failureMessage ? { failure_message: failureMessage } : {}),
         }, conversationId,
       );
@@ -505,6 +517,19 @@ export function createStreamingStore(
           stream.providerRetryStore.set(null);
           break;
 
+        case "turn_failed":
+          // The ending of a turn this view is not running — one another
+          // view started, or one whose request the gateway already settled —
+          // settles only the request that names it.
+          if (!ownsTurn(stream, event.turn_id)) {
+            options?.conversationStore?.settleUnansweredRequest?.(
+              { turn_state: "failed", tool_calls: [], turn_id: event.turn_id, failure_message: event.message },
+              ownerId,
+            );
+            break;
+          }
+          stream.runningTurnId = event.turn_id;
+          // falls through: this view's turn ended on the error it names.
         case "error":
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
@@ -538,7 +563,7 @@ export function createStreamingStore(
           } else {
             settleResponse(
               ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
-              stream.queuedTurnId ?? undefined, settleCalls ? toolCalls : undefined,
+              stream.runningTurnId ?? undefined, settleCalls ? toolCalls : undefined,
               code === "agent_error" || code === "not_connected" ? message : undefined,
             );
           }
@@ -564,11 +589,19 @@ export function createStreamingStore(
         }
 
         case "cancelled": {
+          if (!ownsTurn(stream, event.turn_id)) {
+            options?.conversationStore?.settleUnansweredRequest?.(
+              { turn_state: "cancelled", tool_calls: [], turn_id: event.turn_id },
+              ownerId,
+            );
+            break;
+          }
+          stream.runningTurnId = event.turn_id;
           const settledCalls = get(stream.activeToolCallsStore).map(settleCancelledCall);
           if (get(stream.streamedContentStore)) {
             // Preserve partial content (they may want to read what was
             // generated before they stopped it); the calls stay beside it.
-            settleResponse(ownerId, stream, "cancelled", stream.queuedTurnId ?? undefined, settledCalls);
+            settleResponse(ownerId, stream, "cancelled", stream.runningTurnId ?? undefined, settledCalls);
             stream.activeToolCallsStore.set([]);
           } else if (options?.conversationStore?.settleUnansweredRequest) {
             // No reply: the turn's account rides on its request, where the
@@ -577,7 +610,10 @@ export function createStreamingStore(
               {
                 turn_state: "cancelled",
                 tool_calls: settledCalls,
-                ...(stream.queuedTurnId ? { turn_id: stream.queuedTurnId } : {}),
+                ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
+                ...(stream.pendingRequest?.message.client_id
+                  ? { client_id: stream.pendingRequest.message.client_id }
+                  : {}),
               },
               ownerId,
             );
@@ -664,8 +700,8 @@ export function createStreamingStore(
           // starting, as far as this view is concerned — no client called
           // startTurn for it.
           options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
-          if (stream.queuedTurnId === event.turn_id) break;
-          stream.queuedTurnId = event.turn_id;
+          if (stream.runningTurnId === event.turn_id) break;
+          stream.runningTurnId = event.turn_id;
           stream.pendingRequest = undefined;
           stream.threadId = event.thread_id;
           stream.streamedContentStore.set("");
@@ -701,6 +737,10 @@ export function createStreamingStore(
           break;
 
         case "context_assembled":
+          // The running turn names itself before anything it does.
+          if (get(stream.isStreamingStore) && stream.runningTurnId === null) {
+            stream.runningTurnId = event.turn_id;
+          }
           break;
         case "output_schema_retry":
         case "delegation_started":
@@ -740,7 +780,7 @@ export function createStreamingStore(
       const lastMessage = recoveredMessages.at(-1);
       const approval = get(stream.pendingApprovalStore);
       const isApprovalTurn = approval && lastMessage?.turn_id === approval.turn_id;
-      const isQueuedTurn = stream.queuedTurnId && lastMessage?.turn_id === stream.queuedTurnId;
+      const isRunningTurn = stream.runningTurnId && lastMessage?.turn_id === stream.runningTurnId;
       const request = stream.pendingRequest;
       const isQueued = request && queued?.some((input) => input.client_id === request.message.client_id);
       let unsent = false;
@@ -769,7 +809,7 @@ export function createStreamingStore(
         .includes(lastMessage?.turn_state ?? "");
       if (!unsent && !isQueued && (!terminal || (
         lastMessage?.role !== "assistant" && lastMessage?.origin !== "platform" &&
-        !isApprovalTurn && !isQueuedTurn && !isRequestTurn
+        !isApprovalTurn && !isRunningTurn && !isRequestTurn
       ))) return;
 
       if (unsent && request) {

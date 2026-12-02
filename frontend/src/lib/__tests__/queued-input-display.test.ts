@@ -145,7 +145,7 @@ describe("queued input display", () => {
       .toEqual({ id: "recorded", content: "my [redacted] plan", turn_state: before });
   });
 
-  it("leaves a pending send alone when another client's request settles", async () => {
+  it("shows another client's recorded request beside a pending send, leaving the send alone", async () => {
     const { conversation, streaming } = await openConversation();
     streaming.startTurn("mine");
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: "someone-else", message: {
@@ -153,7 +153,57 @@ describe("queued input display", () => {
       attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", tool_calls: [],
     } }, "conv-1"));
     expect(conversation.activeConversation?.messages.map(({ content, turn_id }) => ({ content, turn_id })))
-      .toEqual([{ content: "mine", turn_id: undefined }]);
+      .toEqual([{ content: "mine", turn_id: undefined }, { content: "theirs", turn_id: "their-turn" }]);
+  });
+
+  it.each([true, false])("settles a failed second request by its turn, leaving the first reply and another client's request (recorded first: %s)", async (recordedFirst) => {
+    const { conversation, streaming } = await openConversation();
+    const states = () => conversation.activeConversation?.messages.map(({ role, content, turn_state }) => ({ role, content, turn_state }));
+    // Each row the view adds is keyed by its time.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let minute = 20;
+    const tick = () => vi.setSystemTime(new Date(`2026-10-04T20:${minute++}:00Z`));
+    tick();
+    flushSync(() => {
+      streaming.startTurn("first");
+      tick();
+      streaming.handleServerEvent({ type: "context_assembled", turn_id: "turn-1", report: {} as never }, "conv-1");
+      streaming.handleServerEvent({ type: "token", content: "answer" }, "conv-1");
+      streaming.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
+    });
+    flushSync(() => {
+      tick();
+      streaming.startTurn("second");
+      // Another view's request, still running, joins as the gateway records it.
+      streaming.handleServerEvent({ type: "message_appended", session_id: "conv-1", message: {
+        id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs",
+        attachments: [], timestamp: "2026-10-04T20:26:00Z", turn_state: "processing", tool_calls: [],
+      } }, "conv-1");
+    });
+    vi.useRealTimers();
+    const sent = conversation.activeConversation!.messages.find((message) => message.content === "second")!;
+    const recorded = () => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: sent.client_id, message: {
+      id: "second-row", thread_id: "root-1", turn_id: "turn-2", role: "user", origin: "user", content: "second",
+      attachments: [], timestamp: "2026-10-04T20:27:00Z", turn_state: "failed", failure_message: "refused", tool_calls: [],
+    } }, "conv-1");
+    flushSync(() => {
+      if (recordedFirst) recorded();
+      streaming.handleServerEvent({ type: "turn_failed", turn_id: "turn-2", code: "agent_error", message: "refused" }, "conv-1");
+      if (!recordedFirst) recorded();
+    });
+    expect(streaming.isStreaming).toBe(false);
+    const firstShown = states()?.[0];
+    expect(firstShown?.content).toBe("first");
+    expect(states()).toEqual([
+      firstShown,
+      { role: "assistant", content: "answer", turn_state: "completed" },
+      { role: "user", content: "second", turn_state: "failed" },
+      { role: "user", content: "theirs", turn_state: "processing" },
+    ]);
+    // A later ending for another view's turn settles that turn's request alone.
+    flushSync(() => streaming.handleServerEvent({ type: "cancelled", turn_id: "turn-3" }, "conv-1"));
+    expect(states()?.slice(1).map(({ turn_state }) => turn_state)).toEqual(["completed", "failed", "cancelled"]);
+    expect(states()?.[0]).toEqual(firstShown);
   });
 
   it("shows a queued message as recorded once the hooks rewrite it, and how its failed turn ended", async () => {

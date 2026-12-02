@@ -828,7 +828,7 @@ describe("cancelled events", () => {
     store.startTurn("question");
     store.handleServerEvent({ type: "token", content: "partial" });
 
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(store.isStreaming).toBe(false);
   });
@@ -836,7 +836,7 @@ describe("cancelled events", () => {
   it("does not set turnError on cancel", () => {
     const store = createStreamingStore();
     store.startTurn("question");
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(store.turnError).toBeNull();
   });
@@ -847,7 +847,7 @@ describe("cancelled events", () => {
 
     store.startTurn("question");
     store.handleServerEvent({ type: "token", content: "begun answer" });
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     const assistantMessages = conv
       .getMessages()
@@ -862,7 +862,7 @@ describe("cancelled events", () => {
     const store = createStreamingStore({ conversationStore: conv });
 
     store.startTurn("question");
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     const assistantMessages = conv
       .getMessages()
@@ -1166,7 +1166,7 @@ describe("cancelled preserves activeToolCalls", () => {
       tool: "read_file",
       arguments: {},
     });
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(store.activeToolCalls).toHaveLength(1);
     expect(store.activeToolCalls[0].call_id).toBe("c1");
@@ -1635,6 +1635,7 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
     expect(settleUnansweredRequest).toHaveBeenCalledWith({
       turn_state: "failed",
       tool_calls: [],
+      client_id: expect.any(String),
       failure_message: "Not connected",
     }, "test-conversation");
   });

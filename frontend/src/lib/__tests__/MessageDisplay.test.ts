@@ -589,7 +589,7 @@ describe("settled partial responses", () => {
       type: "token",
       content: partialContent,
     });
-    streamingStore.handleServerEvent({ type: "cancelled" });
+    streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     component = mount(MessageDisplay, {
       target: document.body,
@@ -839,7 +839,7 @@ describe("turns that ended without a reply, as loaded", () => {
       duration_ms: 6200,
       truncated: false,
     });
-    streamingStore.handleServerEvent({ type: "cancelled" });
+    streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
     flushSync();
 
     const request = document.body.querySelector('[aria-label="Your message"]');

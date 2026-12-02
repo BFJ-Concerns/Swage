@@ -74,14 +74,17 @@ export interface ConversationStore {
   /** Drop the held messages a drain took, by id; later arrivals stay held. */
   clearQueuedMessages(conversationId: string, queuedIds: string[]): void;
   /**
-   * Settle the person's pending request as a turn that ended without a
-   * reply, with its terminal state and the tool calls it issued.
+   * Settle the person's request as a turn that ended without a reply, with
+   * its terminal state and the tool calls it issued: the request the turn
+   * names, else the one sent with the client id, else the latest waiting.
    */
   settleUnansweredRequest?(
     settlement: {
       turn_state: Extract<MessageView["turn_state"], "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled">;
       tool_calls: MessageView["tool_calls"];
       turn_id?: string;
+      /** The client id the request was sent with, while no row names its turn. */
+      client_id?: string;
       failure_message?: string;
     },
     conversationId?: string | null,
@@ -89,8 +92,9 @@ export interface ConversationStore {
   /**
    * Put the gateway's record of a person's message in place of the copy the
    * view shows: found by the client id it was sent with, when there is one,
-   * else by the recorded id. Carries its text, turn and, for a turn that
-   * ended without a reply, why.
+   * else by the recorded id; a request the view does not show joins its
+   * thread. Carries its text, turn and, for a turn that ended without a
+   * reply, why.
    */
   adoptRecordedRequest?(message: WireMessageView, clientId: string | null | undefined, conversationId: string): void;
   /** Drop messages the conversation no longer holds, by id. */
@@ -264,6 +268,31 @@ export function createConversationStore(): ConversationStore {
     });
   }
 
+  function appendRecordedMessage(message: WireMessageView, conversationId: string, queuedSource?: QueuedSource): void {
+    // The gateway's own view of the row, installed as recorded: its
+    // identity (so it can be branched from), its origin (so it is labelled
+    // by its author), and the thread it belongs to.
+    appendMessage({
+      ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+      id: message.id,
+      role: message.role === "assistant" ? "assistant" : "user",
+      origin: message.origin,
+      content: message.content,
+      timestamp: message.timestamp,
+      turn_state: message.turn_state,
+      thread_id: message.thread_id,
+      ...(message.turn_id === undefined || message.turn_id === null
+        ? {}
+        : { turn_id: message.turn_id }),
+      ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+      // The wire tool-call view narrows to the display view the same way
+      // the conversation API's fetch does.
+      ...(message.tool_calls.length === 0
+        ? {}
+        : { tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }),
+    }, conversationId, queuedSource);
+  }
+
   function clearActiveConversation(): void {
     activeConversationStore.set(null);
     activeThreadIdStore.set(null);
@@ -420,11 +449,25 @@ export function createConversationStore(): ConversationStore {
     settleUnansweredRequest(settlement, conversationId) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || (conversationId && activeConversation.id !== conversationId)) return;
-      const index = activeConversation.messages.findLastIndex(
-        (message) => message.role === "user" &&
-          (settlement.turn_id ? message.turn_id === settlement.turn_id :
-            ["pending", "processing", "delegating", "awaiting_approval"].includes(message.turn_state ?? "")),
-      );
+      // The request is the one its turn names; before the turn is known
+      // on any row, the one sent with the client id; with neither given,
+      // the latest still waiting.
+      const byTurn = settlement.turn_id
+        ? activeConversation.messages.findLastIndex(
+          (message) => message.role === "user" && message.turn_id === settlement.turn_id,
+        )
+        : -1;
+      const index = byTurn >= 0 || settlement.turn_id && !settlement.client_id
+        ? byTurn
+        : settlement.client_id
+        ? activeConversation.messages.findLastIndex(
+          (message) => message.role === "user" && message.client_id === settlement.client_id &&
+            (message.turn_id === undefined || message.turn_id === settlement.turn_id),
+        )
+        : activeConversation.messages.findLastIndex(
+          (message) => message.role === "user" &&
+            ["pending", "processing", "delegating", "awaiting_approval"].includes(message.turn_state ?? ""),
+        );
       if (index < 0) return;
       const messages = [...activeConversation.messages];
       const settledMessage = {
@@ -460,7 +503,13 @@ export function createConversationStore(): ConversationStore {
       const index = byClientId >= 0
         ? byClientId
         : activeConversation.messages.findLastIndex((shown) => shown.id === message.id);
-      if (index < 0) return;
+      if (index < 0) {
+        // A request this view never showed — another client's, or one
+        // whose copy a reload dropped — joins its thread as recorded,
+        // beside whatever else the view holds.
+        appendRecordedMessage(message, conversationId);
+        return;
+      }
       const { attachments: _shown, ...pending } = activeConversation.messages[index]!;
       const ended = message.turn_state != null && !liveTurnStates.has(message.turn_state);
       const messages = [...activeConversation.messages];
@@ -515,28 +564,7 @@ export function createConversationStore(): ConversationStore {
     },
 
     appendRecordedMessage(message, conversationId, queuedSource) {
-      // The gateway's own view of the row, installed as recorded: its
-      // identity (so it can be branched from), its origin (so it is labelled
-      // by its author), and the thread it belongs to.
-      appendMessage({
-        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
-        id: message.id,
-        role: message.role === "assistant" ? "assistant" : "user",
-        origin: message.origin,
-        content: message.content,
-        timestamp: message.timestamp,
-        turn_state: message.turn_state,
-        thread_id: message.thread_id,
-        ...(message.turn_id === undefined || message.turn_id === null
-          ? {}
-          : { turn_id: message.turn_id }),
-        ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
-        // The wire tool-call view narrows to the display view the same way
-        // the conversation API's fetch does.
-        ...(message.tool_calls.length === 0
-          ? {}
-          : { tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }),
-      }, conversationId, queuedSource);
+      appendRecordedMessage(message, conversationId, queuedSource);
     },
 
     replaceActiveConversationIfCurrent(conversation) {
