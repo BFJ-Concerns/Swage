@@ -500,6 +500,11 @@ fn plugin_provider_schema_is_regenerated() {
     write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");
 }
 
+#[test]
+fn sandbox_schema_is_regenerated() {
+    write_schema::<swage_protocol::sandbox::SandboxSurface>("sandbox.json");
+}
+
 fn write_schema<T: schemars::JsonSchema>(name: &str) {
     let schema = schemars::schema_for!(T);
     write_json_projection(
