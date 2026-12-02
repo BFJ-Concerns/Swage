@@ -174,6 +174,12 @@ pub(super) async fn process_turn_with_composition_and_focus(
         ..
     } = input;
 
+    let cancel_token = cancellation_override.unwrap_or_default();
+    let admission = state
+        .session_authority
+        .admit(session_id, cancel_token.clone())
+        .await;
+
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
         .storage
@@ -364,7 +370,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     };
 
     // Step 5: Set up the cancellation token before any turn processing begins.
-    let cancel_token = cancellation_override.unwrap_or_default();
     {
         let mut turns = state.active_turns.lock().await;
         turns.insert(session_id, cancel_token.clone());
@@ -1050,6 +1055,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
             compaction_focus,
             event_tx,
             cancel_token,
+            admission: Arc::clone(&admission),
         },
     )
     .await?;

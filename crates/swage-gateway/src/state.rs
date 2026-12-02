@@ -90,6 +90,7 @@ pub struct AppState {
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
+    pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Maps session_id → CancellationToken for turns currently being processed.
     /// Used by `cancel_turn` and by graceful shutdown to interrupt active work.
     pub active_turns: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
@@ -355,6 +356,7 @@ impl AppState {
             )))),
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_authority: Arc::default(),
             active_turns: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
