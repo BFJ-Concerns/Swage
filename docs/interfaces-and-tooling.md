@@ -291,9 +291,9 @@ Which protocols accept images, and which URL forms they accept:
 When an image is present, each adapter converts it to the provider's native
 wire format — a typed content array for Chat Completions, an `input_image`
 part for OpenAI Responses, an `image` block for Anthropic, and `inlineData`
-or `fileData` for Google. Text-only messages keep the plain string form.
-Stored messages carry their attachments as records that survive round-trips
-through the API.
+or `fileData` for Google. Responses and Google also use part arrays for
+text-only messages. Stored messages retain their attachments through API
+round-trips.
 
 ## Reference material
 
@@ -626,7 +626,10 @@ channels accept a target but send nothing, recording each delivery as not
 sent), the gateway's
 local store (as a log record), a surface owned by a session in the run's
 topic, and a webhook URL. Setting `store_local_output` on the routing request adds a
-local-storage target alongside any explicit targets.
+local-storage target alongside any explicit targets. When sending a schedule
+routing object through the API, set `deliver_to_origin: false`. The API
+defaults it to `true`, and a schedule has no originating channel. The
+`schedule` tool defaults this field to `false`.
 
 ### No-delivery records
 
@@ -865,8 +868,10 @@ about at the end are:
 A turn you stop is **Cancelled**; one ended by a gateway restart or
 shutdown, or by a question timer under the `interrupt` policy, is
 **Interrupted**; one the provider refused is **Refused**. An interrupted or
-cancelled turn also keeps its tool calls and any explanation text, attached
-to the request it answered.
+cancelled turn also keeps its tool calls and any explanation. The tool calls
+appear on the assistant reply, including a partial reply. If there is no
+assistant reply, they appear on the turn's last message. The explanation
+appears on the last message in either case.
 
 Failed shell commands and workflow runs show as failed on their tool
 rows, both live and after reload.

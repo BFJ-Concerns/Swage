@@ -890,7 +890,11 @@ with four globals:
 
 - `elements` — the turn's context elements, read-only:
   `[{ name, priority, source, tokenCount, messages }]` where `messages` is
-  `[{ role, text }]`.
+  `[{ role, text }]`. A template-backed element such as a briefing also
+  exposes `render()`. It returns a copy with `{{name}}` placeholders
+  replaced by current session values and missing values rendered as
+  `⟦unset:name⟧`. Pass `briefing.render()` to `add()` for substitution.
+  Passing the original element adds its literal message text.
 - `ctx` — read-only assembly context. `ctx.variable(name)` returns the
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
@@ -930,11 +934,10 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-The other shipped locations (`context.working_norms`, `context.material_quoting`, `task.prompt`,
-`prompts.memory_curator`, `prompts.succession_summary`) have their alternatives defined in the gateway
-source and cannot be extended through configuration. For
-`context.working_norms` the registered variants are `authored-v1` (the
-default) and `family-fallback`.
+Outside `context.assembly`, use the choices registered by the gateway.
+`context.working_norms` offers `authored-v1` (default) and
+`family-fallback`. `task.prompt` offers only `definition`.
+`prompts.memory_curator` offers only `default`.
 
 ### How the effect shows in operator history
 

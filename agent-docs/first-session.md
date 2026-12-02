@@ -22,11 +22,11 @@ takes a topic (or none) and an agent, then **Start** opens the composer in
 that scope. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
 or `POST /api/conversations` for the general scope) by whichever comes
 first: the first send, or attaching a text file or folder, whose material
-registers against a session (`MessageInput.svelte` `targetSession`). Images
-stay in the composer until the send. A start abandoned with no message and
-no text material leaves no session behind; one abandoned after attaching
-text material leaves that session, holding the material. **+ New
-topic** creates a topic (`POST /api/topics`) without starting a session.
+registers against a session. Images stay in the composer until the send.
+Opening the composer alone creates no session. A folder import that
+passes the file-count check creates the session before reading candidate
+files. The session can remain even if the import skips every file. **+ New topic**
+creates a topic (`POST /api/topics`) without starting a session.
 
 `GET /api/sessions` lists recent sessions across scopes by their latest
 user or assistant message. It excludes `memory_curation` sessions without

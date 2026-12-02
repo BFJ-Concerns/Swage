@@ -619,9 +619,10 @@ If sandbox setup fails, for example because `bwrap` is missing, recovery
 depends on whether the turn is attended.
 
 - **Attended turns** (interactive client connected) receive an approval
-  prompt asking whether to proceed without sandbox isolation. The client can
-  approve, reject, or the prompt can time out — a rejected or timed-out
-  prompt marks the turn as Failed.
+  prompt asking whether to proceed without sandbox isolation. If you reject
+  the request, the turn is **Failed**. A timeout under the `reject` policy
+  also leaves it **Failed**. A timeout under the `interrupt` policy leaves
+  it **Interrupted**.
 - **Unattended or delegated turns** are blocked and marked Failed immediately.
   There is no approval prompt because no interactive client is available to
   answer it.
@@ -918,7 +919,11 @@ The script receives four globals:
 
 - `elements` — the turn's context elements, read-only:
   `[{ name, priority, source, tokenCount, messages }]` where `messages` is
-  `[{ role, text }]`.
+  `[{ role, text }]`. Briefing elements expose `render()`, which returns a
+  copy with each `{{name}}` placeholder replaced by its current session
+  value. A missing value appears as `⟦unset:name⟧`. Use
+  `add(briefing.render())` to include the rendered briefing. Adding the
+  original briefing keeps its literal placeholders.
 - `ctx` — read-only assembly context. `ctx.variable(name)` returns the
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
@@ -958,11 +963,11 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-The other shipped locations (`context.working_norms`, `context.material_quoting`, `task.prompt`,
-`prompts.memory_curator`, `prompts.succession_summary`) have their alternatives defined in the gateway
-source. For `context.working_norms`, the registered variants are
-`authored-v1` (the default) and `family-fallback`. These cannot be extended
-through configuration.
+For shipped locations outside `context.assembly`, the gateway determines
+which variants are available. `context.working_norms` offers `authored-v1`
+(the default) and `family-fallback`. `task.prompt` and
+`prompts.memory_curator` each have a single choice, `definition` and
+`default` respectively.
 
 ### Operator history
 

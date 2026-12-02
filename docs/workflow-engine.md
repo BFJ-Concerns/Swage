@@ -51,8 +51,9 @@ client, with a body like this:
 { "source": "export const meta = { name: \"hello\" };\nreturn { greeting: `hello ${args.who}` };", "args": { "who": "world" } }
 ```
 
-The response is the new run, with its `id`. Read its state, result and
-terminal account from `GET /api/workflow-runs/{id}`, or open
+The response is the new run, with its `id`. Read `run.state`,
+`run.final_output` and `run.terminal_account` from the response to
+`GET /api/workflow-runs/{id}`, or open
 `/workflow-runs/{id}` in the web UI. To keep a script, save it with
 `POST /api/topics/{id}/workflow-scripts` (`name`, `description`, `source`) and
 start it with `POST /api/workflow-scripts/{id}/runs` and a body of
@@ -576,7 +577,7 @@ usage was collected).
 A call's termination records how the worker ended:
 
 - **`outstanding`** — the worker is still working.
-- **`settled`** — the worker ran to its own end, successfully or not.
+- **`settled`** — the worker completed successfully.
 - **`failed`** — the worker's own work failed, with a message.
 - **`cut_short`** — the run ended while this worker was still working. The
   cause names the circumstance: `run_cancelled`, `run_returned`, `run_failed`,

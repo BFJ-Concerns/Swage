@@ -24,7 +24,7 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 |---|---|---|
 | `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
-| `GET /api/workflow-runs/{id}` | None | Current `WorkflowRun`, including `state` and, when recorded, `final_output`, `error_message`, `handover` and `terminal_account`. |
+| `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
 
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
@@ -810,7 +810,7 @@ facts and the record keeps them apart.
 | Variant | Meaning |
 |---|---|
 | `outstanding` | The worker is still working. |
-| `settled` | The worker ran to its own end. |
+| `settled` | The worker completed successfully. |
 | `failed { message }` | The worker's own work failed. |
 | `cut_short { cause, detail }` | The run ended while this worker was still working. `detail` (optional) carries the settling error written over the worker when the terminal account has one to preserve. |
 | `unsettled` | Nothing ever recorded an outcome — the run's end left no process alive to settle this worker. |
@@ -936,8 +936,11 @@ Three surfaces expose the terminal account:
    (`crates/swage-gateway/src/tool/workflow_run_account.rs`) that reads
    the terminal account for one run. Scoped to the caller's session
    topic: a run in another topic reads as absent. Returns
-   `{ run_id, script_name, state, ended: true, account }` when the run
-   has ended, or `{ ended: false, note }` when it has not.
+   `{ run_id, script_name, state, ended: true, account }` when the
+   terminal account is recorded. Without an account it returns
+   `{ run_id, script_name, state, ended: false, note, workers }`.
+   `workers` contains the available journal entries with agent-call
+   detail, including live worker activity.
 
 ### Worker directory retention
 

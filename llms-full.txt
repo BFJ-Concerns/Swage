@@ -891,7 +891,11 @@ with four globals:
 
 - `elements` — the turn's context elements, read-only:
   `[{ name, priority, source, tokenCount, messages }]` where `messages` is
-  `[{ role, text }]`.
+  `[{ role, text }]`. A template-backed element such as a briefing also
+  exposes `render()`. It returns a copy with `{{name}}` placeholders
+  replaced by current session values and missing values rendered as
+  `⟦unset:name⟧`. Pass `briefing.render()` to `add()` for substitution.
+  Passing the original element adds its literal message text.
 - `ctx` — read-only assembly context. `ctx.variable(name)` returns the
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
@@ -931,11 +935,10 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-The other shipped locations (`context.working_norms`, `context.material_quoting`, `task.prompt`,
-`prompts.memory_curator`, `prompts.succession_summary`) have their alternatives defined in the gateway
-source and cannot be extended through configuration. For
-`context.working_norms` the registered variants are `authored-v1` (the
-default) and `family-fallback`.
+Outside `context.assembly`, use the choices registered by the gateway.
+`context.working_norms` offers `authored-v1` (default) and
+`family-fallback`. `task.prompt` offers only `definition`.
+`prompts.memory_curator` offers only `default`.
 
 ### How the effect shows in operator history
 
@@ -1027,11 +1030,11 @@ takes a topic (or none) and an agent, then **Start** opens the composer in
 that scope. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
 or `POST /api/conversations` for the general scope) by whichever comes
 first: the first send, or attaching a text file or folder, whose material
-registers against a session (`MessageInput.svelte` `targetSession`). Images
-stay in the composer until the send. A start abandoned with no message and
-no text material leaves no session behind; one abandoned after attaching
-text material leaves that session, holding the material. **+ New
-topic** creates a topic (`POST /api/topics`) without starting a session.
+registers against a session. Images stay in the composer until the send.
+Opening the composer alone creates no session. A folder import that
+passes the file-count check creates the session before reading candidate
+files. The session can remain even if the import skips every file. **+ New topic**
+creates a topic (`POST /api/topics`) without starting a session.
 
 `GET /api/sessions` lists recent sessions across scopes by their latest
 user or assistant message. It excludes `memory_curation` sessions without
@@ -1249,9 +1252,10 @@ limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
 tokens, cost and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
-`Agent::process_turn_streaming` sets around each turn; a completion made off
-a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
-`error` field under "What it returned".
+`Agent::process_turn_streaming` sets around each turn. An off-turn plugin
+completion can carry a session ID with no turn ID. **What it returned**
+shows tool results and completion content or tool calls, when present.
+A completion error appears in a separate **Error** paragraph.
 
 ## Turn context inspector
 
@@ -1427,8 +1431,10 @@ material-attachment classification (`attachment.rs`), not image admission.
 Stored messages carry attachments as opaque JSON in the `attachments`
 column of the `messages` table (`TEXT NOT NULL DEFAULT '[]'`). The
 `MessageView` returned by the API includes the `attachments` array.
-Text-only messages keep the plain string form on the wire; messages with
-image parts use the provider-specific typed content array.
+Provider formats vary. OpenAI Responses uses a `content` array with
+`input_text` or `output_text` parts even for text-only messages. Google
+uses a `parts` array containing text objects. Image messages use the
+provider-specific parts described above.
 
 ## Reference material
 
@@ -1782,6 +1788,12 @@ target kinds:
 `store_local_output` on the routing request adds a `local_storage` target
 alongside any explicit targets, so the output is always retained locally
 when set.
+
+For a schedule's HTTP request, set `routing.deliver_to_origin: false`
+when supplying a routing object. `DeliveryRoutingRequest` defaults it to
+`true`; schedules have no origin, so target resolution otherwise fails
+even with explicit targets. The `schedule` tool supplies `false` when
+the field is omitted.
 
 ### No-delivery records
 
@@ -2168,9 +2180,11 @@ is what the conversation shows after a reload. `MessageView` has no
 The partial text the model produced is retained on the assistant message.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
-tool calls in the conversation after a reload. The tool calls are attached
-to the request the turn answered, so the work the agent performed is
-visible. A failed turn offers **Retry** in the web UI.
+tool calls in the conversation after a reload. In `MessageView`,
+`tool_calls` appear on assistant messages, including a partial reply.
+If the turn has no assistant message, the last message carries the
+calls. The last message carries `failure_message` when present.
+A failed turn offers **Retry** in the web UI.
 
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
@@ -2553,7 +2567,7 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 |---|---|---|
 | `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
-| `GET /api/workflow-runs/{id}` | None | Current `WorkflowRun`, including `state` and, when recorded, `final_output`, `error_message`, `handover` and `terminal_account`. |
+| `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
 
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
@@ -3339,7 +3353,7 @@ facts and the record keeps them apart.
 | Variant | Meaning |
 |---|---|
 | `outstanding` | The worker is still working. |
-| `settled` | The worker ran to its own end. |
+| `settled` | The worker completed successfully. |
 | `failed { message }` | The worker's own work failed. |
 | `cut_short { cause, detail }` | The run ended while this worker was still working. `detail` (optional) carries the settling error written over the worker when the terminal account has one to preserve. |
 | `unsettled` | Nothing ever recorded an outcome — the run's end left no process alive to settle this worker. |
@@ -3465,8 +3479,11 @@ Three surfaces expose the terminal account:
    (`crates/swage-gateway/src/tool/workflow_run_account.rs`) that reads
    the terminal account for one run. Scoped to the caller's session
    topic: a run in another topic reads as absent. Returns
-   `{ run_id, script_name, state, ended: true, account }` when the run
-   has ended, or `{ ended: false, note }` when it has not.
+   `{ run_id, script_name, state, ended: true, account }` when the
+   terminal account is recorded. Without an account it returns
+   `{ run_id, script_name, state, ended: false, note, workers }`.
+   `workers` contains the available journal entries with agent-call
+   detail, including live worker activity.
 
 ### Worker directory retention
 

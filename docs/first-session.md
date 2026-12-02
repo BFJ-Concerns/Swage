@@ -103,8 +103,7 @@ topic entirely, without touching the directory. You can detach the
 workspace sessions are working in: their next turns work in the topic's
 remaining default workspace, or in their scratch directory if there is
 none, and no other attachment becomes the default on its own. A turn
-already running when its workspace is detached or untrusted has its next
-command refused.
+already working in that directory has its next sandboxed command refused.
 
 ## Choose an agent
 

@@ -34,11 +34,10 @@ a Svelte 5 web UI and an Electron desktop shell.
   decisions, configuration changes and workflow journals in SQLite. Some
   recording failures leave gaps. For example, a turn can continue after a
   failed context snapshot write if Swage records that the snapshot is missing.
-- **Experiments.** Swage can select variants per session for context assembly,
-  the working norms a model is given, task prompts and the memory curator's
-  prompt. Swage records the selection or uses the default if it cannot save
-  the choice. Switch experimentation off globally or per location for new
-  sessions.
+- **Experiments.** Swage can select variants per session for context
+  assembly and the working norms a model receives. Swage records the
+  selection or uses the default if it cannot save the choice. Switch
+  experimentation off globally or per location for new sessions.
 
 <p align="center">
   <img src="docs/images/turn-context.png" alt="The turn context inspector: which assembly built the turn, each context element, where it came from, and its estimated token cost" width="85%">
@@ -246,7 +245,10 @@ speech_model = "tts-1"
 
 ### Where things live
 
-Everything is under `~/.swage/` (or `$SWAGE_HOME`):
+The data root is `~/.swage/` unless you set `SWAGE_HOME`. When
+`SWAGE_HOME` is unset and `XDG_RUNTIME_DIR` is set, runtime metadata
+uses `$XDG_RUNTIME_DIR/swage/metadata.json`. See [Lifecycle](#lifecycle) for the lookup
+order. The data root contains:
 
 - `config.toml` — providers, models, sandboxing and platform settings.
 - `AGENTS.md` and `instructions/*.md` — operator guidance read into every

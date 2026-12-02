@@ -135,9 +135,10 @@ limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
 tokens, cost and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
-`Agent::process_turn_streaming` sets around each turn; a completion made off
-a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
-`error` field under "What it returned".
+`Agent::process_turn_streaming` sets around each turn. An off-turn plugin
+completion can carry a session ID with no turn ID. **What it returned**
+shows tool results and completion content or tool calls, when present.
+A completion error appears in a separate **Error** paragraph.
 
 ## Turn context inspector
 
@@ -313,8 +314,10 @@ material-attachment classification (`attachment.rs`), not image admission.
 Stored messages carry attachments as opaque JSON in the `attachments`
 column of the `messages` table (`TEXT NOT NULL DEFAULT '[]'`). The
 `MessageView` returned by the API includes the `attachments` array.
-Text-only messages keep the plain string form on the wire; messages with
-image parts use the provider-specific typed content array.
+Provider formats vary. OpenAI Responses uses a `content` array with
+`input_text` or `output_text` parts even for text-only messages. Google
+uses a `parts` array containing text objects. Image messages use the
+provider-specific parts described above.
 
 ## Reference material
 
@@ -668,6 +671,12 @@ target kinds:
 `store_local_output` on the routing request adds a `local_storage` target
 alongside any explicit targets, so the output is always retained locally
 when set.
+
+For a schedule's HTTP request, set `routing.deliver_to_origin: false`
+when supplying a routing object. `DeliveryRoutingRequest` defaults it to
+`true`; schedules have no origin, so target resolution otherwise fails
+even with explicit targets. The `schedule` tool supplies `false` when
+the field is omitted.
 
 ### No-delivery records
 
@@ -1054,9 +1063,11 @@ is what the conversation shows after a reload. `MessageView` has no
 The partial text the model produced is retained on the assistant message.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
-tool calls in the conversation after a reload. The tool calls are attached
-to the request the turn answered, so the work the agent performed is
-visible. A failed turn offers **Retry** in the web UI.
+tool calls in the conversation after a reload. In `MessageView`,
+`tool_calls` appear on assistant messages, including a partial reply.
+If the turn has no assistant message, the last message carries the
+calls. The last message carries `failure_message` when present.
+A failed turn offers **Retry** in the web UI.
 
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
