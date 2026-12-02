@@ -1017,7 +1017,10 @@ mod tests {
         let storage = SqliteStorage::in_memory().unwrap();
         let turn_id = make_turn(&storage).await;
         let approval = storage
-            .create_approval(tool_request(turn_id))
+            .create_approval(NewApprovalRequest {
+                context: Some(serde_json::json!({"hook_reason": "touches /tmp"})),
+                ..tool_request(turn_id)
+            })
             .await
             .unwrap();
 
@@ -1036,6 +1039,7 @@ mod tests {
         );
         assert_eq!(asked.metadata["tool_arguments"]["cmd"], "rm -rf /tmp/test");
         assert_eq!(asked.metadata["prompt"], "Approve shell command?");
+        assert_eq!(asked.metadata["context"]["hook_reason"], "touches /tmp");
         assert!(asked.metadata["timeout_at"].is_string());
     }
 

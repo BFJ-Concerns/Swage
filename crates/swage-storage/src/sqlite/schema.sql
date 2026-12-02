@@ -525,6 +525,7 @@ CREATE TRIGGER trg_approval_asked_audit
                 'tool_arguments', json(NEW.tool_arguments),
                 'hook_name', NEW.hook_name,
                 'prompt', NEW.prompt,
+                'context', json(NEW.context),
                 'timeout_at', NEW.timeout_at,
                 'timeout_policy', NEW.timeout_policy
             ),
