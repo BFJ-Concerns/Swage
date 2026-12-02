@@ -29,7 +29,7 @@ use swage_gateway::{server::build_router, state::AppState};
 use swage_provider::LlmProvider;
 use swage_storage::SqliteStorage;
 use swage_storage::model::NewWorkspaceAttachment;
-use swage_storage::store::{TopicStore, WorkspaceAttachmentStore};
+use swage_storage::store::{ToolCallStore, TopicStore, TurnStore, WorkspaceAttachmentStore};
 
 use crate::support::start_live_server;
 
@@ -806,7 +806,14 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
 async fn run_program_answering_its_nested_question(
     shell: swage_config::model::RequireApprovalEntry,
     nested_decision: Option<&str>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Arc<SqliteStorage>) {
+    let interrupts = matches!(
+        shell,
+        swage_config::model::RequireApprovalEntry::WithOptions {
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            ..
+        }
+    );
     let provider = MultiRoundProvider::new(vec![
         vec![
             StreamChunk::ToolUse {
@@ -827,7 +834,7 @@ async fn run_program_answering_its_nested_question(
             },
         ],
     ]);
-    let (_, addr, _, _workspace) = start_ptc_test_server_with_permissions(
+    let (_, addr, storage, _workspace) = start_ptc_test_server_with_permissions(
         provider,
         swage_protocol::client::permission::PermissionPreset::Workspace,
         vec![],
@@ -888,8 +895,23 @@ async fn run_program_answering_its_nested_question(
         )
         .await;
     }
-    events.extend(collect_events_until_complete(&mut read).await);
-    events
+    if interrupts {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = tokio::time::timeout_at(deadline, ws_recv(&mut read))
+                .await
+                .expect("timed out waiting for the turn interruption");
+            assert_ne!(event["type"], "turn_complete", "{event}");
+            let ended = event["type"] == "error" && event["code"] == "approval_timeout";
+            events.push(event);
+            if ended {
+                break;
+            }
+        }
+    } else {
+        events.extend(collect_events_until_complete(&mut read).await);
+    }
+    (events, storage)
 }
 
 fn shell_asks() -> swage_config::model::RequireApprovalEntry {
@@ -901,7 +923,7 @@ fn shell_asks() -> swage_config::model::RequireApprovalEntry {
 /// refused, as the same call made directly would be.
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_question_keeps_its_tools_approval_timer() {
-    let events = run_program_answering_its_nested_question(
+    let (events, _) = run_program_answering_its_nested_question(
         swage_config::model::RequireApprovalEntry::WithOptions {
             tool: "shell".into(),
             timeout: Some(1),
@@ -926,13 +948,57 @@ async fn ptc_nested_question_keeps_its_tools_approval_timer() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ptc_nested_question_interrupt_settles_the_parent_and_child_records() {
+    use swage_protocol::client::conversation::ToolExecution;
+    use swage_storage::store::{INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS};
+
+    let (events, storage) = run_program_answering_its_nested_question(
+        swage_config::model::RequireApprovalEntry::WithOptions {
+            tool: "shell".into(),
+            timeout: Some(1),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+        },
+        None,
+    )
+    .await;
+    let question = events
+        .iter()
+        .find(|event| event["type"] == "approval_required" && event["tool_name"] == "shell")
+        .unwrap();
+    let turn_id = question["turn_id"].as_str().unwrap().parse().unwrap();
+    let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.state, swage_storage::TurnState::Interrupted);
+    let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let parent = calls
+        .iter()
+        .find(|call| call.tool == "python_execute")
+        .unwrap();
+    let child = calls.iter().find(|call| call.tool == "shell").unwrap();
+    assert_eq!(parent.status.as_deref(), Some("expired"));
+    assert_eq!(parent.execution, Some(ToolExecution::cancelled(true)));
+    assert_eq!(
+        child.parent_call_id.as_deref(),
+        Some(parent.call_id.as_str())
+    );
+    assert_eq!(child.status.as_deref(), Some(INTERRUPTED_TOOL_STATUS));
+    assert_eq!(child.result.as_deref(), Some(INTERRUPTED_TOOL_RESULT));
+    assert!(child.model_result.is_some());
+    assert_eq!(
+        events.last().unwrap()["message"],
+        "approval timed out during tool execution; turn interrupted"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_call_raises_the_question_its_own_call_would() {
     // `shell` asks before it runs, and so does `python_execute` in an
     // unsandboxed workspace session. Letting the program run does not let
     // its own `shell` call run unasked: that call is asked about with its
     // own arguments, and runs once allowed.
-    let events = run_program_answering_its_nested_question(shell_asks(), Some("approved")).await;
+    let (events, _) =
+        run_program_answering_its_nested_question(shell_asks(), Some("approved")).await;
     let nested = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
@@ -950,7 +1016,8 @@ async fn ptc_nested_call_raises_the_question_its_own_call_would() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_call_the_person_refuses_does_not_run() {
-    let events = run_program_answering_its_nested_question(shell_asks(), Some("rejected")).await;
+    let (events, _) =
+        run_program_answering_its_nested_question(shell_asks(), Some("rejected")).await;
     let nested = events
         .iter()
         .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
