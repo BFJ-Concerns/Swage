@@ -16,8 +16,8 @@ const child = spawn(process.execPath, [playwrightCli, "test", ...process.argv.sl
 });
 
 try {
-  const [code] = await once(child, "close");
-  process.exitCode = code ?? 1;
+  const [exitCode] = await once(child, "close");
+  process.exitCode = exitCode ?? 1;
 } finally {
   await rm(invocationDir, { recursive: true, force: true });
 }
