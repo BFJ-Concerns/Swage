@@ -37,6 +37,11 @@ export interface PendingApproval {
   timeout_policy: string;
 }
 
+/** A question a turn waits on, as against one a reply action asked. */
+function isTurnQuestion(question: PendingApproval): boolean {
+  return question.turn_id !== null;
+}
+
 export interface ProviderRetryState {
   turn_id: string;
   attempt: number;
@@ -60,6 +65,9 @@ export interface ConversationStreamState {
   readonly activeToolCalls: ToolCallView[];
   readonly providerRetry: ProviderRetryState | null;
   readonly pendingApproval: PendingApproval | null;
+  /** Whether the running turn itself waits on a question. A reply action's
+   *  question waits beside the turn and does not hold it. */
+  readonly turnAwaitingAnswer: boolean;
 }
 
 export interface StreamingStore {
@@ -81,7 +89,13 @@ export interface StreamingStore {
   // approval_confirmed/expired/decision_error event. The ApprovalCard reads
   // this and shows above the input box while it is set.
   readonly pendingApproval: PendingApproval | null;
+  readonly turnAwaitingAnswer: boolean;
   handleServerEvent(event: ServerEvent, conversationId?: string): void;
+  /** A connection to the conversation opened: the gateway now offers again
+   *  every question still waiting there, so the questions shown are dropped
+   *  to be replaced by that offer — one settled while no connection was
+   *  open does not linger. */
+  awaitQuestionReplay(conversationId: string): void;
   /** Clear an ownership refusal once that conversation connects successfully. */
   clearConnectionError(conversationId: string): void;
   reconcileAfterReconnect(
@@ -206,6 +220,7 @@ export function createStreamingStore(
     activeToolCallsState: { current: ToolCallView[] };
     providerRetryState: { current: ProviderRetryState | null };
     pendingApprovalState: { current: PendingApproval | null };
+    turnAwaitingAnswerState: { current: boolean };
     activeTurnGeneration: number;
     queuedTurnId: string | null;
     pendingRequest?: {
@@ -228,6 +243,7 @@ export function createStreamingStore(
     activeToolCalls: [],
     providerRetry: null,
     pendingApproval: null,
+    turnAwaitingAnswer: false,
   };
 
   function createStreamState(): InternalStreamState {
@@ -255,6 +271,7 @@ export function createStreamingStore(
       activeToolCallsState: fromStore(activeToolCallsStore),
       providerRetryState: fromStore(providerRetryStore),
       pendingApprovalState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting[0] ?? null)),
+      turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
       queuedTurnId: null,
       get threadId() { return threadIdState.current; },
@@ -265,7 +282,7 @@ export function createStreamingStore(
   /** A turn's questions end with the turn; a reply action's outlive it. */
   function dropTurnQuestions(stream: InternalStreamState): void {
     stream.pendingApprovalsStore.update((waiting) =>
-      waiting.filter((pending) => pending.turn_id === null),
+      waiting.filter((pending) => !isTurnQuestion(pending)),
     );
   }
 
@@ -304,6 +321,7 @@ export function createStreamingStore(
       get activeToolCalls() { return stream.activeToolCallsState.current; },
       get providerRetry() { return stream.providerRetryState.current; },
       get pendingApproval() { return stream.pendingApprovalState.current; },
+      get turnAwaitingAnswer() { return stream.turnAwaitingAnswerState.current; },
     };
   }
 
@@ -407,11 +425,18 @@ export function createStreamingStore(
       return streamView(currentStreamState()).pendingApproval;
     },
 
+    get turnAwaitingAnswer(): boolean {
+      return streamView(currentStreamState()).turnAwaitingAnswer;
+    },
+
     handleServerEvent(event: ServerEvent, conversationId?: string): void {
       const ownerId = conversationId ?? currentConversationId();
       const stream = streamStateFor(ownerId);
+      // A reply action's question is no sign the gateway took a send: the
+      // action runs beside any turn, whatever was sent.
+      const turnQuestion = event.type === "approval_required" && "turn_id" in event;
       if (stream.pendingRequest && (event.type === "token" || event.type === "context_assembled" ||
-          event.type === "tool_start" || event.type === "approval_required" ||
+          event.type === "tool_start" || turnQuestion ||
           event.type === "provider_retry_started")) {
         stream.pendingRequest.acknowledged = true;
       }
@@ -722,6 +747,10 @@ export function createStreamingStore(
       }
     },
 
+    awaitQuestionReplay(conversationId: string): void {
+      streams.get(conversationId)?.pendingApprovalsStore.set([]);
+    },
+
     clearConnectionError(conversationId: string): void {
       const stream = streams.get(conversationId);
       if (stream && get(stream.turnErrorStore)?.code === "already_connected") {
@@ -924,6 +953,7 @@ export function withConversationAutoCreate(
         activeToolCalls: base.activeToolCalls,
         providerRetry: base.providerRetry,
         pendingApproval: base.pendingApproval,
+        turnAwaitingAnswer: base.turnAwaitingAnswer,
       };
       if (!isCreatingState.current || conversationId !== null) return stream;
       return { ...stream, isStreaming: true };
@@ -949,7 +979,11 @@ export function withConversationAutoCreate(
     get pendingApproval(): PendingApproval | null {
       return base.pendingApproval;
     },
+    get turnAwaitingAnswer(): boolean {
+      return base.turnAwaitingAnswer;
+    },
     handleServerEvent: (event, conversationId) => base.handleServerEvent(event, conversationId),
+    awaitQuestionReplay: (conversationId) => base.awaitQuestionReplay(conversationId),
     clearConnectionError: (conversationId) => base.clearConnectionError(conversationId),
     reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest) =>
       base.reconcileAfterReconnect(turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest),

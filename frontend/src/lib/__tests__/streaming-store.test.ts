@@ -1731,4 +1731,47 @@ describe("approval card", () => {
     store.handleServerEvent({ type: "cancelled" });
     expect(store.pendingApproval?.approval_id).toBe("notes");
   });
+
+  it("holds the running turn only for its own question", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("notes", "reply"));
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.turnAwaitingAnswer).toBe(false);
+    store.handleServerEvent(question("turn-question", "shell"));
+    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.turnAwaitingAnswer).toBe(true);
+    store.handleServerEvent({ type: "approval_confirmed", approval_id: "turn-question", decision: "approved" });
+    expect(store.turnAwaitingAnswer).toBe(false);
+  });
+
+  it.each([
+    ["a reply action's question leaves", actionQuestion("notes", "reply"), true],
+    ["the turn's own question confirms", question("turn-question", "shell"), false],
+  ])("%s a send unconfirmed", (_, asked, unconfirmed) => {
+    const messages: MessageView[] = [{
+      role: "assistant", content: "Earlier reply", timestamp: "2026-12-02T08:00:00Z",
+      turn_state: "completed", turn_id: "earlier-turn",
+    }];
+    const appendOptimisticUserMessage = vi.fn();
+    const store = createStreamingStore({ conversationStore: {
+      get activeConversation() { return { id: "conv-1", messages }; },
+      appendOptimisticUserMessage, appendAssistantMessage: () => {},
+    } });
+    store.startTurn("A request the socket may have lost");
+    const generation = store.activeTurnGeneration;
+    store.handleServerEvent(asked, "conv-1");
+    store.reconcileAfterReconnect(generation, "conv-1", messages, [], true);
+    const flagged = appendOptimisticUserMessage.mock.calls.some(([message]) => Boolean(message.failure_message));
+    expect(flagged).toBe(unconfirmed);
+  });
+
+  it("replaces the questions shown with the gateway's offer when a connection opens", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(actionQuestion("answered-elsewhere", "reply"), "conv");
+    store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
+    store.awaitQuestionReplay("conv");
+    expect(store.streamFor!("conv").pendingApproval).toBeNull();
+    store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
+  });
 });

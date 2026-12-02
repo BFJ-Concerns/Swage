@@ -324,9 +324,10 @@
   );
   const shouldRenderMarkdown = $derived(displayPreferences.conversation_rendering === "markdown");
   // A turn blocked on the user's decision is not generating: its approval
-  // card speaks for it, so no empty generating bubble stands in.
+  // card speaks for it, so no empty generating bubble stands in. A reply
+  // action's question does not hold the turn, which keeps generating.
   const awaitingApproval = $derived(
-    streamInView && (stream?.pendingApproval ?? streamingStore?.pendingApproval ?? null) !== null,
+    streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
   const isGenerating = $derived(isStreaming && !awaitingApproval);
   // Live tool calls for the current in-progress turn.

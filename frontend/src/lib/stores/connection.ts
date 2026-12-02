@@ -42,6 +42,9 @@ export interface ConnectionStoreOptions {
   // carried through so an off-screen conversation is reconciled rather than
   // whichever conversation happens to be selected at that moment.
   onReconnect?: (conversationId: string, sentPendingMessages: boolean) => void;
+  // Called whenever a connection to a conversation opens, first or again,
+  // before any event of that connection is relayed.
+  onConnected?: (conversationId: string) => void;
 }
 
 export function createConnectionStore(
@@ -84,6 +87,7 @@ export function createConnectionStore(
     client.onStatusChange((newStatus, message, sentPendingMessages) => {
       if (newStatus === "reconnecting" || newStatus === "error") needsRecovery = true;
       statuses.set(conversationId, newStatus);
+      if (newStatus === "connected") options?.onConnected?.(conversationId);
       if (needsRecovery && newStatus === "connected") {
         needsRecovery = false;
         options?.onReconnect?.(conversationId, sentPendingMessages ?? false);
