@@ -461,8 +461,8 @@ trail as a `sandbox_policy_changed` event, with the policy it changed to.
 The child receives only named settings from the gateway's environment
 (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings and git's configuration-file selectors) and never a
-provider credential. LLM completions are proxied back through the host via
-IPC, so the child does not need provider credentials.
+provider credential. Nothing inside the sandbox calls a model: the child runs
+the turn's tool calls, and the gateway makes every model request itself.
 
 ### Git on the operator's behalf
 
@@ -571,10 +571,21 @@ environment_passthrough = ["JAVA_HOME", "PIP_INDEX_URL"]
 ```
 
 With sandboxing disabled, local gateway turns, Python included, run without
-sandbox isolation and record that the sandbox was switched off
+sandbox isolation, and each turn's record says the sandbox was switched off
 (`sandbox_disabled`), which is distinct from degraded execution after a
 sandbox failed to start. `allow_degraded_execution` is not required for
 this configuration choice.
+
+The audit trail records each change to the security checks — the sandbox,
+its network, the approval list and the access gate — once, as a
+`configuration_change` event holding the settings before and after and
+saying which way each check moved (relaxed, restored, and so on). A change
+saved under **Settings → Security** is recorded when it is saved. A
+`config.toml` you edit by hand — the install's, a topic's or an agent's — is
+recorded by the first turn that runs after the edit applies: at once for a
+topic's or an agent's file, and after the gateway restarts for the
+install's, since that is when the gateway reads it again. The turns
+themselves add no record of a switched-off sandbox.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 

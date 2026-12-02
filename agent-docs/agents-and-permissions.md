@@ -501,8 +501,11 @@ are not confined by the bubblewrap and Landlock layers described here.
 The bubblewrap child's environment is cleared and rebuilt from a named
 list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings, git's configuration-file selectors) plus what the
-policy adds; no provider credential crosses. LLM completions use the host
-IPC proxy, so the child does not need provider credentials.
+policy adds; no provider credential crosses. The child's agent loop
+(`swage-sandbox/src/agent_loop.rs`) serves tool calls only and sends no
+completion request. The sandbox IPC defines one (`LlmRequest`/`LlmResponse`,
+the `sandbox` schema), which the host answers through `HostLlmHandler`, but
+no shipped sandboxed caller uses it.
 
 ### Sandbox configuration
 
@@ -526,12 +529,25 @@ on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
 topic inherits sandbox settings from the global configuration; an agent can
 override them. When `sandbox.enabled` resolves to `false`, local gateway turns
 run unsandboxed without requiring `allow_degraded_execution`. The persisted
-turn boundary is `SandboxDisabled`. The audit trail records the relaxation
-once: as the Security save that made it, or, for a `config.toml` edited by
-hand — the install's, a topic's or the turn's agent's — when the first turn
-runs under the edit, with the reading before and after it. No turn adds an
-event of its own for it; `Degraded` and `execution_isolation_degraded` are
-kept for a sandbox that was meant to run and could not.
+turn boundary is `SandboxDisabled`. The audit trail records each change to
+the security checks once, as a `configuration_change` event for
+`security_settings` with the readings before and after as `prior_state` and
+`new_state`: from a Security save (`action` `save_security_settings`), or,
+for a `config.toml` edited by hand, from the first turn or reply action that
+builds its tools after the edit applies (`action` `read_security_settings_file`, `source`
+`config_file`; `turn::dispatcher::record_build_audit` calls
+`security_settings::record_relaxations_set_in_files`). That comparison
+covers the install, the turn's topic when it is not the general topic, and
+the turn's agent (except the reserved workflow identity). The install is
+compared on its checks in force, which take a hand edit only at gateway
+restart; a topic or agent file is compared on its own overrides, read at
+every turn. Each is compared with its last record, or, with none, with the
+shipped defaults (install) or no overrides (topic, agent). A scope whose
+settings do not parse is skipped with a warning and compared once they do.
+Restoring a check is recorded the same way as relaxing it. No turn adds an
+event of its own for a disabled sandbox; `Degraded` and
+`execution_isolation_degraded` are kept for a sandbox that was meant to run
+and could not.
 
 No process the gateway starts for an agent inherits the gateway's
 environment, sandboxed or not — a command, the Python worker, the driven
