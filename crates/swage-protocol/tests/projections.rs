@@ -120,6 +120,8 @@ fn typescript_bindings_are_regenerated() {
     client::conversation::ConversationThreadDetail::export_all(&cfg)
         .expect("export conversation thread");
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");
+    client::provider_account::TranslatedRequestEnvelope::export_all(&cfg)
+        .expect("export translated request envelope");
     client::turn::SubmitTurnRequest::export_all(&cfg).expect("export submit turn");
     client::turn::SubmitTurnResponse::export_all(&cfg).expect("export submit turn response");
     client::conversation::RecentSessionsQuery::export_all(&cfg)

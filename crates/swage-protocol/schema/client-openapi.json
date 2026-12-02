@@ -4353,6 +4353,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Counts reported for this attempt, including an attempt that failed\nbefore releasing output into the turn."
           }
         },
         "required": [
@@ -8258,6 +8269,11 @@
               },
               "summariser": {
                 "type": "string"
+              },
+              "summary_failed": {
+                "default": false,
+                "description": "Whether an attempted summary failed before it could serve the turn.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -8288,16 +8304,22 @@
           "input_tokens": {
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "model": {
-            "description": "The provider-facing model id the call was sent to.",
+            "description": "The serving model reported by the provider, or the model addressed\nwhen the provider gave no model identity.",
             "type": "string"
           },
           "output_tokens": {
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "provider_stop_reason": {
             "description": "The provider's own words on why a summary call's reply stopped, when\nit gave any (a filter's explanation, a blocked prompt's reason),\nmasked of every registered secret value.",
@@ -8314,7 +8336,7 @@
             ]
           },
           "request": {
-            "description": "A summary call's request as the summariser sent it:\n`{ messages: [{ role, content }], model, max_tokens, temperature }`,\nmasked of every registered secret value."
+            "description": "The provider request the adapter reported sending for this summary,\nmasked of every registered secret value."
           },
           "response": {
             "description": "The text a summary call's reply carried, as it came back — a refusal's\nwords or a cut reply included — masked of every registered secret\nvalue.",
@@ -8329,9 +8351,7 @@
         },
         "required": [
           "stage",
-          "model",
-          "input_tokens",
-          "output_tokens"
+          "model"
         ],
         "type": "object"
       },
@@ -8976,6 +8996,28 @@
         },
         "required": [
           "text"
+        ],
+        "type": "object"
+      },
+      "TranslatedRequestEnvelope": {
+        "description": "The request envelope Swage records for a translated endpoint. Only the\nbody is supplied by the translator, and it stays in the endpoint's format.",
+        "properties": {
+          "body": true,
+          "model_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "stream": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "provider",
+          "model_id",
+          "stream",
+          "body"
         ],
         "type": "object"
       },
@@ -13079,6 +13121,63 @@
           }
         },
         "summary": "Run a plugin's control on an assistant reply of the conversation."
+      }
+    },
+    "/api/conversations/{id}/turns": {
+      "get": {
+        "operationId": "list_conversation_turns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "thread_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TurnListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List turns in a conversation thread, optionally filtered by state or agent."
       }
     },
     "/api/docs": {

@@ -112,7 +112,10 @@ describe("TurnContextInspector", () => {
     expect(text).toContain("branches: trial");
   });
 
-  it("says when the succession step did not run this turn", async () => {
+  it.each([
+    { summary_failed: false, expected: "not run this turn" },
+    { summary_failed: true, expected: "summary failed" },
+  ])("shows $expected in the succession state", async ({ summary_failed, expected }) => {
     vi.mocked(fetchTurnContext).mockResolvedValue({ report: {
       assembly_name: "default",
       elements: [],
@@ -132,6 +135,7 @@ describe("TurnContextInspector", () => {
           filler: { kind: "plugin", name: "gone" },
           summariser: "builtin",
           served: null,
+          summary_failed,
           fallback: "plugin 'gone' is not serving or not enabled for this scope",
         },
         hooks: { attached: [], skipped: [] },
@@ -148,10 +152,10 @@ describe("TurnContextInspector", () => {
       expect(document.querySelector(".turn-graph")).not.toBeNull();
     });
     const text = document.querySelector(".turn-graph")!.textContent!.replace(/\s+/g, " ");
-    expect(text).toContain("not run this turn");
+    expect(text).toContain(expected);
     expect(text).toContain("fell back: composer: the slot answered without messages");
     expect(text).toContain(
-      "succession: plugin gone; not run this turn — fell back: plugin 'gone' is not serving",
+      `succession: plugin gone; ${expected} — fell back: plugin 'gone' is not serving`,
     );
   });
 
@@ -253,7 +257,7 @@ function recordedRequest() {
       variant_id: "private-draw-identifier", variant_name: "private-draw-name" } }],
     } satisfies ProviderVisibleSummary as ProviderVisibleSummary,
     provider_attempts: [{ id: "recorded-attempt", round: 1, attempt: 1, started_at_ms: 1000, ended_at_ms: 2000,
-      outcome: "failed" as const, error: "Recorded temporary failure", provider: "openai", model_id: "serving-model", route_id: "direct" }],
+      outcome: "failed" as const, error: "Recorded temporary failure", usage: { input_tokens: 21, output_tokens: 0 }, provider: "openai", model_id: "serving-model", route_id: "direct" }],
   };
 }
 
@@ -262,7 +266,7 @@ it.each([
   ["complete element text", ["Distinctive second paragraph."]],
   ["effective request facts", ["serving-model", "serving-provider", "xhigh → high (clamped)", "Sent effort: high", "Configured budget: 2000", "Remaining: 1650"]],
   ["request divergences", ["Request divergences", "protocol_difference", "Uses Chat Completions"]],
-  ["recorded provider attempts", ["attempt 1: failed", "1970-01-01T00:00:01.000Z", "1970-01-01T00:00:02.000Z", "Recorded temporary failure"]],
+  ["recorded provider attempts", ["attempt 1: failed", "1970-01-01T00:00:01.000Z", "1970-01-01T00:00:02.000Z", "Recorded temporary failure", "Usage: 21 in, 0 out"]],
 ])("opens the %s from the recorded report", async (_label, expected) => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: recordedRequest(), running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "recorded-turn", onClose: () => {} } });
