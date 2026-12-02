@@ -201,7 +201,8 @@ pub(super) async fn process_turn_with_composition_and_focus(
         }
         other => Some(other),
     };
-    let asked = (!reuse_persisted_input).then(|| input.clone());
+    let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
+    let client_id = unrecorded_input.as_ref().and_then(|input| input.client_id);
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -223,20 +224,21 @@ pub(super) async fn process_turn_with_composition_and_focus(
         workflow_run_id,
         reuse_persisted_input,
         &mut prepared_turn_id,
+        &mut unrecorded_input,
     ))
     .await;
     if let Some(turn_id) = prepared_turn_id {
         if let Err(error) = &result {
-            turn_release::settle_failed_turn(state, session_id, turn_id, error, asked.as_ref())
-                .await;
+            turn_release::settle_failed_turn(
+                state,
+                session_id,
+                turn_id,
+                error,
+                unrecorded_input.as_ref(),
+            )
+            .await;
         }
-        turn_release::publish_recorded_ending(
-            state,
-            session_id,
-            turn_id,
-            asked.as_ref().and_then(|input| input.client_id),
-        )
-        .await;
+        turn_release::publish_recorded_ending(state, session_id, turn_id, client_id).await;
     }
     // A turn that ended on its own handed its session on as it finished;
     // one that returned early, or was stopped before its agent ran, is
@@ -277,6 +279,7 @@ async fn coordinate_turn(
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
     prepared_turn_slot: &mut Option<Uuid>,
+    unrecorded_input: &mut Option<TurnInput>,
 ) -> Result<(), GatewayError> {
     let existing_turn_id = match &authority {
         Some(authority) => authority.turn_id(),
@@ -653,6 +656,7 @@ async fn coordinate_turn(
         // message, which is not kept: a queued message recorded for the turn
         // is removed, as a vetoed direct message is never recorded.
         Err((queued, InboundRefusal::Vetoed(refusal))) => {
+            *unrecorded_input = None;
             if let Some(message_id) = queued {
                 record_failed_turn_on_error(
                     state,

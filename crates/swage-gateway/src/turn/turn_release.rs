@@ -249,8 +249,9 @@ pub(super) async fn refuse_queued_message(
 /// a failed turn keeps `error` as its explanation unless one was recorded
 /// already, and the text it was asked, `input`, when it ended before that
 /// message was recorded — a turn refused at admission, say — as a message
-/// the conversation shows and the model's history leaves out. A turn that
-/// ended in any other state was settled by its own path and is left alone.
+/// the conversation shows and the model's history leaves out. Stop during
+/// admission can also leave an unrecorded request. Keep it in the transcript
+/// with the cancelled turn's state.
 ///
 /// `TurnInProgress` is not this turn's failure: the session belongs to the
 /// turn already running.
@@ -285,16 +286,16 @@ async fn settle_failed_turn_records(
         record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
         turn.state = TurnState::Failed;
     }
-    if turn.state != TurnState::Failed {
+    if !matches!(turn.state, TurnState::Failed | TurnState::Cancelled) {
         return Ok(());
     }
-    // Input a drained queue recorded for the turn and the turn never
-    // admitted stays in the transcript only, as a refused direct message is
-    // kept, without the attachments admission may have refused.
-    state
-        .storage
-        .settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Refused)
-        .await?;
+    if turn.state == TurnState::Failed {
+        // Keep queue inputs that never passed admission in the transcript only.
+        state
+            .storage
+            .settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Refused)
+            .await?;
+    }
     if let Some(input) = input {
         let recorded = state
             .storage
@@ -324,6 +325,9 @@ async fn settle_failed_turn_records(
                 )
                 .await?;
         }
+    }
+    if turn.state == TurnState::Cancelled {
+        return Ok(());
     }
     if let Some(reason) = super::projection::record_failure_explanation(
         state,

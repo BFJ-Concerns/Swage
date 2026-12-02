@@ -3137,6 +3137,27 @@ impl Hook for BlockInboundHook {
     }
 }
 
+struct PausingInboundRefusal {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Hook for PausingInboundRefusal {
+    fn name(&self) -> &str {
+        "pause-inbound-refusal"
+    }
+
+    async fn execute(&self, event: &HookEvent) -> HookOutcome {
+        if matches!(event, HookEvent::BeforeInbound { .. }) {
+            self.reached.notify_one();
+            self.release.notified().await;
+            return HookOutcome::Block("blocked by test hook".into());
+        }
+        HookOutcome::Continue
+    }
+}
+
 struct BlockAfterResponseHook;
 
 #[async_trait]
@@ -9367,6 +9388,78 @@ async fn blocked_inbound_hook_marks_turn_failed_and_clears_active_turn() {
     let turns = state.storage.list_turns_by_thread(thread_id).await.unwrap();
     assert_eq!(turns.len(), 1, "expected placeholder turn to be created");
     assert_eq!(turns[0].state, TurnState::Failed);
+}
+
+#[tokio::test]
+async fn stop_during_inbound_refusal_keeps_the_recorded_cancelled_request() {
+    let (mut state, session_id) = make_state_with_session(vec![]).await;
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut hooks = HookRegistry::new();
+    hooks.register(HookRegistration::new(Arc::new(PausingInboundRefusal {
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+    })));
+    state.hook_registry = Some(Arc::new(hooks));
+    let state = Arc::new(state);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            process_person_turn(
+                &state,
+                session_id,
+                None,
+                TurnInput::text("cancel this request").with_client_id(Some(client_id)),
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the inbound hook is waiting");
+    cancel_turn(&state, session_id).await.unwrap();
+    release.notify_one();
+    task.await.unwrap().unwrap_err();
+
+    let conversation = crate::service::ConversationService::new(
+        Arc::clone(&state.storage),
+        Arc::clone(&state.topic_store),
+    )
+    .get_conversation(session_id)
+    .await
+    .unwrap();
+    let [message] = conversation.messages.as_slice() else {
+        panic!("the reopened conversation must keep one request");
+    };
+    assert_eq!(message.content, "cancel this request");
+    assert_eq!(
+        message.turn_state,
+        Some(swage_protocol::client::conversation::TurnState::Cancelled)
+    );
+    assert_eq!(message.client_id, Some(client_id));
+    assert_eq!(message.failure_message, None);
+    let stored = state
+        .storage
+        .get_message(message.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.history,
+        swage_storage::MessageHistory::TranscriptOnly
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::RequestRecorded { client_id: Some(sent), message: recorded, .. }
+                if sent == client_id && recorded.id == message.id
+        ))
+    );
 }
 
 #[tokio::test]
