@@ -9942,7 +9942,7 @@ async fn unattended_turn_rejects_a_relative_managed_scratch_root() {
 /// A relative path from the test's working directory to `directory`, so a
 /// relative root is one whose files land in a temporary directory and never
 /// in the repository.
-fn relative_path_to(directory: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn relative_path_to(directory: &std::path::Path) -> std::path::PathBuf {
     let working_directory = std::env::current_dir().expect("working directory");
     let mut path = std::path::PathBuf::new();
     for _ in working_directory.components().skip(1) {

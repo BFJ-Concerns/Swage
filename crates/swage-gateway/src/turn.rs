@@ -515,17 +515,19 @@ async fn coordinate_turn(
     )
     .await;
     let worker_placement = worker_placement_path(session.metadata.as_ref());
-    if attendance == TurnAttendance::Unattended
-        && worker_placement.is_none()
-        && workspace_policy.active_workspace.is_none()
-        && !state.config_root.is_absolute()
-    {
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-        return Err(GatewayError::ConfigError(format!(
-            "unattended turn has no deliberate tool root: attach a workspace or configure an absolute managed scratch root (current root: {})",
-            state.config_root.display()
-        )));
-    }
+    let has_deliberate_tool_root = worker_placement.is_some()
+        || workspace_policy.active_workspace.is_some()
+        || state.config_root.is_absolute();
+    let validate_attendance_root = |attendance| {
+        if attendance == TurnAttendance::Unattended && !has_deliberate_tool_root {
+            return Err(GatewayError::ConfigError(format!(
+                "unattended turn has no deliberate tool root: attach a workspace or configure an absolute managed scratch root (current root: {})",
+                state.config_root.display()
+            )));
+        }
+        Ok(())
+    };
+    validate_attendance_root(attendance)?;
     let (tool_root, mut allowed_paths) = resolve_turn_tool_root(
         &state.config_root,
         &workspace_policy,
@@ -775,6 +777,7 @@ async fn coordinate_turn(
         } else {
             TurnAttendance::Unattended
         };
+        validate_attendance_root(attendance)?;
     }
     if !reuse_persisted_input {
         let recorded = record_failed_turn_on_error(

@@ -1665,6 +1665,74 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_queued_turn_that_loses_attendance_requires_a_deliberate_root() {
+        let root = tempfile::tempdir().unwrap();
+        let (provider, captured) =
+            crate::turn::tests::CapturingMultiRoundProvider::new(vec![reply("answered")]);
+        let (mut state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+            Arc::new(provider),
+            Arc::new(crate::turn::tests::MockStorage::new()),
+            Some(crate::turn::tests::relative_path_to(root.path())),
+        )
+        .await;
+        let mut hooks = swage_hook::HookRegistry::new();
+        hooks.register(swage_hook::HookRegistration::new(Arc::new(InboundGuard)));
+        state.hook_registry = Some(Arc::new(hooks));
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+        queue_input(&state, session_id, thread.id, TurnInput::text("BLOCK this"))
+            .await
+            .unwrap();
+        queue_input_with_model(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::text("background brief").with_origin(swage_storage::MessageOrigin::Schedule),
+            None,
+            QueueAttendance::UnattendedUnlessBatched,
+        )
+        .await
+        .unwrap();
+        state.vacate_session(session_id).await;
+
+        let error = drain_queue(&state, session_id)
+            .await
+            .expect_err("the remaining unattended input requires a deliberate root");
+        assert!(
+            error
+                .to_string()
+                .contains("unattended turn has no deliberate tool root"),
+            "{error}"
+        );
+        assert!(user_texts(&captured).is_empty());
+        let rows = state
+            .storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap();
+        let background = rows
+            .iter()
+            .find(|row| row.content == "background brief")
+            .unwrap();
+        let turn = state
+            .storage
+            .get_turn(background.turn_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.state, TurnState::Failed);
+        assert_eq!(
+            turn.failure_message.as_deref(),
+            Some(error.to_string().as_str())
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn queued_input_is_admitted_as_a_direct_message_is() {
         let root = tempfile::tempdir().unwrap();
