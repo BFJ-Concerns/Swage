@@ -15,17 +15,29 @@ use super::{
     shutdown_sandbox_guard,
 };
 
+/// How a finished turn's release leaves its session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionRelease {
+    /// The turn told the session how it ended through its own events: the
+    /// session is free once they are delivered.
+    Free,
+    /// The coordinator is returning an error its turn's owner has still to
+    /// tell the session: an owned turn's session stays occupied until the
+    /// owner hands it on (`turn_queue::hand_off_session`), so that nothing
+    /// started after the turn can be taken for the one that failed.
+    HoldForOwner,
+}
+
 /// Release the session from its finished turn. A turn whose events a
 /// delivery carries to the session — a person's turn, or one a drained queue
-/// started — has an owner waiting on it: its buffered events enter the
-/// session's listeners here, and the session stays occupied until the owner
-/// has told the views how the turn ended and hands it on
-/// (`turn_queue::hand_off_session`). Any other turn's session is freed here.
-/// Returns whether it was.
+/// started — has its buffered events enter the session's listeners first.
+/// Returns whether the session was freed here; an owned turn released with
+/// `HoldForOwner` is freed by its owner.
 pub(super) async fn release_active_turn(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
+    release: SessionRelease,
 ) -> Result<bool, GatewayError> {
     let delivery = state
         .turn_event_deliveries
@@ -36,10 +48,19 @@ pub(super) async fn release_active_turn(
     if let Some(delivery) = delivery {
         // Settlement serialises releases for this turn without holding the registry.
         let relay = delivery.lock().await.take();
-        if let Some(relay) = relay {
-            relay.finish().await?;
+        let delivered = match relay {
+            Some(relay) => relay.finish().await,
+            None => Ok(()),
+        };
+        if release == SessionRelease::HoldForOwner {
+            delivered?;
+            return Ok(false);
         }
-        Ok(false)
+        state.turn_event_deliveries.lock().await.remove(&turn_id);
+        state.active_turns.lock().await.remove(&session_id);
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+        delivered?;
+        Ok(true)
     } else {
         state.active_turns.lock().await.remove(&session_id);
         crate::service::announce_session_updated(&state.broadcast, session_id);
@@ -60,7 +81,8 @@ pub(crate) async fn record_terminal_state_and_release(
 ) -> Result<(), GatewayError> {
     let drains_queue = crate::turn_queue::drains_queue_after(turn_state.clone());
     let recorded = state.storage.update_turn_state(turn_id, turn_state).await;
-    let freed = release_active_turn(state, session_id, turn_id).await?;
+    let freed =
+        release_active_turn(state, session_id, turn_id, SessionRelease::HoldForOwner).await?;
     recorded?;
     if drains_queue && freed {
         crate::turn_queue::spawn_drain(state.clone(), session_id);

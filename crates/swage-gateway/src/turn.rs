@@ -1419,7 +1419,15 @@ async fn coordinate_turn(
         tracing::warn!(error = %error, "failed to shut down turn sandbox");
     }
 
-    let freed = release_active_turn(state, session_id, prepared_turn_id).await?;
+    // The turn's own events told the session how it ended, so the session
+    // is free as soon as they are delivered.
+    let freed = release_active_turn(
+        state,
+        session_id,
+        prepared_turn_id,
+        turn_release::SessionRelease::Free,
+    )
+    .await?;
 
     // A turn that ended on its own hands the session to whatever queued
     // behind it; a stopped turn leaves the queue standing. The state is
