@@ -126,7 +126,10 @@ pub async fn invoke(
 
     let scope = SessionScope::resolve(state, &session).await?;
     let action = Arc::new(ReplyAction::new(
-        call.plugin,
+        state
+            .plugin_invocations
+            .begin(call.plugin, Some(session.id))
+            .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         crate::question::session_question_place(session.id, &scope.topic),
         scope.config.hitl.clone(),
@@ -139,7 +142,6 @@ pub async fn invoke(
         working_directory: scope.agent_config.working_directory.display().to_string(),
     };
     let host = Arc::new(ReplyControlHost {
-        plugin: call.plugin.to_owned(),
         calls_tools: target.calls_tools,
         state: state.clone(),
         session: session.clone(),
@@ -147,37 +149,6 @@ pub async fn invoke(
         action: Arc::clone(&action),
         session_tools: tokio::sync::Mutex::new(None),
     });
-    // The invocation is on the record before the plugin can act, so an
-    // action cut short — a gateway stopped mid-way — still left a trace.
-    state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: Some(session.id),
-            entity_kind: "plugin".to_owned(),
-            entity_id: call.plugin.to_owned(),
-            event_kind: "plugin_reply_control_started".to_owned(),
-            summary: format!(
-                "Reply control {} of plugin {} started on a reply",
-                call.control, call.plugin
-            ),
-            metadata: serde_json::json!({
-                "invocation_id": invocation_id,
-                "revision": target.revision,
-                "control": call.control,
-                "message_id": action.reference.message_id,
-                "thread_id": action.thread_id,
-                "reply_turn_id": action.reply_turn_id,
-                "text": text,
-            }),
-        })
-        .await
-        .map_err(|error| {
-            ReplyControlError::Internal(format!(
-                "reply control '{}' was not run: its start could not be recorded ({error})",
-                call.control
-            ))
-        })?;
     let input = ReplyControlInput {
         message_id: message.id,
         content: message.content.clone(),
@@ -191,6 +162,37 @@ pub async fn invoke(
     // its own: a person who leaves the page while the action waits on their
     // answer, or a dropped request, leaves the action and its record whole.
     tokio::spawn(async move {
+        // The invocation is on the record before the plugin can act, so an
+        // action cut short — a gateway stopped mid-way — still left a trace.
+        state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(session_id),
+                entity_kind: "plugin".to_owned(),
+                entity_id: plugin.clone(),
+                event_kind: "plugin_reply_control_started".to_owned(),
+                summary: format!(
+                    "Reply control {} of plugin {} started on a reply",
+                    control, plugin
+                ),
+                metadata: serde_json::json!({
+                    "invocation_id": invocation_id,
+                    "revision": target.revision,
+                    "control": control,
+                    "message_id": action.reference.message_id,
+                    "thread_id": action.thread_id,
+                    "reply_turn_id": action.reply_turn_id,
+                    "text": text,
+                }),
+            })
+            .await
+            .map_err(|error| {
+                ReplyControlError::Internal(format!(
+                    "reply control '{}' was not run: its start could not be recorded ({error})",
+                    control
+                ))
+            })?;
         let outcome = target
             .runtime
             .invoke_reply_control(
@@ -200,6 +202,7 @@ pub async fn invoke(
                 Arc::clone(&host) as Arc<dyn PluginHost>,
             )
             .await;
+        let interruption = action.lifetime.finish().await;
         host.release().await;
 
         if let Err(PluginError::Terminated(termination)) = &outcome {
@@ -214,7 +217,6 @@ pub async fn invoke(
             .await;
         }
         let tool_calls = action.take_calls();
-        let interruption = action.interruption();
         let (outcome_name, detail) = match (&interruption, &outcome) {
             (Some(reason), _) => ("interrupted", serde_json::json!({ "error": reason })),
             (None, Ok(result)) => (
@@ -260,7 +262,7 @@ pub async fn invoke(
             )));
         }
         if let Some(reason) = interruption {
-            return Err(ReplyControlError::Failed(reason));
+            return Err(ReplyControlError::Failed(reason.to_owned()));
         }
         match outcome {
             Ok(result) => Ok(result),
@@ -330,7 +332,6 @@ struct SessionTools {
 /// tools, built on the first call, the gateway's model under the plugin's
 /// grant, and the log.
 struct ReplyControlHost {
-    plugin: String,
     calls_tools: bool,
     state: AppState,
     session: swage_storage::model::Session,
@@ -479,17 +480,17 @@ impl PluginHost for ReplyControlHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        super::slot::complete_via_provider(
-            &self.state,
-            &self.plugin,
-            Some(self.session.id),
-            request,
-        )
-        .await
+        self.action
+            .lifetime
+            .effect(super::completion::ModelCompletion {
+                state: self.state.clone(),
+                request,
+            })
+            .await
     }
 
     fn log(&self, message: &str) {
-        tracing::info!(plugin = %self.plugin, "{message}");
+        tracing::info!(plugin = %self.action.lifetime.plugin, "{message}");
     }
 }
 

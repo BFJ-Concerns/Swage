@@ -13,9 +13,11 @@
 //! enable the plugin — as a platform agent's held tool is withheld from
 //! other agents.
 
+mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
 pub mod reply_control;

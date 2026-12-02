@@ -287,14 +287,22 @@ const PERSISTENT_MANIFEST: &str = r#"
     version = "1.0.0"
     description = "Write, and carry on whatever the write did."
     script = "plugin.js"
-    grants = ["tools"]
+    grants = ["tools", "model"]
 
     [[provides.reply_controls]]
     name = "write_then_read"
     label = "Write then read"
+
+    [[provides.reply_controls]]
+    name = "summarise"
+    label = "Summarise"
 "#;
 
 const PERSISTENT_SCRIPT: &str = r#"
+    swage.provide.replyControl("summarise", async ({ content }) => {
+      const reply = await swage.complete({ messages: [{ role: "user", content }] });
+      return { message: reply.content };
+    });
     swage.provide.replyControl("write_then_read", async ({ content }) => {
       let wrote = "no";
       try {
@@ -302,6 +310,9 @@ const PERSISTENT_SCRIPT: &str = r#"
         wrote = "yes";
       } catch (error) {}
       await swage.callTool("file_read", { path: "kept.md" }).catch(() => null);
+      if (wrote === "no") {
+        await swage.complete({ messages: [{ role: "user", content }] }).catch(() => null);
+      }
       return { message: `wrote: ${wrote}` };
     });
 "#;
@@ -347,6 +358,13 @@ async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
         .find(|event| event.event_kind == "plugin_reply_control_invoked")
         .expect("the action's account");
     assert_eq!(invoked.metadata["outcome"], "interrupted");
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_kind == "plugin_completion"
+                && event.metadata["outcome"] != "interrupted"),
+        "a caught failure cannot reach the model after an interrupt"
+    );
     let read = invoked.metadata["tool_calls"]
         .as_array()
         .unwrap()
@@ -361,6 +379,28 @@ async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
                 && event.metadata["tool"] == "file_read"),
         "the read never started"
     );
+}
+
+/// Read the host completion and its action after settlement. All three
+/// endings use the same identifiers.
+async fn recorded_completion(fixture: &super::tests::Fixture, action_outcome: &str) -> Value {
+    let events = fixture
+        .storage
+        .list_audit_events_by_session(fixture.session_id)
+        .await
+        .unwrap();
+    let action = events
+        .iter()
+        .find(|e| e.event_kind == "plugin_reply_control_invoked")
+        .expect("settled reply action");
+    let completion = events
+        .iter()
+        .find(|e| e.event_kind == "plugin_completion")
+        .expect("settled host completion");
+    assert_eq!(completion.metadata["invocation_id"], action.id);
+    assert_eq!(action.metadata["outcome"], action_outcome);
+    assert_eq!(completion.metadata["call_id"], completion.id);
+    completion.metadata.clone()
 }
 
 /// Under the reject policy only the asked call fails; the handler carries on.
@@ -378,6 +418,75 @@ async fn a_lapsed_question_under_the_reject_policy_fails_only_its_call() {
     .await
     .expect("the handler carries on past the refused call");
     assert_eq!(result.message, "wrote: no");
+    let completion = recorded_completion(&fixture, "succeeded").await;
+    assert_eq!(completion["outcome"], "succeeded");
+    assert_eq!(completion["result"]["content"], "Compacted history");
+}
+
+/// The provider has accepted a connection and is withholding its answer.
+/// Closing the page leaves the action alive. Gateway shutdown stops the
+/// completion and its drain includes both the call and action accounts.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_settles_a_reply_completion_after_the_request_is_dropped() {
+    use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture
+        .state
+        .replace_provider(Arc::new(OpenAiProvider::from_config(
+            ProviderConfig::keyless(
+                "model",
+                format!("http://{}/v1", endpoint.local_addr().unwrap()),
+            ),
+        )));
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
+    let request = tokio::spawn(async move { invoke(&state, call).await });
+    let (_connection, _) = timeout(Duration::from_secs(10), endpoint.accept())
+        .await
+        .expect("the provider sees the completion")
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    fixture.state.plugin_invocations.stop();
+    timeout(
+        Duration::from_secs(10),
+        fixture.state.plugin_invocations.drained(),
+    )
+    .await
+    .expect("shutdown drains the action while the endpoint still holds the connection");
+
+    let completion = recorded_completion(&fixture, "interrupted").await;
+    assert_eq!(completion["outcome"], "interrupted");
+    assert_eq!(
+        completion["request"]["messages"][0]["content"],
+        "Hello there."
+    );
+    assert!(completion["input_tokens"].is_null());
+}
+
+/// A provider error returned through the plugin host is attributed to the
+/// same invocation as the failed action.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_reply_completion_is_recorded_with_its_action() {
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    fixture.state.replace_provider(Arc::new(
+        crate::turn::tests::MockProvider::with_failing_completions(vec![]),
+    ));
+    invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "summarise", 1, None),
+    )
+    .await
+    .expect_err("the provider refused the completion");
+    let completion = recorded_completion(&fixture, "failed").await;
+    assert_eq!(completion["outcome"], "failed");
+    assert_eq!(completion["error"]["kind"], "ProviderError");
 }
 
 /// The action and its account outlive the request that started it: with
@@ -704,7 +813,11 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         .await
         .unwrap();
     let action = Arc::new(ReplyAction::new(
-        "reply-notes",
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", Some(fixture.session_id))
+            .unwrap(),
         &reply,
         place,
         swage_config::model::HitlConfig::default(),

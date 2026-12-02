@@ -25,15 +25,11 @@ pub(crate) struct ReplyAction {
     pub thread_id: Uuid,
     pub reply_turn_id: Option<Uuid>,
     pub place: QuestionPlace,
-    plugin: String,
+    pub(super) lifetime: crate::plugin::invocation::InvocationLifetime,
     /// The session's question timers and policies, for the questions the
     /// action asks.
     hitl: swage_config::HitlConfig,
     calls: Mutex<Vec<RecordedCall>>,
-    /// Why the action was interrupted, once it is: a question it asked ran
-    /// out under the interrupt policy. No further call runs, and the action
-    /// ends interrupted whatever its handler returns.
-    interrupted: Mutex<Option<String>>,
 }
 
 #[derive(serde::Serialize)]
@@ -48,23 +44,22 @@ pub(super) struct RecordedCall {
 
 impl ReplyAction {
     pub(super) fn new(
-        plugin: &str,
+        lifetime: crate::plugin::invocation::InvocationLifetime,
         reply: &swage_storage::Message,
         place: QuestionPlace,
         hitl: swage_config::HitlConfig,
     ) -> Self {
         Self {
             reference: ReplyActionRef {
-                invocation_id: Uuid::new_v4(),
+                invocation_id: lifetime.id,
                 message_id: reply.id,
             },
             thread_id: reply.thread_id,
             reply_turn_id: reply.turn_id,
             place,
-            plugin: plugin.to_owned(),
+            lifetime,
             hitl,
             calls: Mutex::default(),
-            interrupted: Mutex::default(),
         }
     }
 
@@ -83,7 +78,7 @@ impl ReplyAction {
         F: Future<Output = Result<ToolOutput, HostCallFailure>>,
     {
         let call_id = format!("{}:{}", self.reference.invocation_id, Uuid::new_v4());
-        if let Some(reason) = self.interruption() {
+        if let Some(reason) = self.lifetime.interruption() {
             let message = format!("'{tool}' was not run: {reason}");
             self.calls
                 .lock()
@@ -106,9 +101,12 @@ impl ReplyAction {
                 id: Uuid::new_v4().to_string(),
                 session_id: Some(self.place.session_id),
                 entity_kind: "plugin".to_owned(),
-                entity_id: self.plugin.clone(),
+                entity_id: self.lifetime.plugin.clone(),
                 event_kind: "plugin_reply_control_call".to_owned(),
-                summary: format!("Plugin {} calls {tool} from a reply control", self.plugin),
+                summary: format!(
+                    "Plugin {} calls {tool} from a reply control",
+                    self.lifetime.plugin
+                ),
                 metadata: json!({
                     "invocation_id": self.reference.invocation_id,
                     "call_id": call_id,
@@ -204,11 +202,11 @@ impl ReplyAction {
             id: Uuid::new_v4().to_string(),
             session_id: Some(self.place.session_id),
             entity_kind: "plugin".to_owned(),
-            entity_id: self.plugin.clone(),
+            entity_id: self.lifetime.plugin.clone(),
             event_kind: "plugin_reply_control_call_settled".to_owned(),
             summary: format!(
                 "Plugin {}'s call to {tool} from a reply control ended: {status}",
-                self.plugin
+                self.lifetime.plugin
             ),
             metadata: json!({
                 "invocation_id": self.reference.invocation_id,
@@ -219,14 +217,6 @@ impl ReplyAction {
                 "result": result,
             }),
         }
-    }
-
-    /// Why the action was interrupted, where it was.
-    pub(crate) fn interruption(&self) -> Option<String> {
-        self.interrupted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     pub(super) fn take_calls(&self) -> Vec<RecordedCall> {
@@ -411,7 +401,8 @@ impl ReplyAction {
                     // The approval is of the call as the gates saw it.
                     name = gated_name;
                     arguments = gated_arguments;
-                    let prompt = format!("Plugin {} asks to run tool: {name}", self.plugin);
+                    let prompt =
+                        format!("Plugin {} asks to run tool: {name}", self.lifetime.plugin);
                     let subject = QuestionSubject::ToolCall { tool: name.clone() };
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
@@ -441,8 +432,10 @@ impl ReplyAction {
                         context = context.with_allowed_path(root);
                         continue;
                     }
-                    let mut prompt =
-                        format!("Plugin {} asks to {access} location: {path}", self.plugin);
+                    let mut prompt = format!(
+                        "Plugin {} asks to {access} location: {path}",
+                        self.lifetime.plugin
+                    );
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }
@@ -544,7 +537,7 @@ impl ReplyAction {
                 tool_arguments: question.tool_arguments.clone(),
                 hook_name: None,
                 prompt: question.prompt.clone(),
-                context: Some(json!({ "plugin": self.plugin })),
+                context: Some(json!({ "plugin": self.lifetime.plugin })),
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
             })
@@ -638,8 +631,8 @@ impl ReplyAction {
                 // Under the interrupt policy a lapsed question ends the whole
                 // action, as it ends a turn; under reject only this call fails.
                 if timeout_policy == swage_core::ApprovalTimeoutPolicy::Interrupt {
-                    *self.interrupted.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(format!("the action was interrupted: {reason}"));
+                    self.lifetime
+                        .interrupt(format!("the action was interrupted: {reason}"));
                 }
                 ActionAnswer::Refused(reason)
             }
