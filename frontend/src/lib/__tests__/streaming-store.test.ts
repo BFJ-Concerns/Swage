@@ -1311,10 +1311,11 @@ describe("output_schema_failed events", () => {
     });
   });
 
-  it("keeps the tool calls beside the failed reply", () => {
+  it("keeps the schema failure and tool calls on the reply after the next send", () => {
     const conv = createMockConversationStore();
     const store = createStreamingStore({ conversationStore: conv });
 
+    const failureMessage = "Structured output validation failed after 2 attempts: no JSON found in response";
     store.startTurn("question");
     store.handleServerEvent({ type: "token", content: "partial" });
     store.handleServerEvent({ type: "tool_start", call_id: "echo-1", tool: "echo", arguments: {} });
@@ -1323,11 +1324,15 @@ describe("output_schema_failed events", () => {
       status: "success", result: "echoed", duration_ms: 1, truncated: false,
     });
     store.handleServerEvent({
-      type: "output_schema_failed", failure_message: "Structured output validation failed after 3 attempts: /answer: is required",
+      type: "output_schema_failed", failure_message: failureMessage,
       turn_id: "t-1",
       attempts: 2,
-      errors: [{ path: "", message: "response was not valid JSON" }],
+      errors: [{ path: "", message: "no JSON found in response" }],
     });
+
+    expect(store.activeToolCalls).toEqual([]);
+    store.startTurn("next question");
+    expect(store.turnError).toBeNull();
 
     const assistantMessages = conv
       .getMessages()
@@ -1337,9 +1342,9 @@ describe("output_schema_failed events", () => {
       turn_id: "t-1",
       turn_state: "failed",
       content: "partial",
+      failure_message: failureMessage,
       tool_calls: [{ call_id: "echo-1", status: "success", result: "echoed" }],
     });
-    expect(store.activeToolCalls).toEqual([]);
   });
 });
 

@@ -646,7 +646,10 @@ export function createStreamingStore(
 
         case "output_schema_failed": {
           if ((stream.pendingRequest || stream.runningTurnId) && !ownsTurn(stream, event.turn_id)) break;
-          settleResponse(ownerId, stream, "failed", event.turn_id, get(stream.activeToolCallsStore));
+          settleResponse(
+            ownerId, stream, "failed", event.turn_id,
+            get(stream.activeToolCallsStore), event.failure_message,
+          );
           stream.activeToolCallsStore.set([]);
           stream.turnErrorStore.set({
             code: "output_schema_failed",
