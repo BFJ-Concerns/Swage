@@ -100,7 +100,7 @@ fn render_function(out: &mut String, route: &Route) {
             ParameterType::Boolean => "boolean",
             ParameterType::Uuid | ParameterType::String => "string",
         };
-        format!("{}{}: {kind}", camel(parameter.name), optional)
+        format!("{}{}: {kind}", camel(&parameter.name), optional)
     }));
     let return_type = route
         .response
@@ -140,7 +140,7 @@ fn render_function(out: &mut String, route: &Route) {
     } else {
         out.push_str("  const query = new URLSearchParams();\n");
         for parameter in &route.query_parameters {
-            let name = camel(parameter.name);
+            let name = camel(&parameter.name);
             let value = match parameter.kind {
                 ParameterType::Boolean => format!("String({name})"),
                 ParameterType::Uuid | ParameterType::String => name.clone(),

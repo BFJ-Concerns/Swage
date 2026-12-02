@@ -16,6 +16,7 @@ import type { ConversationThreadDetail } from "./ConversationThreadDetail";
 import type { CreateChannelLinkCodeRequest } from "./CreateChannelLinkCodeRequest";
 import type { CreateConversationBranchRequest } from "./CreateConversationBranchRequest";
 import type { CreateConversationRequest } from "./CreateConversationRequest";
+import type { CreateSecretRequest } from "./CreateSecretRequest";
 import type { CreateSurfaceAnnotationRequest } from "./CreateSurfaceAnnotationRequest";
 import type { CreateSurfaceRequest } from "./CreateSurfaceRequest";
 import type { CreateTopicRequest } from "./CreateTopicRequest";
@@ -23,6 +24,7 @@ import type { DeleteSurfaceAnnotationResponse } from "./DeleteSurfaceAnnotationR
 import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse";
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
+import type { GenerateSecretRequest } from "./GenerateSecretRequest";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
 import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
@@ -51,11 +53,14 @@ import type { RememberedAnswerListResponse } from "./RememberedAnswerListRespons
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
 import type { ReplyControlResult } from "./ReplyControlResult";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
+import type { RotateSecretRequest } from "./RotateSecretRequest";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
 import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest";
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
 import type { SecretListResponse } from "./SecretListResponse";
+import type { SecretResponse } from "./SecretResponse";
+import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
@@ -74,6 +79,7 @@ import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRe
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
+import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
 import type { WorkspaceAttachmentResponse } from "./WorkspaceAttachmentResponse";
 import type { WriteSurfaceModuleRequest } from "./WriteSurfaceModuleRequest";
 import type { WriteSurfaceModuleResponse } from "./WriteSurfaceModuleResponse";
@@ -238,6 +244,14 @@ export async function deleteConversation(id: string): Promise<void> {
 /** Stop the conversation's running turn, whichever client holds its connection. */
 export async function cancelConversationTurn(id: string): Promise<void> {
   return request<void>("POST", `/api/conversations/${encodeURIComponent(id)}/cancel`);
+}
+
+/** List workflow runs for a topic, optionally filtered by task. */
+export async function listWorkflowRuns(id: string, task?: string): Promise<WorkflowRunListResponse> {
+  const query = new URLSearchParams();
+  if (task !== undefined) query.set("task", task);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<WorkflowRunListResponse>("GET", `/api/topics/${encodeURIComponent(id)}/workflow-runs${suffix}`);
 }
 
 /** Read a workflow run with its journal. */
@@ -438,6 +452,41 @@ export async function deleteSurfaceAnnotation(annotationId: string): Promise<Del
 /** List governed secrets without revealing values. */
 export async function listSecrets(): Promise<SecretListResponse> {
   return request<SecretListResponse>("GET", `/api/secrets`);
+}
+
+/** Create a governed secret. */
+export async function createSecret(body: CreateSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets`, body);
+}
+
+/** Generate a managed secret and reveal its value once. */
+export async function generateSecret(body: GenerateSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/generate`, body);
+}
+
+/** Read a governed secret without revealing its value. */
+export async function getSecret(id: string): Promise<SecretResponse> {
+  return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
+}
+
+/** Rotate a governed secret. */
+export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
+}
+
+/** Revoke a governed secret. */
+export async function revokeSecret(id: string): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/revoke`);
+}
+
+/** Restore a revoked secret. */
+export async function restoreSecret(id: string): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/restore`);
+}
+
+/** Resolve and validate a governed secret. */
+export async function validateSecret(id: string): Promise<SecretValidationResponse> {
+  return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
 }
 
 /** Read gateway settings. */

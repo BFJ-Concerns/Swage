@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -39,45 +38,10 @@ pub const FILE_BACKEND: &str = "file";
 /// read. Absent, the whole file (trimmed) is the value.
 pub const FILE_JSON_POINTER_KEY: &str = "json_pointer";
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreateSecretRequest {
-    pub name: String,
-    pub material_kind: String,
-    pub owner_kind: String,
-    pub backend_kind: String,
-    pub scope_kind: String,
-    pub scope_id: Option<String>,
-    pub metadata: Option<Value>,
-    pub value: Option<String>,
-    pub external_reference: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RotateSecretRequest {
-    pub value: Option<String>,
-    pub external_reference: Option<String>,
-    pub metadata: Option<Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GenerateSecretRequest {
-    pub name: String,
-    pub material_kind: String,
-    pub owner_kind: String,
-    pub scope_kind: String,
-    pub scope_id: Option<String>,
-    pub length: Option<usize>,
-    pub metadata: Option<Value>,
-}
-
-pub use swage_protocol::hosting::{SecretListResponse, SecretResponse};
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SecretValidationResponse {
-    pub id: Uuid,
-    pub valid: bool,
-    pub detail: String,
-}
+pub use swage_protocol::hosting::{
+    CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
+    SecretResponse, SecretValidationResponse,
+};
 
 #[derive(Clone)]
 pub struct SecretManager {

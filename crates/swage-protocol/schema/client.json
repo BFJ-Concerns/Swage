@@ -1510,6 +1510,52 @@
       ],
       "type": "object"
     },
+    "CreateSecretRequest": {
+      "properties": {
+        "backend_kind": {
+          "type": "string"
+        },
+        "external_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "metadata": true,
+        "name": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_kind": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "material_kind",
+        "owner_kind",
+        "backend_kind",
+        "scope_kind"
+      ],
+      "type": "object"
+    },
     "CreateSurfaceAnnotationRequest": {
       "description": "Leave a note on one of a surface's modules. `module_id` names the module the\nnote is about — the only anchor there is. Annotation addresses stop at\nmodule grain in both directions: the surface as a whole is not an anchor, and\nthere is no way to name a position inside a module's content.",
       "properties": {
@@ -2474,6 +2520,44 @@
           "type": "object"
         }
       ]
+    },
+    "GenerateSecretRequest": {
+      "properties": {
+        "length": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "metadata": true,
+        "name": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "material_kind",
+        "owner_kind",
+        "scope_kind"
+      ],
+      "type": "object"
     },
     "GenerationPresetConfig": {
       "additionalProperties": false,
@@ -5504,6 +5588,24 @@
       ],
       "type": "string"
     },
+    "RotateSecretRequest": {
+      "properties": {
+        "external_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": true,
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "SandboxConfig": {
       "additionalProperties": false,
       "properties": {
@@ -6392,6 +6494,26 @@
         "status",
         "created_at",
         "updated_at"
+      ],
+      "type": "object"
+    },
+    "SecretValidationResponse": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "valid",
+        "detail"
       ],
       "type": "object"
     },
@@ -11916,6 +12038,18 @@
       ],
       "type": "object"
     },
+    "WorkflowRunListQuery": {
+      "properties": {
+        "task": {
+          "description": "List only runs carrying this task identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "WorkflowRunListResponse": {
       "properties": {
         "runs": {
@@ -12815,6 +12949,9 @@
     "create_schedule_request": {
       "$ref": "#/$defs/CreateScheduleRequest"
     },
+    "create_secret_request": {
+      "$ref": "#/$defs/CreateSecretRequest"
+    },
     "create_surface_annotation_request": {
       "$ref": "#/$defs/CreateSurfaceAnnotationRequest"
     },
@@ -12847,6 +12984,9 @@
     },
     "effort_capability": {
       "$ref": "#/$defs/EffortCapability"
+    },
+    "generate_secret_request": {
+      "$ref": "#/$defs/GenerateSecretRequest"
     },
     "install_plugin_request": {
       "$ref": "#/$defs/InstallPluginRequest"
@@ -12959,6 +13099,9 @@
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
     },
+    "rotate_secret_request": {
+      "$ref": "#/$defs/RotateSecretRequest"
+    },
     "save_provider_settings": {
       "$ref": "#/$defs/SaveProviderSettings"
     },
@@ -12985,6 +13128,9 @@
     },
     "secret_list": {
       "$ref": "#/$defs/SecretListResponse"
+    },
+    "secret_validation": {
+      "$ref": "#/$defs/SecretValidationResponse"
     },
     "security_settings": {
       "$ref": "#/$defs/SecuritySettingsResponse"
@@ -13106,6 +13252,9 @@
     "workflow_run_list": {
       "$ref": "#/$defs/WorkflowRunListResponse"
     },
+    "workflow_run_list_query": {
+      "$ref": "#/$defs/WorkflowRunListQuery"
+    },
     "workflow_run_start_result": {
       "$ref": "#/$defs/WorkflowRunStartResult"
     },
@@ -13133,6 +13282,10 @@
   },
   "required": [
     "secret_list",
+    "create_secret_request",
+    "rotate_secret_request",
+    "generate_secret_request",
+    "secret_validation",
     "api_error",
     "client_event",
     "server_event",
@@ -13248,6 +13401,7 @@
     "post_workflow_run_event_response",
     "workflow_decision_event_payload",
     "workflow_run_detail",
+    "workflow_run_list_query",
     "workflow_run_list",
     "workflow_run_ending_notice",
     "answer_workflow_run_hold_response",

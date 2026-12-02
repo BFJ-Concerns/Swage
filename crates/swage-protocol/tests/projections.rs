@@ -202,6 +202,7 @@ fn typescript_bindings_are_regenerated() {
     client::workflow::WorkflowDecisionEventPayload::export_all(&cfg)
         .expect("export workflow decision event payload");
     client::workflow::WorkflowRunDetailResponse::export_all(&cfg).expect("export workflow detail");
+    client::workflow::WorkflowRunListQuery::export_all(&cfg).expect("export workflow runs query");
     client::workflow::WorkflowRunListResponse::export_all(&cfg).expect("export workflow runs");
     client::workflow::WorkflowRunStartedEvent::export_all(&cfg)
         .expect("export workflow started event");
@@ -210,6 +211,10 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow completed event");
     client::workflow::WorkerIsolation::export_all(&cfg).expect("export worker isolation");
     client::skill::SkillListResponse::export_all(&cfg).expect("export skill catalogue");
+    hosting::CreateSecretRequest::export_all(&cfg).expect("export secret creation request");
+    hosting::RotateSecretRequest::export_all(&cfg).expect("export secret rotation request");
+    hosting::GenerateSecretRequest::export_all(&cfg).expect("export secret generation request");
+    hosting::SecretValidationResponse::export_all(&cfg).expect("export secret validation response");
     hosting::SecretListResponse::export_all(&cfg).expect("export governed secret choices");
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
     hosting::ApprovalListResponse::export_all(&cfg).expect("export hosting approvals");

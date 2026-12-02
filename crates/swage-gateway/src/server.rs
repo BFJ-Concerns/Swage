@@ -185,7 +185,7 @@ pub fn build_router(state: AppState) -> Router {
             post(workflow::start_saved_run),
         )
         .route(
-            "/api/topics/{id}/workflow-runs",
+            swage_protocol::client::routes::WORKFLOW_RUN_LIST_PATH,
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
