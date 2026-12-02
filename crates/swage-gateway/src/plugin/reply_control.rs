@@ -884,10 +884,20 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .find(|event| event.event_kind == "plugin_settings_saved")
+            .find(|event| {
+                event.event_kind == "configuration_change" && event.entity_kind == "plugin_settings"
+            })
             .expect("the save is recorded");
-        assert_eq!(settings_saved.metadata["section"], "notes");
-        assert_eq!(settings_saved.metadata["values"]["destination"], "kept.md");
+        assert_eq!(settings_saved.entity_kind, "plugin_settings");
+        assert_eq!(settings_saved.entity_id, "reply-notes/notes");
+        let prior = &settings_saved.metadata["prior_state"];
+        let new = &settings_saved.metadata["new_state"];
+        assert_eq!(prior["values"], "defaults");
+        assert_eq!(prior["label"], "Reply notes");
+        assert_eq!(prior["fields"]["destination"]["label"], "Notes file");
+        assert_eq!(prior["fields"]["destination"]["value"], "reply-notes.md");
+        assert_eq!(new["values"], "saved");
+        assert_eq!(new["fields"]["destination"]["value"], "kept.md");
     }
 
     /// A handler's failure is recorded as the invocation's outcome, with the

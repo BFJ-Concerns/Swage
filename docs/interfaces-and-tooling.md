@@ -1273,8 +1273,10 @@ Settings draws a text box, a checkbox or a whole-number box to match.
 revision sees it, and `PUT` to the same path replaces it whole. The gateway
 refuses a save made against a revision that no longer serves (409), and one
 whose keys or value types do not match the declaration (400), naming the
-field. It records accepted values with the plugin, revision and section as a
-`plugin_settings_saved` audit event. A later revision keeps each saved value
+field. Each accepted save is a `configuration_change` audit event for
+`plugin_settings` `{name}/{section}`. Its prior and new states give the
+revision and section label, and each field's label and value, the prior state
+saying whether its values were saved or the defaults. A later revision keeps each saved value
 whose field it still declares with the same type, and reads its declared
 default for the rest.
 

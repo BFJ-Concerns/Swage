@@ -132,6 +132,35 @@ fn section_values(
         .collect()
 }
 
+/// A settings section's state as the settings surface shows it, for the
+/// configuration record: the section's label, and each field's label and
+/// value by its stable name, read against plugin revision `revision`.
+/// `origin` says whether the values were saved or are the declared defaults.
+fn settings_state(
+    revision: u32,
+    section: &PluginSettingsSection,
+    values: &BTreeMap<String, PluginSettingValue>,
+    origin: &str,
+) -> serde_json::Value {
+    let fields: serde_json::Map<String, serde_json::Value> = section
+        .fields
+        .iter()
+        .map(|(name, field)| {
+            (
+                name.clone(),
+                serde_json::json!({ "label": field.label, "value": values.get(name) }),
+            )
+        })
+        .collect();
+    serde_json::json!({
+        "revision": revision,
+        "section": section.name,
+        "label": section.label,
+        "values": origin,
+        "fields": fields,
+    })
+}
+
 impl InstalledPlugin {
     /// Every declared section's values, by section name.
     fn settings(&self) -> BTreeMap<String, BTreeMap<String, PluginSettingValue>> {
@@ -832,7 +861,7 @@ impl PluginService {
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         // One save at a time, so the revision checked is the one recorded.
         let _saving = self.install_lock.lock().await;
-        {
+        let prior = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
@@ -849,29 +878,50 @@ impl PluginService {
             declared
                 .validate_values(&values.values)
                 .map_err(PluginServiceError::Refused)?;
-        }
+            let prior_values = section_values(declared, plugin.saved_settings.get(section));
+            (
+                declared.clone(),
+                plugin.saved_settings.contains_key(section),
+                prior_values,
+            )
+        };
+        let (declared, had_saved, prior_values) = prior;
         let stored = serde_json::to_value(&values.values)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         self.storage
-            .save_plugin_settings(name, section, values.revision, stored.clone())
+            .save_plugin_settings(name, section, values.revision, stored)
             .await?;
         if let Some(plugin) = self.write().get_mut(name) {
             plugin
                 .saved_settings
                 .insert(section.to_owned(), values.values.clone());
         }
-        self.record_event(
-            None,
-            name,
-            "plugin_settings_saved",
-            format!("Saved settings section {section} of plugin {name}"),
-            serde_json::json!({
-                "revision": values.revision,
-                "section": section,
-                "values": stored,
-            }),
+        let summary = format!("Saved {} settings of plugin {name}", declared.label);
+        crate::config_change::record_config_change_in(
+            self.storage.as_ref(),
+            crate::config_change::ConfigChange {
+                entity_kind: "plugin_settings",
+                entity_id: &format!("{name}/{section}"),
+                action: "save_plugin_settings",
+                source: "operator_http",
+                session_id: None,
+                summary: &summary,
+                prior_state: Some(settings_state(
+                    values.revision,
+                    &declared,
+                    &prior_values,
+                    if had_saved { "saved" } else { "defaults" },
+                )),
+                new_state: Some(settings_state(
+                    values.revision,
+                    &declared,
+                    &values.values,
+                    "saved",
+                )),
+            },
         )
-        .await?;
+        .await
+        .map_err(|error| PluginServiceError::Unrecorded(error.to_string()))?;
         Ok(values)
     }
 
