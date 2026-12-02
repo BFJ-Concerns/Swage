@@ -32,17 +32,12 @@
     const metadata = settings.generation_presets[presetId]?.metadata;
     return metadata == null ? "" : JSON.stringify(metadata, null, 2);
   }
-  // Metadata is any JSON value the settings file can hold, passed through to
-  // the provider as written; empty text clears it. Text that does not parse,
-  // or that holds null (TOML has none), stays a draft.
-  function holdsNull(value: unknown): boolean {
-    if (value === null) return true;
-    if (typeof value !== "object") return false;
-    return Object.values(value as object).some(holdsNull);
-  }
+  // Metadata is any JSON value, passed through to the provider as written;
+  // empty text clears it. Text that does not parse stays a draft.
   function metadataProblem(text: string): string | null {
     try {
-      return holdsNull(JSON.parse(text)) ? "Metadata cannot hold null, because the settings file has no null value; leave the member out instead." : null;
+      JSON.parse(text);
+      return null;
     } catch {
       return "Metadata must be JSON; it stays as last saved until it parses.";
     }
@@ -76,7 +71,7 @@
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.max_tokens"]}<small>Upper bound on generated output length.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.max_tokens} oninput={changed} min="0" step="1" placeholder="—" /></div></div>
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.temperature"]}<small>0 is deterministic, 2 is most varied. Provider default if blank.</small></div><div class="val"><input type="number" class="text small" bind:value={currentPreset.temperature} oninput={changed} min="0" max="2" step="0.1" placeholder="—" /></div></div>
   <div class="field"><div class="key">{SETTINGS_LABELS["generation_presets.*.stop_sequences"]}<small>One per line. Generation halts as soon as any sequence is produced.</small></div><div class="val"><textarea class="text" rows="4" value={(currentPreset.stop_sequences ?? []).join("\n")} oninput={(event) => { currentPreset.stop_sequences = event.currentTarget.value.split("\n").filter(Boolean); changed(); }} placeholder="One stop sequence per line"></textarea></div></div>
-  <div class="field"><div class="key"><label for={`${id}-metadata`}>{SETTINGS_LABELS["generation_presets.*.metadata"]}</label><small>Any JSON value without null, passed with each request to a provider that reads request metadata, such as a plugin model provider. Leave empty for none.</small></div><div class="val val-stack"><textarea class="text" rows="4" id={`${id}-metadata`} aria-invalid={selectedPreset in metadataDrafts ? "true" : undefined} aria-describedby={selectedPreset in metadataDrafts ? `${id}-metadata-error` : undefined} value={metadataText(selectedPreset)} oninput={(event) => updateMetadata(selectedPreset, event.currentTarget.value)} placeholder={'{ "tier": "fast" }'}></textarea>{#if selectedPreset in metadataDrafts}<small id={`${id}-metadata-error`} role="alert">{metadataProblem(metadataDrafts[selectedPreset])}</small>{/if}</div></div>
+  <div class="field"><div class="key"><label for={`${id}-metadata`}>{SETTINGS_LABELS["generation_presets.*.metadata"]}</label><small>Any JSON value, passed with each request to a provider that reads request metadata, such as a plugin model provider. Leave empty for none.</small></div><div class="val val-stack"><textarea class="text" rows="4" id={`${id}-metadata`} aria-invalid={selectedPreset in metadataDrafts ? "true" : undefined} aria-describedby={selectedPreset in metadataDrafts ? `${id}-metadata-error` : undefined} value={metadataText(selectedPreset)} oninput={(event) => updateMetadata(selectedPreset, event.currentTarget.value)} placeholder={'{ "tier": "fast" }'}></textarea>{#if selectedPreset in metadataDrafts}<small id={`${id}-metadata-error`} role="alert">{metadataProblem(metadataDrafts[selectedPreset])}</small>{/if}</div></div>
 {:else}
   <div class="field"><div class="key">No preset selected<small>Pick a preset above, or create one.</small></div><div class="val"><p class="empty">Models without a preset use the provider's defaults.</p></div></div>
 {/if}

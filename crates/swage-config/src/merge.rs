@@ -61,6 +61,7 @@ pub struct PartialLoggingConfig {
 /// Partial mirror of `GenerationConfig`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartialGenerationConfig {
+    #[serde(default, with = "crate::preset_file")]
     pub presets: Option<HashMap<String, GenerationPresetConfig>>,
 }
 

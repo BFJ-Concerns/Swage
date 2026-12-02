@@ -8,6 +8,7 @@ pub mod instructions;
 mod masked_string;
 pub mod merge;
 pub mod model;
+mod preset_file;
 pub mod prompt_rule;
 pub mod resolve;
 pub mod skill;

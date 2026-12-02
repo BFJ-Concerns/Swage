@@ -1462,7 +1462,7 @@ describe("SettingsPage", () => {
     expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast" });
   });
 
-  it("holds preset metadata containing null, which the settings file cannot store", async () => {
+  it("saves preset metadata that holds null as written", async () => {
     const settings = configuredProvider();
     settings.generation_presets = { warm: { max_tokens: 100, temperature: null, stop_sequences: [] } };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
@@ -1471,11 +1471,10 @@ describe("SettingsPage", () => {
     const metadata = document.querySelector<HTMLTextAreaElement>("textarea[id$='-metadata']")!;
     metadata.value = '{"tier":"fast","optional":[1,null]}';
     metadata.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(metadata.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Metadata cannot hold null");
-    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast", optional: [1, null] });
+    expect(metadata.closest(".field")?.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("counts a refused provider base URL as not saved", async () => {
