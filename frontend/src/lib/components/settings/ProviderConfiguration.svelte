@@ -10,7 +10,7 @@
 
   interface Props {
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
-    adapters: readonly ProviderAdapterChoice[];
+    adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded"; onretryadapters: () => void;
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
     models: [string, ModelSettings][]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
@@ -21,7 +21,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, onretryadapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
   // A base URL the page refuses is held as a draft (by the page, so the save
@@ -73,9 +73,10 @@
       {#if provider.protocol === "plugin"}
         <div class="field"><div class="key"><label for={`provider-${id}-adapter`}>{SETTINGS_LABELS["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div><div class="val">
           <select id={`provider-${id}-adapter`} class="text" value={provider.adapter ?? ""} onchange={(event) => provider.adapter = event.currentTarget.value}>
-            {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter} — not installed</option>{/if}
+            {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter}{adapterListing === "loaded" ? " — not installed" : ""}</option>{/if}
             {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
           </select>
+          {#if adapterListing === "failed"}<p role="status">Could not list installed plugins, so other adapters cannot be offered until they load. <button type="button" class="opt" onclick={onretryadapters}>Retry</button></p>{/if}
         </div></div>
       {/if}
       {#if provider.protocol !== "codex"}

@@ -380,6 +380,45 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy.adapter).toBe("ledger-provider/ledger");
   });
 
+  it("offers only the models the provider's current adapter discovered", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]);
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.discoverModels)
+      .mockResolvedValueOnce({ provider_id: "proxy", models: [{ id: "catalogue-model", name: "catalogue-model", context_window: null }] })
+      .mockResolvedValue({ provider_id: "proxy", models: [{ id: "ledger-model", name: "ledger-model", context_window: null }] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const offered = () => Array.from(document.querySelectorAll("button")).map((button) => button.title).filter((title) => title.startsWith("Add "));
+    expect(offered()).toContain("Add catalogue-model");
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
+    await flushUi();
+    expect(offered()).not.toContain("Add catalogue-model");
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ adapter: "ledger-provider/ledger" }));
+    expect(offered()).toEqual(["Add ledger-model"]);
+  });
+
+  it("does not call an adapter missing when the installed plugins could not be listed", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockRejectedValueOnce(new Error("503 Service Unavailable"));
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const adapter = () => document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!;
+    expect(adapter().selectedOptions[0].textContent).toBe("catalogue-provider/catalogue");
+    expect(document.body.textContent).not.toContain("not installed");
+    expect(document.body.textContent).toContain("Could not list installed plugins");
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"])]);
+    buttonNamed("Retry").click();
+    await flushUi();
+    expect(adapter().selectedOptions[0].textContent).toBe("catalogue — catalogue-provider");
+    expect(document.body.textContent).not.toContain("Could not list installed plugins");
+  });
+
   it("keeps managed credential labels and pasted rotation", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
