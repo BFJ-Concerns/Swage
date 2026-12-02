@@ -338,8 +338,8 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             calls: vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: Some(0),
+                output_tokens: Some(0),
                 cost: None,
                 report: None,
                 failure_reason: Some("filtered".into()),
@@ -441,6 +441,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         started_at_ms: 1,
         ended_at_ms: None,
         outcome: ProviderAttemptOutcome::Outstanding,
+        usage: None,
         error: None,
     };
     apply_provider_snapshot_event(
@@ -2374,6 +2375,18 @@ impl LlmProvider for MockProvider {
         })
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: self.model_id().to_owned(),
+            request: self.provider_request_snapshot(&request, false),
+        });
+        self.complete(request).await
+    }
+
     async fn complete_with_tools(
         &self,
         _request: ToolCompletionRequest,
@@ -3734,12 +3747,18 @@ impl TopicStore for MockStorage {
 
 #[async_trait]
 impl SessionStore for MockStorage {
-    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError> {
+    async fn create_session_with_runtime(
+        &self,
+        session: NewSession,
+        runtime: swage_storage::SessionRuntime,
+    ) -> Result<Session, StorageError> {
         let s = Session {
             id: Uuid::new_v4(),
             topic_id: session.topic_id,
             agent_id: session.agent_id,
             origin: session.origin,
+            dispatch_bounds: runtime.dispatch_bounds,
+            delegated_selection: runtime.delegated_selection,
             archived_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -8741,12 +8760,17 @@ async fn read_failed_reply(
             _ => {}
         }
     }
-    let crate::error::Json(conversation) = crate::handlers::conversations::get_conversation(
+    let response = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
         crate::error::Path(session_id),
     )
     .await
     .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let conversation: swage_protocol::client::conversation::ConversationDetail =
+        serde_json::from_slice(&body).unwrap();
     let mut replies = conversation
         .messages
         .into_iter()
@@ -12448,10 +12472,10 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
-        .create_session(NewSession {
-            metadata: dispatch_bound_metadata(&["upstream".to_string()]),
-            ..new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            new_session(topic.id),
+            swage_storage::SessionDispatchBounds::default().for_child("upstream"),
+        )
         .await
         .expect("create session");
     let session_id = session.id;
@@ -12773,23 +12797,15 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("list child sessions");
     assert_eq!(child_sessions.len(), 1, "expected one child session");
     assert_eq!(
-        child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(crate::turn::DISPATCH_BOUND_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![
-            serde_json::Value::String("upstream".into()),
-            serde_json::Value::String("gateway".into()),
-        ]),
+        child_sessions[0].dispatch_bounds.agent_ids,
+        ["upstream", "gateway"],
         "delegated child should persist its complete dispatch-bound lineage"
     );
     assert_eq!(
         child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("task_definition"))
-            .and_then(serde_json::Value::as_str),
+            .dispatch_bounds
+            .task_definition_id
+            .as_deref(),
         Some("strict-review"),
         "delegated child should persist its task definition for later turns"
     );
@@ -14351,13 +14367,16 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
-        .create_session(NewSession {
-            agent_id: "agent-a".into(),
-            metadata: Some(serde_json::json!({
-                WORKFLOW_CALL_TOOLS_METADATA_KEY: ["delegate"],
-            })),
-            ..new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            NewSession {
+                agent_id: "agent-a".into(),
+                ..new_session(topic.id)
+            },
+            swage_storage::SessionDispatchBounds {
+                tools: Some(vec!["delegate".into()]),
+                ..Default::default()
+            },
+        )
         .await
         .expect("create workflow worker session");
     let root_thread = ThreadStore::create(
@@ -14459,11 +14478,8 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
         .next()
         .expect("delegated child session");
     assert_eq!(
-        child_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(WORKFLOW_CALL_TOOLS_METADATA_KEY)),
-        Some(&serde_json::json!(["delegate"])),
+        child_session.dispatch_bounds.tools,
+        Some(vec!["delegate".into()]),
         "the delegated session must persist its caller's workflow tool bound"
     );
 
@@ -14627,6 +14643,12 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         })
         .await
         .expect("store task permission overlay");
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref()).replace(vec![
+        "dispatch_bound_agent_ids".into(),
+        "dispatch_bound_task_definition_ids".into(),
+        "gateway".into(),
+        "delegation-only".into(),
+    ]);
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -14739,12 +14761,12 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         .next()
         .expect("nested child session");
     assert_eq!(
-        nested_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(DISPATCH_BOUND_TASK_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![serde_json::Value::String("delegation-only".into())]),
+        nested_session.dispatch_bounds.agent_ids,
+        ["gateway", "agent-b"]
+    );
+    assert_eq!(
+        nested_session.dispatch_bounds.task_definition_ids,
+        ["delegation-only"],
         "the sender's task overlay must become a durable descendant bound"
     );
     let nested_thread = storage
@@ -16780,9 +16802,16 @@ async fn session_prompt_variants_are_recorded_at_the_start_of_the_first_turn() {
         })
         .await
         .unwrap();
-    let mut request = new_session(topic.id);
-    request.metadata = Some(serde_json::json!({"task_definition": "session-task"}));
-    let session = storage.create_session(request).await.unwrap();
+    let session = storage
+        .create_session_with_dispatch_bounds(
+            new_session(topic.id),
+            swage_storage::SessionDispatchBounds {
+                task_definition_id: Some("session-task".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     ThreadStore::create(
         storage.as_ref(),
         NewThread {
@@ -23694,7 +23723,11 @@ async fn spawn_fixed_body_endpoint(
 async fn turn_against_single_provider(
     protocol: swage_config::Protocol,
     base_url: &str,
-) -> (TurnState, Vec<String>) {
+) -> (
+    TurnState,
+    Vec<String>,
+    swage_protocol::client::context::AssemblyReport,
+) {
     let (storage, session_id) = make_storage_with_session().await;
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(
@@ -23760,7 +23793,163 @@ async fn turn_against_single_provider(
             _ => None,
         })
         .collect();
-    (turn.state, errors)
+    let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    (turn.state, errors, serde_json::from_str(&snapshot).unwrap())
+}
+
+#[tokio::test]
+async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_account() {
+    use axum::{Json, Router, routing::post};
+    use swage_protocol::client::{
+        context::{SuccessionStage, TurnContextResponse},
+        turn_graph::SuccessionAccount,
+    };
+    use swage_provider::{
+        ProviderConfig,
+        responses::ResponsesProvider,
+        retry::{RetryConfig, RetryProvider},
+    };
+    use tower::ServiceExt;
+
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let endpoint = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let sent = sent.clone();
+            async move {
+                assert!(body["stream"] != true);
+                sent.send(body).unwrap();
+                Json(serde_json::json!({
+                    "model": "served-snapshot",
+                    "status": "failed",
+                    "error": {"message": "summary failed upstream"},
+                    "usage": {"input_tokens": 37, "output_tokens": 0},
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.context.compaction_threshold =
+        Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
+    let native = ResponsesProvider::from_config(ProviderConfig::keyless("requested", url));
+    let recording = crate::completion_record::RecordingProvider::new(
+        Arc::new(native),
+        Arc::clone(&state.storage),
+        (*state.secret_manager).clone(),
+    );
+    *state.runtime_provider.write().unwrap() = Arc::new(RetryProvider::new(
+        recording,
+        RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+    ));
+    seed_history(&storage, session_id, 90).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let response = crate::server::build_router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/turns/{}/context", turn.id))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let report: TurnContextResponse = serde_json::from_slice(&bytes).unwrap();
+    let report = report.report;
+    let call = report
+        .compaction_applied
+        .iter()
+        .flat_map(|record| &record.calls)
+        .find(|call| call.stage == SuccessionStage::Summary)
+        .expect("failed summary recorded");
+    let first_sent = requests.try_recv().expect("summary request sent");
+    assert_eq!(call.request.as_ref().unwrap()["body"], first_sent);
+    assert_eq!(call.model, "served-snapshot");
+    assert_eq!((call.input_tokens, call.output_tokens), (Some(37), Some(0)));
+    assert!(
+        call.failure_reason
+            .as_ref()
+            .unwrap()
+            .contains("summary failed upstream")
+    );
+    assert!(matches!(
+        report.turn_graph.unwrap().succession,
+        SuccessionAccount::Configured {
+            served: None,
+            summary_failed: true,
+            ..
+        },
+    ));
+}
+
+#[tokio::test]
+async fn a_responses_failure_before_output_keeps_the_attempts_usage() {
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    let url = spawn_fixed_body_endpoint(
+        "/v1/responses",
+        "text/event-stream",
+        concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"},",
+            "\"usage\":{\"input_tokens\":21,\"output_tokens\":0}}}\n\n"
+        ),
+    )
+    .await;
+    let (state, errors, report) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &url).await;
+    assert_eq!(state, TurnState::Failed, "{errors:?}");
+    let attempts = &report.provider_attempts;
+    let attempt = attempts
+        .iter()
+        .find(|attempt| attempt.outcome == ProviderAttemptOutcome::Failed)
+        .unwrap_or_else(|| panic!("failed attempt missing from {attempts:?}: {errors:?}"));
+    assert_eq!(
+        attempt.usage,
+        Some(swage_core::TokenUsage {
+            input_tokens: 21,
+            output_tokens: 0
+        })
+    );
+    assert!(
+        attempt
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("generation failed")
+    );
 }
 
 #[tokio::test]
@@ -23772,7 +23961,7 @@ async fn html_from_a_chat_completions_endpoint_fails_the_turn_naming_provider_an
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAi, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -23801,7 +23990,7 @@ async fn chat_completions_stream_at_a_responses_endpoint_fails_the_turn_naming_p
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -24504,12 +24693,12 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         crate::error::Path(reply.turn_id.unwrap()),
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        serde_json::to_value(poll).unwrap()["failure_message"],
-        reason
-    );
+    .unwrap();
+    let body = axum::body::to_bytes(poll.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll["failure_message"], reason);
 }
 
 #[tokio::test]
@@ -24878,12 +25067,12 @@ async fn settlement_integrity_failure_keeps_the_live_cause_on_readback() {
         crate::error::Path(turn.id),
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        serde_json::to_value(poll).unwrap()["failure_message"],
-        *reason
-    );
+    .unwrap();
+    let body = axum::body::to_bytes(poll.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll["failure_message"], *reason);
     let history = crate::service::ConversationService::new(
         Arc::clone(&state.storage),
         Arc::clone(&state.topic_store),
@@ -25462,7 +25651,7 @@ fn delegation_answer() -> Vec<StreamChunk> {
     ]
 }
 
-async fn continue_child_after_selection_change(invalid_pin: bool) {
+async fn continue_child_after_selection_change(invalid_pin: bool, registered: Option<&str>) {
     let _home = SwageHomeGuard::isolate();
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
@@ -25508,6 +25697,25 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         config,
     )
     .await;
+    if let Some(value) = registered {
+        let path = state.config_root.join("fixture-credential");
+        std::fs::write(&path, value).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": path,
+        }))
+        .unwrap();
+        crate::handlers::secrets::create_secret(
+            axum::extract::State(state.clone()),
+            crate::error::Json(request),
+        )
+        .await
+        .unwrap();
+    }
     storage
         .upsert_task_definition(swage_storage::NewTaskDefinition {
             id: "retained".into(),
@@ -25640,7 +25848,13 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         );
         drop(requests);
         let children = storage.list_sessions_by_agent_id("a").await.unwrap();
-        assert!(children.iter().any(|child| child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"] == "second"));
+        assert!(
+            children
+                .iter()
+                .filter_map(|child| child.delegated_selection.as_ref())
+                .filter_map(|selection| selection.model.as_ref())
+                .any(|model| model.provider_id == "second")
+        );
     }
     let child = storage
         .list_sessions_by_agent_id("a")
@@ -25648,35 +25862,45 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         .unwrap()
         .into_iter()
         .find(|child| {
-            child.metadata.as_ref().unwrap()["delegated_child_selection"]["model_id"] == "original"
+            child
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| selection.model_id == "original")
         })
         .unwrap();
-    assert_eq!(
-        child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"],
-        "test"
-    );
+    let selection = child.delegated_selection.as_ref().unwrap();
+    let model = selection.model.as_ref().unwrap();
+    assert_eq!(model.provider_id, "test");
+    assert_eq!(model.default_effort, Some(swage_core::Effort::Low));
     let turns = storage.list_by_session(child.id).await.unwrap();
     let turns = storage.list_turns_by_thread(turns[0].id).await.unwrap();
     assert_eq!(turns.len(), 2);
     for turn in turns {
+        assert_eq!(turn.state, TurnState::Completed);
         let snapshot: serde_json::Value =
             serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
         assert_eq!(
             snapshot["selection"]["model_id"], "original",
             "the actual child snapshot carries its fixed selection"
         );
+        assert_eq!(snapshot["selection"]["model"]["default_effort"], "low");
         assert_eq!(snapshot["selection"]["effort"]["requested"], "low");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_retains_model_and_effort_after_configuration_changes() {
-    continue_child_after_selection_change(false).await;
+    continue_child_after_selection_change(false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_continues_under_an_invalid_new_prompt_pin() {
-    continue_child_after_selection_change(true).await;
+    continue_child_after_selection_change(true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_matching_child_effort_preserves_creation_and_continuation() {
+    continue_child_after_selection_change(false, Some("low")).await;
 }
 
 async fn exercise_delegation_bound(
@@ -25940,7 +26164,6 @@ async fn delegated_child_effort_uses_selected_provider() {
         .unwrap()
         .pop()
         .unwrap_or_else(|| panic!("child did not start: {:?}", result.err()));
-    let metadata = child.metadata.unwrap();
     let expected = swage_core::resolve_effort(
         swage_core::Effort::High,
         &swage_provider::openai::OpenAiProvider::from_config(
@@ -25950,8 +26173,8 @@ async fn delegated_child_effort_uses_selected_provider() {
         .unwrap(),
     );
     assert_eq!(
-        metadata["delegated_child_selection"]["effort"],
-        serde_json::to_value(expected).unwrap(),
+        child.delegated_selection.unwrap().effort,
+        Some(expected),
         "retained effort must use the selected child provider adapter"
     );
     let bodies = bodies.lock().unwrap();

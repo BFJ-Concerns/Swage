@@ -1210,6 +1210,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn queued_history_masks_attachment_values_and_preserves_its_shape() {
+        use crate::store::SecretStore;
+        use serde_json::json;
+
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let year = Utc::now().format("%Y").to_string();
+        let image = json!({"kind": "image_url", "url": "https://example.test/private.png"});
+        storage.registered_secret_values().replace(vec![
+            year.clone(),
+            "user".into(),
+            "image_url".into(),
+            image.to_string(),
+        ]);
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attachments: vec![image],
+                ..queued(session_id, thread_id, &format!("user in {year}"))
+            })
+            .await
+            .unwrap();
+
+        let listed = storage.list_queued_turn_inputs(session_id).await.unwrap();
+        assert_eq!(listed[0].origin, MessageOrigin::User);
+        assert_eq!(listed[0].content, "[REDACTED_SECRET] in [REDACTED_SECRET]");
+        assert_eq!(
+            listed[0].attachments,
+            vec![json!({"kind": "image_url", "url": "[REDACTED_SECRET]"})]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_message_keeps_its_attachments_opaquely() {
         let (storage, session_id, thread_id) = session_and_thread().await;
         let image = serde_json::json!({"kind": "image_url", "url": "https://example.test/x.png"});

@@ -1,3 +1,4 @@
+use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
@@ -516,13 +517,13 @@ fn tool_request() -> ToolCompletionRequest {
 }
 
 /// The request document and the usage a non-streamed call reported.
-fn sent_and_usage(reported: Mutex<Vec<StreamChunk>>) -> (Option<Value>, Option<TokenUsage>) {
+fn sent_and_usage(reported: Mutex<Vec<CallObservation>>) -> (Option<Value>, Option<TokenUsage>) {
     let mut sent = None;
     let mut usage = None;
     for chunk in reported.into_inner().unwrap() {
         match chunk {
-            StreamChunk::ProviderRequestSent { request } => sent = Some(request),
-            StreamChunk::Usage(reported) => usage = Some(reported),
+            CallObservation::RequestSent { request, .. } => sent = Some(request),
+            CallObservation::Usage(reported) => usage = Some(reported),
             other => panic!("a non-streamed call reports only its body and usage: {other:?}"),
         }
     }

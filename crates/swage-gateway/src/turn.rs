@@ -294,12 +294,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         }
     };
 
-    if session
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("task_definition"))
-        .and_then(serde_json::Value::as_str)
-        .is_some()
+    if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(
             state,
             &config.experimentation,
@@ -918,8 +913,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 ),
             ))
             .await;
-            let served = succession_ran(&output.report.compaction_applied)
-                .then(|| succession_summariser.clone());
+            let records = &output.report.compaction_applied;
+            let served = succession_ran(records).then(|| succession_summariser.clone());
+            let summary_failed = records.iter().any(|record| {
+                record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
+                    && record.failure_reason.is_some()
+                    && record.calls.iter().any(|call| {
+                        call.stage == swage_protocol::client::context::SuccessionStage::Summary
+                    })
+            });
             (
                 output,
                 SuccessionAccount::Configured {
@@ -927,6 +929,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
                     summariser: succession_summariser,
                     served,
                     fallback: succession_fallback,
+                    summary_failed,
                 },
             )
         }

@@ -78,3 +78,14 @@ pub struct ProviderCaptureError {
 pub enum ProviderCaptureErrorKind {
     SecretRedactionUnavailable,
 }
+
+/// The request envelope Swage records for a translated endpoint. Only the
+/// body is supplied by the translator, and it stays in the endpoint's format.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TranslatedRequestEnvelope {
+    pub provider: String,
+    pub model_id: String,
+    pub stream: bool,
+    #[ts(type = "unknown")]
+    pub body: serde_json::Value,
+}

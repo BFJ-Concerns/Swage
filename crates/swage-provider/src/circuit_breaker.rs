@@ -16,7 +16,7 @@ use swage_core::{
     ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
 };
 
-use crate::provider::LlmProvider;
+use crate::provider::{CallReport, LlmProvider};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -272,6 +272,14 @@ impl LlmProvider for CircuitBreakerProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
         if !self
             .state
             .lock()
@@ -280,7 +288,7 @@ impl LlmProvider for CircuitBreakerProvider {
         {
             return Err(circuit_open_error());
         }
-        match self.inner.complete(request).await {
+        match self.inner.complete_reporting(request, report).await {
             Ok(resp) => {
                 self.state
                     .lock()
@@ -302,6 +310,14 @@ impl LlmProvider for CircuitBreakerProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
         if !self
             .state
             .lock()
@@ -310,7 +326,11 @@ impl LlmProvider for CircuitBreakerProvider {
         {
             return Err(circuit_open_error());
         }
-        match self.inner.complete_with_tools(request).await {
+        match self
+            .inner
+            .complete_with_tools_reporting(request, report)
+            .await
+        {
             Ok(resp) => {
                 self.state
                     .lock()
