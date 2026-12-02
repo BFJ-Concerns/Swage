@@ -1349,10 +1349,16 @@ names `turn_id`, and the person answers it through the same decision
 routes, with the same remembered scopes. The call runs once allowed; a
 decline fails it, and so does a timer that runs out under the `reject`
 policy. Under the `interrupt` policy a timer that runs out ends the whole
-action: no later call of it runs, and it is recorded `interrupted`. The
+action: the handler is stopped where it is, even one that caught the
+failed call, a Python program it is running is ended with it, nothing
+more reaches the model, and the action is recorded `interrupted`. Stopping
+the gateway ends a running action the same way, a question it is waiting
+on included, and the gateway exits once its account is written. The
 action runs to its end even if the request that started it goes, such as
 the page being reloaded while its question waits, and its outcome is
-still recorded. An answer already remembered for
+still recorded. A question the action asks waits beside any turn of the
+conversation: it does not hold the turn, and the questions still waiting
+are offered again whenever the conversation reconnects. An answer already remembered for
 the conversation, its topic or everywhere is taken without asking; a
 remembered location is weighed as for a turn, so an answer for a
 directory never opens a protected place inside it, such as Swage's own
