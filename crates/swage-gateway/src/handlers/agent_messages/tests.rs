@@ -812,6 +812,7 @@ async fn external_delegate_served_by(
                 api_key_env: None,
                 base_url: Some(base_url),
                 command: None,
+                adapter: None,
                 state_dir: None,
                 plaintext_credentials: Default::default(),
             },
