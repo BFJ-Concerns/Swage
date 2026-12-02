@@ -83,6 +83,20 @@ pub struct TurnPollResponse {
     pub execution_isolation: Option<TurnIsolationView>,
 }
 
+/// Filters for the turns listed in a conversation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct TurnListQuery {
+    pub thread_id: Option<Uuid>,
+    pub state: Option<String>,
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TurnListResponse {
+    pub turns: Vec<TurnPollResponse>,
+}
+
 /// A turn's execution isolation: sandboxed on the host, unsandboxed because
 /// the configuration switched the sandbox off, or degraded for a stated
 /// reason.

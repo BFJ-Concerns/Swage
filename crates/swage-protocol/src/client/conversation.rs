@@ -463,3 +463,13 @@ pub struct RecentSessionsEntry {
 pub struct RecentSessionsResponse {
     pub entries: Vec<RecentSessionsEntry>,
 }
+
+/// Filters for the recent-sessions list across topics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct RecentSessionsQuery {
+    pub topic_id: Option<Uuid>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub archived: bool,
+}

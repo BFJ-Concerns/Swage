@@ -10,29 +10,7 @@
 -->
 <script lang="ts">
   import type { StepFiller } from "../protocol/StepFiller";
-  import type { HookAttachment } from "../protocol/HookAttachment";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
-  // The report's `turn_graph` is the coordinator's account of the revision
-  // the turn ran under and what served each slot and point; its shape is
-  // the coordinator's JSON (crates/swage-gateway/src/turn.rs), read here
-  // by name.
-  interface TurnGraphAccount {
-    revision: number;
-    context_program: { filler: StepFiller; served: string; fallback: string | null };
-    // A revision without the succession step records only that it was
-    // removed.
-    succession:
-      | { removed: true }
-      | {
-          removed?: undefined;
-          filler: StepFiller;
-          summariser: string;
-          served: string | null;
-          fallback: string | null;
-        };
-    hooks: { attached: HookAttachment[]; skipped: HookAttachment[] };
-    branches: string[];
-  }
   import {
     fetchTurnContext,
     type TurnContextReport,
@@ -165,9 +143,7 @@
   // (or the last request tried when the whole round failed).
   const fullRequests = $derived(Array.from(new Map(requests.map(request => [request.round, request])).values()));
   const totalTokens = $derived(report?.total_tokens ?? 0);
-  const turnGraph = $derived(
-    (report?.turn_graph as TurnGraphAccount | undefined) ?? null,
-  );
+  const turnGraph = $derived(report?.turn_graph);
 
   function fillerLabel(filler: StepFiller): string {
     switch (filler.kind) {
@@ -335,7 +311,7 @@
               : ""}
           </li>
           <li>
-            {#if turnGraph.succession.removed}
+            {#if "removed" in turnGraph.succession}
               succession: removed in this revision; not run
             {:else}
               succession: {fillerLabel(turnGraph.succession.filler)}; {turnGraph.succession.served

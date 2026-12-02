@@ -8,26 +8,7 @@
 //! say where the number came from. A model no source declares resolves to
 //! nothing, and the adapter chooses what to send on the wire.
 
-use serde::{Deserialize, Serialize};
-
-/// Where a resolved output limit came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputLimitSource {
-    /// The request's own value: a generation preset, or a bounded job's cap.
-    Caller,
-    /// The catalogue entry's `capabilities.output_limit`.
-    Catalogue,
-    /// The provider adapter's account of the model's documented limit.
-    Adapter,
-}
-
-/// The output limit a request carries, and where it came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedOutputLimit {
-    pub tokens: u32,
-    pub source: OutputLimitSource,
-}
+pub use swage_protocol::provider::{OutputLimitSource, ResolvedOutputLimit};
 
 /// Resolve the output limit a request carries: the caller's value, else the
 /// catalogue's declaration, else the adapter's account; `None` when no

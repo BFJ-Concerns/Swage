@@ -920,21 +920,6 @@ pub struct TurnHooks {
     pub skipped: Vec<HookAttachment>,
 }
 
-/// What a turn reports of its hooks: every attachment that served and every
-/// one skipped, across the points it resolved.
-#[derive(Default, Debug, Clone)]
-pub struct TurnHookAccount {
-    pub attached: Vec<HookAttachment>,
-    pub skipped: Vec<HookAttachment>,
-}
-
-impl TurnHookAccount {
-    pub fn note(&mut self, hooks: &TurnHooks) {
-        self.attached.extend(hooks.serving.iter().cloned());
-        self.skipped.extend(hooks.skipped.iter().cloned());
-    }
-}
-
 /// The hooks `graph` attaches at `point`, for a session in `topic_id`.
 pub fn hooks_for_turn(
     state: &AppState,

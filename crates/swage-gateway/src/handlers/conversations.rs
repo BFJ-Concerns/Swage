@@ -8,7 +8,6 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use swage_core::GatewayError;
@@ -18,19 +17,14 @@ use crate::{
     error::{ApiError, Json, Path},
     service::{
         ConversationBranchListResponse, ConversationDetail, ConversationResponse,
-        ConversationService, ConversationSummary, ConversationThreadDetail,
-        CreateConversationBranchRequest,
+        ConversationService, ConversationThreadDetail, CreateConversationBranchRequest,
     },
     state::AppState,
 };
 
-pub use swage_protocol::client::conversation::CreateConversationRequest;
-
-/// Top-level response body for the list-conversations endpoint.
-#[derive(Debug, Serialize)]
-pub struct ConversationListResponse {
-    pub conversations: Vec<ConversationSummary>,
-}
+pub use swage_protocol::client::conversation::{
+    ConversationListResponse, CreateConversationRequest, RecentSessionsQuery,
+};
 
 /// `POST /api/conversations` — create a new conversation.
 ///
@@ -59,16 +53,6 @@ pub async fn list_conversations(
         .with_config(config, state.config_root);
     let conversations = svc.list_conversations().await?;
     Ok(Json(ConversationListResponse { conversations }))
-}
-
-/// Query parameters for the recent-sessions list.
-#[derive(Debug, Default, Deserialize)]
-pub struct RecentSessionsQuery {
-    /// Narrow to one topic's sessions; absent lists every scope.
-    pub topic_id: Option<Uuid>,
-    /// List the archived sessions instead of the live ones.
-    #[serde(default)]
-    pub archived: bool,
 }
 
 /// `GET /api/sessions` — the recent-sessions list across every scope.

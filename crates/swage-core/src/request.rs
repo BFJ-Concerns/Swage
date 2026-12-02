@@ -9,7 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use swage_protocol::provider::{FinishReason, TokenUsage};
+pub use swage_protocol::provider::{
+    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenUsage,
+};
 
 use crate::message::ChatMessage;
 use crate::tool::{ToolCall, ToolDefinition};
@@ -99,29 +101,6 @@ impl LlmRequestBuilder {
             tools: self.tools,
         }
     }
-}
-
-/// Content-free evidence describing one provider streaming response.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ProviderResponseWitness {
-    pub http_status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_event: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_reason: Option<String>,
-    pub usage: Option<TokenUsage>,
-    #[serde(default)]
-    pub content_blocks: Vec<ProviderContentBlockWitness>,
-}
-
-/// Shape and size of provider content blocks without retaining their content.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderContentBlockWitness {
-    pub block_type: String,
-    pub count: u32,
-    pub bytes: u64,
 }
 
 /// Complete response from an LLM provider.
