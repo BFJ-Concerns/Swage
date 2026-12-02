@@ -1413,6 +1413,35 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("Saved automatically");
   });
 
+  it("refuses an image scheme beside its field and still saves another field", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
+    await flushUi();
+    const schemes = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Accepted image reference schemes"]')!;
+    schemes.value = "https:\ndata";
+    schemes.dispatchEvent(new Event("input", { bubbles: true }));
+    const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
+    idle.value = "27";
+    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.memory?.curator_idle_minutes).toBe(27);
+    expect(payload.attachments?.accepted_schemes).toEqual(emptySettings().attachments.accepted_schemes);
+    expect(schemes.closest(".field")?.querySelector('[role="alert"]')?.textContent)
+      .toContain("Image reference schemes cannot include “https:”");
+  });
+
+  it("holds a Tool bundles draft the gateway would refuse for a blank entry", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
+    await flushUi();
+    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
+    editor.value = '{"example":[""]}';
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(editor.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Tool bundle entries must not be empty.");
+  });
+
   it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();

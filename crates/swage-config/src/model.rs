@@ -967,11 +967,10 @@ pub struct ResolvedConfig {
     pub communication: CommunicationConfig,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
-    /// The declared runtime sections: `[judge]`, `[memory]` and `[sessions]`.
+    /// The declared runtime sections: `[attachments]`, `[judge]`, `[memory]`
+    /// and `[sessions]`.
     #[serde(flatten)]
     pub runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
-    /// Image reference schemes admitted before provider capability checks.
-    pub attachments: AttachmentsConfig,
     /// Model routes for transcription and speech synthesis.
     pub voice: VoiceConfig,
     /// Named generation parameter presets available to model entries.

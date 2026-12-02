@@ -151,7 +151,6 @@ fn settings_from_config(
         observability: config.observability.clone(),
         communication: try_wire_from_config(config.communication)?,
         runtime: config.runtime,
-        attachments: config.attachments,
         voice: try_wire_from_config(config.voice)?,
         restart_required,
         can_restart,
@@ -230,7 +229,6 @@ pub async fn save_settings(
         observability,
         communication,
         runtime,
-        attachments,
         voice,
     } = request;
 
@@ -315,7 +313,6 @@ pub async fn save_settings(
             pricing: pricing.clone(),
             observability: observability.clone(),
             communication: communication.clone(),
-            attachments: attachments.clone(),
             voice: voice.clone(),
         },
     )?;
@@ -400,7 +397,6 @@ pub async fn save_settings(
     runtime_config.communication =
         communication.unwrap_or_else(|| runtime_config.communication.clone());
     runtime.apply(&mut runtime_config.runtime);
-    runtime_config.attachments = attachments.unwrap_or_else(|| runtime_config.attachments.clone());
     runtime_config.voice = voice.unwrap_or_else(|| runtime_config.voice.clone());
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
@@ -704,7 +700,6 @@ fn settings_response_from_saved_config(
         observability: wire_from_config(active_config.observability),
         communication: wire_from_config(active_config.communication),
         runtime: active_config.runtime,
-        attachments: active_config.attachments,
         voice: wire_from_config(active_config.voice),
         restart_required: true,
         can_restart: state.managed_gateway,
@@ -904,7 +899,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     if !problems.is_empty() {
         return Err(ApiError::validation(problems.join("; ")));
     }
-    refuse_declared_section_problems(request.attachments.as_ref())?;
     if let Some(voice) = &request.voice
         && [&voice.transcription_model, &voice.speech_model]
             .into_iter()
@@ -919,26 +913,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
     Ok(())
 }
 
-/// A declared section's values are refused by the rule its declaration
-/// carries, named by field, so the settings API and the config file agree.
-fn refuse_declared_section_problems<S>(section: Option<&S>) -> Result<(), ApiError>
-where
-    S: swage_protocol::client::settings_section::SettingsSection,
-{
-    let Some(section) = section else {
-        return Ok(());
-    };
-    let problems: Vec<String> = section
-        .problems()
-        .into_iter()
-        .map(|problem| format!("{}.{}: {}", S::SCHEMA.name, problem.field, problem.message))
-        .collect();
-    if problems.is_empty() {
-        return Ok(());
-    }
-    Err(ApiError::validation(problems.join("; ")))
-}
-
 /// Sections with individual conversions between the general save and the file layer.
 /// Collected sections use `RuntimeSettingsUpdate::write_to`.
 #[derive(Debug, Clone, Default)]
@@ -950,7 +924,6 @@ struct RuntimeSectionUpdates {
     pricing: Option<swage_config::PricingConfig>,
     observability: Option<swage_config::ObservabilityConfig>,
     communication: Option<swage_config::CommunicationConfig>,
-    attachments: Option<swage_config::AttachmentsConfig>,
     voice: Option<swage_config::VoiceConfig>,
 }
 
@@ -966,13 +939,8 @@ fn apply_runtime_settings_to_partial(
         pricing,
         observability,
         communication,
-        attachments,
         voice,
     } = updates;
-    // A declared section's partial is its own `From`: no field is restated.
-    if let Some(attachments) = attachments {
-        partial.attachments = Some(attachments.into());
-    }
     if let Some(voice) = voice {
         partial.voice = Some(swage_config::merge::PartialVoiceConfig {
             transcription_model: voice.transcription_model,
@@ -2575,7 +2543,6 @@ mod tests {
             observability: None,
             communication: None,
             runtime: Default::default(),
-            attachments: None,
             voice: None,
         };
 
@@ -2789,7 +2756,6 @@ mod tests {
             observability: None,
             communication: None,
             runtime: Default::default(),
-            attachments: None,
             voice,
         }
     }
@@ -3071,7 +3037,6 @@ mod tests {
             observability: None,
             communication: None,
             runtime: Default::default(),
-            attachments: None,
             voice: None,
         };
         save_settings(&state, request)
@@ -3189,7 +3154,6 @@ mod tests {
             observability: None,
             communication: None,
             runtime: Default::default(),
-            attachments: None,
             voice: None,
         };
 
@@ -3351,7 +3315,6 @@ mod tests {
             observability: Some(wire_from_config(observability)),
             communication: Some(wire_from_config(communication.clone())),
             runtime: Default::default(),
-            attachments: None,
             voice: None,
         };
 
@@ -3396,7 +3359,6 @@ mod tests {
             observability: None,
             communication: None,
             runtime: Default::default(),
-            attachments: None,
             voice: None,
         };
 
@@ -3495,7 +3457,6 @@ mod tests {
             observability: None,
             communication: None,
             runtime: Default::default(),
-            attachments: None,
             voice: None,
         };
         validate_settings_request(&request).expect("an empty preset the loader takes saves back");
@@ -3588,17 +3549,21 @@ mod tests {
             load_settings(&state)
                 .await
                 .unwrap()
+                .runtime
                 .attachments
                 .accepted_schemes,
             ["https", "data"]
         );
         let mut request = voice_settings_request(None);
-        request.attachments = Some(swage_config::AttachmentsConfig {
+        request.runtime.attachments = Some(swage_config::AttachmentsConfig {
             accepted_schemes: vec!["http".into()],
         });
         let response = save_settings(&state, request.clone()).await.unwrap();
-        assert_eq!(response.attachments.accepted_schemes, ["http"]);
-        assert_eq!(state.active_config().attachments.accepted_schemes, ["http"]);
+        assert_eq!(response.runtime.attachments.accepted_schemes, ["http"]);
+        assert_eq!(
+            state.active_config().runtime.attachments.accepted_schemes,
+            ["http"]
+        );
         assert!(!state.restart_required());
         let reloaded = swage_config::load_resolved_config_from(
             &state.config_root,
@@ -3606,20 +3571,20 @@ mod tests {
             "default",
         )
         .unwrap();
-        assert_eq!(reloaded.attachments.accepted_schemes, ["http"]);
+        assert_eq!(reloaded.runtime.attachments.accepted_schemes, ["http"]);
         // Exercise the gate with the running setting, rather than only its saved representation.
         crate::turn::check_attachment_support(
             &crate::capabilities::WorkflowCapabilities::for_protocol(
                 swage_config::Protocol::OpenAi,
             ),
-            &state.active_config().attachments,
+            &state.active_config().runtime.attachments,
             &[swage_protocol::client::turn::MessageAttachment::ImageUrl {
                 url: "http://example.test/a.png".into(),
             }],
         )
         .unwrap();
         for invalid in [vec![], vec!["https:".into()]] {
-            request.attachments = Some(swage_config::AttachmentsConfig {
+            request.runtime.attachments = Some(swage_config::AttachmentsConfig {
                 accepted_schemes: invalid,
             });
             let error = save_settings(&state, request.clone())
@@ -3629,14 +3594,17 @@ mod tests {
                 error.to_string().contains("attachments.accepted_schemes"),
                 "{error}"
             );
-            assert_eq!(state.active_config().attachments.accepted_schemes, ["http"]);
+            assert_eq!(
+                state.active_config().runtime.attachments.accepted_schemes,
+                ["http"]
+            );
             let reloaded = swage_config::load_resolved_config_from(
                 &state.config_root,
                 &ScopeLocation::General,
                 "default",
             )
             .unwrap();
-            assert_eq!(reloaded.attachments.accepted_schemes, ["http"]);
+            assert_eq!(reloaded.runtime.attachments.accepted_schemes, ["http"]);
         }
     }
 }

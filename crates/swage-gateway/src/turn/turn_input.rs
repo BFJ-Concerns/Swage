@@ -302,9 +302,11 @@ pub(crate) async fn resolve_turn_model_and_attachments(
     let config = effective_session_config(config, selected_model_id);
     let workflow_capabilities =
         crate::capabilities::WorkflowCapabilities::for_protocol(config.default_provider_protocol());
-    if let Err(refusal) =
-        check_attachment_support(&workflow_capabilities, &config.attachments, attachments)
-    {
+    if let Err(refusal) = check_attachment_support(
+        &workflow_capabilities,
+        &config.runtime.attachments,
+        attachments,
+    ) {
         if let Some(scheme) = &refusal.refused_scheme
             && let Err(error) = state
                 .storage

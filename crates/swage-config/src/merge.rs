@@ -274,7 +274,6 @@ pub struct PartialConfig {
     pub scheduling: Option<PartialSchedulingConfig>,
     #[serde(flatten)]
     pub runtime: PartialRuntimeSettings,
-    pub attachments: Option<PartialAttachmentsConfig>,
     pub voice: Option<PartialVoiceConfig>,
     pub generation: Option<PartialGenerationConfig>,
     pub channels: Option<PartialChannelsConfig>,
@@ -313,7 +312,6 @@ impl From<ResolvedConfig> for PartialConfig {
             communication,
             scheduling,
             runtime,
-            attachments,
             voice,
             generation,
             channels,
@@ -474,7 +472,6 @@ impl From<ResolvedConfig> for PartialConfig {
                 run_history_max_per_schedule: Some(scheduling.run_history_max_per_schedule),
             }),
             runtime: runtime.into(),
-            attachments: Some(attachments.into()),
             voice: Some(PartialVoiceConfig {
                 transcription_model: voice.transcription_model,
                 speech_model: voice.speech_model,
@@ -764,11 +761,6 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
         }),
         scheduling: merge_overlay_section(base.scheduling, overlay.scheduling),
         runtime: base.runtime.overlay(overlay.runtime),
-        attachments: merge_section(
-            base.attachments,
-            overlay.attachments,
-            PartialAttachmentsConfig::overlay,
-        ),
         voice: merge_overlay_section(base.voice, overlay.voice),
         generation: merge_section(base.generation, overlay.generation, |b, o| {
             let mut presets = b.presets.unwrap_or_default();
@@ -1064,7 +1056,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             }
         },
         runtime: partial.runtime.resolve(),
-        attachments: partial.attachments.unwrap_or_default().resolve(),
         voice: {
             let v = partial.voice.unwrap_or_default();
             VoiceConfig {
@@ -2443,6 +2434,7 @@ mod tests {
     fn image_scheme_settings_default_replace_and_round_trip() {
         assert_eq!(
             resolve(PartialConfig::default())
+                .runtime
                 .attachments
                 .accepted_schemes,
             ["https", "data"]
@@ -2452,9 +2444,9 @@ mod tests {
         let overlay: PartialConfig =
             toml::from_str("[attachments]\naccepted_schemes = ['http']").unwrap();
         let resolved = resolve(merge_partial(base, overlay));
-        assert_eq!(resolved.attachments.accepted_schemes, ["http"]);
+        assert_eq!(resolved.runtime.attachments.accepted_schemes, ["http"]);
         let encoded = toml::to_string(&PartialConfig::from(resolved.clone())).unwrap();
         let again = resolve(toml::from_str(&encoded).unwrap());
-        assert_eq!(again.attachments, resolved.attachments);
+        assert_eq!(again.runtime.attachments, resolved.runtime.attachments);
     }
 }

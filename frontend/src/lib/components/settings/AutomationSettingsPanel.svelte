@@ -33,6 +33,10 @@
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(BUNDLES_SHAPE_MESSAGE);
     const bundles: Record<string, string[]> = {};
     for (const [name, tools] of Object.entries(parsed)) { if (!Array.isArray(tools) || tools.some((tool) => typeof tool !== "string")) throw new Error(BUNDLES_SHAPE_MESSAGE); bundles[name] = tools; }
+    // The gateway refuses a blank bundle name or entry and with it the whole
+    // save (`validate_tool_permissions`), so the editor holds such a draft.
+    if (Object.keys(bundles).some((name) => !name.trim())) throw new Error("Tool bundle names must not be empty.");
+    if (Object.values(bundles).some((tools) => tools.some((tool) => !tool.trim()))) throw new Error("Tool bundle entries must not be empty.");
     return bundles;
   }
   // A bundles draft reaches the settings only once it parses; until then the
@@ -68,7 +72,6 @@
 </script>
 
 <RuntimeSettingsFields panel="automation" bind:settings {refusals} />
-<div class="field"><div class="key">{SETTINGS_LABELS["attachments.accepted_schemes"]}<small>Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.</small></div><div class="val"><textarea class="text" rows="3" aria-label="Accepted image reference schemes" value={lines(settings.attachments.accepted_schemes)} oninput={(event) => { settings.attachments.accepted_schemes = parseLines(event.currentTarget.value); changed(); }}></textarea></div></div>
 <div class="field"><div class="key">{SETTINGS_LABELS["tool_runtime.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
   <label><input type="checkbox" aria-label="Enable web search" checked={settings.tool_runtime.search != null} onchange={(event) => {
     settings.tool_runtime.search = event.currentTarget.checked ? { provider_type: "searxng", base_url: "" } : null;

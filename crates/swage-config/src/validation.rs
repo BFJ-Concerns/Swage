@@ -2,7 +2,6 @@ use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::merge::PartialConfig;
 use crate::model::{HierarchyLevel, ResolvedConfig};
 use std::path::Path;
-use swage_protocol::client::settings::{AttachmentsConfig, JudgeConfig, SessionsConfig};
 use swage_protocol::client::settings_section::{
     SettingsProblem, SettingsSection, SettingsSectionSchema,
 };
@@ -49,15 +48,10 @@ where
     }
 }
 
-/// Include the collected runtime sections alongside the standalone declarations.
+/// Every section collected in the runtime settings declaration.
 macro_rules! declared_sections {
     ($($section:ty),+) => {
-        &[
-            $(&Declared::<$section>(std::marker::PhantomData),)+
-            &Declared::<SessionsConfig>(std::marker::PhantomData),
-            &Declared::<JudgeConfig>(std::marker::PhantomData),
-            &Declared::<AttachmentsConfig>(std::marker::PhantomData),
-        ]
+        &[$(&Declared::<$section>(std::marker::PhantomData),)+]
     };
 }
 const DECLARED_SECTIONS: &[&dyn DeclaredSection] =

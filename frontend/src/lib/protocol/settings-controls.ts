@@ -2,6 +2,33 @@
 export const settingsControls = [
   {
     "fields": {
+      "accepted_schemes": {
+        "default": [
+          "https",
+          "data"
+        ],
+        "description": "Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
+        "items": {
+          "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$",
+          "type": "string"
+        },
+        "minItems": 1,
+        "title": "Image reference schemes",
+        "type": "array",
+        "x-input-label": "Accepted image reference schemes",
+        "x-item-rule": "a letter followed by letters, digits, +, - or . (without a colon)",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
+      }
+    },
+    "panel": "automation",
+    "section": "attachments"
+  },
+  {
+    "fields": {
       "model": {
         "default": "",
         "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",

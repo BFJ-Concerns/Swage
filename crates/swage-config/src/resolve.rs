@@ -826,7 +826,7 @@ api_key = "x"
         .unwrap();
 
         let first = overlay_scope_layers(running.clone(), tmp.path(), &scope, "bot").unwrap();
-        assert_eq!(first.attachments.accepted_schemes, ["http"]);
+        assert_eq!(first.runtime.attachments.accepted_schemes, ["http"]);
         assert_eq!(
             first.instruction_sources,
             [HierarchyLevel::Global, HierarchyLevel::Topic]
@@ -842,7 +842,7 @@ api_key = "x"
         .unwrap();
         fs::write(topic_instructions.join("topic.md"), "UPDATED_TOPIC_RULES").unwrap();
         let next = overlay_scope_layers(running, tmp.path(), &scope, "bot").unwrap();
-        assert_eq!(next.attachments.accepted_schemes, ["data"]);
+        assert_eq!(next.runtime.attachments.accepted_schemes, ["data"]);
         assert!(next.instructions.contains("UPDATED_TOPIC_RULES"));
         assert_eq!(next.instruction_sources, first.instruction_sources);
     }

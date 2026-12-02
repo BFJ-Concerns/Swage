@@ -14,7 +14,11 @@
     control.panel === panel && control.schema["x-settings-levels"].includes("Global"),
   ));
 
-  function change({ section, name }: typeof runtimeControls[number], value: string | number) {
+  // A list field is edited one entry per line; blank lines are not entries.
+  function lines(value: unknown): string { return Array.isArray(value) ? value.join("\n") : ""; }
+  function entries(text: string): string[] { return text.split("\n").map((line) => line.trim()).filter(Boolean); }
+
+  function change({ section, name }: typeof runtimeControls[number], value: string | number | string[]) {
     settings = { ...settings, [section]: { ...settings[section], [name]: value } };
   }
 </script>
@@ -40,6 +44,12 @@
           min={schema.minimum} max={schema.maximum} step="1" placeholder={String(schema.default)}
           oninput={(event) => change(control, event.currentTarget.valueAsNumber)}
         />
+      {:else if schema.type === "array"}
+        <textarea id={fieldId} class="text" rows="3"
+          aria-label={schema["x-input-label"] ?? schema.title}
+          aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
+          value={lines(value)} oninput={(event) => change(control, entries(event.currentTarget.value))}
+        ></textarea>
       {:else if schema.enum}
         <select id={fieldId} class="text" aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}

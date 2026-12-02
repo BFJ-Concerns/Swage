@@ -170,7 +170,8 @@ macro_rules! settings_section {
                         $(, choices: $choices:expr)?
                         $(, input_label: $input:literal)?
                         $(, quantity: $quantity:literal)?
-                        $(, unit: $unit:literal)? $(,)? })?
+                        $(, unit: $unit:literal)?
+                        $(, item_rule: $item_rule:literal)? $(,)? })?
             ),+ $(,)?
         }
         $(problems($this:ident) $problems:block)?
@@ -191,6 +192,7 @@ macro_rules! settings_section {
                     $(, "x-input-label" = $input)?
                     $(, "x-quantity" = $quantity)?
                     $(, "x-unit" = $unit)?
+                    $(, "x-item-rule" = $item_rule)?
                 ))]
                 $(#[schemars(range(min = $min, max = $max))])?
                 $(#[schemars(range(min = $floor))])?

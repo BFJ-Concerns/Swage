@@ -10,12 +10,15 @@ interface FieldLabels {
   "x-quantity"?: string;
   /** What one step of a whole-number field counts, such as "days". */
   "x-unit"?: string;
+  /** What each entry of a list field must be, in words, for its refusal. */
+  "x-item-rule"?: string;
   "x-settings-levels": readonly string[];
 }
 
 type Field = FieldLabels & (
   | { type: "integer"; minimum: number; maximum?: number; default: number }
   | { type: "string"; enum?: readonly string[]; default: string }
+  | { type: "array"; items: { type: "string"; pattern?: string }; minItems?: number; default: readonly string[] }
 );
 
 export const runtimeControls = settingsControls.flatMap(({ section, panel, fields }) =>
@@ -40,6 +43,16 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
         refusals[path] = maximum == null
           ? `${quantity} must be a whole number${unit} of at least ${minimum}.`
           : `${quantity} must be a whole number${unit} from ${minimum} to ${maximum}.`;
+      }
+    } else if (schema.type === "array") {
+      const entries = Array.isArray(value) ? value : [];
+      const pattern = schema.items.pattern ? new RegExp(schema.items.pattern) : null;
+      const refused = entries.find((entry) => typeof entry !== "string" || (pattern && !pattern.test(entry)));
+      if (entries.length < (schema.minItems ?? 0)) {
+        refusals[path] = `${schema.title} needs at least ${schema.minItems} ${schema.minItems === 1 ? "entry" : "entries"}.`;
+      } else if (refused !== undefined) {
+        const rule = schema["x-item-rule"] ? `: use ${schema["x-item-rule"]}` : "";
+        refusals[path] = `${schema.title} cannot include “${String(refused)}”${rule}.`;
       }
     } else if (typeof value !== "string") {
       refusals[path] = `${schema.title} must be text.`;

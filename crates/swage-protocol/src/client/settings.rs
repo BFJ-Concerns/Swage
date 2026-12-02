@@ -7,9 +7,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::settings_section::SettingsProblem;
-use crate::settings_section;
-
 /// Reasoning effort as the user means it: one provider-neutral intent,
 /// ordered lowest to highest, resolved per model against that model's
 /// declared [`EffortCapability`] before anything reaches a provider.
@@ -575,39 +572,11 @@ pub struct CommunicationConfig {
     pub expiry_interval_secs: u64,
 }
 
-settings_section! {
-    /// Admission policy for image references submitted with a turn.
-    section "attachments" as AttachmentsConfig / PartialAttachmentsConfig {
-        /// URI schemes accepted before checking the selected provider's capabilities.
-        accepted_schemes: Vec<String> = vec!["https".into(), "data".into()],
-    }
-    problems(section) {
-        let mut problems = Vec::new();
-        if section.accepted_schemes.is_empty() {
-            problems.push(SettingsProblem {
-                field: "accepted_schemes",
-                message: "at least one image reference scheme is required".into(),
-            });
-        }
-        for scheme in &section.accepted_schemes {
-            let mut bytes = scheme.bytes();
-            if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
-                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-            {
-                problems.push(SettingsProblem {
-                    field: "accepted_schemes",
-                    message: format!("invalid URI scheme `{scheme}`: use a letter followed by letters, digits, +, - or . (without a colon)"),
-                });
-            }
-        }
-        problems
-    }
-}
-
 pub use super::runtime_settings::{
-    JudgeConfig, MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, MemoryConfig,
-    PartialJudgeConfig, PartialMemoryConfig, PartialSessionsConfig, RuntimeSettings,
-    RuntimeSettingsUpdate, SessionsConfig,
+    ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, JudgeConfig, MAX_ARCHIVE_AFTER_DAYS,
+    MAX_CURATOR_IDLE_MINUTES, MemoryConfig, PartialAttachmentsConfig, PartialJudgeConfig,
+    PartialMemoryConfig, PartialSessionsConfig, RuntimeSettings, RuntimeSettingsUpdate,
+    SessionsConfig,
 };
 
 /// Model routes for voice, served by the default provider's endpoint. An
@@ -644,7 +613,6 @@ pub struct SettingsResponse {
     pub communication: CommunicationConfig,
     #[serde(flatten)]
     pub runtime: RuntimeSettings,
-    pub attachments: AttachmentsConfig,
     pub voice: VoiceConfig,
     pub restart_required: bool,
     pub can_restart: bool,
@@ -700,9 +668,6 @@ pub struct SaveSettingsRequest {
     pub communication: Option<CommunicationConfig>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub attachments: Option<AttachmentsConfig>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub voice: Option<VoiceConfig>,

@@ -281,7 +281,6 @@
       observability: current.observability,
       communication: current.communication,
       ...runtimeSettingsForSave(current, last, refused),
-      attachments: current.attachments,
       voice: current.voice,
     } satisfies SettingsPayload)) as SettingsPayload;
   }

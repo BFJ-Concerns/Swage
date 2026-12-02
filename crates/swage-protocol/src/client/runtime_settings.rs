@@ -5,7 +5,7 @@
 //! full through that route belong here. Specialised save routes can use
 //! `settings_section!` with their own request and admission policy.
 
-use super::settings_section::SettingsSection;
+use super::settings_section::{SettingsProblem, SettingsSection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -108,6 +108,18 @@ pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
 /// The longest archive delay a session list may be set to, in days.
 pub const MAX_ARCHIVE_AFTER_DAYS: u64 = 3650;
 
+/// A URI scheme as an image reference names it, without its colon: a letter,
+/// then letters, digits, `+`, `-` or `.`. The browser checks each entry
+/// against this pattern; [`is_uri_scheme`] is the same rule for the gateway.
+pub const ACCEPTED_SCHEME_PATTERN: &str = "^[A-Za-z][A-Za-z0-9+.-]*$";
+
+/// Whether `scheme` matches [`ACCEPTED_SCHEME_PATTERN`].
+pub fn is_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
 runtime_settings! {
     /// The judging model: who answers for a request a session's grants do
     /// not cover — alone in an unattended turn, and first in an attended one,
@@ -131,6 +143,36 @@ runtime_settings! {
             input_label: "Curate memory after idle minutes",
             quantity: "Memory curation idle minutes",
         },
+    }
+
+    /// Admission policy for image references submitted with a turn.
+    section attachments in "automation" as AttachmentsConfig / PartialAttachmentsConfig {
+        /// Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
+        #[schemars(length(min = 1), inner(regex(pattern = ACCEPTED_SCHEME_PATTERN)))]
+        accepted_schemes: Vec<String> = vec!["https".into(), "data".into()] => {
+            label: "Image reference schemes",
+            levels: [Global, Topic, Agent],
+            input_label: "Accepted image reference schemes",
+            item_rule: "a letter followed by letters, digits, +, - or . (without a colon)",
+        },
+    }
+    problems(section) {
+        let mut problems = Vec::new();
+        if section.accepted_schemes.is_empty() {
+            problems.push(SettingsProblem {
+                field: "accepted_schemes",
+                message: "at least one image reference scheme is required".into(),
+            });
+        }
+        for scheme in &section.accepted_schemes {
+            if !is_uri_scheme(scheme) {
+                problems.push(SettingsProblem {
+                    field: "accepted_schemes",
+                    message: format!("invalid URI scheme `{scheme}`: use a letter followed by letters, digits, +, - or . (without a colon)"),
+                });
+            }
+        }
+        problems
     }
 
     /// Session list housekeeping and delegation bounds.

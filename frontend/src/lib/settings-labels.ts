@@ -5,7 +5,6 @@ const API_KEY_LABEL = "API key";
 
 export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
   ...Object.fromEntries(runtimeControls.map(({ path, schema }) => [path, schema.title])),
-  "attachments.accepted_schemes": "Image reference schemes",
   "default_model": "Default model",
   "tool_runtime.search": "Web search",
   "tool_runtime.search.provider_type": "Provider type (required)",
