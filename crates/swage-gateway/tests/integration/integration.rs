@@ -30,10 +30,10 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     SqliteStorage,
     model::{NewThread, NewTurn, TurnState},
-    store::{ProviderRoundStore, ThreadStore, TurnStore},
+    store::{ProviderRoundStore, SessionStore, ThreadStore, TurnStore},
 };
 
-use crate::support::start_live_server;
+use crate::support::{CapturingProvider, live_http_json, scratch_tempdir, start_live_server};
 
 // ---------------------------------------------------------------------------
 // Mock providers
@@ -281,6 +281,98 @@ async fn ws_recv_until(stream: &mut WsStream, predicate: impl Fn(&Value) -> bool
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_credential_matching_session_effort_keeps_later_turns_usable() {
+    let (provider, requests) = CapturingProvider::repeating(
+        "masking-fixture",
+        vec![
+            StreamChunk::Delta {
+                content: "fixture reply".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(swage_core::FinishReason::Stop),
+            },
+        ],
+    );
+    let (router, addr, storage) = start_test_server(provider).await;
+    let credential_dir = scratch_tempdir();
+    let credential_path = credential_dir.path().join("credential");
+    std::fs::write(&credential_path, "medium").unwrap();
+    let (status, credential) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/secrets",
+        Some(json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": credential_path,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{credential}");
+    let (status, conversation) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/conversations",
+        Some(json!({"effort": "medium"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{conversation}");
+    let id = conversation["id"].as_str().unwrap();
+    let session = storage
+        .get_session(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.metadata.unwrap()["effort"], "medium");
+
+    let (mut writer, mut reader) = connect_ws(addr, id).await;
+    for content in ["first medium value", "second medium value"] {
+        ws_send(
+            &mut writer,
+            json!({"type": "send_message", "content": content}),
+        )
+        .await;
+        let terminal = ws_recv_until(&mut reader, |event| {
+            matches!(
+                event["type"].as_str(),
+                Some("turn_complete" | "turn_failed" | "error")
+            )
+        })
+        .await;
+        assert_eq!(terminal["type"], "turn_complete", "{terminal}");
+    }
+
+    let (status, history) = http(&router, "GET", &format!("/api/conversations/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let contents = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        contents,
+        [
+            "first [REDACTED_SECRET] value",
+            "fixture reply",
+            "second [REDACTED_SECRET] value",
+            "fixture reply"
+        ]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &*requests {
+        assert_eq!(
+            request.effort.as_ref().unwrap().requested,
+            swage_core::Effort::Medium
+        );
+    }
+}
 
 /// Full conversation lifecycle through HTTP and WebSocket.
 ///

@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use swage_core::StorageError;
+use swage_core::{Effort, StorageError, secret_masking::mask_record_text};
 
 use crate::model::{
     NewSession, Session, SessionActivity, SessionListing, SessionOrigin, SessionTurnActivity,
@@ -201,6 +202,45 @@ fn serialise_metadata(
         .transpose()
 }
 
+/// Keep the recognised effort in the host-managed session envelope while
+/// masking the opaque metadata beside it.
+pub(super) fn mask_metadata(json: &mut String, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    let Ok(mut fields) = serde_json::from_str::<Map<String, Value>>(json) else {
+        mask_record_text(json, secrets);
+        return;
+    };
+    let effort = fields
+        .get("effort")
+        .and_then(|value| serde_json::from_value::<Effort>(value.clone()).ok());
+    let whole_record_is_secret = effort.is_some()
+        && secrets.iter().any(|secret| {
+            secret.trim_start().starts_with('{')
+                && serde_json::from_str::<Map<String, Value>>(secret)
+                    .is_ok_and(|document| document == fields)
+        });
+    if effort.is_some() {
+        fields.remove("effort");
+    }
+    if whole_record_is_secret {
+        fields.clear();
+    } else {
+        let mut opaque = serde_json::to_string(&fields).expect("session metadata serialises");
+        if !mask_record_text(&mut opaque, secrets) {
+            return;
+        }
+        // A whole opaque document can be masked as a scalar. The enclosing
+        // session record remains an object so later updates work.
+        fields = serde_json::from_str(&opaque).unwrap_or_default();
+    }
+    if let Some(effort) = effort {
+        fields.insert("effort".into(), Value::String(effort.as_str().into()));
+    }
+    *json = Value::Object(fields).to_string();
+}
+
 // ---------------------------------------------------------------------------
 // SessionStore
 // ---------------------------------------------------------------------------
@@ -232,18 +272,11 @@ impl SessionStore for SqliteStorage {
                 ],
             )?;
 
-            Ok(Session {
-                id,
-                topic_id: session.topic_id,
-                agent_id: session.agent_id,
-                origin: session.origin,
-                metadata: session.metadata,
-                selected_model_id: None,
-                active_workspace_attachment_id: session.active_workspace_attachment_id,
-                archived_at: None,
-                created_at: now,
-                updated_at: now,
-            })
+            conn.query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+                [id.to_string()],
+                row_to_session,
+            )
         })
         .await
     }
@@ -1138,6 +1171,57 @@ mod tests {
 
         let fetched = storage.get_session(session.id).await.unwrap().unwrap();
         assert_eq!(fetched.metadata, Some(metadata));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_writes_keep_typed_effort_and_mask_opaque_metadata() {
+        use crate::store::SecretStore;
+        use serde_json::json;
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let whole_record = json!({"effort": "medium", "opaque": "whole-record-canary"});
+        storage.registered_secret_values().replace(vec![
+            whole_record.to_string(),
+            "medium".into(),
+            "effort".into(),
+            "low".into(),
+        ]);
+
+        let created = storage
+            .create_session(NewSession {
+                metadata: Some(json!({
+                    "effort": "medium",
+                    "opaque": {"effort": "medium", "value": "before medium after"}
+                })),
+                ..new_session(topic_id)
+            })
+            .await
+            .unwrap();
+        let expected = json!({
+            "effort": "medium",
+            "opaque": {"[REDACTED_SECRET]": "[REDACTED_SECRET]", "value": "before [REDACTED_SECRET] after"}
+        });
+        assert_eq!(created.metadata, Some(expected.clone()));
+        assert_eq!(
+            storage
+                .get_session(created.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .metadata,
+            Some(expected)
+        );
+
+        let replaced = storage
+            .set_session_metadata(created.id, Some(whole_record))
+            .await
+            .unwrap();
+        assert_eq!(replaced.metadata, Some(json!({"effort": "medium"})));
+        let updated = storage
+            .set_session_metadata_key(created.id, "effort", json!("low"))
+            .await
+            .unwrap();
+        assert_eq!(updated.metadata, Some(json!({"effort": "low"})));
     }
 
     #[tokio::test(flavor = "multi_thread")]
