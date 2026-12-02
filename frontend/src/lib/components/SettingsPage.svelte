@@ -14,8 +14,8 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
+  import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { runtimeFieldRefusals, runtimeSettingsForSave, searchProviders } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -203,7 +203,7 @@
     // provider is shown beside its field, as the hint covers the blank case.
     const search = current.tools.search;
     if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found["tools.search"] = "Search changes wait until both required fields are filled.";
-    else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found["tools.search"] = found["tools.search.provider_type"] = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
+    else if (search != null && !searchProviders.includes(search.provider_type)) found["tools.search"] = found["tools.search.provider_type"] = `Search changes wait for a supported provider: ${searchProviders.join(", ")}.`;
     return found;
   }
 

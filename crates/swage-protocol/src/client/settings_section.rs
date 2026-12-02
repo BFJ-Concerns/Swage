@@ -331,7 +331,7 @@ macro_rules! settings_section {
             && !$choices.contains(&value.as_str()) {
             $problems.push($crate::client::settings_section::SettingsProblem {
                 field: stringify!($field).into(),
-                message: format!("must be one of {}", $choices.join(", ")),
+                message: format!("must be one of {}, got {}", $choices.join(", "), value),
             });
         }
     };

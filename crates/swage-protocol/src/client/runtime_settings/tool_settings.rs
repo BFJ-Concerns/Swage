@@ -118,19 +118,17 @@ crate::settings_section! {
 crate::settings_section! {
     /// The web search backend. Unset, web search is off.
     section "tools.search" as SearchProviderConfig / PartialSearchProviderConfig {
-        /// Which search backend answers ("searxng").
-        provider_type: String = "searxng".into(),
+        /// Which search backend answers.
+        provider_type: String = "searxng".into() => {
+            label: "Search provider",
+            levels: [Global, Topic, Agent],
+            choices: SUPPORTED_SEARCH_PROVIDERS,
+        },
         /// The backend's endpoint, such as http://localhost:8080.
         base_url: String = String::new(),
     }
     problems(section) {
         let mut problems = Vec::new();
-        if !SUPPORTED_SEARCH_PROVIDERS.contains(&section.provider_type.as_str()) {
-            problems.push(SettingsProblem {
-                field: "provider_type".into(),
-                message: unsupported_search_provider_message(&section.provider_type),
-            });
-        }
         if section.base_url.trim().is_empty() {
             problems.push(SettingsProblem {
                 field: "base_url".into(),

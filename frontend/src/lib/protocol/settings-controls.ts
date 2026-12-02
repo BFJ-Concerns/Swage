@@ -807,8 +807,18 @@ export const settingsControls = [
             "type": "string"
           },
           "provider_type": {
-            "description": "Which search backend answers (\"searxng\").",
-            "type": "string"
+            "default": "searxng",
+            "description": "Which search backend answers.",
+            "enum": [
+              "searxng"
+            ],
+            "title": "Search provider",
+            "type": "string",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           }
         },
         "required": [

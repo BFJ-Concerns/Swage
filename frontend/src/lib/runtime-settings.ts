@@ -68,6 +68,11 @@ export const runtimeControls = generalSections
     })),
   );
 
+/** The search backends the declaration accepts for `tools.search.provider_type`. */
+export const searchProviders: readonly string[] = settingsControls
+  .filter((control): control is Extract<typeof control, { section: "tools" }> => control.section === "tools")
+  .flatMap(({ fields }) => fields.search.properties.provider_type.enum);
+
 export type RuntimeFieldPath = `${keyof RuntimeSettings}.${string}`;
 export type RuntimeRefusals = Partial<Record<RuntimeFieldPath, string>>;
 

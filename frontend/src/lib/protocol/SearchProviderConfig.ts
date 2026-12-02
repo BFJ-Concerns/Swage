@@ -5,7 +5,7 @@
  */
 export type SearchProviderConfig = {
 /**
- * Which search backend answers ("searxng").
+ * Which search backend answers.
  */
 provider_type: string,
 /**

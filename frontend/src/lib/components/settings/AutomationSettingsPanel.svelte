@@ -3,12 +3,11 @@
 
   /** A field whose value the Settings page refuses to send. */
   export type RefusedField = RuntimeFieldPath | "generation_presets";
-  /** The search backends the gateway's web search implements (`SUPPORTED_SEARCH_PROVIDERS`). */
-  export const SUPPORTED_SEARCH_PROVIDERS: readonly string[] = ["searxng"];
 </script>
 
 <script lang="ts">
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
+  import { searchProviders } from "../../runtime-settings";
   import { SETTINGS_LABELS } from "../../settings-labels";
   import type { SettingsResponse } from "../../types";
   // bundlesDraft is Tool bundles text that does not parse: the page holds it
@@ -77,11 +76,11 @@
 <RuntimeSettingsFields panel="automation" bind:settings {refusals} fieldNote={kindTimersNote} />
 <div class="field"><div class="key">{SETTINGS_LABELS["tools.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
   <label><input type="checkbox" aria-label="Enable web search" checked={settings.tools.search != null} onchange={(event) => {
-    settings.tools.search = event.currentTarget.checked ? { provider_type: "searxng", base_url: "" } : null;
+    settings.tools.search = event.currentTarget.checked ? { provider_type: searchProviders[0], base_url: "" } : null;
     changed();
   }}/> Enable web search</label>
   {#if settings.tools.search}
-    <label>{SETTINGS_LABELS["tools.search.provider_type"]}<input type="text" class="text" aria-label="Search provider type" aria-invalid={refusals["tools.search.provider_type"] ? "true" : undefined} bind:value={settings.tools.search.provider_type} oninput={changed} autocomplete="off" placeholder="searxng" required/></label>
+    <label>{SETTINGS_LABELS["tools.search.provider_type"]}<input type="text" class="text" aria-label="Search provider type" aria-invalid={refusals["tools.search.provider_type"] ? "true" : undefined} bind:value={settings.tools.search.provider_type} oninput={changed} autocomplete="off" placeholder={searchProviders[0]} required/></label>
     <small>Supported provider: searxng. Search changes wait until both required fields are filled; other settings save normally.</small>
     <label>{SETTINGS_LABELS["tools.search.base_url"]}<input type="url" class="text" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
     {#if refusals["tools.search.provider_type"]}<small role="alert">{refusals["tools.search.provider_type"]}</small>{/if}
