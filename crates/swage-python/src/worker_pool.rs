@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::worker_host::{PythonWorkerError, PythonWorkerRuntime, ReadyWorker};
@@ -14,6 +14,9 @@ pub struct WorkerPool {
     warm_target: usize,
     spawn_sandboxed: bool,
     state: Mutex<PoolState>,
+    /// Woken whenever a warmed worker is parked in `idle`, so a caller
+    /// waiting for a permit also takes a worker that arrives holding one.
+    parked: Notify,
 }
 
 struct PoolState {
@@ -61,6 +64,7 @@ impl WorkerPool {
                 idle: VecDeque::new(),
                 warming: 0,
             }),
+            parked: Notify::new(),
         });
 
         pool.ensure_warm_workers();
@@ -71,21 +75,33 @@ impl WorkerPool {
         &self.runtime
     }
 
+    /// A host worker: an idle warm one where there is one, otherwise a new
+    /// one once a permit is free. While it waits, a worker that finishes
+    /// warming is taken as soon as it is parked — the permit that worker
+    /// holds would otherwise stay out of reach until its idle time ran out.
     pub async fn acquire(self: &Arc<Self>) -> Result<WorkerLease, PythonWorkerError> {
-        if let Some(idle_worker) = self.take_idle_worker().await {
-            return Ok(WorkerLease {
-                pool: Arc::downgrade(self),
-                worker: Some(idle_worker.worker),
-                permit: Some(idle_worker.permit),
-            });
-        }
-
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| PythonWorkerError::Protocol("worker semaphore closed".into()))?;
+        let permit = loop {
+            // Registered before the idle queue is read, so a worker parked
+            // between the read and the wait still wakes this caller.
+            let parked = self.parked.notified();
+            tokio::pin!(parked);
+            parked.as_mut().enable();
+            if let Some(idle_worker) = self.take_idle_worker().await {
+                return Ok(WorkerLease {
+                    pool: Arc::downgrade(self),
+                    worker: Some(idle_worker.worker),
+                    permit: Some(idle_worker.permit),
+                });
+            }
+            tokio::select! {
+                permit = self.semaphore.clone().acquire_owned() => {
+                    break permit.map_err(|_| {
+                        PythonWorkerError::Protocol("worker semaphore closed".into())
+                    })?;
+                }
+                () = &mut parked => {}
+            }
+        };
         let worker = self
             .runtime
             .spawn_ready_worker(self.spawn_sandboxed)
@@ -196,6 +212,7 @@ impl WorkerPool {
                             expires_at: Instant::now() + pool.idle_ttl,
                         });
                         drop(state);
+                        pool.parked.notify_waiters();
                         pool.schedule_idle_eviction(id);
                     }
                     Err(_) => {
@@ -564,6 +581,7 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
                 ]),
                 warming: 0,
             }),
+            parked: Notify::new(),
         };
 
         let mut acquired_worker = pool
@@ -592,6 +610,95 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
             .await
             .expect("pool acquire should start a host worker when host workers are kept");
 
+        lease.mark_spent().await;
+    }
+
+    /// A caller that arrives while the pool's only permit is warming a
+    /// worker takes that worker once it is ready, rather than waiting on the
+    /// permit the parked worker holds until its idle time runs out.
+    #[tokio::test]
+    async fn caller_arriving_during_warming_takes_the_warmed_worker() {
+        let runtime = Arc::new(
+            PythonWorkerRuntime::new(PythonExecuteToolConfig {
+                warm_target: 1,
+                max_workers: 1,
+                idle_ttl_secs: 60,
+                ..PythonExecuteToolConfig::default()
+            })
+            .unwrap(),
+        );
+        let pool = WorkerPool::new(runtime, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.state.lock().await.warming == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pool starts warming its worker");
+        assert!(pool.state.lock().await.idle.is_empty());
+        assert_eq!(pool.semaphore.available_permits(), 0);
+
+        let lease = tokio::time::timeout(Duration::from_secs(10), pool.acquire())
+            .await
+            .expect("the caller is served by the worker that finished warming")
+            .expect("worker");
+        lease.mark_spent().await;
+    }
+
+    /// The same for a call scoped to a turn's policy: it ends the warmed
+    /// worker for its permit instead of waiting behind it.
+    #[tokio::test]
+    async fn scoped_caller_arriving_during_warming_is_not_held_behind_it() {
+        let runtime = Arc::new(
+            PythonWorkerRuntime::new(PythonExecuteToolConfig {
+                warm_target: 1,
+                max_workers: 1,
+                idle_ttl_secs: 60,
+                ..PythonExecuteToolConfig::default()
+            })
+            .unwrap(),
+        );
+        let pool = WorkerPool::new(runtime, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.state.lock().await.warming == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pool starts warming its worker");
+
+        struct NoEgress;
+        #[async_trait::async_trait]
+        impl swage_sandbox::EgressPolicy for NoEgress {
+            async fn decide(
+                &self,
+                _: &swage_sandbox::EgressRequest,
+            ) -> swage_sandbox::EgressVerdict {
+                swage_sandbox::EgressVerdict::Refused {
+                    reason: "fixture".into(),
+                }
+            }
+        }
+        struct NoRecord;
+        #[async_trait::async_trait]
+        impl swage_sandbox::EgressRecorder for NoRecord {
+            async fn record(&self, _: swage_sandbox::EgressConnection) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let lease = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.acquire_for_turn(
+                None,
+                Some(swage_sandbox::EgressSetup {
+                    policy: Arc::new(NoEgress),
+                    recorder: Arc::new(NoRecord),
+                }),
+            ),
+        )
+        .await
+        .expect("the scoped caller gets the warmed worker's permit")
+        .expect("worker");
         lease.mark_spent().await;
     }
 
