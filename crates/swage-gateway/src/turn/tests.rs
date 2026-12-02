@@ -9444,6 +9444,63 @@ async fn declined_unsandboxed_start_records_its_failure_without_claiming_executi
 }
 
 #[tokio::test]
+async fn an_unanswered_unsandboxed_question_that_expires_is_not_recorded_as_declined() {
+    let mut config = sandboxed_turn_config();
+    config.hitl.timeout = Some(0);
+    config.hitl.timeout_policy = ApprovalTimeoutPolicy::Reject;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("an expired question under the reject policy fails the turn");
+
+    let mut expired = false;
+    while let Ok(event) = rx.try_recv() {
+        expired |= matches!(event, ServerEvent::ApprovalExpired { .. });
+    }
+    assert!(expired, "the question expired unanswered");
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let message = turn.failure_message.unwrap_or_default();
+    assert!(
+        !message.contains("declined"),
+        "nobody declined an unanswered question: {message}"
+    );
+    assert!(message.contains("unanswered"), "{message}");
+    assert!(
+        state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "nothing ran without the sandbox"
+    );
+}
+
+#[tokio::test]
 async fn unattended_sandbox_failure_records_unattended_attendance() {
     let (state, session_id) = make_state_with_session(vec![]).await;
     state.fail_next_dispatcher_builds(1);

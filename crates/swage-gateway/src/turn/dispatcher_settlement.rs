@@ -94,8 +94,9 @@ pub(super) async fn settle_turn_dispatcher(
                 state,
                 &error,
                 execution_context,
-                session_id,
-                prepared_turn_id,
+                Some(session_id),
+                Some(prepared_turn_id),
+                &agent_config.agent_id,
             )
             .await
             {
@@ -148,13 +149,19 @@ pub(super) async fn settle_turn_dispatcher(
                     )
                     .await?;
                 }
-                SandboxDegradationApproval::Rejected => {
+                outcome @ (SandboxDegradationApproval::Rejected
+                | SandboxDegradationApproval::Expired) => {
+                    let why = if outcome == SandboxDegradationApproval::Expired {
+                        "the question whether to run without it expired unanswered"
+                    } else {
+                        "running without the sandbox was declined"
+                    };
                     if let Some(reason) = super::projection::record_failure_explanation(
                         state,
                         session_id,
                         prepared_turn_id,
                         &format!(
-                            "Sandbox setup failed and running without the sandbox was declined; the turn was not executed: {error}"
+                            "Sandbox setup failed and {why}; the turn was not executed: {error}"
                         ),
                     )
                     .await
@@ -169,7 +176,7 @@ pub(super) async fn settle_turn_dispatcher(
                     )
                     .await?;
                     return Err(GatewayError::WebSocketError(format!(
-                        "sandbox setup failed and unsandboxed execution was not approved: {error}"
+                        "sandbox setup failed and {why}: {error}"
                     )));
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
@@ -257,8 +264,9 @@ pub(super) async fn settle_turn_dispatcher(
                 state,
                 &error,
                 execution_context,
-                session_id,
-                prepared_turn_id,
+                Some(session_id),
+                Some(prepared_turn_id),
+                &agent_config.agent_id,
             )
             .await?;
             return Err(GatewayError::WebSocketError(format!(

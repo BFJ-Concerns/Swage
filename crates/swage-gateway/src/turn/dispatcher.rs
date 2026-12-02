@@ -1753,29 +1753,42 @@ pub(crate) async fn record_degraded_execution(
     Ok(())
 }
 
-/// Record in the audit trail that a turn's sandbox could not be set up:
-/// `sandbox_setup_failed` with the error. It claims no execution: a turn the
-/// person then lets run without the sandbox records
-/// `execution_isolation_degraded` when its unsandboxed dispatcher is built,
-/// and one that is refused, rejected or cancelled records nothing more here.
+/// Record in the audit trail that a build's sandbox could not be set up:
+/// `sandbox_setup_failed` with the error and the agent the build was for, on
+/// the turn it was made for — for a delegated child, the sender's — or else
+/// on its session. It claims no execution: a turn the person then lets run
+/// without the sandbox records `execution_isolation_degraded` when its
+/// unsandboxed dispatcher is built, and one that is refused, declined,
+/// expires unanswered or is cancelled records nothing more here.
 pub(crate) async fn record_sandbox_setup_failure(
     state: &AppState,
     error: &swage_core::SandboxError,
     execution_context: &'static str,
-    session_id: Uuid,
-    turn_id: Uuid,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+    agent_id: &str,
 ) -> Result<(), swage_core::GatewayError> {
+    let (entity_kind, entity_id) = turn_id.map_or_else(
+        || {
+            (
+                "session",
+                session_id.map_or_else(|| execution_context.into(), |id| id.to_string()),
+            )
+        },
+        |id| ("turn", id.to_string()),
+    );
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: format!("sandbox-setup-failure-{}", Uuid::new_v4()),
-            session_id: Some(session_id),
-            entity_kind: "turn".into(),
-            entity_id: turn_id.to_string(),
+            session_id,
+            entity_kind: entity_kind.into(),
+            entity_id,
             event_kind: "sandbox_setup_failed".into(),
             summary: "The sandbox could not be set up".into(),
             metadata: serde_json::json!({
                 "execution_context": execution_context,
+                "agent_id": agent_id,
                 "error": error.to_string(),
             }),
         })
@@ -1885,9 +1898,21 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
             }
         }
     };
-    let build = build_gateway_dispatcher(state, request)
-        .await
-        .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))?;
+    let build = match build_gateway_dispatcher(state, request).await {
+        Ok(build) => build,
+        Err(error) => {
+            record_sandbox_setup_failure(
+                state,
+                &error,
+                execution_context,
+                session_id,
+                turn_id,
+                &agent_id,
+            )
+            .await?;
+            return Err(swage_core::GatewayError::ConfigError(error.to_string()));
+        }
+    };
     // The request's turn is the one the audit attributes the build to — for a
     // delegated child, the sender's — so no turn row is stamped here: a turn's
     // own boundary is written where its dispatcher settles for it
@@ -2472,6 +2497,53 @@ mod tests {
                     .as_str()
                     .is_some_and(|reason| reason.starts_with("bubblewrap_unavailable"))
         }));
+    }
+
+    #[tokio::test]
+    async fn a_delegated_build_whose_sandbox_fails_records_the_failed_setup() {
+        let (state, session_id) = make_state_with_session(Vec::new()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_config = AgentConfig::new("delegate")
+            .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+        let config = crate::turn::tests::sandboxed_turn_config();
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let sender_turn = Uuid::new_v4();
+        state.fail_next_dispatcher_builds(1);
+
+        build_gateway_dispatcher_for_unattended_execution(
+            &state,
+            GatewayDispatcherRequest {
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                ws_tx,
+                session_id: Some(session_id),
+                turn_id: Some(sender_turn),
+                call_hook: None,
+            },
+            "delegated turn",
+        )
+        .await
+        .err()
+        .expect("a delegated build whose sandbox fails is refused");
+
+        let events = state.storage.list_audit_events().await.unwrap();
+        let failure = events
+            .iter()
+            .find(|event| event.event_kind == "sandbox_setup_failed")
+            .expect("the failed setup is recorded");
+        assert_eq!(failure.session_id, Some(session_id));
+        assert_eq!(failure.entity_id, sender_turn.to_string());
+        assert_eq!(failure.metadata["execution_context"], "delegated turn");
+        assert_eq!(failure.metadata["agent_id"], "delegate");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.event_kind != "execution_isolation_degraded"),
+            "nothing ran without the sandbox"
+        );
     }
 
     #[tokio::test]
