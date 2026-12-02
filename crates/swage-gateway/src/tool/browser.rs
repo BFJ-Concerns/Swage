@@ -74,11 +74,47 @@ impl Tool for BrowserNavigateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
-        self.decide_site(url, ctx).await?;
-        let observation = self.host.navigate(ctx.session_id(), url).await?;
-        finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
+        let Some(host) = self.decide_site(url, ctx).await? else {
+            let observation = self.host.navigate(ctx.session_id(), url).await?;
+            return finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await;
+        };
+        // Each site the page goes on to — by a redirect, or on load — is
+        // decided as the first was, before any request reaches it.
+        let mut sites = std::collections::HashSet::from([host]);
+        let mut target = url.to_string();
+        for _ in 0..SITE_HOPS {
+            match self
+                .host
+                .navigate_within(ctx.session_id(), &target, Some(sites.clone()))
+                .await?
+            {
+                crate::browser::Navigation::Arrived(observation) => {
+                    return finish_read_call(
+                        self.name(),
+                        ctx,
+                        observation,
+                        BrowserActionKind::Read,
+                    )
+                    .await;
+                }
+                crate::browser::Navigation::Stopped { url, host } => {
+                    self.decide_site(&url, ctx).await?;
+                    sites.insert(host);
+                    target = url;
+                }
+            }
+        }
+        Err(ToolError::ExecutionFailed {
+            name: self.name().into(),
+            message: format!(
+                "the page went on to another site {SITE_HOPS} times without arriving; open the page it should reach directly"
+            ),
+        })
     }
 }
+
+/// How many further sites one navigation may go on to before it is given up.
+const SITE_HOPS: usize = 5;
 
 impl BrowserNavigateTool {
     /// Decide the site a navigation opens under the turn's call policy, as a
@@ -88,21 +124,26 @@ impl BrowserNavigateTool {
     /// keeps the answer at the scope the person gives it; an unrestricted
     /// session, or one that skips questions, opens it and records that; a
     /// read-only or unattended one refuses. Outside a turn there is no
-    /// policy, and only the address's own checks apply.
-    async fn decide_site(&self, url: &str, ctx: &dyn ToolContext) -> Result<(), ToolError> {
+    /// policy, and only the address's own checks apply: `None` says so;
+    /// otherwise the decided host is returned.
+    async fn decide_site(
+        &self,
+        url: &str,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<String>, ToolError> {
         use swage_tool::session_policy::Reach;
         let parsed = crate::browser::parse_browser_url(url)?;
         let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(gateway) = ctx
             .as_any()
             .downcast_ref::<crate::tool_executor::GatewayToolContext>()
         else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(policy) = gateway.call_policy() else {
-            return Ok(());
+            return Ok(None);
         };
         let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
         let subject =
@@ -117,7 +158,7 @@ impl BrowserNavigateTool {
                 _ => false,
             };
         match policy.session.site(&host, policy.attendance, |_| answered) {
-            Reach::Granted(()) => Ok(()),
+            Reach::Granted(()) => Ok(Some(host)),
             Reach::AllowAndRecord((), subject) => {
                 let recorded = match ctx.turn_id() {
                     Some(turn_id) => {
@@ -138,7 +179,7 @@ impl BrowserNavigateTool {
                     None => false,
                 };
                 if recorded {
-                    Ok(())
+                    Ok(Some(host))
                 } else {
                     Err(ToolError::ExecutionFailed {
                         name: self.name().into(),
@@ -157,7 +198,7 @@ impl BrowserNavigateTool {
                     context: None,
                 })
                 .await
-                .map(|_| ()),
+                .map(|_| Some(host)),
             Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
                 name: self.name().into(),
                 message: format!("{reason}: the browser may not open {host}"),
@@ -726,7 +767,7 @@ mod tests {
                 attendance,
                 sandboxed: true,
             }));
-            let result = self.tool.decide_site(url, &ctx).await;
+            let result = self.tool.decide_site(url, &ctx).await.map(drop);
             let asked = person.asked.lock().unwrap().clone();
             (result, asked)
         }

@@ -82,6 +82,95 @@ async fn browser_reads_an_article_without_actionable_refs() {
     );
 }
 
+/// A page may only go on to a site the caller has decided: a redirect from
+/// an allowed host to any other is held before its request is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_to_an_undecided_site_is_stopped_before_it_is_requested() {
+    use std::sync::atomic::AtomicUsize;
+    use swage_gateway::browser::Navigation;
+
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let landed = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counter = Arc::clone(&landed);
+    let app =
+        Router::new()
+            .route(
+                "/away",
+                get(move || async move {
+                    Redirect::temporary(&format!("http://localhost:{port}/landing"))
+                }),
+            )
+            .route(
+                "/landing",
+                get(move || {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Html("<title>Landing</title><main><p>Landed.</p></main>")
+                    }
+                }),
+            );
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .expect("redirect fixture");
+    });
+    let away = format!("http://127.0.0.1:{port}/away");
+    let decided = || Some(HashSet::from(["127.0.0.1".to_string()]));
+
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = BrowserHost::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    match host
+        .navigate_within("redirect-session", &away, decided())
+        .await
+        .expect("a held navigation is not a failure")
+    {
+        Navigation::Stopped { url, host } => {
+            assert_eq!(host, "localhost");
+            assert_eq!(url, format!("http://localhost:{port}/landing"));
+        }
+        Navigation::Arrived(observation) => panic!("arrived at {}", observation.url),
+    }
+    assert_eq!(
+        landed.load(Ordering::SeqCst),
+        0,
+        "no request reached the site"
+    );
+
+    // Where no site policy applies, each hop still meets the address checks,
+    // which refuse a loopback destination that is not configured.
+    host.navigate("redirect-session", &away)
+        .await
+        .expect_err("the address checks refuse the redirect");
+    assert_eq!(landed.load(Ordering::SeqCst), 0);
+    host.shutdown().await;
+
+    // A configured site is open to every hop.
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = BrowserHost::new(config);
+    match host
+        .navigate_within("redirect-session", &away, decided())
+        .await
+        .unwrap()
+    {
+        Navigation::Arrived(observation) => assert!(observation.output.contains("Landed.")),
+        Navigation::Stopped { host, .. } => panic!("stopped before {host}"),
+    }
+    assert_eq!(landed.load(Ordering::SeqCst), 1);
+    host.shutdown().await;
+    shutdown.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
