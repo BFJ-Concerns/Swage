@@ -457,84 +457,117 @@ impl ReplyControlHost {
             })?);
         }
         let tools = tools.as_ref().expect("built above");
-        let context = tools.context.clone().with_call_id(call_id);
-        let dispatched = crate::tool::nested_tool_runtime::dispatch_on_behalf(
-            &tools.build.dispatcher,
-            name,
-            arguments.clone(),
-            &context,
-        )
-        .await;
-        let dispatched = match dispatched {
-            // The call needs the person's answer: the action asks for it in
-            // the reply's conversation, and runs the call as it was gated
-            // only once the person allows it.
-            Err(swage_core::ToolError::RequiresApproval {
-                name: gated_name,
-                arguments: gated_arguments,
-                timeout_secs,
-                timeout_policy,
-            }) => {
-                let subject = QuestionSubject::ToolCall {
-                    tool: gated_name.clone(),
-                };
-                let hitl = &self.scope.config.hitl;
-                let timer = timeout_secs
-                    .map(std::time::Duration::from_secs)
-                    .or_else(|| hitl.timer_for(subject.kind()).map(|timer| timer.after))
-                    .map(|after| swage_core::QuestionTimer {
-                        after,
-                        policy: timeout_policy
-                            .clone()
-                            .unwrap_or_else(|| hitl.policy_for(subject.kind())),
-                    });
-                let answer = self
-                    .action
-                    .ask(
-                        &self.state,
-                        ActionQuestion {
-                            agent_id: &self.scope.agent_config.agent_id,
-                            subject,
-                            tool_name: Some(gated_name.clone()),
-                            tool_arguments: Some(gated_arguments.clone()),
-                            prompt: format!(
-                                "Plugin {} asks to run tool: {gated_name}",
-                                self.plugin
-                            ),
-                            timer,
-                        },
+        let mut context = tools.context.clone().with_call_id(call_id);
+        let mut name = name.to_owned();
+        let mut arguments = arguments.clone();
+        let mut tool_allowed = false;
+        let mut locations_allowed = Vec::new();
+        // Each gate the call meets is asked about in the reply's
+        // conversation as the action's own question, as a turn's gates are:
+        // the tool where it needs approval, then a location outside what
+        // the session may reach. The call runs once every gate is allowed.
+        let dispatched = loop {
+            let dispatched = if tool_allowed {
+                crate::tool::nested_tool_runtime::dispatch_approved_on_behalf(
+                    &tools.build.dispatcher,
+                    &name,
+                    arguments.clone(),
+                    &context,
+                )
+                .await
+            } else {
+                crate::tool::nested_tool_runtime::dispatch_on_behalf(
+                    &tools.build.dispatcher,
+                    &name,
+                    arguments.clone(),
+                    &context,
+                )
+                .await
+            };
+            let (subject, prompt, timeout_secs, timeout_policy) = match dispatched {
+                Err(swage_core::ToolError::RequiresApproval {
+                    name: gated_name,
+                    arguments: gated_arguments,
+                    timeout_secs,
+                    timeout_policy,
+                }) if !tool_allowed => {
+                    // The approval is of the call as the gates saw it.
+                    name = gated_name;
+                    arguments = gated_arguments;
+                    let subject = QuestionSubject::ToolCall { tool: name.clone() };
+                    let prompt = format!("Plugin {} asks to run tool: {name}", self.plugin);
+                    (subject, prompt, timeout_secs, timeout_policy)
+                }
+                Err(swage_core::ToolError::RequiresLocationApproval {
+                    path,
+                    access,
+                    holds,
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                }) if !locations_allowed.contains(&path) => {
+                    let prompt = match holds {
+                        Some(holds) => format!(
+                            "Plugin {} asks to {access} location: {path}\n\n{holds}",
+                            self.plugin
+                        ),
+                        None => format!("Plugin {} asks to {access} location: {path}", self.plugin),
+                    };
+                    let subject = QuestionSubject::Location {
+                        path: path.clone(),
+                        access,
+                    };
+                    locations_allowed.push(path);
+                    (subject, prompt, timeout_secs, timeout_policy)
+                }
+                other => break other,
+            };
+            let hitl = &self.scope.config.hitl;
+            let timer = timeout_secs
+                .map(std::time::Duration::from_secs)
+                .or_else(|| hitl.timer_for(subject.kind()).map(|timer| timer.after))
+                .map(|after| swage_core::QuestionTimer {
+                    after,
+                    policy: timeout_policy
+                        .clone()
+                        .unwrap_or_else(|| hitl.policy_for(subject.kind())),
+                });
+            let location = match &subject {
+                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
+                _ => None,
+            };
+            let answer = self
+                .action
+                .ask(
+                    &self.state,
+                    ActionQuestion {
+                        agent_id: &self.scope.agent_config.agent_id,
+                        subject,
+                        tool_name: Some(name.clone()),
+                        tool_arguments: Some(arguments.clone()),
+                        prompt,
+                        timer,
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    refuse(
+                        "HostUnavailableError",
+                        format!("'{name}' was not run: its question could not be asked ({error})"),
                     )
-                    .await
-                    .map_err(|error| {
-                        refuse(
-                            "HostUnavailableError",
-                            format!(
-                                "'{name}' was not run: its question could not be asked ({error})"
-                            ),
-                        )
-                    })?;
-                match answer {
-                    ActionAnswer::Allowed => {
-                        tools
-                            .build
-                            .dispatcher
-                            .dispatch_approved(
-                                &gated_name,
-                                gated_arguments,
-                                &context,
-                                &self.scope.agent_config.agent_id,
-                            )
-                            .await
-                    }
-                    ActionAnswer::Refused(reason) => {
-                        return Err(refuse(
-                            "ToolError",
-                            format!("'{name}' was not run: {reason}"),
-                        ));
-                    }
+                })?;
+            match answer {
+                ActionAnswer::Allowed => match location {
+                    Some(path) => context = context.with_allowed_path(path),
+                    None => tool_allowed = true,
+                },
+                ActionAnswer::Refused(reason) => {
+                    return Err(refuse(
+                        "ToolError",
+                        format!("'{name}' was not run: {reason}"),
+                    ));
                 }
             }
-            other => other,
         };
         dispatched.map_err(|error| refuse("ToolError", error.to_string()))
     }
@@ -777,6 +810,80 @@ mod tests {
         }
     }
 
+    /// The next question the conversation is asked, as its listeners see it.
+    pub(super) async fn next_question(
+        listened: &mut tokio::sync::mpsc::UnboundedReceiver<crate::websocket::ServerEvent>,
+    ) -> (
+        Uuid,
+        swage_protocol::client::question::QuestionOwner,
+        QuestionSubject,
+        Option<String>,
+    ) {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), listened.recv())
+                .await
+                .expect("the question reaches the conversation")
+                .expect("listening");
+            if let crate::websocket::ServerEvent::ApprovalRequired {
+                approval_id,
+                owner,
+                subject,
+                tool_name,
+                ..
+            } = event
+            {
+                return (approval_id, owner, subject, tool_name);
+            }
+        }
+    }
+
+    /// Answers the question `approval_id` as the person would.
+    pub(super) async fn answer_question(
+        fixture: &Fixture,
+        approval_id: Uuid,
+        decision: swage_protocol::client::approval::ApprovalDecisionValue,
+        scope: swage_protocol::client::question::AnswerScope,
+    ) {
+        use swage_storage::ApprovalStore;
+        let approval = fixture
+            .storage
+            .get_approval(approval_id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::approval_scope::decide_approval(
+            &fixture.state,
+            &approval,
+            swage_protocol::client::approval::ApprovalDecision {
+                decision,
+                scope,
+                reason: None,
+            },
+        )
+        .await
+        .expect("the answer is taken");
+    }
+
+    /// Saves `destination` as the notes plugin's notes file.
+    async fn save_destination(fixture: &Fixture, destination: &str) {
+        fixture
+            .state
+            .plugins
+            .save_settings_section(
+                "reply-notes",
+                "notes",
+                PluginSettingsSectionValues {
+                    revision: 1,
+                    values: BTreeMap::from([(
+                        "destination".to_owned(),
+                        PluginSettingValue::Text(destination.to_owned()),
+                    )]),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     fn call<'a>(
         fixture: &Fixture,
         message_id: Uuid,
@@ -925,34 +1032,109 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_call_fails_the_control_and_is_recorded() {
         let fixture = fixture().await;
+        save_destination(&fixture, "/etc/swage-reply-notes.md").await;
+        let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
         fixture
             .state
-            .plugins
-            .save_settings_section(
-                "reply-notes",
-                "notes",
-                PluginSettingsSectionValues {
-                    revision: 1,
-                    values: BTreeMap::from([(
-                        "destination".to_owned(),
-                        PluginSettingValue::Text("/etc/swage-reply-notes.md".to_owned()),
-                    )]),
-                },
-            )
-            .await
-            .unwrap();
-        let error = invoke(
-            &fixture.state,
-            call(&fixture, fixture.reply_id, "save_note", 1, None),
+            .listen_to_session(fixture.session_id, events)
+            .await;
+        let state = fixture.state.clone();
+        let call = call(&fixture, fixture.reply_id, "save_note", 1, None);
+        let pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let (approval_id, _, _, _) = next_question(&mut listened).await;
+        answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Rejected,
+            swage_protocol::client::question::AnswerScope::Once,
         )
-        .await
-        .expect_err("a location outside the session is refused");
+        .await;
+        let error = pressed
+            .await
+            .unwrap()
+            .expect_err("a location the person declines is refused");
         assert!(matches!(error, ReplyControlError::Failed(_)), "{error}");
+        assert!(!std::path::Path::new("/etc/swage-reply-notes.md").exists());
         let events = invocations(&fixture).await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].metadata["outcome"], "failed");
         assert_eq!(events[0].metadata["tool_calls"][0]["status"], "error");
         assert!(events[0].metadata["error"].as_str().is_some());
+    }
+
+    /// A call reaching a location outside the session asks the person
+    /// about the location, as a turn's call would, after asking about the
+    /// tool itself where it needs approval: allowing the tool for the
+    /// conversation answers for no location. The call runs once both are
+    /// allowed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_outside_the_session_is_asked_about_and_reached_once_allowed() {
+        let fixture = fixture_with(
+            swage_storage::fixtures::FIXTURE_AGENT_ID,
+            swage_config::ResolvedConfig::default(),
+            |_| async {},
+        )
+        .await;
+        let outside = tempfile::tempdir().unwrap();
+        let destination = outside.path().join("notes.md");
+        save_destination(&fixture, destination.to_str().unwrap()).await;
+        let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+        fixture
+            .state
+            .listen_to_session(fixture.session_id, events)
+            .await;
+        let state = fixture.state.clone();
+        let call = call(&fixture, fixture.reply_id, "save_note", 1, None);
+        let pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let (approval_id, _, subject, _) = next_question(&mut listened).await;
+        assert!(
+            matches!(&subject, QuestionSubject::ToolCall { tool } if tool == "file_write"),
+            "{subject:?}"
+        );
+        answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+            swage_protocol::client::question::AnswerScope::Session,
+        )
+        .await;
+        let (approval_id, owner, subject, tool_name) = next_question(&mut listened).await;
+        assert!(
+            matches!(
+                owner,
+                swage_protocol::client::question::QuestionOwner::ReplyAction(_)
+            ),
+            "{owner:?}"
+        );
+        let QuestionSubject::Location { path, .. } = &subject else {
+            panic!("the question is about the location: {subject:?}");
+        };
+        assert!(
+            destination.starts_with(path),
+            "{path} covers {}",
+            destination.display()
+        );
+        assert_eq!(tool_name.as_deref(), Some("file_write"));
+        assert!(
+            !destination.exists(),
+            "nothing is written before the answer"
+        );
+        answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
+        pressed
+            .await
+            .unwrap()
+            .expect("the allowed location is reached");
+        assert!(
+            std::fs::read_to_string(&destination)
+                .unwrap()
+                .contains("Hello there.")
+        );
     }
 
     /// What does not fit the reply or the control is refused before the
@@ -1049,7 +1231,9 @@ mod tests {
 
 #[cfg(test)]
 mod permission_tests {
-    use super::tests::{Fixture, call_for, fixture_for_agent, fixture_with};
+    use super::tests::{
+        Fixture, answer_question, call_for, fixture_for_agent, fixture_with, next_question,
+    };
     use super::*;
     use swage_storage::model::NewAgentDefinition;
     use swage_storage::store::AgentDefinitionStore;
@@ -1098,7 +1282,7 @@ mod permission_tests {
     /// without asking.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_that_needs_approval_asks_the_person_and_waits_for_the_answer() {
-        use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+        use swage_protocol::client::approval::ApprovalDecisionValue;
         use swage_protocol::client::question::{AnswerScope, QuestionOwner};
         use swage_storage::{ApprovalStore, AuditStore};
 
@@ -1126,35 +1310,9 @@ mod permission_tests {
                 text: None,
             },
         };
-        async fn next_question(
-            listened: &mut tokio::sync::mpsc::UnboundedReceiver<crate::websocket::ServerEvent>,
-        ) -> (Uuid, QuestionOwner, Option<String>) {
-            loop {
-                let event =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), listened.recv())
-                        .await
-                        .expect("the question reaches the conversation")
-                        .expect("listening");
-                if let crate::websocket::ServerEvent::ApprovalRequired {
-                    approval_id,
-                    owner,
-                    tool_name,
-                    ..
-                } = event
-                {
-                    return (approval_id, owner, tool_name);
-                }
-            }
-        }
-        let answer = |decision, scope| ApprovalDecision {
-            decision,
-            scope,
-            reason: None,
-        };
-
         // Declined: nothing runs, and the action fails saying why.
         let pressed = press(fixture.state.clone(), owned_call(&fixture));
-        let (approval_id, owner, tool_name) = next_question(&mut listened).await;
+        let (approval_id, owner, _, tool_name) = next_question(&mut listened).await;
         assert_eq!(tool_name.as_deref(), Some("file_write"));
         let QuestionOwner::ReplyAction(action) = owner else {
             panic!("the question is the reply action's, not a turn's: {owner:?}");
@@ -1167,13 +1325,13 @@ mod permission_tests {
             .unwrap()
             .unwrap();
         assert_eq!(approval.owner, owner);
-        crate::approval_scope::decide_approval(
-            &fixture.state,
-            &approval,
-            answer(ApprovalDecisionValue::Rejected, AnswerScope::Once),
+        answer_question(
+            &fixture,
+            approval_id,
+            ApprovalDecisionValue::Rejected,
+            AnswerScope::Once,
         )
-        .await
-        .expect("the decline is taken");
+        .await;
         let error = pressed
             .await
             .unwrap()
@@ -1187,20 +1345,14 @@ mod permission_tests {
         // Allowed for the conversation: the write runs, and the next press
         // asks nothing.
         let pressed = press(fixture.state.clone(), owned_call(&fixture));
-        let (approval_id, _, _) = next_question(&mut listened).await;
-        let approval = fixture
-            .storage
-            .get_approval(approval_id)
-            .await
-            .unwrap()
-            .unwrap();
-        crate::approval_scope::decide_approval(
-            &fixture.state,
-            &approval,
-            answer(ApprovalDecisionValue::Approved, AnswerScope::Session),
+        let (approval_id, _, _, _) = next_question(&mut listened).await;
+        answer_question(
+            &fixture,
+            approval_id,
+            ApprovalDecisionValue::Approved,
+            AnswerScope::Session,
         )
-        .await
-        .expect("the answer is taken");
+        .await;
         pressed.await.unwrap().expect("the allowed write runs");
         assert!(fixture.workspace.join("reply-notes.md").exists());
         invoke(&fixture.state, owned_call(&fixture))

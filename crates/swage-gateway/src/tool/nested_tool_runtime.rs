@@ -217,7 +217,40 @@ pub(crate) async fn dispatch_on_behalf(
     arguments: Value,
     ctx: &GatewayToolContext,
 ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+    dispatch_on_behalf_with(dispatcher, tool_name, arguments, ctx, false).await
+}
+
+/// As [`dispatch_on_behalf`], for a call whose tool the person has already
+/// approved: the dispatcher's permission gate is passed, and every other
+/// check, the location gate included, still applies.
+pub(crate) async fn dispatch_approved_on_behalf(
+    dispatcher: &ToolDispatcher,
+    tool_name: &str,
+    arguments: Value,
+    ctx: &GatewayToolContext,
+) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+    dispatch_on_behalf_with(dispatcher, tool_name, arguments, ctx, true).await
+}
+
+async fn dispatch_on_behalf_with(
+    dispatcher: &ToolDispatcher,
+    tool_name: &str,
+    arguments: Value,
+    ctx: &GatewayToolContext,
+    approved: bool,
+) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
     let agent_id = ctx.agent_id();
+    let dispatch = |arguments: Value, ctx: GatewayToolContext| async move {
+        if approved {
+            dispatcher
+                .dispatch_approved(tool_name, arguments, &ctx, agent_id)
+                .await
+        } else {
+            dispatcher
+                .dispatch(tool_name, arguments, &ctx, agent_id)
+                .await
+        }
+    };
 
     match crate::tool::workspace::require_native_file_write_access(
         tool_name, &arguments, ctx, false,
@@ -225,10 +258,7 @@ pub(crate) async fn dispatch_on_behalf(
     .await
     {
         Ok(()) => {
-            match dispatcher
-                .dispatch(tool_name, arguments.clone(), ctx, agent_id)
-                .await
-            {
+            match dispatch(arguments.clone(), ctx.clone()).await {
                 // A location the person has already allowed, with the
                 // access the call asks for, is reached as the turn's own
                 // gate reaches it: this call runs with it granted.
@@ -255,10 +285,7 @@ pub(crate) async fn dispatch_on_behalf(
                         _ => None,
                     };
                     if let Some(root) = root {
-                        let allowed = ctx.clone().with_allowed_path(root);
-                        dispatcher
-                            .dispatch(tool_name, arguments, &allowed, agent_id)
-                            .await
+                        dispatch(arguments, ctx.clone().with_allowed_path(root)).await
                     } else {
                         Err(swage_core::ToolError::RequiresLocationApproval {
                             name,

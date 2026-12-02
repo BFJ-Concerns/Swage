@@ -1338,8 +1338,9 @@ what it does: a `tool_result_read` reads a stored result only of the
 reply's own thread, and a `python_execute` program's calls run as calls of
 the action under the program's call. Pressing the control answers no
 question. A call that needs the person's approval, such as `file_write`
-under the default settings, is asked in the reply's conversation as the
-action's own question: an `approval_required` event names the action
+under the default settings, or that reaches a location outside what the
+session may reach, is asked in the reply's conversation as the action's
+own question — the tool first, then the location, as for a turn's call: an `approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's
 names `turn_id`, and the person answers it through the same decision
 routes, with the same remembered scopes. The call runs once allowed; a
@@ -1349,8 +1350,8 @@ action: no later call of it runs, and it is recorded `interrupted`. The
 action runs to its end even if the request that started it goes, such as
 the page being reloaded while its question waits, and its outcome is
 still recorded. An answer already remembered for
-the conversation, its topic or everywhere is taken without asking. A path
-outside what the session may reach is refused. The handler's returned
+the conversation, its topic or everywhere is taken without asking. The
+handler's returned
 `message` is shown beside the reply; a failure is shown there instead.
 
 Each invocation is recorded in the session's audit trail before anything
