@@ -9214,6 +9214,13 @@
     "TopicResponse": {
       "description": "A topic the user can choose. The general scope — the scope of a session\nstarted without a topic — is never listed here: it is not a topic, and a\nsession in it carries no `topic_id` on the wire.",
       "properties": {
+        "configuration_error": {
+          "description": "Why the topic's configuration could not be resolved, if it was refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"

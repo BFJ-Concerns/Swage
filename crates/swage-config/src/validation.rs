@@ -1046,16 +1046,28 @@ struct InstallOnlySetting {
     is_set: fn(&PartialConfig) -> bool,
 }
 
-const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
-    field: "sandbox.environment_passthrough",
-    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
-    is_set: |partial| {
-        partial
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[
+    InstallOnlySetting {
+        field: "sandbox.environment_passthrough",
+        why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
+        is_set: |partial| {
+            partial
+                .sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+        },
     },
-}];
+    InstallOnlySetting {
+        field: "server.access",
+        why: "the access gate admits clients before they choose a topic or agent",
+        is_set: |partial| {
+            partial
+                .server
+                .as_ref()
+                .is_some_and(|server| server.access.is_some())
+        },
+    },
+];
 
 /// A problem for each install-only setting a topic's or an agent's file sets.
 fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
