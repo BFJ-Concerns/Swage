@@ -52,6 +52,10 @@ pub enum AgentError {
     #[error("approval timed out before tool execution; turn interrupted")]
     ApprovalTimedOut,
 
+    /// A question from inside a running tool expired under the interrupt policy.
+    #[error("approval timed out during tool execution; turn interrupted")]
+    ToolQuestionTimedOut,
+
     /// The turn was cancelled by the caller via the cancellation token.
     #[error("turn cancelled")]
     Cancelled,
@@ -80,9 +84,10 @@ impl AgentError {
             // Schema validation exhausted all retries — not transient.
             AgentError::OutputSchemaFailed { .. } => false,
             // Cancellation is not a transient failure — the caller chose to stop.
-            AgentError::Cancelled | AgentError::ProviderRefused | AgentError::ApprovalTimedOut => {
-                false
-            }
+            AgentError::Cancelled
+            | AgentError::ProviderRefused
+            | AgentError::ApprovalTimedOut
+            | AgentError::ToolQuestionTimedOut => false,
         }
     }
 }

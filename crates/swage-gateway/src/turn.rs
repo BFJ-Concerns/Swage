@@ -1109,7 +1109,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 let _ = ws_tx.send(ServerEvent::Cancelled {});
             }
         }
-        Ok(Err(error @ AgentError::ApprovalTimedOut)) => {
+        Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {
             let message = error.to_string();
             if let Some(reason) = projection::record_failure_explanation(
                 state,
@@ -1536,114 +1536,78 @@ async fn succession_shadows(
 #[cfg(test)]
 mod output_scratch_regressions {
     use super::*;
+    use serde_json::{Value, json};
     use swage_core::StreamChunk;
-    use swage_storage::{SessionStore, TopicStore, WorkspaceAttachmentStore};
+    use swage_storage::{
+        AgentDefinitionStore, SessionStore, ThreadStore, ToolCallStore, TopicStore, TurnStore,
+        WorkspaceAttachmentStore,
+    };
 
-    #[tokio::test]
-    async fn regression_delegated_disabled_sandbox_turn_retains_shell_artifact() {
+    async fn assert_shell_overflow_is_retained(delegated: bool) {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let storage = Arc::new(tests::MockStorage::new());
-        let (state, session_id) = tests::make_state_with_storage_and_root(
-            vec![],
-            storage.clone(),
-            Some(root.path().into()),
-        )
-        .await;
-        let topic = storage.general_scope().await.unwrap();
-        let attachment = storage
-            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
-                topic_id: topic.id,
-                label: "workspace".into(),
-                path: workspace.path().to_str().unwrap().into(),
-                permissions: vec!["read".into()],
-                is_trusted: true,
-            })
-            .await
-            .unwrap();
-        let mut config = swage_config::ResolvedConfig::default();
-        config.sandbox.enabled = false;
-        let (agent_config, tool_root) = build_agent_config_for_topic_workspace(
-            &state,
-            "gateway".into(),
-            &config,
-            None,
-            &topic,
-            session_id,
-            Some(attachment.id),
-        )
-        .await;
-        assert_eq!(tool_root.source, ToolRootSource::AttachedWorkspace);
-        let build = build_gateway_dispatcher_for_unattended_execution(
-            &state,
-            GatewayDispatcherRequest {
-                config: &config,
-                agent_config: &agent_config,
-                session_metadata: None,
-                topic_id: Some(topic.id),
-                active_workspace_attachment_id: Some(attachment.id),
-                ws_tx: mpsc::unbounded_channel().0,
-                session_id: Some(session_id),
-                turn_id: Some(Uuid::new_v4()),
-                call_hook: None,
-            },
-            "delegated turn",
-        )
-        .await
-        .unwrap();
-        assert!(build.sandbox_guard.is_none());
-        let output = agent_config.tool_output_directory.unwrap();
-        let mut base = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
-        base.working_directory = agent_config.working_directory;
-        let mut ctx = swage_tool::context::serialise_tool_context(&base);
-        ctx.tool_output_directory = Some(swage_tool::context::ToolOutputLocation {
-            directory: output.clone(),
-        });
-        let result = crate::tool::shell::ShellTool {
-            timeout: std::time::Duration::from_secs(5),
-            max_output_bytes: 4,
-            environment: crate::tool::shell::ShellEnvironment::Inherited,
-        }
-        .execute(
-            serde_json::json!({"command": "printf 'delegated artifact'"}),
-            &ctx,
-        )
-        .await;
-        assert!(
-            result.is_ok(),
-            "delegated turn without a sandbox must retain shell output (output directory exists: {}): {result:?}",
-            output.is_dir()
-        );
-        let result = result.unwrap();
-        let path = Path::new(result["stdout_artifact_path"].as_str().unwrap());
-        assert!(path.starts_with(output));
-        assert_eq!(std::fs::read(path).unwrap(), b"delegated artifact");
-        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn regression_disabled_sandbox_turn_can_write_artifacts_with_attached_workspace() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let storage = Arc::new(tests::MockStorage::new());
-        let (state, session_id) = tests::make_state_with_storage_and_root(
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let done = || StreamChunk::Done {
+            finish_reason: None,
+        };
+        let reply = || {
             vec![
                 StreamChunk::Delta {
                     content: "done".into(),
                 },
-                StreamChunk::Done {
-                    finish_reason: None,
+                done(),
+            ]
+        };
+        let mut rounds = Vec::new();
+        if delegated {
+            rounds.push(vec![
+                StreamChunk::ToolUse {
+                    call_id: "delegate-overflow".into(),
+                    name: "delegate".into(),
+                    arguments: json!({
+                        "target_agent": "artifact-worker",
+                        "task": "Run the command and retain its output"
+                    }),
                 },
-            ],
-            storage.clone(),
-            Some(root.path().into()),
-        )
-        .await;
-        {
-            let mut config = state.runtime_config.write().unwrap();
-            config.sandbox.enabled = false;
-            config.sandbox.allow_degraded_execution = true;
+                done(),
+            ]);
         }
+        rounds.extend([
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "shell-overflow".into(),
+                    name: "shell".into(),
+                    arguments: json!({"command": "printf 'artifact text\n'; pwd"}),
+                },
+                done(),
+            ],
+            reply(),
+        ]);
+        if delegated {
+            rounds.push(reply());
+        }
+        let provider = Arc::new(tests::MultiRoundMockProvider::new(rounds));
+        let mut config = swage_config::ResolvedConfig::default();
+        config.sandbox.enabled = false;
+        config.sandbox.allow_degraded_execution = true;
+        config.tools.max_output_bytes = 4;
+        config.tools.permissions.require_approval.clear();
+        let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
+            &config,
+            storage.clone(),
+            None,
+            vec![],
+        );
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            provider,
+            config,
+            dispatcher,
+            None,
+            root.path().into(),
+        );
+
         let topic = storage.general_scope().await.unwrap();
         let attachment = storage
             .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
@@ -1655,46 +1619,112 @@ mod output_scratch_regressions {
             })
             .await
             .unwrap();
-        storage
-            .set_session_active_workspace(session_id, Some(attachment.id))
+        let session_id = storage
+            .create_session(swage_storage::NewSession {
+                topic_id: topic.id,
+                agent_id: "gateway".into(),
+                origin: swage_storage::SessionOrigin::Direct,
+                metadata: None,
+                active_workspace_attachment_id: Some(attachment.id),
+            })
             .await
-            .unwrap();
+            .unwrap()
+            .id;
+        ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        if delegated {
+            storage
+                .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    id: "artifact-worker".into(),
+                    topic_id: Some(topic.id),
+                    display_name: "Artifact Worker".into(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    model_id: None,
+                    tool_permissions: Some(json!({
+                        "allow": ["shell"], "deny": [], "bundles": {}, "require_approval": []
+                    })),
+                    skills: vec![],
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .unwrap();
+        }
+
         process_turn(
             &state,
             session_id,
             None,
-            "hello",
+            "Run the shell operation",
             mpsc::unbounded_channel().0,
             Arc::new(Mutex::new(SubscriptionState::new(true))),
             None,
         )
         .await
         .unwrap();
-        let output = managed_scratch_workspace(root.path(), &topic.location(), session_id);
-        let mut base = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
-        base.working_directory = workspace.path().into();
-        let mut ctx = swage_tool::context::serialise_tool_context(&base);
-        ctx.tool_output_directory = Some(swage_tool::context::ToolOutputLocation {
-            directory: output.clone(),
-        });
-        let result = crate::tool::shell::ShellTool {
-            timeout: std::time::Duration::from_secs(5),
-            max_output_bytes: 4,
-            environment: crate::tool::shell::ShellEnvironment::Inherited,
-        }
-        .execute(
-            serde_json::json!({"command": "printf 'artifact text'"}),
-            &ctx,
-        )
-        .await;
-        assert!(
-            result.is_ok(),
-            "disabled sandbox turn must permit output artefacts: {result:?}"
+        let output_session = if delegated {
+            let children = storage
+                .list_sessions_by_agent_id("artifact-worker")
+                .await
+                .unwrap();
+            assert_eq!(children.len(), 1, "expected a delegated shell turn");
+            children[0].id
+        } else {
+            session_id
+        };
+        let thread = storage.list_by_session(output_session).await.unwrap()[0].id;
+        let turn = storage
+            .list_turns_by_thread(thread)
+            .await
+            .unwrap()
+            .remove(0);
+        let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        let call = calls
+            .iter()
+            .find(|call| call.call_id == "shell-overflow")
+            .expect("recorded shell call");
+        let result: Value = serde_json::from_str(call.result.as_deref().unwrap()).unwrap();
+        let path = Path::new(
+            result["stdout_artifact_path"]
+                .as_str()
+                .unwrap_or_else(|| panic!("shell call did not retain output: {result}")),
         );
-        let result = result.unwrap();
-        let path = std::path::Path::new(result["stdout_artifact_path"].as_str().unwrap());
-        assert!(path.starts_with(output));
-        assert_eq!(std::fs::read(path).unwrap(), b"artifact text");
+        // Delegation uses the dispatching turn as its workspace context.
+        let workspace_owner = if delegated {
+            turn.parent_turn_id.expect("dispatching turn")
+        } else {
+            session_id
+        };
+        let output = managed_scratch_workspace(root.path(), &topic.location(), workspace_owner);
+        assert_eq!(
+            path,
+            output
+                .join(".swage/tool-output")
+                .join(turn.id.to_string())
+                .join("shell-overflow/stdout.txt"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("artifact text\n{}\n", workspace.path().display()),
+        );
         assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_delegated_disabled_sandbox_turn_retains_shell_artifact() {
+        assert_shell_overflow_is_retained(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_disabled_sandbox_turn_can_write_artifacts_with_attached_workspace() {
+        assert_shell_overflow_is_retained(false).await;
     }
 }

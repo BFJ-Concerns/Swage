@@ -3646,6 +3646,14 @@
             },
             "type": "array"
           },
+          "providers": {
+            "default": [],
+            "description": "Model provider adapters, by the name declared in the package.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "slots": {
             "default": [],
             "description": "Turn slots the plugin fills, by the slot's name.",
@@ -4133,11 +4141,24 @@
             "const": "openai-responses",
             "description": "The OpenAI Responses API — the envelope GPT-family models are\naddressed with by their native harness.",
             "type": "string"
+          },
+          {
+            "const": "plugin",
+            "description": "An endpoint an installed plugin's provider adapter speaks for.",
+            "type": "string"
           }
         ]
       },
       "ProviderSettings": {
         "properties": {
+          "adapter": {
+            "default": null,
+            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "api_key_env": {
             "type": [
               "string",
@@ -4880,6 +4901,24 @@
         ],
         "type": "object"
       },
+      "ReplyActionRef": {
+        "description": "One invocation of a control on a stored reply.",
+        "properties": {
+          "invocation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "invocation_id",
+          "message_id"
+        ],
+        "type": "object"
+      },
       "RequireApprovalEntry": {
         "anyOf": [
           {
@@ -5007,6 +5046,14 @@
       },
       "SaveProviderSettings": {
         "properties": {
+          "adapter": {
+            "default": null,
+            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "api_key": {
             "default": null,
             "type": [
@@ -6825,6 +6872,44 @@
           },
           {
             "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision`, before `timeout_at` where the\nquestion has a timer.",
+            "oneOf": [
+              {
+                "properties": {
+                  "turn_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "turn_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reply_action": {
+                    "$ref": "#/components/schemas/ReplyActionRef"
+                  }
+                },
+                "required": [
+                  "reply_action"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A durable session decision that can be answered without a live waiter.",
+                "properties": {
+                  "session_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "session_id"
+                ],
+                "type": "object"
+              }
+            ],
             "properties": {
               "agent_id": {
                 "description": "Agent that raised the gate.",
@@ -6874,11 +6959,6 @@
                   "null"
                 ]
               },
-              "turn_id": {
-                "description": "Turn that triggered the approval gate.",
-                "format": "uuid",
-                "type": "string"
-              },
               "type": {
                 "const": "approval_required",
                 "type": "string"
@@ -6887,7 +6967,6 @@
             "required": [
               "type",
               "approval_id",
-              "turn_id",
               "agent_id",
               "subject",
               "offered",

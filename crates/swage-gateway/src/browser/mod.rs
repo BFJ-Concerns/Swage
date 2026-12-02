@@ -653,12 +653,7 @@ impl BrowserHost {
             self.config.max_snapshot_bytes,
             &page.masked_backend_nodes,
         );
-        if rendered.refs.is_empty()
-            || rendered
-                .refs
-                .values()
-                .all(|entry| entry.role.eq_ignore_ascii_case("RootWebArea"))
-        {
+        if !rendered.has_page_content {
             let rendered = dom_snapshot(
                 &page.page,
                 &url,
@@ -786,24 +781,27 @@ async fn spawn_browser(
     let active_port_file = profile.join("DevToolsActivePort");
     let _ = tokio::fs::remove_file(&active_port_file).await;
 
-    let command = chromium_command(&binary, &profile, 0, no_sandbox);
-    let child =
+    let mut command = chromium_command(&binary, &profile, 0, no_sandbox);
+    command.stderr(Stdio::piped());
+    let mut child =
         ChildProcessManager::spawn(command).map_err(|error| ToolError::ExecutionFailed {
             name: "browser".to_string(),
             message: format!("failed to start Chromium: {error}"),
         })?;
-    let endpoint = match wait_for_devtools_endpoint(&active_port_file).await {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            cleanup_failed_startup_process(
-                child,
-                Duration::from_secs(2),
-                "failed to clean up Chromium after DevTools startup failure",
-            )
-            .await;
-            return Err(error);
-        }
-    };
+    let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
+    let endpoint =
+        match wait_for_devtools_endpoint(&active_port_file, &mut child, &mut error_output).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                cleanup_failed_startup_process(
+                    child,
+                    Duration::from_secs(2),
+                    "failed to clean up Chromium after DevTools startup failure",
+                )
+                .await;
+                return Err(error);
+            }
+        };
     let (browser, mut handler) = match Browser::connect(endpoint).await.map_err(browser_error(
         "browser",
         "failed to connect to Chromium DevTools",
@@ -891,12 +889,94 @@ fn find_on_path(binary: &str) -> Option<PathBuf> {
     })
 }
 
+/// The last of what Chromium writes to its error output. The pipe is read
+/// for as long as the browser runs, so a chatty browser never blocks on it,
+/// and only the tail is kept: it is what a browser that fails to start says.
+struct BrowserErrorOutput {
+    tail: Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl BrowserErrorOutput {
+    const KEPT_BYTES: usize = 2048;
+
+    fn drain(stderr: Option<tokio::process::ChildStderr>) -> Self {
+        let tail = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = stderr.map(|mut stderr| {
+            let tail = Arc::clone(&tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = stderr.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tail.extend_from_slice(&chunk[..read]);
+                    let excess = tail.len().saturating_sub(Self::KEPT_BYTES);
+                    tail.drain(..excess);
+                }
+            })
+        });
+        Self { tail, reader }
+    }
+
+    /// What the browser last wrote, once it has exited and its output has
+    /// closed, or after a short wait for it to.
+    async fn last_words(&mut self) -> String {
+        if let Some(reader) = self.reader.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), reader).await;
+        }
+        let tail = self
+            .tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        String::from_utf8_lossy(&tail).trim().to_string()
+    }
+
+    /// The browser's own words so far, without waiting for more.
+    fn so_far(&self) -> String {
+        let tail = self
+            .tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        String::from_utf8_lossy(&tail).trim().to_string()
+    }
+}
+
+/// A tool error reaches the model as its first line, so the browser's last
+/// line goes on it; the whole of what it wrote goes to the gateway's log.
+fn with_browser_words(message: String, words: &str) -> String {
+    match words.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        None => format!("{message}; it wrote nothing to its error output"),
+        Some(last) => {
+            warn!(output = %words, "{message}");
+            format!("{message}; it last wrote: {last}")
+        }
+    }
+}
+
 async fn wait_for_devtools_endpoint(
     active_port_file: &std::path::Path,
+    child: &mut ChildProcessManager,
+    error_output: &mut BrowserErrorOutput,
 ) -> Result<String, ToolError> {
     let client = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        if !child.is_running() {
+            let status = match child.wait_for_exit().await {
+                Ok(status) => status.to_string(),
+                Err(error) => error.to_string(),
+            };
+            return Err(ToolError::ExecutionFailed {
+                name: "browser".to_string(),
+                message: with_browser_words(
+                    format!("Chromium exited ({status}) before it opened its DevTools endpoint"),
+                    &error_output.last_words().await,
+                ),
+            });
+        }
         if let Ok(contents) = tokio::fs::read_to_string(active_port_file).await {
             let mut lines = contents.lines();
             let port = lines.next().unwrap_or_default().trim();
@@ -913,7 +993,10 @@ async fn wait_for_devtools_endpoint(
         if Instant::now() >= deadline {
             return Err(ToolError::ExecutionFailed {
                 name: "browser".to_string(),
-                message: "Chromium did not open its DevTools endpoint within 10s".to_string(),
+                message: with_browser_words(
+                    "Chromium did not open its DevTools endpoint within 10s".to_string(),
+                    &error_output.so_far(),
+                ),
             });
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1195,6 +1278,7 @@ async fn dom_snapshot(
         full.clone()
     };
     Ok(RenderedSnapshot {
+        has_page_content: !refs.is_empty(),
         full_output: (output.len() < full.len()).then_some(full),
         output,
         refs,
@@ -1295,6 +1379,40 @@ mod tests {
             message.contains("retry after the previous browser exits, or restart the gateway"),
             "launch failure has no recovery advice: {message}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_browser_that_exits_at_once_says_why_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("temporary browser root");
+        let browser = root.path().join("browser");
+        std::fs::write(
+            &browser,
+            "#!/bin/sh\necho 'FATAL: No usable sandbox!' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = super::BrowserConfig {
+            binary_path: Some(browser.display().to_string()),
+            profile_root: root.path().join("profiles"),
+            page_idle: std::time::Duration::from_secs(30),
+            process_idle: std::time::Duration::from_secs(30),
+            max_snapshot_bytes: 40_000,
+            screenshots: swage_config::BrowserScreenshotPolicy::Off,
+            allow_hosts: vec!["fixture.invalid".into()],
+        };
+        let started = std::time::Instant::now();
+        let error = super::BrowserHost::new(config)
+            .navigate("launch-test", "http://fixture.invalid/")
+            .await
+            .expect_err("a browser that exits cannot launch");
+        let message = error.to_string();
+        assert!(
+            message.contains("Chromium exited (exit status: 1)")
+                && message.contains("FATAL: No usable sandbox!"),
+            "{message}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// The browser is started in the constructed environment: a variable

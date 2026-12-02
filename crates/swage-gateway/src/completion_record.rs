@@ -173,6 +173,7 @@ impl CompletionAccount {
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderAttempt(_)
+            | StreamChunk::ProviderRequestSent { .. }
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. } => {}
         }
@@ -182,16 +183,16 @@ impl CompletionAccount {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.provider_stop_reason = response.provider_stop_reason.clone();
-        self.input_tokens = Some(response.input_tokens);
-        self.output_tokens = Some(response.output_tokens);
+        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
+        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
-        self.input_tokens = Some(response.input_tokens);
-        self.output_tokens = Some(response.output_tokens);
+        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
+        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
         self.cost = response.cost;
         self.tool_calls = response
             .tool_calls
@@ -502,6 +503,7 @@ mod tests {
                 content: self.content.clone(),
                 input_tokens: 40,
                 output_tokens: 8,
+                usage_reported: true,
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: None,
@@ -846,6 +848,57 @@ mod tests {
         assert!(metadata["usage_unavailable_reason"].is_string());
         assert!(metadata["duration_ms"].as_u64().unwrap() < wait_ms);
         drop(stream);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_streams_that_end_early_record_usage_and_distinguish_partial_output() {
+        use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+
+        for (content, expected_error) in [
+            ("Visible text", "the reply was cut off"),
+            ("", "returned no Chat Completions model output"),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                json!({"choices": [{"delta": {"content": content}}]}),
+                json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 2}}),
+                json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4}}),
+            );
+            let router = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || async move {
+                    ([("content-type", "text/event-stream")], body)
+                }),
+            );
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+            let provider = RecordingProvider::new(
+                Arc::new(OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "fixture-model",
+                    format!("http://{address}/v1"),
+                ))),
+                Arc::clone(&backend),
+                SecretManager::new(backend),
+            );
+            let chunks: Vec<_> = provider.stream(request(None)).collect().await;
+            server.abort();
+
+            let events = completions(&storage, 1).await;
+            let metadata = &events[0].metadata;
+            assert_eq!(metadata["outcome"], "failed");
+            assert_eq!(metadata["content"], content);
+            assert!(
+                metadata["error"].as_str().unwrap().contains(expected_error),
+                "{chunks:?}"
+            );
+            assert_eq!(metadata["input_tokens"], 12);
+            assert_eq!(metadata["output_tokens"], 4);
+            assert!(metadata.get("usage_unavailable_reason").is_none());
+        }
     }
 
     #[test]

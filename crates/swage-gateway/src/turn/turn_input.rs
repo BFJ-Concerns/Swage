@@ -142,41 +142,41 @@ pub(crate) fn check_attachment_support(
     policy: &swage_config::AttachmentsConfig,
     attachments: &[MessageAttachment],
 ) -> Result<(), AttachmentRefusal> {
-    for attachment in attachments {
-        match attachment {
-            MessageAttachment::ImageUrl { url } => {
-                let scheme = url.split_once(':').map(|(scheme, _)| scheme);
-                if !scheme.is_some_and(|scheme| {
-                    policy
-                        .accepted_schemes
-                        .iter()
-                        .any(|accepted| accepted.eq_ignore_ascii_case(scheme))
-                }) {
-                    let scheme = scheme.unwrap_or("<missing>").to_owned();
-                    return Err(AttachmentRefusal {
-                        reason: format!(
-                            "image reference scheme `{scheme}` is not accepted; accepted schemes: {}",
-                            policy.accepted_schemes.join(", ")
-                        ),
-                        refused_scheme: Some(scheme),
-                    });
-                }
-                let reason = if !capabilities.vision() {
-                    Some("the selected provider does not accept image attachments")
-                } else if !capabilities.accepts_image_reference(url) {
-                    Some(
-                        "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL",
-                    )
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    return Err(AttachmentRefusal {
-                        reason: reason.into(),
-                        refused_scheme: None,
-                    });
-                }
-            }
+    // Every reference meets the scheme policy before any meets the provider,
+    // so a refused scheme is the refusal given, and audited, wherever it sits.
+    for MessageAttachment::ImageUrl { url } in attachments {
+        let scheme = url.split_once(':').map(|(scheme, _)| scheme);
+        if !scheme.is_some_and(|scheme| {
+            policy
+                .accepted_schemes
+                .iter()
+                .any(|accepted| accepted.eq_ignore_ascii_case(scheme))
+        }) {
+            let scheme = scheme.unwrap_or("<missing>").to_owned();
+            return Err(AttachmentRefusal {
+                reason: format!(
+                    "image reference scheme `{scheme}` is not accepted; accepted schemes: {}",
+                    policy.accepted_schemes.join(", ")
+                ),
+                refused_scheme: Some(scheme),
+            });
+        }
+    }
+    for MessageAttachment::ImageUrl { url } in attachments {
+        let reason = if !capabilities.vision() {
+            Some("the selected provider does not accept image attachments")
+        } else if !capabilities.accepts_image_reference(url) {
+            Some(
+                "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL",
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(AttachmentRefusal {
+                reason: reason.into(),
+                refused_scheme: None,
+            });
         }
     }
     Ok(())
@@ -384,6 +384,24 @@ mod tests {
                 refusal.reason
             );
         }
+    }
+
+    #[test]
+    fn a_refused_scheme_after_an_unservable_image_is_the_refusal() {
+        let refusal = check_attachment_support(
+            &WorkflowCapabilities::default(),
+            &swage_config::AttachmentsConfig::default(),
+            &[
+                MessageAttachment::ImageUrl {
+                    url: "https://example.test/a.png".into(),
+                },
+                MessageAttachment::ImageUrl {
+                    url: "file:///private/image".into(),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(refusal.refused_scheme.as_deref(), Some("file"));
     }
 
     #[test]

@@ -1270,6 +1270,7 @@ mod tests {
                 entries: Some(HashMap::from([(
                     "openai".to_string(),
                     ProviderEndpointConfig {
+                        adapter: None,
                         display_name: None,
                         protocol: Protocol::OpenAi,
                         api_key_secret_ref: None,

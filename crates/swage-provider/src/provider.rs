@@ -24,6 +24,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
+        | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. } => false,
     }
@@ -44,6 +45,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
+        | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderResponseWitness(_) => true,
         StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
@@ -252,7 +254,7 @@ fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
         swage_config::Protocol::Google => "https://generativelanguage.googleapis.com",
         swage_config::Protocol::OpenRouter => "https://openrouter.ai/api/v1",
         // Harness-backed providers never construct ProviderConfig.
-        swage_config::Protocol::Codex => "",
+        swage_config::Protocol::Codex | swage_config::Protocol::Plugin => "",
     }
 }
 
@@ -570,6 +572,7 @@ mod tests {
                 content: "mock response".into(),
                 input_tokens: 10,
                 output_tokens: 5,
+                usage_reported: true,
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
@@ -584,6 +587,7 @@ mod tests {
                 content: String::new(),
                 input_tokens: 10,
                 output_tokens: 5,
+                usage_reported: true,
                 finish_reason: FinishReason::ToolUse,
                 cost: None,
                 tool_calls: vec![ToolCall {
@@ -640,6 +644,7 @@ mod tests {
     fn provider_config_try_from_missing_env_var() {
         // Use a name that is extremely unlikely to be set.
         let provider = swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             protocol: swage_config::Protocol::Anthropic,
             api_key_secret_ref: None,
@@ -671,6 +676,7 @@ mod tests {
     #[test]
     fn provider_config_try_from_resolves_env_var() {
         let provider = swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             protocol: swage_config::Protocol::Anthropic,
             api_key_secret_ref: None,

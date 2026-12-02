@@ -16,6 +16,10 @@ pub struct ProvidedTool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginProvides {
     pub tools: Vec<ProvidedTool>,
+    /// Model provider adapters, by the name declared in the package.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub providers: Vec<String>,
     /// Turn slots the plugin fills, by the slot's name.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]

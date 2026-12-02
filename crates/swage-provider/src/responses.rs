@@ -751,6 +751,7 @@ impl LlmProvider for ResponsesProvider {
 
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        let usage_reported = response.usage.is_some();
         let usage = response.usage.unwrap_or(ResponsesUsage {
             input_tokens: 0,
             output_tokens: 0,
@@ -759,6 +760,7 @@ impl LlmProvider for ResponsesProvider {
         Ok(CompletionResponse {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            usage_reported,
             finish_reason: Self::finish_reason(
                 response.status.as_deref(),
                 response
@@ -788,6 +790,7 @@ impl LlmProvider for ResponsesProvider {
 
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        let usage_reported = response.usage.is_some();
         let usage = response.usage.unwrap_or(ResponsesUsage {
             input_tokens: 0,
             output_tokens: 0,
@@ -796,6 +799,7 @@ impl LlmProvider for ResponsesProvider {
         Ok(ToolCompletionResponse {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            usage_reported,
             finish_reason: Self::finish_reason(
                 response.status.as_deref(),
                 response

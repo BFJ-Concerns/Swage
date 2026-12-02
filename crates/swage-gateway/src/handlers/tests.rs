@@ -51,6 +51,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             "{base_url}/api/settings/providers/anthropic/models"
         ))
         .json(&swage_protocol::client::settings::SaveProviderSettings {
+            adapter: None,
             display_name: None,
             protocol: swage_protocol::client::settings::ProviderProtocol::Anthropic,
             worker_staleness_threshold_ms: None,
@@ -188,7 +189,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .expect("create approval turn");
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: approval_turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(approval_turn.id),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),

@@ -19,6 +19,8 @@ import * as settingsApi from "../api/settings";
 import * as skillsApi from "../api/skills";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
+import * as pluginsApi from "../api/plugins";
+import type { PluginSummary } from "../protocol/PluginSummary";
 import { makeSchedule } from "./fixtures/schedules";
 
 vi.mock("../api/settings", () => ({
@@ -45,6 +47,10 @@ vi.mock("../api/workflows", () => ({
   downloadRecoveryExport: vi.fn(),
   exportRecoveryBundle: vi.fn(),
   listRecoveryExports: vi.fn(),
+}));
+
+vi.mock("../api/plugins", () => ({
+  listPlugins: vi.fn(async () => []),
 }));
 
 vi.mock("../api/operator", () => ({
@@ -101,6 +107,21 @@ function clickDiscoveredModel(name: string): void {
   (button as HTMLButtonElement).click();
 }
 
+// An installed plugin declaring the model provider adapters named.
+function pluginWithProviders(name: string, providers: string[]): PluginSummary {
+  return { name, provides: { tools: [], providers } } as unknown as PluginSummary;
+}
+
+function choose(select: HTMLSelectElement, value: string): void {
+  select.value = value;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function type(input: HTMLInputElement, value: string): void {
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 function createdSchedule(topicId: string): Schedule {
   return makeSchedule({
     session: { policy: "fresh", topic_id: topicId, agent_id: "gateway" },
@@ -115,6 +136,7 @@ describe("SettingsPage", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    vi.mocked(pluginsApi.listPlugins).mockReset().mockResolvedValue([]);
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => ({
@@ -258,6 +280,88 @@ describe("SettingsPage", () => {
     select.value = ""; select.dispatchEvent(new Event("change", { bubbles: true }));
     await flushUi();
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.disabled).toBe(false);
+  });
+
+  it("keeps a plugin provider's adapter through a save and model discovery", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    input.value = "replacement-key"; input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
+    expect(sent.protocol).toBe("plugin");
+    expect(sent.adapter).toBe("catalogue-provider/catalogue");
+    buttonNamed("Refresh").click();
+    await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", "", expect.objectContaining({
+      protocol: "plugin",
+      adapter: "catalogue-provider/catalogue",
+    }));
+  });
+
+  it("adds a provider served by the installed plugin adapter chosen for it", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([
+      pluginWithProviders("catalogue-provider", ["catalogue"]),
+      pluginWithProviders("ledger-provider", ["ledger", "archive"]),
+    ]);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    buttonContaining("Add provider").click(); await flushUi();
+    buttonContaining("Plugin adapter").click(); await flushUi();
+    const adapter = document.querySelector<HTMLSelectElement>("#compatible-adapter")!;
+    expect([...adapter.options].map((option) => option.value)).toEqual(["", "catalogue-provider/catalogue", "ledger-provider/ledger", "ledger-provider/archive"]);
+    type(document.querySelector<HTMLInputElement>("#compatible-base-url")!, "http://127.0.0.1:9000/v1");
+    buttonContaining("Connect").click(); await flushUi();
+    expect(document.querySelector("#compatible-base-url-error")?.textContent).toBe("Choose the adapter that translates this endpoint's requests.");
+    choose(adapter, "ledger-provider/archive");
+    type(document.querySelector<HTMLInputElement>("#compatible-name")!, "Archive endpoint");
+    await flushUi();
+    buttonContaining("Connect").click(); await flushUi();
+
+    expect(document.querySelector(".provider-head h2")?.textContent).toBe("Archive endpoint");
+    expect(document.querySelector(".meta-protocol")?.textContent).toBe("Plugin adapter");
+    expect(document.querySelector<HTMLSelectElement>("#provider-archive-endpoint-adapter")?.value).toBe("ledger-provider/archive");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers["archive-endpoint"]).toMatchObject({
+      display_name: "Archive endpoint",
+      protocol: "plugin",
+      adapter: "ledger-provider/archive",
+      base_url: "http://127.0.0.1:9000/v1",
+    });
+    buttonNamed("Refresh").click(); await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("archive-endpoint", "", expect.objectContaining({
+      protocol: "plugin",
+      adapter: "ledger-provider/archive",
+      base_url: "http://127.0.0.1:9000/v1",
+    }));
+  });
+
+  it("offers no plugin kind while no installed plugin declares an adapter", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("notes", [])]);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    buttonContaining("Add provider").click(); await flushUi();
+    expect(document.body.textContent).toContain("OpenAI compatible");
+    expect(document.body.textContent).not.toContain("Plugin adapter");
+  });
+
+  it("saves a plugin provider's changed adapter and keeps one no longer installed in view", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("ledger-provider", ["ledger"])]);
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const adapter = document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!;
+    expect(adapter.value).toBe("catalogue-provider/catalogue");
+    expect(adapter.selectedOptions[0].textContent).toBe("catalogue-provider/catalogue — not installed");
+    choose(adapter, "ledger-provider/ledger");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy.adapter).toBe("ledger-provider/ledger");
   });
 
   it("keeps managed credential labels and pasted rotation", async () => {

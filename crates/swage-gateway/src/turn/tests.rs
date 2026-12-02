@@ -1750,6 +1750,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
             content: summary,
             input_tokens: 10,
             output_tokens: 10,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -2116,6 +2117,7 @@ impl LlmProvider for SummarisingCapturingProvider {
             content: SUCCESSOR_SUMMARY.into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -2362,6 +2364,7 @@ impl LlmProvider for MockProvider {
             content: "Compacted history".to_string(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -5994,9 +5997,26 @@ impl ApprovalStore for MockStorage {
         &self,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        let session_id = match approval.owner {
+            QuestionOwner::Session(id) => Some(id),
+            QuestionOwner::Turn(id) => db
+                .turns
+                .get(&id)
+                .and_then(|turn| db.threads.get(&turn.thread_id))
+                .map(|thread| thread.session_id),
+            QuestionOwner::ReplyAction(action) => db
+                .messages
+                .iter()
+                .find(|m| m.id == action.message_id)
+                .and_then(|m| db.threads.get(&m.thread_id))
+                .map(|thread| thread.session_id),
+        };
         let approval_req = ApprovalRequest {
             id: Uuid::new_v4(),
-            turn_id: approval.turn_id,
+            owner: approval.owner,
+            session_id,
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,
@@ -6012,11 +6032,7 @@ impl ApprovalStore for MockStorage {
             decided_at: None,
             created_at: chrono::Utc::now(),
         };
-        self.db
-            .lock()
-            .await
-            .approvals
-            .insert(approval_req.id, approval_req.clone());
+        db.approvals.insert(approval_req.id, approval_req.clone());
         Ok(approval_req)
     }
 
@@ -6111,7 +6127,7 @@ impl ApprovalStore for MockStorage {
         let expired_ids: Vec<_> = db
             .approvals
             .iter()
-            .filter(|(_, a)| !db.turns.contains_key(&a.turn_id))
+            .filter(|(_, a)| matches!(a.owner, swage_protocol::client::question::QuestionOwner::Turn(id) if !db.turns.contains_key(&id)))
             .map(|(id, _)| *id)
             .collect();
         let count = expired_ids.len() as u64;
@@ -21897,7 +21913,7 @@ fn approval_required_routes_to_ws_tx() {
     match rx.try_recv().expect("ws_tx must receive the event") {
         ServerEvent::ApprovalRequired {
             approval_id: aid,
-            turn_id: tid,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(tid),
             agent_id,
             subject,
             offered,
@@ -23368,6 +23384,7 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
         config.providers.entries.insert(
             provider_id.into(),
             swage_config::ProviderEndpointConfig {
+                adapter: None,
                 display_name: None,
                 worker_staleness_threshold_ms: None,
                 protocol,
@@ -23701,6 +23718,7 @@ async fn turn_against_single_provider(
     config.providers.entries.insert(
         "configured-endpoint".into(),
         swage_config::ProviderEndpointConfig {
+            adapter: None,
             display_name: None,
             worker_staleness_threshold_ms: None,
             protocol,
@@ -23885,7 +23903,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
     let (approval_id, turn_id) = loop {
         if let ServerEvent::ApprovalRequired {
             approval_id,
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             ..
         } = rx.recv().await.unwrap()
         {
@@ -24038,7 +24056,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
     let path = root.path().join("outside").to_string_lossy().into_owned();
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: QuestionSubject::Location {
                 path,
@@ -24169,7 +24187,7 @@ async fn waiting_question(
     assert_eq!(place.topic_id, None, "the fixture's session has no topic");
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             offered: subject.offered_scopes(&place),
             subject,
@@ -24383,7 +24401,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     let (approval_id, turn_id) = loop {
         if let ServerEvent::ApprovalRequired {
             approval_id,
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             ..
         } = rx.recv().await.unwrap()
         {
@@ -24739,7 +24757,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
             .unwrap();
         let approval = storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "echo".into(),

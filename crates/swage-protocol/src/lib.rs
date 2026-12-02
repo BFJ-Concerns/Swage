@@ -16,3 +16,4 @@ pub mod client;
 pub mod device;
 pub mod hosting;
 pub mod plugin;
+pub mod provider;

@@ -783,17 +783,17 @@ fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChanne
     })
 }
 
-/// Signal the session an approval's turn belongs to.
+/// Signal the session where the question was asked.
 fn announce_approval_session(state: &AppState, approval_id: Uuid) {
     let state = state.clone();
     tokio::spawn(async move {
-        let session_id = async {
-            let approval = state.storage.get_approval(approval_id).await.ok()??;
-            let turn = state.storage.get_turn(approval.turn_id).await.ok()??;
-            let thread = state.storage.get(turn.thread_id).await.ok()??;
-            Some(thread.session_id)
-        }
-        .await;
+        let session_id = state
+            .storage
+            .get_approval(approval_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|approval| approval.session_id);
         match session_id {
             Some(session_id) => {
                 crate::service::announce_session_updated(&state.broadcast, session_id)
@@ -2051,7 +2051,7 @@ mod settlement_tests {
         let approval = state
             .storage
             .create_approval(swage_storage::NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
                 offered: vec![swage_protocol::client::question::AnswerScope::Session],

@@ -74,9 +74,9 @@ fn parse_json(text: &str, col: usize) -> rusqlite::Result<serde_json::Value> {
 
 /// The columns every SELECT of an approval row reads, in the order
 /// `row_to_approval` takes them.
-const APPROVAL_COLUMNS: &str = "id, turn_id, agent_id, subject, offered, tool_name, \
+const APPROVAL_COLUMNS: &str = "id, owner, agent_id, subject, offered, tool_name, \
      tool_arguments, hook_name, prompt, context, state, timeout_at, timeout_policy, \
-     decision_reason, created_at, decided_at";
+     decision_reason, created_at, decided_at, session_id";
 
 fn parse_typed_json<T: serde::de::DeserializeOwned>(text: &str, col: usize) -> rusqlite::Result<T> {
     serde_json::from_str(text).map_err(|e| {
@@ -95,7 +95,7 @@ fn to_json_text<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
 
 fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let id: String = row.get(0)?;
-    let turn_id: String = row.get(1)?;
+    let owner: String = row.get(1)?;
     let agent_id: String = row.get(2)?;
     let subject_text: String = row.get(3)?;
     let offered_text: String = row.get(4)?;
@@ -123,7 +123,12 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
 
     Ok(ApprovalRequest {
         id: parse_uuid(&id)?,
-        turn_id: parse_uuid(&turn_id)?,
+        owner: parse_typed_json(&owner, 1)?,
+        session_id: row
+            .get::<_, Option<String>>(16)?
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?,
         agent_id,
         subject: parse_typed_json(&subject_text, 3)?,
         offered: parse_typed_json(&offered_text, 4)?,
@@ -219,12 +224,12 @@ impl ApprovalStore for SqliteStorage {
 
             conn.execute(
                 "INSERT INTO approval_requests
-                 (id, turn_id, agent_id, subject, offered, tool_name, tool_arguments,
+                 (id, owner, agent_id, subject, offered, tool_name, tool_arguments,
                   hook_name, prompt, context, state, timeout_at, timeout_policy, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     id.to_string(),
-                    approval.turn_id.to_string(),
+                    to_json_text(&approval.owner)?,
                     &approval.agent_id,
                     &subject_text,
                     &offered_text,
@@ -240,24 +245,11 @@ impl ApprovalStore for SqliteStorage {
                 ],
             )?;
 
-            Ok(ApprovalRequest {
-                id,
-                turn_id: approval.turn_id,
-                agent_id: approval.agent_id,
-                subject: approval.subject,
-                offered: approval.offered,
-                tool_name: approval.tool_name,
-                tool_arguments: approval.tool_arguments,
-                hook_name: approval.hook_name,
-                prompt: approval.prompt,
-                context: approval.context,
-                state: ApprovalState::Pending,
-                timeout_at: approval.timeout_at,
-                timeout_policy: approval.timeout_policy,
-                decision_reason: None,
-                created_at: now,
-                decided_at: None,
-            })
+            conn.query_row(
+                &format!("SELECT {APPROVAL_COLUMNS} FROM session_questions WHERE id = ?1"),
+                params![id.to_string()],
+                row_to_approval,
+            )
         })
         .await
     }
@@ -265,7 +257,7 @@ impl ApprovalStore for SqliteStorage {
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                &format!("SELECT {APPROVAL_COLUMNS} FROM approval_requests WHERE id = ?1"),
+                &format!("SELECT {APPROVAL_COLUMNS} FROM session_questions WHERE id = ?1"),
                 params![id.to_string()],
                 row_to_approval,
             )
@@ -281,7 +273,7 @@ impl ApprovalStore for SqliteStorage {
         let agent_id = agent_id.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions
                  WHERE state = 'pending' AND agent_id = ?1
                  ORDER BY created_at ASC"
             ))?;
@@ -297,15 +289,10 @@ impl ApprovalStore for SqliteStorage {
     ) -> Result<Vec<ApprovalRequest>, StorageError> {
         let session_id_str = session_id.to_string();
         self.with_conn(move |conn| {
-            // Join through turns → threads to scope approvals to this session.
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions
                  WHERE state = 'pending'
-                   AND turn_id IN (
-                       SELECT t.id FROM turns t
-                       INNER JOIN threads th ON th.id = t.thread_id
-                       WHERE th.session_id = ?1
-                   )
+                   AND session_id = ?1
                  ORDER BY created_at ASC"
             ))?;
             let rows = stmt.query_map(params![&session_id_str], row_to_approval)?;
@@ -317,7 +304,7 @@ impl ApprovalStore for SqliteStorage {
     async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions
                  WHERE state = 'pending'
                  ORDER BY created_at ASC"
             ))?;
@@ -330,7 +317,7 @@ impl ApprovalStore for SqliteStorage {
     async fn list_approvals(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests ORDER BY created_at DESC"
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions ORDER BY created_at DESC"
             ))?;
             let rows = stmt.query_map([], row_to_approval)?;
             rows.collect()
@@ -367,7 +354,7 @@ impl ApprovalStore for SqliteStorage {
                 "UPDATE approval_requests
                  SET state = 'expired'
                  WHERE state = 'pending'
-                   AND turn_id NOT IN (SELECT id FROM turns)",
+                   AND id IN (SELECT id FROM session_questions WHERE session_id IS NULL)",
                 [],
             )?;
             Ok(rows_changed as u64)
@@ -566,7 +553,7 @@ mod tests {
 
     fn tool_request(turn_id: Uuid) -> NewApprovalRequest {
         NewApprovalRequest {
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             agent_id: "test-agent".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
@@ -595,7 +582,10 @@ mod tests {
             .create_approval(tool_request(turn_id))
             .await
             .unwrap();
-        assert_eq!(created.turn_id, turn_id);
+        assert_eq!(
+            created.owner,
+            swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+        );
         assert_eq!(created.agent_id, "test-agent");
         assert_eq!(created.tool_name.as_deref(), Some("shell"));
         assert_eq!(created.state, ApprovalState::Pending);
@@ -604,7 +594,7 @@ mod tests {
 
         let fetched = storage.get_approval(created.id).await.unwrap().unwrap();
         assert_eq!(fetched.id, created.id);
-        assert_eq!(fetched.turn_id, turn_id);
+        assert_eq!(fetched.owner, created.owner);
         assert_eq!(fetched.state, ApprovalState::Pending);
         assert_eq!(fetched.subject, created.subject);
         assert_eq!(
@@ -784,8 +774,8 @@ mod tests {
                 conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
                 conn.execute(
                     "INSERT INTO approval_requests
-                     (id, turn_id, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
-                     VALUES (?1,?2,'orphan-agent','{\"kind\":\"unsandboxed\"}','[\"session\"]','?','pending',?3,'reject',?4)",
+                     (id, owner, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
+                     VALUES (?1,json_object('turn_id',?2),'orphan-agent','{\"kind\":\"unsandboxed\"}','[\"session\"]','?','pending',?3,'reject',?4)",
                     params![orphan_id.to_string(), ghost_turn_id.to_string(), far_future, now],
                 )?;
                 conn.execute_batch("PRAGMA foreign_keys=ON;")?;

@@ -182,6 +182,45 @@
       "type": "object"
     },
     "ApprovalSummary": {
+      "description": "The execution waiting for the person's decision. Only a turn-owned\nquestion can suspend a model turn.",
+      "oneOf": [
+        {
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reply_action": {
+              "$ref": "#/$defs/ReplyActionRef"
+            }
+          },
+          "required": [
+            "reply_action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A durable session decision that can be answered without a live waiter.",
+          "properties": {
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id"
+          ],
+          "type": "object"
+        }
+      ],
       "properties": {
         "agent_id": {
           "type": "string"
@@ -218,15 +257,10 @@
             "string",
             "null"
           ]
-        },
-        "turn_id": {
-          "format": "uuid",
-          "type": "string"
         }
       },
       "required": [
         "id",
-        "turn_id",
         "agent_id",
         "subject",
         "offered",
@@ -1624,6 +1658,24 @@
           "type": "object"
         }
       ]
+    },
+    "ReplyActionRef": {
+      "description": "One invocation of a control on a stored reply.",
+      "properties": {
+        "invocation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "invocation_id",
+        "message_id"
+      ],
+      "type": "object"
     },
     "SandboxPolicy": {
       "description": "Per-turn sandbox policy and timeouts.\n\nSerialised to the sandboxed child, which applies the write set and the\nbroad read through Landlock; the host applies the same policy through\nbubblewrap's mounts, where the masks and the read-only paths are enforced.",

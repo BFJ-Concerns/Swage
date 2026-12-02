@@ -388,7 +388,15 @@ CREATE TABLE active_skills (
 
 CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
-    turn_id         TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    -- QuestionOwner in its protocol representation. Each parent key follows
+    -- its own lifetime, including a reply that has no originating turn.
+    owner           TEXT NOT NULL CHECK (json_valid(owner)),
+    turn_id         TEXT GENERATED ALWAYS AS (json_extract(owner, '$.turn_id'))
+                    REFERENCES turns(id) ON DELETE CASCADE,
+    reply_message_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.reply_action.message_id'))
+                    REFERENCES messages(id) ON DELETE CASCADE,
+    owner_session_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.session_id'))
+                    REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
@@ -405,8 +413,18 @@ CREATE TABLE approval_requests (
     timeout_policy  TEXT NOT NULL,
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
-    decided_at      TEXT
+    decided_at      TEXT,
+    CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
+    CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
 );
+
+-- Resolve the session from the owner for listings, answer scopes and audit.
+CREATE VIEW session_questions AS
+    SELECT a.*, COALESCE(a.owner_session_id, th.session_id) AS session_id
+    FROM approval_requests a
+    LEFT JOIN turns t ON t.id = a.turn_id
+    LEFT JOIN messages m ON m.id = a.reply_message_id
+    LEFT JOIN threads th ON th.id = COALESCE(t.thread_id, m.thread_id);
 
 CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
 
@@ -505,18 +523,13 @@ CREATE TRIGGER trg_approval_asked_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            (
-                SELECT th.session_id
-                FROM turns t
-                INNER JOIN threads th ON th.id = t.thread_id
-                WHERE t.id = NEW.turn_id
-            ),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
             'approval',
             NEW.id,
             'question_asked',
             'question asked: ' || json_extract(NEW.subject, '$.kind'),
             json_object(
-                'turn_id', NEW.turn_id,
+                'owner', json(NEW.owner),
                 'agent_id', NEW.agent_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
@@ -541,12 +554,7 @@ CREATE TRIGGER trg_approval_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            (
-                SELECT th.session_id
-                FROM turns t
-                INNER JOIN threads th ON th.id = t.thread_id
-                WHERE t.id = NEW.turn_id
-            ),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
             'approval',
             NEW.id,
             'state_transition',
@@ -554,7 +562,7 @@ CREATE TRIGGER trg_approval_state_audit
             json_object(
                 'from_state', OLD.state,
                 'to_state', NEW.state,
-                'turn_id', NEW.turn_id,
+                'owner', json(NEW.owner),
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
@@ -573,11 +581,7 @@ CREATE TRIGGER trg_remembered_answer_audit
             COALESCE(
                 NEW.session_id,
                 (
-                    SELECT th.session_id
-                    FROM approval_requests a
-                    INNER JOIN turns t ON t.id = a.turn_id
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE a.id = NEW.approval_id
+                    SELECT session_id FROM session_questions WHERE id = NEW.approval_id
                 )
             ),
             'remembered_answer',

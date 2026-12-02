@@ -993,6 +993,78 @@ async fn content_filter_account_carries_the_providers_explanation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn content_filter_account_uses_only_the_serving_attempts_explanation() {
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+
+    let discarded_reason = "Explanation from a failed attempt";
+    let serving_reason = "Explanation from the serving attempt";
+    for explanation in [None, Some(serving_reason)] {
+        let mut serving = Vec::new();
+        if let Some(reason) = explanation {
+            serving.push(StreamChunk::ProviderResponseWitness(
+                swage_core::ProviderResponseWitness {
+                    http_status: 200,
+                    stop_reason: Some(reason.into()),
+                    ..Default::default()
+                },
+            ));
+        }
+        serving.push(StreamChunk::Done {
+            finish_reason: Some(FinishReason::ContentFilter),
+        });
+        let provider = RetryProvider::new(
+            MockProvider::new(vec![
+                vec![
+                    StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
+                        http_status: 200,
+                        stop_reason: Some(discarded_reason.into()),
+                        ..Default::default()
+                    }),
+                    StreamChunk::Error {
+                        message: "upstream disconnected".into(),
+                    },
+                ],
+                serving,
+            ]),
+            RetryConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+            },
+        );
+        let (gateway, _) = start_test_server(provider).await;
+        let (_, created) = http(&gateway, "POST", "/api/conversations").await;
+        let id = created["id"].as_str().unwrap();
+        let (mut sink, mut stream) = connect_ws(gateway.address, id).await;
+        ws_send(
+            &mut sink,
+            json!({"type":"send_message", "content":"Compare"}),
+        )
+        .await;
+
+        let events = ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(10)).await;
+        let terminal = events
+            .iter()
+            .find(|e| e["type"] == "turn_complete")
+            .unwrap();
+        assert_eq!(terminal["incomplete_reason"], "content_filter");
+        ws_collect_until(&mut stream, "message_appended", Duration::from_secs(10)).await;
+
+        let (_, detail) = http(&gateway, "GET", &format!("/api/conversations/{id}")).await;
+        let account = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["origin"] == "platform")
+            .filter_map(|m| m["content"].as_str())
+            .find(|content| content.contains("(content_filter)"))
+            .expect("the turn records the filter ending");
+        assert!(!account.contains(discarded_reason), "{account}");
+        assert_eq!(account.contains(serving_reason), explanation.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn output_limit_marks_a_delegated_reply_and_parent_event_incomplete() {
     use swage_storage::store::{
         AgentDefinitionStore, MessageStore, ThreadStore, ToolCallStore, TurnStore,

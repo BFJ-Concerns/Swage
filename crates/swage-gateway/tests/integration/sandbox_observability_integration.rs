@@ -51,6 +51,7 @@ impl LlmProvider for StubProvider {
             content: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            usage_reported: true,
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
