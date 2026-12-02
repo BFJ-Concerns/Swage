@@ -21,6 +21,7 @@ use swage_tool::dispatch::{ToolDispatcher, ToolExecutionStrategy};
 use swage_tool::tool::Tool;
 
 use crate::device::RegisteredDevice;
+use crate::plugin::reply_control::ReplyAction;
 use crate::secret::SecretManager;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
@@ -44,12 +45,25 @@ pub(crate) enum PythonBoundary {
 pub struct PythonExecution {
     pub(crate) boundary: PythonBoundary,
     pub egress: Option<swage_sandbox::EgressSetup>,
+    /// Nested calls covered by the model turn's Python approval use this
+    /// dispatcher. Reply-action children use the session dispatcher and
+    /// record their parent call with the action.
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
     // Keep the private IPC service alive through nested calls and workers.
     pub credentials: Arc<crate::git_credential::CredentialServer>,
 }
 
+/// Who owns the effect and its child calls. The host supplies this at
+/// dispatch. A plugin's script cannot select a different owner.
+#[derive(Clone)]
+pub(crate) enum ToolInvocation {
+    Turn(uuid::Uuid),
+    ReplyAction(Arc<ReplyAction>),
+}
+
+#[derive(Clone)]
 pub struct GatewayToolContext {
+    invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -77,6 +91,11 @@ impl GatewayToolContext {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
+            invocation: ctx
+                .as_any()
+                .downcast_ref::<Self>()
+                .and_then(|host| host.invocation.clone())
+                .or_else(|| ctx.turn_id().map(ToolInvocation::Turn)),
             base: serialise_tool_context(ctx),
             python_execution: None,
             ws_tx,
@@ -85,6 +104,26 @@ impl GatewayToolContext {
             session_dispatcher: None,
             process_placement: None,
         }
+    }
+
+    pub(crate) fn for_reply_action(mut self, action: Arc<ReplyAction>) -> Self {
+        self.invocation = Some(ToolInvocation::ReplyAction(action));
+        self.base.turn_id = None;
+        self
+    }
+
+    pub(crate) fn invocation(&self) -> Option<&ToolInvocation> {
+        self.invocation.as_ref()
+    }
+
+    pub(crate) fn with_call_id(mut self, id: String) -> Self {
+        self.base.call_id = Some(id);
+        self
+    }
+
+    pub(crate) fn with_allowed_path(mut self, path: std::path::PathBuf) -> Self {
+        self.base.allowed_paths.push(path);
+        self
     }
 
     /// Attach where the turn places processes started on the session's

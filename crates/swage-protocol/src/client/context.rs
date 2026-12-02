@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use super::provider_account::ProviderVisibleSummary;
+use super::settings::RequireApprovalEntry;
+use super::turn_graph::TurnGraphAccount;
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct AssemblyReport {
@@ -26,22 +30,31 @@ pub struct AssemblyReport {
     #[ts(optional, as = "Option<_>")]
     pub declared_omissions: Vec<DeclaredOmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "Record<string, unknown>")]
-    pub effective_tool_permissions: Option<serde_json::Value>,
+    pub effective_tool_permissions: Option<EffectiveToolPermissions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "Record<string, unknown>")]
-    pub tool_scope: Option<serde_json::Value>,
+    pub tool_scope: Option<ToolScope>,
     /// The turn-graph revision the turn ran under and what filled its
     /// slots — the kernel's own implementation, a plugin, or a workflow —
     /// with the hooks attached and the branches that shadowed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "Record<string, unknown>")]
-    pub turn_graph: Option<serde_json::Value>,
+    pub turn_graph: Option<TurnGraphAccount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "Record<string, unknown>")]
-    pub provider_visible: Option<serde_json::Value>,
+    pub provider_visible: Option<ProviderVisibleSummary>,
     #[ts(type = "{ secs: number; nanos: number }")]
     pub duration: std::time::Duration,
+}
+
+/// The expanded tool settings in force for this turn.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct EffectiveToolPermissions {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub require_approval: Vec<RequireApprovalEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ToolScope {
+    pub effective_root: std::path::PathBuf,
 }
 
 impl AssemblyReport {
@@ -315,7 +328,6 @@ mod tests {
             "compaction_applied": [],
             "warnings": [],
             "errors": [],
-            "effective_tool_permissions": [],
             "provider_visible": null,
             "duration": {"secs": 0, "nanos": 0}
         }))

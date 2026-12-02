@@ -379,6 +379,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         }
 

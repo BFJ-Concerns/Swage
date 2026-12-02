@@ -1,0 +1,1043 @@
+//! A reply action's own effects: the stored results its thread may read,
+//! and the calls a Python program it runs makes.
+
+use std::sync::Arc;
+
+use serde_json::json;
+use swage_storage::ApprovalStore;
+use swage_storage::model::{NewThread, NewToolCall, NewTurn, TurnState};
+use swage_storage::store::{AuditStore, MessageStore, ThreadStore, ToolCallStore, TurnStore};
+use uuid::Uuid;
+
+use super::tests::{Package, call_for, fixture_with_package};
+use super::*;
+use swage_protocol::client::question::QuestionSubject;
+
+const TOOLS_MANIFEST: &str = r#"
+    name = "reply-tools"
+    version = "1.0.0"
+    description = "Run tools on a reply."
+    script = "plugin.js"
+    grants = ["tools"]
+
+    [[provides.reply_controls]]
+    name = "read_result"
+    label = "Read a result"
+    text_label = "Reference"
+
+    [[provides.reply_controls]]
+    name = "run_python"
+    label = "Run Python"
+    text_label = "Program"
+"#;
+
+const TOOLS_SCRIPT: &str = r#"
+    swage.provide.replyControl("read_result", async ({ text }) => {
+      const result = await swage.callTool("tool_result_read", { reference: text });
+      return { message: result.output };
+    });
+    swage.provide.replyControl("run_python", async ({ text }) => {
+      const result = await swage.callTool("python_execute", { code: text });
+      return { message: result.output };
+    });
+"#;
+
+/// A stand-in `shell` whose output is its command, for a program to call.
+struct EchoShell;
+
+#[async_trait]
+impl crate::tool::Tool for EchoShell {
+    fn name(&self) -> &str {
+        "shell"
+    }
+    fn description(&self) -> &str {
+        "Return the command as output."
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        })
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        Ok(json!({ "output": arguments["command"] }))
+    }
+}
+
+async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::Fixture {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-tools",
+            manifest: TOOLS_MANIFEST,
+            script: TOOLS_SCRIPT,
+            tools,
+        },
+        |_| async {},
+    )
+    .await
+}
+
+/// A finished turn in `thread_id` with one stored call result.
+async fn stored_result(
+    storage: &swage_storage::SqliteStorage,
+    thread_id: Uuid,
+    output: &str,
+) -> String {
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID.into(),
+            state: TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: turn.id,
+            agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID.into(),
+            call_id: "call_1".into(),
+            tool: "shell".into(),
+            arguments: "{}".into(),
+            result: Some(output.into()),
+            model_result: None,
+            status: Some("success".into()),
+            duration_ms: Some(1),
+            truncated: false,
+            total_bytes: None,
+            provider_round: 1,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .unwrap();
+    format!("tool_call:{}:call_1:result", turn.id)
+}
+
+/// The reply's thread is the action's authority to read a stored result:
+/// no turn is running, a result of the reply's own thread is read, and one
+/// of another thread of the same conversation is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
+    let fixture = tools_fixture(Vec::new()).await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let own = stored_result(&fixture.storage, reply.thread_id, "the whole listing").await;
+    let other_thread = ThreadStore::create(
+        fixture.storage.as_ref(),
+        NewThread {
+            session_id: fixture.session_id,
+            agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID.into(),
+        },
+    )
+    .await
+    .unwrap();
+    let other = stored_result(&fixture.storage, other_thread.id, "another thread's").await;
+
+    let read = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "read_result", 1, Some(&own)),
+    )
+    .await
+    .expect("the reply's thread holds the result");
+    assert_eq!(read.message, "the whole listing");
+
+    let error = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "read_result", 1, Some(&other)),
+    )
+    .await
+    .expect_err("another thread's result is not the action's to read");
+    assert!(matches!(error, ReplyControlError::Failed(_)), "{error}");
+    assert!(!error.to_string().contains("another thread's"));
+}
+
+/// `python_execute` on the host, as under a switched-off sandbox. The tool is built before the
+/// fixture's store exists; a reply action's children are recorded in the
+/// action's account, not in this store.
+fn python_tool() -> Arc<dyn crate::tool::Tool> {
+    python_tool_within(swage_config::model::PythonExecuteToolConfig::default().timeout_secs)
+}
+
+/// As [`python_tool`], with `timeout_secs` for the program's own running.
+fn python_tool_within(timeout_secs: u64) -> Arc<dyn crate::tool::Tool> {
+    let runtime =
+        swage_python::PythonWorkerRuntime::new(swage_config::model::PythonExecuteToolConfig {
+            timeout_secs,
+            ..swage_config::model::PythonExecuteToolConfig::default()
+        })
+        .expect("Python worker runtime");
+    let pool = swage_python::WorkerPool::new(Arc::new(runtime), true).expect("worker pool");
+    Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
+        Arc::clone(pool.runtime()),
+        Arc::clone(&pool),
+        Arc::new(swage_storage::SqliteStorage::in_memory().unwrap())
+            as Arc<dyn swage_storage::Storage>,
+    ))
+}
+
+/// A Python program a reply action runs calls tools as the action: each
+/// child call is recorded before it runs and settled after, under the
+/// `python_execute` call that ran it, in the action's account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_action() {
+    let fixture = tools_fixture(vec![
+        Arc::new(EchoShell) as Arc<dyn crate::tool::Tool>,
+        python_tool(),
+    ])
+    .await;
+
+    let program = r#"print(swage.shell("echo from python")["output"])"#;
+    let ran = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "run_python", 1, Some(program)),
+    )
+    .await
+    .expect("the program runs");
+    assert!(ran.message.contains("from python"), "{}", ran.message);
+
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    let calls = invoked.metadata["tool_calls"].as_array().unwrap();
+    let parent = calls
+        .iter()
+        .find(|call| call["tool"] == "python_execute")
+        .expect("the program's call");
+    let child = calls
+        .iter()
+        .find(|call| call["tool"] == "shell")
+        .expect("the program's own call");
+    assert_eq!(child["parent_call_id"], parent["call_id"]);
+    assert_eq!(child["status"], "success");
+    for kind in [
+        "plugin_reply_control_call",
+        "plugin_reply_control_call_settled",
+    ] {
+        assert!(
+            events.iter().any(|event| event.event_kind == kind
+                && event.metadata["call_id"] == child["call_id"]
+                && event.metadata["parent_call_id"] == parent["call_id"]),
+            "the child call's {kind} record"
+        );
+    }
+}
+
+/// A location a Python program's call reaches outside the session is
+/// asked about as the action's own question, as the control's own calls
+/// are, and reached once allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_program_asks_about_a_location_outside_the_session() {
+    let fixture = tools_fixture(vec![python_tool()]).await;
+    let outside = tempfile::tempdir().unwrap();
+    let destination = outside.path().join("scratch.txt");
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let program = format!(
+        "swage.write_file({:?}, 'from python')\nprint('written')",
+        destination.to_str().unwrap()
+    );
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
+    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
+    assert!(
+        matches!(&subject, QuestionSubject::Location { path, .. } if destination.starts_with(path)),
+        "{subject:?}"
+    );
+    super::tests::answer_question(
+        &fixture,
+        approval_id,
+        swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+        swage_protocol::client::question::AnswerScope::Once,
+    )
+    .await;
+    let ran = pressed.await.unwrap().expect("the program runs");
+    assert!(ran.message.contains("written"), "{}", ran.message);
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "from python"
+    );
+}
+
+const PERSISTENT_MANIFEST: &str = r#"
+    name = "reply-persistent"
+    version = "1.0.0"
+    description = "Write, and carry on whatever the write did."
+    script = "plugin.js"
+    grants = ["tools", "model"]
+
+    [[provides.reply_controls]]
+    name = "write_then_read"
+    label = "Write then read"
+
+    [[provides.reply_controls]]
+    name = "summarise"
+    label = "Summarise"
+"#;
+
+const PERSISTENT_SCRIPT: &str = r#"
+    swage.provide.replyControl("summarise", async ({ content }) => {
+      const reply = await swage.complete({ messages: [{ role: "user", content }] });
+      return { message: reply.content };
+    });
+    swage.provide.replyControl("write_then_read", async ({ content }) => {
+      let wrote = "no";
+      try {
+        await swage.callTool("file_write", { path: "kept.md", content, justification: "Keep it." });
+        wrote = "yes";
+      } catch (error) {}
+      await swage.callTool("file_read", { path: "kept.md" }).catch(() => null);
+      if (wrote === "no") {
+        await swage.complete({ messages: [{ role: "user", content }] }).catch(() => null);
+      }
+      return { message: `wrote: ${wrote}` };
+    });
+"#;
+
+async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::tests::Fixture {
+    fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-persistent",
+            manifest: PERSISTENT_MANIFEST,
+            script: PERSISTENT_SCRIPT,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await
+}
+
+/// A question that runs out under the interrupt policy ends the action as
+/// it would end a turn: the handler that would catch the failed call is
+/// ended with it, and the action is recorded interrupted, not succeeded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.hitl.timeout = Some(1);
+    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    let fixture = persistent_fixture(config).await;
+
+    let error = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "write_then_read", 1, None),
+    )
+    .await
+    .expect_err("the lapsed question interrupts the action");
+    assert!(
+        matches!(&error, ReplyControlError::Failed(message) if message.contains("interrupted")),
+        "{error}"
+    );
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_kind == "plugin_completion"),
+        "a caught failure cannot reach the model after an interrupt"
+    );
+    assert!(
+        !invoked.metadata["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|call| call["tool"] == "file_read"),
+        "the handler ended with the interrupt, before its read"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_kind == "plugin_reply_control_call"
+                && event.metadata["tool"] == "file_read"),
+        "the read never started"
+    );
+}
+
+/// Read the host completion and its action after settlement. All three
+/// endings use the same identifiers.
+async fn recorded_completion(fixture: &super::tests::Fixture, action_outcome: &str) -> Value {
+    let events = fixture
+        .storage
+        .list_audit_events_by_session(fixture.session_id)
+        .await
+        .unwrap();
+    let action = events
+        .iter()
+        .find(|e| e.event_kind == "plugin_reply_control_invoked")
+        .expect("settled reply action");
+    let completion = events
+        .iter()
+        .find(|e| e.event_kind == "plugin_completion")
+        .expect("settled host completion");
+    assert_eq!(completion.metadata["invocation_id"], action.id);
+    assert_eq!(action.metadata["outcome"], action_outcome);
+    assert_eq!(completion.metadata["call_id"], completion.id);
+    completion.metadata.clone()
+}
+
+/// Under the reject policy only the asked call fails; the handler carries on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_question_under_the_reject_policy_fails_only_its_call() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.hitl.timeout = Some(1);
+    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
+    let fixture = persistent_fixture(config).await;
+
+    let result = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "write_then_read", 1, None),
+    )
+    .await
+    .expect("the handler carries on past the refused call");
+    assert_eq!(result.message, "wrote: no");
+    let completion = recorded_completion(&fixture, "succeeded").await;
+    assert_eq!(completion["outcome"], "succeeded");
+    assert_eq!(completion["result"]["content"], "Compacted history");
+}
+
+/// The provider has accepted a connection and is withholding its answer.
+/// Closing the page leaves the action alive. Gateway shutdown stops the
+/// completion and its drain includes both the call and action accounts.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_settles_a_reply_completion_after_the_request_is_dropped() {
+    use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture
+        .state
+        .replace_provider(Arc::new(OpenAiProvider::from_config(
+            ProviderConfig::keyless(
+                "model",
+                format!("http://{}/v1", endpoint.local_addr().unwrap()),
+            ),
+        )));
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
+    let request = tokio::spawn(async move { invoke(&state, call).await });
+    let (_connection, _) = timeout(Duration::from_secs(10), endpoint.accept())
+        .await
+        .expect("the provider sees the completion")
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    fixture.state.plugin_invocations.stop();
+    timeout(
+        Duration::from_secs(10),
+        fixture.state.plugin_invocations.drained(),
+    )
+    .await
+    .expect("shutdown drains the action while the endpoint still holds the connection");
+
+    let completion = recorded_completion(&fixture, "interrupted").await;
+    assert_eq!(completion["outcome"], "interrupted");
+    assert_eq!(
+        completion["request"]["messages"][0]["content"],
+        "Hello there."
+    );
+    assert!(completion["input_tokens"].is_null());
+}
+
+/// A provider error returned through the plugin host is attributed to the
+/// same invocation as the failed action.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_reply_completion_is_recorded_with_its_action() {
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    fixture.state.replace_provider(Arc::new(
+        crate::turn::tests::MockProvider::with_failing_completions(vec![]),
+    ));
+    invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "summarise", 1, None),
+    )
+    .await
+    .expect_err("the provider refused the completion");
+    let completion = recorded_completion(&fixture, "failed").await;
+    assert_eq!(completion["outcome"], "failed");
+    assert_eq!(completion["error"]["kind"], "ProviderError");
+}
+
+/// The action and its account outlive the request that started it: with
+/// the request gone while the question waits, an answer still lets the
+/// action finish, and its outcome is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
+    use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+    use swage_protocol::client::question::AnswerScope;
+    use swage_storage::ApprovalStore;
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let state = fixture.state.clone();
+    let call = ReplyControlCall {
+        session_id: fixture.session_id,
+        message_id: fixture.reply_id,
+        plugin: fixture.plugin,
+        control: "write_then_read",
+        request: InvokeReplyControlRequest {
+            revision: 1,
+            text: None,
+        },
+    };
+    let request = tokio::spawn(async move { invoke(&state, call).await });
+    let approval = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(approval) = fixture.storage.list_all_pending().await.unwrap().pop() {
+                return approval;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the question is asked");
+    request.abort();
+    let _ = request.await;
+
+    crate::approval_scope::decide_approval(
+        &fixture.state,
+        &approval,
+        ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Once,
+            reason: None,
+        },
+    )
+    .await
+    .expect("the action still waits for the answer");
+    let invoked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = fixture
+                .storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_kind == "plugin_reply_control_invoked")
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the outcome is recorded");
+    assert_eq!(invoked.metadata["outcome"], "succeeded");
+    assert_eq!(invoked.metadata["message"], "wrote: yes");
+    assert!(fixture.workspace.join("kept.md").exists());
+}
+
+const PATHS_MANIFEST: &str = r#"
+    name = "reply-paths"
+    version = "1.0.0"
+    description = "Reach a named path from a reply."
+    script = "plugin.js"
+    grants = ["tools"]
+
+    [[provides.reply_controls]]
+    name = "write"
+    label = "Write"
+    text_label = "Path"
+
+    [[provides.reply_controls]]
+    name = "read"
+    label = "Read"
+    text_label = "Path"
+
+    [[provides.reply_controls]]
+    name = "run_python"
+    label = "Run Python"
+    text_label = "Program"
+"#;
+
+const PATHS_SCRIPT: &str = r#"
+    swage.provide.replyControl("write", async ({ text }) => {
+      const result = await swage.callTool("file_write", { path: text, content: "written", justification: "Write it." });
+      return { message: result.output };
+    });
+    swage.provide.replyControl("read", async ({ text }) => {
+      const result = await swage.callTool("file_read", { path: text });
+      return { message: result.output };
+    });
+    swage.provide.replyControl("run_python", async ({ text }) => {
+      const result = await swage.callTool("python_execute", { code: text });
+      return { message: result.output };
+    });
+"#;
+
+/// An answer the person remembered for the place holding Swage's own data
+/// opens what is beside the data, never the data itself: a reply action's
+/// read or write there, its own or a Python program's, is asked about the
+/// data's place, and a refusal reaches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
+    use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
+    use swage_storage::ApprovalStore;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    let data_root = fixture.state.config_root.canonicalize().unwrap();
+    let parent = data_root.parent().unwrap().to_path_buf();
+    std::fs::write(data_root.join("kept.txt"), "private").unwrap();
+    let beside = tempfile::tempdir_in(&parent).unwrap();
+    std::fs::write(beside.path().join("notes.txt"), "beside").unwrap();
+    for access in [LocationAccess::Read, LocationAccess::Write] {
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::Location {
+                        path: parent.to_string_lossy().into_owned(),
+                        access,
+                    },
+                    remembered_for: RememberedFor::Session {
+                        session_id: fixture.session_id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // What is beside the data is reached on the remembered answer.
+    let beside_read = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        invoke(
+            &fixture.state,
+            call_for(
+                &fixture,
+                fixture.reply_id,
+                "read",
+                1,
+                Some(beside.path().join("notes.txt").to_str().unwrap()),
+            ),
+        ),
+    )
+    .await
+    .expect("nothing is asked")
+    .expect("the remembered place is read");
+    assert!(
+        beside_read.message.contains("beside"),
+        "{}",
+        beside_read.message
+    );
+
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let written = data_root.join("private-test.txt");
+    let kept = data_root.join("kept.txt");
+    let cases = [
+        ("write", written.to_str().unwrap().to_owned()),
+        ("read", kept.to_str().unwrap().to_owned()),
+        (
+            "run_python",
+            format!(
+                "swage.write_file({:?}, 'written')",
+                written.to_str().unwrap()
+            ),
+        ),
+        (
+            "run_python",
+            format!("print(swage.read_file({:?}))", kept.to_str().unwrap()),
+        ),
+    ];
+    for (control, text) in cases {
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, control, 1, Some(&text));
+        let pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
+        let QuestionSubject::Location { path, .. } = &subject else {
+            panic!("{control} asks about the location: {subject:?}");
+        };
+        assert!(
+            std::path::Path::new(path).starts_with(&data_root),
+            "{control} asks about the data's own place, not {path}"
+        );
+        super::tests::answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Rejected,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
+        let outcome = pressed.await.unwrap();
+        if let Ok(done) = &outcome {
+            assert!(
+                !done.message.contains("private"),
+                "{control}: {}",
+                done.message
+            );
+        }
+        assert!(!written.exists(), "{control} wrote into the data root");
+    }
+    assert!(fixture.storage.list_all_pending().await.unwrap().is_empty());
+}
+
+/// A program's call waiting on the person is not cut short by the
+/// program's own time limit: the question keeps waiting, and once answered
+/// the call runs, the program finishes, and the call is in the action's
+/// account with its settlement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_question_waits_beyond_the_program_time_limit() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![python_tool_within(1)],
+        },
+        |_| async {},
+    )
+    .await;
+    let outside = tempfile::tempdir().unwrap();
+    let destination = outside.path().join("file.txt");
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let program = format!(
+        "swage.write_file({:?}, 'x')\nprint('written')",
+        destination.to_str().unwrap()
+    );
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
+    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (approval_id, _, _, _) = super::tests::next_question(&mut listened).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(
+        !pressed.is_finished(),
+        "the action still waits on the person"
+    );
+    super::tests::answer_question(
+        &fixture,
+        approval_id,
+        swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+        swage_protocol::client::question::AnswerScope::Once,
+    )
+    .await;
+    let ran = pressed.await.unwrap().expect("the program finishes");
+    assert!(ran.message.contains("written"), "{}", ran.message);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "x");
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    let child = invoked.metadata["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["tool"] == "file_write")
+        .expect("the program's call is in the account")
+        .clone();
+    assert_eq!(child["status"], "success");
+    assert!(events.iter().any(|event| {
+        event.event_kind == "plugin_reply_control_call_settled"
+            && event.metadata["call_id"] == child["call_id"]
+    }));
+}
+
+/// Where what runs an action's call ends first — its task dropped while a
+/// question waits — the question is expired and its listeners told, and the
+/// call is settled as an error and kept in the action's account.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_call_and_its_question_reach_an_end() {
+    use swage_storage::ApprovalStore;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = Arc::new(ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        place,
+        swage_config::model::HitlConfig::default(),
+    ));
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let running = tokio::spawn({
+        let (action, state) = (Arc::clone(&action), fixture.state.clone());
+        async move {
+            let storage = Arc::clone(&state.storage);
+            action
+                .call(&storage, None, "file_write", &json!({}), |_| async {
+                    let answer = action
+                        .ask(
+                            &state,
+                            action::ActionQuestion {
+                                agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID,
+                                subject: QuestionSubject::ToolCall {
+                                    tool: "file_write".into(),
+                                },
+                                tool_name: Some("file_write".into()),
+                                tool_arguments: None,
+                                prompt: "Plugin reply-notes asks to run tool: file_write".into(),
+                                timer: None,
+                            },
+                        )
+                        .await;
+                    panic!("the question is never answered: {answer:?}")
+                })
+                .await
+        }
+    });
+    let (approval_id, _, _, _) = super::tests::next_question(&mut listened).await;
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let expired = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let crate::websocket::ServerEvent::ApprovalExpired {
+                approval_id: expired,
+                ..
+            } = listened.recv().await.expect("listening")
+                && expired == approval_id
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(expired.is_ok(), "the listeners are told the question ended");
+    let approval = fixture
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.state, swage_storage::ApprovalState::Expired);
+    let calls = action.take_calls();
+    assert_eq!(calls.len(), 1);
+    let call = serde_json::to_value(&calls[0]).unwrap();
+    assert_eq!(call["status"], "error");
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let events = fixture.storage.list_audit_events().await.unwrap();
+            if events.iter().any(|event| {
+                event.event_kind == "plugin_reply_control_call_settled"
+                    && event.metadata["call_id"] == call["call_id"]
+                    && event.metadata["status"] == "error"
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(settled.is_ok(), "the call's settlement is written");
+}
+
+/// A Python program whose call is interrupted — its location question ran
+/// out under the interrupt policy — is ended with the action: catching the
+/// failure buys it nothing, and nothing it would do afterwards happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    config.hitl.timeout = Some(1);
+    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-tools",
+            manifest: TOOLS_MANIFEST,
+            script: TOOLS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    let outside = tempfile::tempdir().unwrap();
+    let asked = outside.path().join("asked.txt");
+    let marker = tempfile::tempdir().unwrap();
+    let after = marker.path().join("after.txt");
+    let program = format!(
+        "import time\n\
+         try:\n    swage.write_file({asked:?}, 'x')\n\
+         except swage.ToolError:\n    pass\n\
+         time.sleep(1)\n\
+         open({after:?}, 'w').write('ran on')\n\
+         print('carried on')",
+        asked = asked.to_str().unwrap(),
+        after = after.to_str().unwrap(),
+    );
+    let error = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program)),
+    )
+    .await
+    .expect_err("the interrupt ends the action");
+    assert!(
+        matches!(&error, ReplyControlError::Failed(message) if message.contains("interrupted")),
+        "{error}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!after.exists(), "the program ran on after the interrupt");
+    assert!(!asked.exists());
+
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    let program_call = invoked.metadata["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["tool"] == "python_execute")
+        .expect("the program's call is in the account")
+        .clone();
+    assert_eq!(program_call["status"], "error");
+    assert!(
+        events.iter().any(|event| {
+            event.event_kind == "plugin_reply_control_call_settled"
+                && event.metadata["call_id"] == program_call["call_id"]
+                && event.metadata["status"] == "error"
+        }),
+        "the program's call is settled before the action's account"
+    );
+}
+
+/// A question with no timer does not hold a gateway shutdown open: the
+/// shutdown ends the action, the question is expired and its listeners
+/// told, and the drain completes with the action's account written.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "write_then_read", 1, None);
+    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (approval_id, _, _, _) = super::tests::next_question(&mut listened).await;
+    let question = fixture
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        question.timeout_at.is_none(),
+        "the question waits until answered"
+    );
+
+    fixture.state.plugin_invocations.stop();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.state.plugin_invocations.drained(),
+    )
+    .await
+    .expect("shutdown drains the waiting action");
+
+    let error = pressed.await.unwrap().expect_err("the action was stopped");
+    assert!(
+        matches!(&error, ReplyControlError::Failed(message) if message.contains("shutting down")),
+        "{error}"
+    );
+    let question = fixture
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Expired);
+    let mut told = false;
+    while let Ok(event) = listened.try_recv() {
+        told |= matches!(
+            event,
+            crate::websocket::ServerEvent::ApprovalExpired { approval_id: expired, .. }
+                if expired == approval_id
+        );
+    }
+    assert!(told, "the listeners are told the question ended");
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account is written before the drain ends");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_kind == "plugin_completion"),
+        "the stopped handler reaches nothing more"
+    );
+}

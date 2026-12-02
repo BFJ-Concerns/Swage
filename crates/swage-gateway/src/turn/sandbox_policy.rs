@@ -718,7 +718,7 @@ mod tests {
         let approval = state
             .storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 offered: vec![AnswerScope::Once, AnswerScope::Session],
                 subject,

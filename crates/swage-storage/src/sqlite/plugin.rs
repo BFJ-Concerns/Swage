@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::{NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord};
+use crate::model::{
+    NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::PluginStore;
 
@@ -82,6 +84,25 @@ fn row_to_enablement(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginEnableme
             Some(parse_uuid(&scope)?)
         },
         enabled: enabled == 1,
+        changed_at: parse_dt(&changed_at)?,
+    })
+}
+
+fn row_to_settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginSettingsRecord> {
+    let revision: i64 = row.get(2)?;
+    let values: String = row.get(3)?;
+    let changed_at: String = row.get(4)?;
+    Ok(PluginSettingsRecord {
+        plugin_name: row.get(0)?,
+        section: row.get(1)?,
+        revision: u32::try_from(revision).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Integer,
+                Box::new(error),
+            )
+        })?,
+        values: parse_json(&values)?,
         changed_at: parse_dt(&changed_at)?,
     })
 }
@@ -185,11 +206,92 @@ impl PluginStore for SqliteStorage {
         })
         .await
     }
+
+    async fn save_plugin_settings(
+        &self,
+        plugin_name: &str,
+        section: &str,
+        revision: u32,
+        values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError> {
+        let plugin_name = plugin_name.to_owned();
+        let section = section.to_owned();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO plugin_settings (plugin_name, section, revision, setting_values, changed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (plugin_name, section)
+                 DO UPDATE SET revision = excluded.revision,
+                               setting_values = excluded.setting_values,
+                               changed_at = excluded.changed_at",
+                params![plugin_name, section, i64::from(revision), values.to_string(), now],
+            )?;
+            conn.query_row(
+                "SELECT plugin_name, section, revision, setting_values, changed_at
+                 FROM plugin_settings WHERE plugin_name = ?1 AND section = ?2",
+                params![plugin_name, section],
+                row_to_settings,
+            )
+        })
+        .await
+    }
+
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT plugin_name, section, revision, setting_values, changed_at
+                 FROM plugin_settings ORDER BY plugin_name, section",
+            )?;
+            statement
+                .query_map([], row_to_settings)?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_settings_replace_the_section_and_read_back_by_plugin_and_section() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        storage
+            .save_plugin_settings("notes", "files", 1, serde_json::json!({ "path": "a.md" }))
+            .await
+            .unwrap();
+        storage
+            .save_plugin_settings("echo", "voice", 3, serde_json::json!({ "loud": true }))
+            .await
+            .unwrap();
+        let replaced = storage
+            .save_plugin_settings("notes", "files", 2, serde_json::json!({ "path": "b.md" }))
+            .await
+            .unwrap();
+        assert_eq!(replaced.revision, 2);
+
+        let listed = storage.list_plugin_settings().await.unwrap();
+        let rows: Vec<(&str, &str, u32, &serde_json::Value)> = listed
+            .iter()
+            .map(|row| {
+                (
+                    row.plugin_name.as_str(),
+                    row.section.as_str(),
+                    row.revision,
+                    &row.values,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("echo", "voice", 3, &serde_json::json!({ "loud": true })),
+                ("notes", "files", 2, &serde_json::json!({ "path": "b.md" })),
+            ]
+        );
+    }
 
     fn revision(name: &str, revision: u32) -> NewPluginRevision {
         NewPluginRevision {

@@ -881,6 +881,7 @@ impl LlmProvider for GoogleProvider {
             finish_reason,
             provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
+            model: None,
         })
     }
 
@@ -923,6 +924,7 @@ impl LlmProvider for GoogleProvider {
             finish_reason,
             cost: None,
             tool_calls,
+            model: None,
         })
     }
 
@@ -973,6 +975,7 @@ impl LlmProvider for GoogleProvider {
             let events = sse_stream_from_bytes(response.bytes_stream());
             tokio::pin!(events);
             let mut stream = GeminiStream::default();
+            let mut forwarded = crate::provider::ReportedUsage::default();
             let mut saw_output = false;
 
             while let Some(event) = events.next().await {
@@ -997,6 +1000,11 @@ impl LlmProvider for GoogleProvider {
                         return;
                     }
                 }
+                if let Some(growth) = stream.usage.clone().and_then(|u| forwarded.growth(u))
+                    && tx.send(StreamChunk::Usage(growth)).is_err()
+                {
+                    return;
+                }
             }
 
             // A stream whose last candidate carried no finishReason was cut off.
@@ -1009,9 +1017,6 @@ impl LlmProvider for GoogleProvider {
                         ..ProviderResponseWitness::default()
                     },
                 ));
-                if let Some(usage) = stream.usage {
-                    let _ = tx.send(StreamChunk::Usage(usage));
-                }
                 let _ = tx.send(stream_ended_early("Gemini", saw_output));
                 return;
             }
@@ -1028,9 +1033,6 @@ impl LlmProvider for GoogleProvider {
                         ..ProviderResponseWitness::default()
                     },
                 ));
-            }
-            if let Some(usage) = stream.usage {
-                let _ = tx.send(StreamChunk::Usage(usage));
             }
             let _ = tx.send(StreamChunk::Done {
                 finish_reason: Some(finish_reason),

@@ -14,7 +14,9 @@ use swage_storage::store::Storage;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 
 use super::Tool;
+use crate::plugin::reply_control::ActionPythonHost;
 use crate::tool::nested_tool_runtime::NestedToolRuntime;
+use crate::tool_executor::ToolInvocation;
 
 pub struct PythonExecuteTool {
     /// The runtime and pool that run programs, or why Python cannot run on
@@ -113,10 +115,6 @@ impl Tool for PythonExecuteTool {
                 message: format!("Python cannot run on this host: {reason}"),
             })?;
 
-        let turn_id = ctx.turn_id().ok_or_else(|| ToolError::ExecutionFailed {
-            name: self.name().to_owned(),
-            message: "python_execute requires a turn ID".to_string(),
-        })?;
         let parent_call_id = ctx.call_id().ok_or_else(|| ToolError::ExecutionFailed {
             name: self.name().to_owned(),
             message: "python_execute requires a tool call ID".to_string(),
@@ -135,15 +133,35 @@ impl Tool for PythonExecuteTool {
                     name: self.name().into(),
                     message: "Python execution requires the calling turn's policy".into(),
                 })?;
-        let nested_runtime = NestedToolRuntime::new(
-            Arc::clone(&execution.dispatcher),
-            gateway_ctx.ws_tx().clone(),
-            Arc::clone(&self.storage),
-            turn_id,
-            parent_call_id.to_string(),
-            serialise_tool_context(ctx),
-        )
-        .with_app_state(gateway_ctx.app_state().cloned());
+        // The program's own calls belong to whatever ran it: a model turn
+        // records them as its nested tool calls, a reply action as calls in
+        // its own account under this one.
+        let nested_host: Box<dyn swage_python::NestedToolHost> = match gateway_ctx.invocation() {
+            Some(ToolInvocation::ReplyAction(action)) => Box::new(ActionPythonHost {
+                action: Arc::clone(action),
+                dispatcher: Arc::clone(&execution.dispatcher),
+                context: gateway_ctx.clone(),
+                parent_call_id: parent_call_id.to_string(),
+                storage: Arc::clone(&self.storage),
+            }),
+            Some(ToolInvocation::Turn(turn_id)) => Box::new(
+                NestedToolRuntime::new(
+                    Arc::clone(&execution.dispatcher),
+                    gateway_ctx.ws_tx().clone(),
+                    Arc::clone(&self.storage),
+                    *turn_id,
+                    parent_call_id.to_string(),
+                    serialise_tool_context(ctx),
+                )
+                .with_app_state(gateway_ctx.app_state().cloned()),
+            ),
+            None => {
+                return Err(ToolError::ExecutionFailed {
+                    name: self.name().to_owned(),
+                    message: "python_execute runs within a turn or a reply action".to_string(),
+                });
+            }
+        };
 
         // The policy the turn's commands run under at this call, held to
         // the call's end: the host services it names live as long as it
@@ -185,7 +203,7 @@ impl Tool for PythonExecuteTool {
                 lease.worker_mut(),
                 &code,
                 ctx.working_directory(),
-                &nested_runtime,
+                nested_host.as_ref(),
             )
             .await;
         lease.mark_spent().await;

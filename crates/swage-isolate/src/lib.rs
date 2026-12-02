@@ -354,6 +354,9 @@ struct Watch {
     busy_since: Mutex<Option<Instant>>,
     termination: Mutex<Option<Termination>>,
     stopped: AtomicBool,
+    /// The stop of the entry the program is serving now, where its caller
+    /// gave one: it ends that entry as the program's own token ends them all.
+    entry: Mutex<Option<CancellationToken>>,
 }
 
 impl Watch {
@@ -389,9 +392,15 @@ impl Watch {
         *self.busy_since.lock().expect("busy lock") = None;
     }
 
+    fn entry(&self) -> Option<CancellationToken> {
+        self.entry.lock().expect("entry lock").clone()
+    }
+
     fn watch(&self, limits: IsolateLimits, cancellation: Option<&CancellationToken>) {
         while !self.stopped.load(Ordering::Acquire) {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            if cancellation.is_some_and(CancellationToken::is_cancelled)
+                || self.entry().is_some_and(|entry| entry.is_cancelled())
+            {
                 self.terminate(Termination::Cancelled);
             }
             let busy_since = *self.busy_since.lock().expect("busy lock");
@@ -465,6 +474,7 @@ impl Program {
             busy_since: Mutex::new(None),
             termination: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            entry: Mutex::new(None),
         });
         let heap_watch = Arc::clone(&watch);
         runtime.add_near_heap_limit_callback(move |current_limit, _initial_limit| {
@@ -542,10 +552,7 @@ impl Program {
         self.require_driven_runtime()?;
         let _entered = self.entered();
         let mut settled = self.runtime().resolve(value);
-        let mut cancelled = self
-            .cancellation
-            .clone()
-            .map(|cancellation| Box::pin(async move { cancellation.cancelled().await }));
+        let mut cancelled = self.stop_signal();
         let options = PollEventLoopOptions::default();
         let outcome = poll_fn(|cx| {
             if let Some(cancelled) = cancelled.as_mut()
@@ -578,11 +585,7 @@ impl Program {
         .await;
         // The final event-loop poll may settle the script before the
         // watchdog sees a stop that arrived during that poll.
-        if self
-            .cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
+        if self.is_stopped() {
             self.watch.terminate(Termination::Cancelled);
         }
         let value = self.outcome(outcome)?;
@@ -597,10 +600,7 @@ impl Program {
     /// wait as it does for [`Self::settle_to_string`].
     pub async fn drain(&mut self) -> Result<(), IsolateError> {
         let _entered = self.entered();
-        let mut cancelled = self
-            .cancellation
-            .clone()
-            .map(|cancellation| Box::pin(async move { cancellation.cancelled().await }));
+        let mut cancelled = self.stop_signal();
         let options = PollEventLoopOptions::default();
         let outcome = poll_fn(|cx| {
             if let Some(cancelled) = cancelled.as_mut()
@@ -617,14 +617,50 @@ impl Program {
         .await;
         // As in `settle_to_string`: a stop that arrived during the final
         // poll is still a stop.
-        if self
-            .cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
+        if self.is_stopped() {
             self.watch.terminate(Termination::Cancelled);
         }
         self.outcome(outcome)
+    }
+
+    /// Give the entries that follow a stop of their own: when it fires the
+    /// running entry is terminated as the program's own token would
+    /// terminate it, and the program with it. `None` takes the stop away.
+    pub fn set_entry_cancellation(&mut self, entry: Option<CancellationToken>) {
+        *self.watch.entry.lock().expect("entry lock") = entry;
+    }
+
+    /// Whether the program's token or the current entry's stop has fired.
+    fn is_stopped(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || self.watch.entry().is_some_and(|entry| entry.is_cancelled())
+    }
+
+    /// Resolves once the program's token or the current entry's stop fires;
+    /// `None` where neither exists.
+    fn stop_signal(&self) -> Option<futures::future::BoxFuture<'static, ()>> {
+        let tokens: Vec<CancellationToken> = self
+            .cancellation
+            .iter()
+            .cloned()
+            .chain(self.watch.entry())
+            .collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        Some(
+            async move {
+                futures::future::select_all(
+                    tokens
+                        .into_iter()
+                        .map(|token| Box::pin(async move { token.cancelled().await })),
+                )
+                .await;
+            }
+            .boxed(),
+        )
     }
 
     /// Why the program was terminated, if it was.
@@ -1317,6 +1353,40 @@ mod tests {
             .await
             .expect_err("cancelled");
         canceller.await.expect("canceller");
+        assert!(
+            matches!(error, IsolateError::Terminated(Termination::Cancelled)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_stop_ends_a_handler_that_keeps_running_after_its_host_call() {
+        let entry = CancellationToken::new();
+        let mut program = Program::new(limits(), Some(Arc::new(Echo)), None).expect("isolate");
+        program.set_entry_cancellation(Some(entry.clone()));
+        // The script swallows whatever its host call did and spins on.
+        let pending = program
+            .execute(
+                "test",
+                r#"(async () => {
+                    try { await __swageHost.call("echo", "1"); } catch (_) {}
+                    for (;;) {}
+                })()"#
+                    .to_owned(),
+            )
+            .expect("starts");
+        let stopper = {
+            let entry = entry.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                entry.cancel();
+            })
+        };
+        let error = program
+            .settle_to_string(pending)
+            .await
+            .expect_err("stopped");
+        stopper.join().expect("stopper");
         assert!(
             matches!(error, IsolateError::Terminated(Termination::Cancelled)),
             "{error:?}"

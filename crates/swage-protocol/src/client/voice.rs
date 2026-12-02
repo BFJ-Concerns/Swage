@@ -15,7 +15,7 @@ pub struct VoiceCapabilitiesResponse {
     pub supported_voices: Vec<String>,
     /// Why transcription or synthesis is unavailable. Absent when both are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub unavailable_reason: Option<String>,
 }
 

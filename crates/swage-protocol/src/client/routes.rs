@@ -32,7 +32,10 @@ use super::{
         MemoryPageResponse,
     },
     page_token::PageTokenResponse,
-    plugin::{InstallPluginRequest, PluginEnablementRequest, PluginListResponse, PluginSummary},
+    plugin::{
+        InstallPluginRequest, InvokeReplyControlRequest, PluginEnablementRequest,
+        PluginListResponse, PluginSettingsSectionValues, PluginSummary, ReplyControlResult,
+    },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
     },
@@ -853,6 +856,86 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginSummary>(),
+            },
+        },
+        Route {
+            operation_id: "get_plugin_settings_section",
+            method: Method::Get,
+            path: "/api/plugins/{name}/settings/{section}",
+            path_parameters: vec![
+                Parameter {
+                    name: "name",
+                    kind: ParameterType::String,
+                },
+                Parameter {
+                    name: "section",
+                    kind: ParameterType::String,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "A plugin settings section's values, with the plugin revision serving.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<PluginSettingsSectionValues>(),
+            },
+        },
+        Route {
+            operation_id: "save_plugin_settings_section",
+            method: Method::Put,
+            path: "/api/plugins/{name}/settings/{section}",
+            path_parameters: vec![
+                Parameter {
+                    name: "name",
+                    kind: ParameterType::String,
+                },
+                Parameter {
+                    name: "section",
+                    kind: ParameterType::String,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Replace a plugin settings section's values, edited against the named revision.",
+            request_optional: false,
+
+            request: schema::<PluginSettingsSectionValues>(),
+            response: Response {
+                status: 200,
+                body: schema::<PluginSettingsSectionValues>(),
+            },
+        },
+        Route {
+            operation_id: "invoke_reply_control",
+            method: Method::Post,
+            path: "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}",
+            path_parameters: vec![
+                Parameter {
+                    name: "id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "message_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "plugin",
+                    kind: ParameterType::String,
+                },
+                Parameter {
+                    name: "control",
+                    kind: ParameterType::String,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Run a plugin's control on an assistant reply of the conversation.",
+            request_optional: false,
+
+            request: schema::<InvokeReplyControlRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ReplyControlResult>(),
             },
         },
         Route {

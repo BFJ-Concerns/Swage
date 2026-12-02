@@ -8,6 +8,7 @@ vi.mock("../api/turns", () => ({
 
 import { fetchTurnContext } from "../api/turns";
 import TurnContextInspector from "../components/TurnContextInspector.svelte";
+import type { ProviderVisibleSummary } from "../protocol/ProviderVisibleSummary";
 
 let component: ReturnType<typeof mount> | undefined;
 
@@ -243,14 +244,14 @@ function recordedRequest() {
     compaction_applied: [], warnings: [], errors: [], declared_omissions: [],
     duration: { secs: 0, nanos: 0 },
     provider_visible: {
-      effective_model: { model_id: "serving-model", provider_id: "serving-provider" },
+      effective_model: { catalogue_entry: "serving-model", model_id: "serving-model", provider_id: "serving-provider", source: "session" },
       effort: { requested: "xhigh", clamped_to: "high", control: { kind: "level", level: "high" } },
       requests: [{ round: 1, request: { body: {
         messages: [{ role: "system", content: "Complete provider context" }],
         tools: [{ type: "function", function: { name: "read_workspace", parameters: { type: "object", properties: { variant: { type: "string", description: "ordinary-schema-field" } } } } }],
       }, divergences: [{ kind: "protocol_difference", text: "Uses Chat Completions" }],
       variant_id: "private-draw-identifier", variant_name: "private-draw-name" } }],
-    },
+    } satisfies ProviderVisibleSummary as ProviderVisibleSummary,
     provider_attempts: [{ id: "recorded-attempt", round: 1, attempt: 1, started_at_ms: 1000, ended_at_ms: 2000,
       outcome: "failed" as const, error: "Recorded temporary failure", provider: "openai", model_id: "serving-model", route_id: "direct" }],
   };
@@ -357,7 +358,7 @@ it("labels a request prepared before its round as not yet sent, and an attempt's
 
   const report = recordedRequest();
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_visible: { ...report.provider_visible,
-    requests: [{ ...report.provider_visible.requests[0], attempt_id: "recorded-attempt" }] } }, running: false });
+    requests: [{ ...report.provider_visible.requests![0], attempt_id: "recorded-attempt" }] } }, running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "sent", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Provider requests"] summary')?.textContent).toContain("Sent request"));
 });
@@ -389,7 +390,7 @@ it("names the serving model of a turn that recorded neither its model nor its ef
 it("labels a request whose attempt sent nothing as not sent", async () => {
   const report = recordedRequest();
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,
-    provider_visible: { ...report.provider_visible, requests: [{ ...report.provider_visible.requests[0], attempt_id: "recorded-attempt" }] },
+    provider_visible: { ...report.provider_visible, requests: [{ ...report.provider_visible.requests![0], attempt_id: "recorded-attempt" }] },
     provider_attempts: [{ ...report.provider_attempts[0], outcome: "not_sent" as const, error: "refuses to send its credential in plaintext" }],
   }, running: false });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "not-sent", onClose: () => {} } });

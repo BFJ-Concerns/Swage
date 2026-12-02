@@ -452,19 +452,22 @@ pub async fn recover_expired_approvals(
             // Already in a terminal state — no turn state change needed.
             continue;
         }
+        // A reply action's question has no turn to settle: the control's
+        // request ended with the gateway.
+        let Some(turn_id) = approval.owner.turn_id() else {
+            counts.unanswered_at_restart += u64::from(!timed_out);
+            continue;
+        };
 
         // Both policies result in Interrupted at startup — no live agent
         // exists to consume a rejection, so Processing would orphan the turn
         // permanently (blocking the conversation with TurnInProgress).
         let target_state = TurnState::Interrupted;
 
-        if let Err(e) = storage
-            .update_turn_state(approval.turn_id, target_state)
-            .await
-        {
+        if let Err(e) = storage.update_turn_state(turn_id, target_state).await {
             warn!(
                 approval_id = %approval.id,
-                turn_id = %approval.turn_id,
+                turn_id = %turn_id,
                 policy = ?approval.timeout_policy,
                 error = %e,
                 "failed to set turn to Interrupted after approval timeout"
@@ -2283,7 +2286,7 @@ mod tests {
 
         let approval = storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "write_file".to_string(),

@@ -16,6 +16,7 @@ pub mod memory;
 pub mod openapi;
 pub mod page_token;
 pub mod plugin;
+pub mod provider_account;
 pub mod provider_signin;
 pub mod question;
 pub mod recovery;
@@ -89,6 +90,9 @@ pub struct ClientSurface {
     create_conversation_request: conversation::CreateConversationRequest,
     create_conversation_branch_request: conversation::CreateConversationBranchRequest,
     conversation: conversation::ConversationResponse,
+    recent_sessions_query: conversation::RecentSessionsQuery,
+    turn_list_query: turn::TurnListQuery,
+    turn_list: turn::TurnListResponse,
     conversation_list: conversation::ConversationListResponse,
     recent_sessions: conversation::RecentSessionsResponse,
     conversation_detail: conversation::ConversationDetail,
@@ -110,6 +114,9 @@ pub struct ClientSurface {
     plugin_list: plugin::PluginListResponse,
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
+    plugin_settings_section_values: plugin::PluginSettingsSectionValues,
+    invoke_reply_control: plugin::InvokeReplyControlRequest,
+    reply_control_result: plugin::ReplyControlResult,
     turn_graph: turn_graph::TurnGraphResponse,
     propose_turn_graph_request: turn_graph::ProposeTurnGraphRequest,
     turn_graph_diff: turn_graph::TurnGraphDiff,

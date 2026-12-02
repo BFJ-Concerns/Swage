@@ -31,7 +31,7 @@ mod tool_schema;
 pub(crate) mod test_support;
 
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
-pub use provider::{LlmProvider, ProviderConfig, UnsupportedLlmProvider};
+pub use provider::{CallReport, LlmProvider, ProviderConfig, UnsupportedLlmProvider};
 pub use registry::{Registry, RegistryError, ResolvedModel};
 pub use translated::{EndpointTranslator, TranslatedProvider};
 pub use voice::{

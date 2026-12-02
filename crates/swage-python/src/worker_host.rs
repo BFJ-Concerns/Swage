@@ -292,8 +292,12 @@ impl PythonWorkerRuntime {
         .await
     }
 
-    // Execution timeout intentionally abandons the in-flight protocol receive
-    // because this path immediately kills the worker and removes it from reuse.
+    // `timeout` is the program's own running time. A nested tool call the
+    // program waits on is the host's work — it may be waiting on the person,
+    // under its question's own timer — so the clock stops while it runs and
+    // the call is never abandoned part-way by the program's budget. When the
+    // budget runs out the in-flight protocol receive is abandoned, because
+    // this path immediately kills the worker and removes it from reuse.
     async fn run_payload_with_timeout(
         &self,
         worker: &mut ReadyWorker,
@@ -310,88 +314,88 @@ impl PythonWorkerRuntime {
             })
             .await?;
 
-        let execution = match tokio::time::timeout(
-            timeout,
-            async {
-                loop {
-                    match worker.transport.receive().await? {
-                        WorkerToHostMessage::DispatchTool {
-                            request_id: incoming_request_id,
-                            call_id,
-                            tool_name,
-                            arguments,
-                        } => {
-                            if incoming_request_id != request_id {
-                                return Err(PythonWorkerError::Protocol(
-                                    "dispatch request_id mismatch".into(),
-                                ));
-                            }
-
-                            let tool_host = tool_host.ok_or_else(|| {
-                                PythonWorkerError::Protocol(
-                                    "worker attempted nested tool dispatch in a mode that does not support it"
-                                        .into(),
-                                )
-                            })?;
-
-                            let reply = match tool_host.dispatch_tool(&tool_name, arguments).await {
-                                Ok(result) => HostToWorkerMessage::DispatchToolResult {
-                                    request_id: request_id.clone(),
-                                    call_id,
-                                    result: Some(result),
-                                    error: None,
-                                },
-                                Err(error) => HostToWorkerMessage::DispatchToolResult {
-                                    request_id: request_id.clone(),
-                                    call_id,
-                                    result: None,
-                                    error: Some(error),
-                                },
-                            };
-                            worker.transport.send(&reply).await?;
-                        }
-                        WorkerToHostMessage::ExecutionResult {
-                            request_id: incoming_request_id,
-                            stdout,
-                            exception_type,
-                            traceback,
-                            timed_out,
-                            result,
-                        } => {
-                            if incoming_request_id != request_id {
-                                return Err(PythonWorkerError::Protocol(
-                                    "execution_result request_id mismatch".into(),
-                                ));
-                            }
-
-                            return Ok(PythonExecutionResult {
-                                stdout,
-                                exception_type: if timed_out {
-                                    Some("TimeoutError".to_string())
-                                } else {
-                                    exception_type
-                                },
-                                traceback,
-                                result,
-                            });
-                        }
-                        WorkerToHostMessage::Error { message } => {
-                            return Err(PythonWorkerError::Protocol(message));
-                        }
-                        WorkerToHostMessage::Ready | WorkerToHostMessage::ShutdownAck => {
+        let execution = async {
+            let mut remaining = timeout;
+            loop {
+                let waited_from = tokio::time::Instant::now();
+                let Ok(message) = tokio::time::timeout(remaining, worker.transport.receive()).await
+                else {
+                    return Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs()));
+                };
+                remaining = remaining.saturating_sub(waited_from.elapsed());
+                match message? {
+                    WorkerToHostMessage::DispatchTool {
+                        request_id: incoming_request_id,
+                        call_id,
+                        tool_name,
+                        arguments,
+                    } => {
+                        if incoming_request_id != request_id {
                             return Err(PythonWorkerError::Protocol(
-                                "unexpected worker message during execution".into(),
+                                "dispatch request_id mismatch".into(),
                             ));
                         }
+
+                        let tool_host = tool_host.ok_or_else(|| {
+                            PythonWorkerError::Protocol(
+                                "worker attempted nested tool dispatch in a mode that does not support it"
+                                    .into(),
+                            )
+                        })?;
+
+                        let reply = match tool_host.dispatch_tool(&tool_name, arguments).await {
+                            Ok(result) => HostToWorkerMessage::DispatchToolResult {
+                                request_id: request_id.clone(),
+                                call_id,
+                                result: Some(result),
+                                error: None,
+                            },
+                            Err(error) => HostToWorkerMessage::DispatchToolResult {
+                                request_id: request_id.clone(),
+                                call_id,
+                                result: None,
+                                error: Some(error),
+                            },
+                        };
+                        worker.transport.send(&reply).await?;
+                    }
+                    WorkerToHostMessage::ExecutionResult {
+                        request_id: incoming_request_id,
+                        stdout,
+                        exception_type,
+                        traceback,
+                        timed_out,
+                        result,
+                    } => {
+                        if incoming_request_id != request_id {
+                            return Err(PythonWorkerError::Protocol(
+                                "execution_result request_id mismatch".into(),
+                            ));
+                        }
+
+                        return Ok(PythonExecutionResult {
+                            stdout,
+                            exception_type: if timed_out {
+                                Some("TimeoutError".to_string())
+                            } else {
+                                exception_type
+                            },
+                            traceback,
+                            result,
+                        });
+                    }
+                    WorkerToHostMessage::Error { message } => {
+                        return Err(PythonWorkerError::Protocol(message));
+                    }
+                    WorkerToHostMessage::Ready | WorkerToHostMessage::ShutdownAck => {
+                        return Err(PythonWorkerError::Protocol(
+                            "unexpected worker message during execution".into(),
+                        ));
                     }
                 }
-            },
-        )
-        .await
-        {
-            Ok(execution) => execution,
-            Err(_) => Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs())),
-        };
+            }
+        }
+        .await;
 
         let shutdown_result = worker.shutdown().await;
         if shutdown_result.is_err() {
@@ -1038,6 +1042,41 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         if worker.child.is_running() {
             worker.force_kill().await;
         }
+    }
+
+    /// A nested call the program waits on — such as one waiting on the
+    /// person's answer — is the host's time, not the program's: it runs to
+    /// its end however long it takes, and the program then finishes.
+    #[tokio::test]
+    async fn a_nested_call_outlasting_the_budget_is_not_cut_short() {
+        struct SlowToolHost;
+
+        #[async_trait]
+        impl NestedToolHost for SlowToolHost {
+            async fn dispatch_tool(
+                &self,
+                _name: &str,
+                _arguments: Value,
+            ) -> Result<Value, WorkerToolError> {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                Ok(serde_json::json!({ "output": "answered" }))
+            }
+        }
+
+        let runtime = unsandboxed_test_runtime(1);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let directory = TempDir::new().unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "print(swage.shell('echo waiting')['output'])",
+                directory.path(),
+                &SlowToolHost,
+            )
+            .await
+            .expect("the program finishes after its nested call");
+        assert_eq!(execution.exception_type, None, "{:?}", execution.traceback);
+        assert_eq!(execution.stdout, "answered\n");
     }
 
     #[tokio::test]

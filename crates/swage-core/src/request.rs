@@ -9,7 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use swage_protocol::provider::{FinishReason, TokenUsage};
+pub use swage_protocol::provider::{
+    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenUsage,
+};
 
 use crate::message::ChatMessage;
 use crate::tool::{ToolCall, ToolDefinition};
@@ -99,29 +101,6 @@ impl LlmRequestBuilder {
             tools: self.tools,
         }
     }
-}
-
-/// Content-free evidence describing one provider streaming response.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ProviderResponseWitness {
-    pub http_status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_event: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_reason: Option<String>,
-    pub usage: Option<TokenUsage>,
-    #[serde(default)]
-    pub content_blocks: Vec<ProviderContentBlockWitness>,
-}
-
-/// Shape and size of provider content blocks without retaining their content.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderContentBlockWitness {
-    pub block_type: String,
-    pub count: u32,
-    pub bytes: u64,
 }
 
 /// Complete response from an LLM provider.
@@ -266,6 +245,11 @@ pub struct CompletionResponse {
     /// Estimated cost in USD, if the provider reports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// The model that answered, as named by the layer that sent the
+    /// request; absent when nothing below the caller said. A caller behind
+    /// failover reads the serving model here rather than the chain's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// A completion request that includes tool definitions for function calling.
@@ -311,6 +295,11 @@ pub struct ToolCompletionResponse {
     pub cost: Option<f64>,
     /// Tool calls requested by the model.
     pub tool_calls: Vec<ToolCall>,
+    /// The model that answered, as named by the layer that sent the
+    /// request; absent when nothing below the caller said. A caller behind
+    /// failover reads the serving model here rather than the chain's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.
@@ -558,6 +547,7 @@ mod tests {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
+            model: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -580,6 +570,7 @@ mod tests {
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -635,6 +626,7 @@ mod tests {
                 name: "get_weather".into(),
                 arguments: serde_json::json!({"location": "London"}),
             }],
+            model: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
