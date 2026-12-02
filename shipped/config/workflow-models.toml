@@ -1,0 +1,3 @@
+# A model catalogue entry with the role as its key or alias takes precedence.
+"workflow.judge.gpt" = "gpt-6.1-sol"
+"workflow.judge.claude" = "claude-opus-5-5"

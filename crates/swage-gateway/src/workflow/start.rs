@@ -165,6 +165,7 @@ pub(super) async fn start_run(
             "workflow run limit reached (maximum 4 active runs)".into(),
         ));
     }
+    let args = super::staffing::run_arguments(&state, topic_id, &source, args).await?;
     let record = state
         .storage
         .create_workflow_run(NewWorkflowRun {

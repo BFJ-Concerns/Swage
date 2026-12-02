@@ -101,6 +101,10 @@ pub(super) async fn complete_workflow_call_entry(
                 .as_ref()
                 .map(|parent| parent.budget.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
+            let args =
+                super::staffing::run_arguments(state, topic_id, &script.source, request.args)
+                    .await
+                    .map_err(|error| error.message().to_owned())?;
             let record = state
                 .storage
                 .create_workflow_run(NewWorkflowRun {
@@ -121,7 +125,7 @@ pub(super) async fn complete_workflow_call_entry(
                         .is_none()
                         .then(|| script.source.clone()),
                     source_hash: source_hash(&script.source),
-                    args: request.args.clone(),
+                    args,
                     // The child inherits the parent's limits rather than
                     // running unbounded. Coarse — each child gets the full
                     // allowance again rather than drawing down a shared

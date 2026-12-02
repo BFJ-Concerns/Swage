@@ -98,6 +98,8 @@ pub struct ScriptMeta {
     /// Optional JSON Schema governing the value passed as this workflow's
     /// arguments. Header metadata stays outside the caged runtime.
     pub argument_schema: Option<Value>,
+    /// Model roles this script selects from the installation at run creation.
+    pub model_roles: Vec<String>,
 }
 
 /// Read an optional leading portable `export const meta = { … };` header.
@@ -110,6 +112,7 @@ pub fn script_meta(source: &str) -> Result<ScriptMeta, String> {
         description: meta_string_field(object, "description"),
         task: meta_string_field(object, "task"),
         argument_schema: meta_json_field(object, "argumentSchema")?,
+        model_roles: meta_json_field(object, "modelRoles")?.unwrap_or_default(),
     })
 }
 
@@ -202,11 +205,14 @@ fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
 /// Read one metadata value as JSON. Schema values deliberately use JSON even
 /// though metadata accepts JavaScript-style unquoted keys around them: JSON
 /// Schema itself is a JSON document and must be portable across script hosts.
-fn meta_json_field(object: &str, field: &str) -> Result<Option<Value>, String> {
+fn meta_json_field<T: serde::de::DeserializeOwned>(
+    object: &str,
+    field: &str,
+) -> Result<Option<T>, String> {
     meta_value_range(object, field)
         .map(|(start, end)| serde_json::from_str(&object[start..end]))
         .transpose()
-        .map_err(|error| format!("workflow meta {field} must be valid JSON Schema: {error}"))
+        .map_err(|error| format!("invalid workflow meta {field}: {error}"))
 }
 
 /// Return the decoded JSON string at `start` and the first byte after it.
@@ -495,6 +501,20 @@ impl WorkflowEngine {
             Some(cancellation.clone()),
         )?;
         program.set_global_json("args", args_json)?;
+        // Both the defaults header and individual dispatches can select a
+        // model from the same recorded inputs, including a per-run alias.
+        program.execute(
+            "swage:worker-model",
+            r#"globalThis.workerModel = (name) => {
+                const models = args?.workerModels;
+                if (typeof name !== "string" || !models || !Object.hasOwn(models, name)) {
+                    const error = new Error(`no configured worker model for '${name}' at run start`);
+                    error.name = "InvalidAgentOptionError";
+                    throw error;
+                }
+                return models[name];
+            };"#.to_owned(),
+        )?;
         // The defaults header is a JavaScript object literal, evaluated as one.
         program.execute(
             "swage:workflow-defaults",
@@ -2189,6 +2209,7 @@ mod tests {
                 description: Some("runs unchanged".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Vec::new(),
             }
         );
     }
@@ -2210,6 +2231,7 @@ mod tests {
                 description: Some("quoted keys".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Vec::new(),
             }
         );
         assert_eq!(
@@ -2219,6 +2241,7 @@ mod tests {
                 description: Some("bare keys".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Vec::new(),
             }
         );
 
