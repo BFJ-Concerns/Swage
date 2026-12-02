@@ -11,7 +11,10 @@
 // save's answer is the state once it applied, newer than any reading sent
 // before then. A view shows an answer only when its place is after the one
 // it shows now, so an older reading or save that answers late never undoes
-// a newer one, wherever on the page each was made.
+// a newer one, wherever on the page each was made. A reading that fails
+// takes its place too: the failure is the newest thing known until a later
+// reading or save answers. A save that overlapped any other security request
+// is settled by reading again once it has answered (`latestSecurityRequest`).
 
 import { writable } from "svelte/store";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
@@ -27,6 +30,16 @@ let lastAsked = 0;
 /** The next place in the page's order: a reading sent now, or a save answered now. */
 export function securityRequestOrder(): number {
   lastAsked += 1;
+  return lastAsked;
+}
+
+/**
+ * The latest place taken in the page's order. A save that compares it before
+ * sending and after its answer learns whether any other reading or save took
+ * a place meanwhile; if one did, the save's answer may predate a change that
+ * request saw, so the save is settled by reading again.
+ */
+export function latestSecurityRequest(): number {
   return lastAsked;
 }
 

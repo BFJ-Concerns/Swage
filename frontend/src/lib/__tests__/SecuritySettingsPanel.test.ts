@@ -216,3 +216,55 @@ it("clears a failed reading once a later reading is shown", async () => {
   expect(document.body.textContent).toContain("Sandbox: Off");
   expect(alert(), "the recovered panel still shows the failed read").toBeNull();
 });
+
+it("shows the install's newer state when a topic save answers after the reading it started", async () => {
+  const reading = (enabled: boolean): SecuritySettingsResponse => ({
+    ...installReading(enabled),
+    scope: { kind: "topic", topic_id: "topic-1" },
+    overrides: {},
+  });
+  vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValue(reading(true));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
+  await settle();
+  let answerSave!: (value: SecuritySettingsResponse) => void;
+  vi.mocked(api.saveTopicSecuritySettings).mockReturnValueOnce(new Promise(resolve => { answerSave = resolve; }));
+  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for this topic"]')!;
+  network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  // The install's sandbox is switched off while the topic save is on its
+  // way; the topic's checks are read again and show it.
+  vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValue(reading(false));
+  savedElsewhere(installReading(false));
+  await settle();
+  expect(document.body.textContent).toContain("Sandbox: Off");
+  // The save, applied before the install changed, answers last.
+  answerSave(reading(true));
+  await settle();
+  expect(document.body.textContent, "the topic save's older answer undid the install's change").toContain("Sandbox: Off");
+  expect(document.querySelector('[role="status"]')?.textContent).toContain("Saved.");
+});
+
+it("keeps a failed reading over an older reading that answers after it", async () => {
+  const reading = (enabled: boolean): SecuritySettingsResponse => ({
+    ...installReading(enabled),
+    scope: { kind: "topic", topic_id: "topic-1" },
+    overrides: {},
+  });
+  vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValueOnce(reading(true));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
+  await settle();
+  let answerOlder!: (value: SecuritySettingsResponse) => void;
+  vi.mocked(api.fetchTopicSecuritySettings)
+    .mockReturnValueOnce(new Promise(resolve => { answerOlder = resolve; }))
+    .mockRejectedValueOnce(new Error("gateway unavailable"));
+  savedElsewhere(installReading(false));
+  await settle();
+  savedElsewhere(installReading(true));
+  await settle();
+  const alert = () => document.querySelector('[aria-label="Security settings"] [role="alert"]');
+  expect(alert()?.textContent).toBe("gateway unavailable");
+  answerOlder(reading(false));
+  await settle();
+  expect(alert()?.textContent, "an older reading cleared the newer failure").toBe("gateway unavailable");
+});

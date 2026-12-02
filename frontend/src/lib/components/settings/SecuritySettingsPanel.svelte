@@ -9,7 +9,7 @@
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
-  import { savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
+  import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
   let { topicId = null, onSaved }: { topicId?: string | null; onSaved?: () => void | Promise<void> } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
@@ -64,7 +64,11 @@
     try {
       show(asked, await (topicId ? fetchTopicSecuritySettings(topicId) : fetchInstallSecuritySettings()));
     } catch (err) {
-      if (newer(asked)) loadError = err instanceof Error ? err.message : "Failed to load security settings.";
+      // The failure is the newest thing known, so a reading asked for
+      // before it that answers late cannot clear it.
+      if (!newer(asked)) return;
+      shownAsked = asked;
+      loadError = err instanceof Error ? err.message : "Failed to load security settings.";
     }
   }
   // The install's checks saved anywhere on the page — the host sandbox
@@ -93,12 +97,19 @@
     if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
     try {
+      const before = latestSecurityRequest();
       const value = await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides));
       // The edits are saved: every control now shows the newest reading.
-      // An install save's answer is already shown through the page's store;
-      // a topic save's takes its place as it arrives.
+      // An install save's answer is already shown through the page's store.
+      // A topic save's answer is the newest state only when nothing else on
+      // the page asked about security while it was on its way; otherwise a
+      // change that request saw — the install's, beneath this topic — may
+      // postdate the answer, so the topic's checks are read again.
       edited.clear();
-      if (topicId) show(securityRequestOrder(), value);
+      if (topicId) {
+        if (latestSecurityRequest() === before) show(securityRequestOrder(), value);
+        else await reload();
+      }
       showControls(security!);
       await onSaved?.();
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
