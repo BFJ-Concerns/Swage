@@ -557,9 +557,12 @@ and npm locations; the git configuration selectors; your SSH agent, so
 `git push` over SSH works with the sandbox on or off; and, where it reaches
 the host's network, the proxy variables. Any other variable the gateway was
 started with, the secret store's key and provider keys included, stays with
-the gateway. The programs of yours the gateway runs on a sandboxed
-command's behalf — your git credential helpers and signing program — also
-get your session bus, runtime directory and GnuPG home. The
+the gateway. A command run with the sandbox off, and each program of yours
+the gateway runs on a sandboxed command's behalf — your git credential
+helpers and signing program — also gets your session bus, runtime directory
+and GnuPG home, so a credential helper that keeps its token in your desktop
+keyring, or a commit signed through your GnuPG agent, works as it does in
+your own shell. The
 driven browser gets the same environment as a command. To give all of them
 another variable, name it in `environment_passthrough`, in the install's
 `config.toml`; the list is read once, when the gateway starts, and a
@@ -583,22 +586,36 @@ To turn sandboxing off for a topic, add this to its `config.toml`:
 enabled = false
 ```
 
-When sandboxing is enabled and sandbox setup fails at runtime — most often
-because `bwrap` is not installed — the recovery path depends on whether the
-turn is attended:
+### A machine that cannot sandbox
 
-- **Attended turns** (interactive client connected) receive an approval
-  prompt asking whether to proceed without sandbox isolation. The client can
-  approve, reject, or the prompt can time out — a rejected or timed-out
-  prompt marks the turn as Failed.
-- **Unattended or delegated turns** are blocked and marked Failed immediately.
-  There is no approval prompt because no interactive client is available to
-  answer it.
+The gateway checks once, when it starts, whether this machine can run the
+sandbox: bubblewrap on the gateway's `PATH`, and able to start a sandbox
+here. Where it cannot, the gateway's log, `swage gateway start`,
+`swage gateway status` and a notice across the web UI say what stops it and
+give the two ways out:
 
-Setting `allow_degraded_execution` to `true` also bypasses the approval
-prompt for runtime sandbox failures, for both attended and unattended turns.
-Degraded execution is always recorded in the audit trail regardless of how
-it was authorised.
+- **Make the sandbox work** — install bubblewrap, or let it start a
+  sandbox on this machine, and restart the gateway.
+- **Run this install without the sandbox** — the notice's *Run without the
+  sandbox* button, *Sandbox: Off* for the install in Settings → Security, or
+  `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
+  recorded as a security relaxation, and Settings → Security turns it back on.
+
+Until one is taken, an attended conversation asks once before its turns run
+without sandbox isolation, and remembers your answer for that conversation;
+an unattended or delegated turn fails, naming what stops the sandbox and the
+ways out. Setting `allow_degraded_execution` to `true` runs such turns
+without the question, for both attended and unattended turns. Each turn that
+runs without the sandbox it was meant to have is recorded in the audit
+trail, however it was allowed.
+
+`python_execute` is offered on every machine. Wherever a turn's commands run
+without the sandbox, Python runs on the host as they do; where Python itself
+cannot run, as when no Python runtime is found, the tool refuses each call
+with the reason.
+
+On a machine that can sandbox, a turn whose sandbox still fails to start is
+handled the same way: an attended turn asks, an unattended one fails.
 
 ## Approval flow
 

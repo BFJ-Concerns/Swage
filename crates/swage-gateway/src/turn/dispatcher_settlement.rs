@@ -119,19 +119,17 @@ pub(super) async fn settle_turn_dispatcher(
                 request_sandbox_degradation_approval(
                     state,
                     SandboxDegradationApprovalRequest {
-                    config,
-                    ws_tx,
-                    session_id,
-                    turn_id: prepared_turn_id,
-                    agent_id,
-                    prompt:
-                        "Sandbox setup failed. Approve running this turn without sandbox isolation?"
-                            .to_string(),
-                    context: serde_json::json!({
-                        "degradation": "unsandboxed_execution",
-                        "error": error.to_string(),
-                    }),
-                    cancel_token,
+                        config,
+                        ws_tx,
+                        session_id,
+                        turn_id: prepared_turn_id,
+                        agent_id,
+                        prompt: unsandboxed_question(state, &error),
+                        context: serde_json::json!({
+                            "degradation": "unsandboxed_execution",
+                            "error": error.to_string(),
+                        }),
+                        cancel_token,
                     },
                 )
                 .await,
@@ -223,7 +221,12 @@ pub(super) async fn settle_turn_dispatcher(
             let isolation = ExecutionIsolation::Degraded {
                 reason: format!("sandbox_setup_failed: {error}"),
             };
-            let message = format!("Sandbox setup failed; the turn was not executed: {error}");
+            let message = match state.host_sandbox().ways_out() {
+                Some(ways_out) => {
+                    format!("Sandbox setup failed; the turn was not executed: {error}. {ways_out}")
+                }
+                None => format!("Sandbox setup failed; the turn was not executed: {error}"),
+            };
             if let Some(reason) = super::projection::record_failure_explanation(
                 state,
                 session_id,
@@ -295,4 +298,19 @@ pub(super) async fn settle_turn_dispatcher(
         return Err(error);
     }
     Ok(SettledDispatcher::Ready(Box::new(dispatcher_build)))
+}
+
+/// The question an attended turn puts when its sandbox cannot be built. On a
+/// machine that cannot sandbox at all it names what stops it and the ways
+/// out that end the question; otherwise only this turn's failure.
+fn unsandboxed_question(state: &AppState, error: &swage_core::SandboxError) -> String {
+    let host = state.host_sandbox();
+    match (host.unavailable_detail(), host.ways_out()) {
+        (Some(detail), Some(ways_out)) => format!(
+            "This machine cannot run the sandbox: {detail}. Run this session's turns without sandbox isolation? {ways_out}"
+        ),
+        _ => format!(
+            "The sandbox could not start for this turn: {error}. Run it without sandbox isolation?"
+        ),
+    }
 }

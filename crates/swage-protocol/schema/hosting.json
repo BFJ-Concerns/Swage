@@ -1493,9 +1493,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "require_sandbox": {
-          "type": "boolean"
-        },
         "runtime_path": {
           "type": [
             "string",
@@ -1528,8 +1525,7 @@
         "idle_ttl_secs",
         "warm_target",
         "max_workers",
-        "runtime_policy",
-        "require_sandbox"
+        "runtime_policy"
       ],
       "type": "object"
     },

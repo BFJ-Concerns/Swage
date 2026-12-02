@@ -35,11 +35,19 @@ pub struct WorkerLease {
 }
 
 impl WorkerPool {
-    pub fn new(runtime: Arc<PythonWorkerRuntime>) -> Result<Arc<Self>, PythonWorkerError> {
+    /// A pool over `runtime`. `warm_host_workers` is whether calls will run
+    /// Python on the host — the sandbox off, or a machine that cannot
+    /// sandbox — so idle host workers are kept ready for them; otherwise
+    /// every call starts its own worker under its turn's policy, and none
+    /// is kept warm.
+    pub fn new(
+        runtime: Arc<PythonWorkerRuntime>,
+        warm_host_workers: bool,
+    ) -> Result<Arc<Self>, PythonWorkerError> {
         let pool = Arc::new(Self {
             semaphore: Arc::new(Semaphore::new(runtime.config().max_workers)),
             idle_ttl: Duration::from_secs(runtime.config().idle_ttl_secs),
-            warm_target: if runtime.config().require_sandbox {
+            warm_target: if !warm_host_workers {
                 0
             } else {
                 runtime
@@ -47,7 +55,7 @@ impl WorkerPool {
                     .warm_target
                     .min(runtime.config().max_workers)
             },
-            spawn_sandboxed: runtime.config().require_sandbox,
+            spawn_sandboxed: !warm_host_workers,
             runtime,
             state: Mutex::new(PoolState {
                 idle: VecDeque::new(),
@@ -371,7 +379,6 @@ raise SystemExit(1)
 
     fn unsandboxed_test_runtime() -> Arc<PythonWorkerRuntime> {
         let config = PythonExecuteToolConfig {
-            require_sandbox: false,
             warm_target: 0,
             max_workers: 2,
             ..PythonExecuteToolConfig::default()
@@ -391,7 +398,6 @@ raise SystemExit(1)
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let wrapper_path = write_runtime_wrapper(temp_dir.path(), mode, counter_file);
         let config = PythonExecuteToolConfig {
-            require_sandbox: false,
             runtime_path: Some(wrapper_path.display().to_string()),
             startup_timeout_secs,
             warm_target,
@@ -466,7 +472,7 @@ raise SystemExit(1)
         });
         let recorded = Arc::new(Records::default());
         let runtime = unsandboxed_test_runtime();
-        let pool = WorkerPool::new(runtime.clone()).unwrap();
+        let pool = WorkerPool::new(runtime.clone(), true).unwrap();
         let mut lease = pool
             .acquire_for_turn(
                 None,
@@ -577,13 +583,14 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
     }
 
     #[tokio::test]
-    async fn acquire_honours_require_sandbox_when_pool_workers_are_unsandboxed() {
+    async fn acquire_starts_a_host_worker_when_host_workers_are_kept() {
         let (_temp_dir, runtime) = wrapper_runtime("success", None, 1, 0);
-        let pool = WorkerPool::new(runtime).expect("pool should be created");
+        let pool = WorkerPool::new(runtime, true).expect("pool should be created");
 
-        let lease = pool.acquire().await.expect(
-            "pool acquire should start an unsandboxed worker when require_sandbox is false",
-        );
+        let lease = pool
+            .acquire()
+            .await
+            .expect("pool acquire should start a host worker when host workers are kept");
 
         lease.mark_spent().await;
     }
@@ -592,7 +599,6 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
     async fn idle_pool_stays_empty_until_another_execution() {
         let runtime = Arc::new(
             PythonWorkerRuntime::new(PythonExecuteToolConfig {
-                require_sandbox: false,
                 warm_target: 1,
                 max_workers: 1,
                 idle_ttl_secs: 1,
@@ -600,7 +606,7 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
             })
             .unwrap(),
         );
-        let pool = WorkerPool::new(runtime).unwrap();
+        let pool = WorkerPool::new(runtime, true).unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while pool.state.lock().await.idle.is_empty() {
@@ -646,7 +652,6 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
         let counter_file = temp_dir.path().join("attempts.log");
         let wrapper_path = write_runtime_wrapper(temp_dir.path(), "fail", Some(&counter_file));
         let config = PythonExecuteToolConfig {
-            require_sandbox: false,
             runtime_path: Some(wrapper_path.display().to_string()),
             startup_timeout_secs: 1,
             warm_target: 1,
@@ -655,7 +660,7 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
         };
         let runtime =
             Arc::new(PythonWorkerRuntime::new(config).expect("wrapper runtime should resolve"));
-        let _pool = WorkerPool::new(runtime).expect("pool should be created");
+        let _pool = WorkerPool::new(runtime, true).expect("pool should be created");
 
         tokio::time::sleep(Duration::from_millis(2300)).await;
 
@@ -694,14 +699,14 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
             }
         }
         let config = PythonExecuteToolConfig {
-            require_sandbox: false,
             warm_target: 1,
             max_workers: 2,
             ..PythonExecuteToolConfig::default()
         };
-        let pool = WorkerPool::new(Arc::new(
-            PythonWorkerRuntime::new(config).expect("test runtime should resolve Python"),
-        ))
+        let pool = WorkerPool::new(
+            Arc::new(PythonWorkerRuntime::new(config).expect("test runtime should resolve Python")),
+            true,
+        )
         .unwrap();
         let idle_pid = || async {
             tokio::time::timeout(Duration::from_secs(5), async {

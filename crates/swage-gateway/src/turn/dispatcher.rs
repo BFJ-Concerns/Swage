@@ -138,14 +138,18 @@ pub(super) enum SandboxBackend {
     TestHarness,
 }
 
+/// On a machine that cannot sandbox, a turn runs without the sandbox only
+/// where the configuration permits it; otherwise it is refused with what
+/// stops the sandbox here, which is what a person must act on.
 fn require_degraded_execution_opt_in(
     config: &swage_config::ResolvedConfig,
+    host_problem: &str,
 ) -> Result<(), swage_core::SandboxError> {
     if config.sandbox.allow_degraded_execution {
         Ok(())
     } else {
         Err(swage_core::SandboxError::Unavailable {
-            message: "degraded execution requires sandbox.allow_degraded_execution = true".into(),
+            message: host_problem.to_owned(),
         })
     }
 }
@@ -1268,7 +1272,7 @@ pub(super) async fn build_turn_sandbox(
         config,
         policy.clone(),
         egress,
-        swage_sandbox::find_bwrap().is_ok(),
+        state.host_sandbox().unavailable_detail(),
         true,
     )
     .await
@@ -1338,7 +1342,7 @@ async fn build_turn_sandbox_for_backend_selection(
     config: &swage_config::ResolvedConfig,
     sandbox_config: swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
-    bubblewrap_available: bool,
+    host_problem: Option<&str>,
     spawn_fallback: bool,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
     let provider = state.active_provider();
@@ -1358,7 +1362,17 @@ async fn build_turn_sandbox_for_backend_selection(
     };
 
     let degradation_reason;
-    if bubblewrap_available {
+    if let Some(host_problem) = host_problem {
+        if let Err(error) = require_degraded_execution_opt_in(config, host_problem) {
+            tracing::warn!(
+                error = %error,
+                reason = "bubblewrap_unavailable",
+                "sandbox unavailable; refusing degraded execution without explicit permission"
+            );
+            return Err(error);
+        }
+        degradation_reason = format!("bubblewrap_unavailable: {host_problem}");
+    } else {
         let mut sandbox =
             swage_sandbox::BubblewrapSandbox::new(sandbox_config.clone(), make_llm_handler());
         if let Some(egress) = egress.clone() {
@@ -1384,16 +1398,6 @@ async fn build_turn_sandbox_for_backend_selection(
                 tracing::warn!(error = %error, "sandbox setup failed; using explicitly permitted degraded execution")
             }
         }
-    } else {
-        if let Err(error) = require_degraded_execution_opt_in(config) {
-            tracing::warn!(
-                error = %error,
-                reason = "bubblewrap_unavailable",
-                "sandbox unavailable; refusing degraded execution without explicit permission"
-            );
-            return Err(error);
-        }
-        degradation_reason = "bubblewrap_unavailable".into();
     }
 
     // The fallback has no mount layer, so it hides nothing: the private
@@ -1536,14 +1540,11 @@ pub(crate) async fn build_gateway_dispatcher(
     let isolation = turn_sandbox.isolation().clone();
     tracing::debug!(backend = ?turn_sandbox.backend(), "selected turn sandbox backend");
     // Python runs under the turn's own policy wherever the turn is
-    // sandboxed, and wherever Python must be although the turn's sandbox
-    // degraded. A turn whose sandbox the person switched off runs Python on
-    // the host as it runs the shell; so does a degraded turn where Python
-    // need not be sandboxed.
+    // sandboxed. Where it is not — the sandbox switched off, or a turn
+    // permitted to run without it on a machine that cannot sandbox — Python
+    // runs on the host as the shell does.
     let python_sandbox = (config.tools.python_execute.enabled
-        && isolation != ExecutionIsolation::SandboxDisabled
-        && (config.tools.python_execute.require_sandbox
-            || turn_sandbox.backend() == SandboxBackend::Bubblewrap))
+        && turn_sandbox.backend() == SandboxBackend::Bubblewrap)
         .then(|| Arc::clone(&turn_sandbox));
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
@@ -1918,7 +1919,7 @@ mod tests {
                 swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone())
                     .unwrap(),
             );
-            let pool = swage_python::WorkerPool::new(runtime.clone()).unwrap();
+            let pool = swage_python::WorkerPool::new(runtime.clone(), true).unwrap();
             Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
                 runtime,
                 pool,
@@ -1990,7 +1991,6 @@ mod tests {
             for python_enabled in [true, false] {
                 let mut config = swage_config::ResolvedConfig::default();
                 config.sandbox.enabled = false;
-                config.tools.python_execute.require_sandbox = false;
                 config.tools.python_execute.enabled = python_enabled;
                 config.dangerously_skip_permissions = true;
                 environment_case_dispatcher(config, false).await;
@@ -2008,10 +2008,9 @@ mod tests {
         }
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             // The person switched the sandbox off: Python runs as the shell
-            // does, with the shipped `require_sandbox` left as it is.
+            // does.
             let mut config = swage_config::ResolvedConfig::default();
             config.sandbox.enabled = false;
-            assert!(config.tools.python_execute.require_sandbox);
             config.tools.python_execute.enabled = true;
             config.tools.python_execute.warm_target = 0;
             config.tools.python_execute.runtime_path =
@@ -2021,23 +2020,12 @@ mod tests {
         });
     }
 
+    /// A turn permitted to run without the sandbox on a machine that cannot
+    /// sandbox runs Python on the host as it runs the shell, its network
+    /// still recorded through the proxy.
     #[test]
     fn degraded_python_records_http_without_bubblewrap() {
-        degraded_python_case(
-            "turn::dispatcher::tests::degraded_python_records_http_without_bubblewrap",
-            false,
-        );
-    }
-
-    #[test]
-    fn degraded_python_required_sandbox_refuses_without_bubblewrap() {
-        degraded_python_case(
-            "turn::dispatcher::tests::degraded_python_required_sandbox_refuses_without_bubblewrap",
-            true,
-        );
-    }
-
-    fn degraded_python_case(name: &str, require_sandbox: bool) {
+        let name = "turn::dispatcher::tests::degraded_python_records_http_without_bubblewrap";
         if std::env::var_os("SWAGE_IPC_SOCKET").is_some() {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 swage_sandbox::run_agent_loop(Vec::new()).await.unwrap();
@@ -2103,7 +2091,6 @@ mod tests {
             config.sandbox.network = swage_config::SandboxNetwork::Proxy;
             config.sandbox.egress_hosts = vec!["127.0.0.1".into()];
             config.tools.python_execute.enabled = true;
-            config.tools.python_execute.require_sandbox = require_sandbox;
             config.tools.python_execute.warm_target = 0;
             config.tools.python_execute.runtime_path =
                 Some(std::env::var("SWAGE_TEST_PYTHON").unwrap());
@@ -2111,7 +2098,7 @@ mod tests {
             let runtime = Arc::new(
                 swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()).unwrap(),
             );
-            let pool = swage_python::WorkerPool::new(runtime.clone()).unwrap();
+            let pool = swage_python::WorkerPool::new(runtime.clone(), true).unwrap();
             let tool: Arc<dyn Tool> = Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
                 runtime,
                 pool,
@@ -2175,32 +2162,21 @@ mod tests {
             let result = build.dispatcher.dispatch(
                 "python_execute", serde_json::json!({"code": code}), &ctx, "gateway",
             ).await;
-            if require_sandbox {
-                let error = result.expect_err("required Python sandbox must refuse fallback");
-                assert!(error.to_string().contains("bubblewrap is required"), "{error}");
-                assert!(!outside.exists());
-                fixture.abort();
-            } else {
-                assert!(result.is_ok(), "degraded Python must run: {result:?}");
-                assert_eq!(result.unwrap().result["output"].as_str().unwrap().trim(), "fixture");
-                assert_eq!(std::fs::read_to_string(outside).unwrap(), "unsandboxed");
-                tokio::time::timeout(std::time::Duration::from_secs(5), fixture)
-                    .await.unwrap().unwrap();
-            }
+            assert!(result.is_ok(), "degraded Python must run: {result:?}");
+            assert_eq!(result.unwrap().result["output"].as_str().unwrap().trim(), "fixture");
+            assert_eq!(std::fs::read_to_string(outside).unwrap(), "unsandboxed");
+            tokio::time::timeout(std::time::Duration::from_secs(5), fixture)
+                .await.unwrap().unwrap();
             let events = state.storage.list_audit_events().await.unwrap();
             let records: Vec<_> = events.iter()
                 .filter(|event| event.event_kind == "egress_connection").collect();
-            if require_sandbox {
-                assert!(records.is_empty());
-            } else {
-                assert_eq!(records.len(), 1, "the turn must record Python HTTP egress");
-                assert_eq!(records[0].session_id, Some(session_id));
-                assert_eq!(records[0].entity_id, turn_id.to_string());
-                assert_eq!(records[0].metadata["host"], "127.0.0.1");
-                assert_eq!(records[0].metadata["port"], address.port());
-                assert_eq!(records[0].metadata["method"], "GET");
-                assert_eq!(records[0].metadata["verdict"], "allowed");
-            }
+            assert_eq!(records.len(), 1, "the turn must record Python HTTP egress");
+            assert_eq!(records[0].session_id, Some(session_id));
+            assert_eq!(records[0].entity_id, turn_id.to_string());
+            assert_eq!(records[0].metadata["host"], "127.0.0.1");
+            assert_eq!(records[0].metadata["port"], address.port());
+            assert_eq!(records[0].metadata["method"], "GET");
+            assert_eq!(records[0].metadata["verdict"], "allowed");
             build.sandbox_guard.as_ref().unwrap().shutdown().await.unwrap();
         });
     }
@@ -2283,12 +2259,11 @@ mod tests {
     #[test]
     fn degraded_execution_is_denied_by_default() {
         let config = swage_config::ResolvedConfig::default();
-        let error = require_degraded_execution_opt_in(&config)
+        let error = require_degraded_execution_opt_in(&config, "bwrap not found on PATH")
             .expect_err("degraded execution must fail closed without an opt-in");
         assert!(
-            error
-                .to_string()
-                .contains("allow_degraded_execution = true")
+            error.to_string().contains("bwrap not found on PATH"),
+            "{error}"
         );
     }
 
@@ -2296,7 +2271,7 @@ mod tests {
     fn degraded_execution_requires_explicit_opt_in() {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.allow_degraded_execution = true;
-        require_degraded_execution_opt_in(&config)
+        require_degraded_execution_opt_in(&config, "bwrap not found on PATH")
             .expect("the conspicuous config opt-in should permit degradation");
     }
 
@@ -2398,7 +2373,7 @@ mod tests {
             &config,
             policy,
             test_egress(),
-            false,
+            Some("bwrap not found on PATH"),
             false,
         )
         .await

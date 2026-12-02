@@ -1065,7 +1065,6 @@ fn validate_python_execute_table(
         "max_workers",
         "runtime_policy",
         "runtime_path",
-        "require_sandbox",
     ];
 
     let mut problems = Vec::new();
@@ -1085,7 +1084,7 @@ fn validate_python_execute_table(
         }
 
         let type_ok = match name.as_str() {
-            "enabled" | "require_sandbox" => matches!(value, Value::Boolean(_)),
+            "enabled" => matches!(value, Value::Boolean(_)),
             "timeout_secs" | "startup_timeout_secs" | "idle_ttl_secs" => {
                 matches!(value, Value::Integer(_))
             }
@@ -1096,7 +1095,7 @@ fn validate_python_execute_table(
 
         if !type_ok {
             let expected = match name.as_str() {
-                "enabled" | "require_sandbox" => "boolean",
+                "enabled" => "boolean",
                 "runtime_policy" | "runtime_path" => "string",
                 _ => "integer",
             };

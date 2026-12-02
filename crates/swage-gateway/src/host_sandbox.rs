@@ -1,0 +1,238 @@
+//! Whether this machine can run the per-turn sandbox, found once per
+//! process and recorded when the finding changes.
+//!
+//! The gateway probes bubblewrap when it starts (`run_gateway`): present on
+//! `PATH`, and able to start a sandbox here. Turns read that finding rather
+//! than probe again, the web UI and `swage gateway start` show it with the
+//! two ways out, and the audit trail gains a `host_sandbox_probed` record
+//! whenever a start finds something other than the last one recorded — so
+//! an unchanged restart adds nothing.
+
+use axum::extract::State;
+use swage_protocol::client::host::{HostSandboxProblem, HostSandboxResponse};
+
+use crate::{error::Json, state::AppState};
+
+/// What the probe found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSandbox {
+    Available,
+    Unavailable {
+        problem: HostSandboxProblem,
+        detail: String,
+    },
+}
+
+impl HostSandbox {
+    /// Probe this machine as the gateway's own commands would find it.
+    pub fn probe() -> Self {
+        let Err(error) = swage_sandbox::find_bwrap() else {
+            return match swage_sandbox::probe_host() {
+                Ok(()) => Self::Available,
+                Err(error) => Self::Unavailable {
+                    problem: HostSandboxProblem::CannotStart,
+                    detail: sandbox_error_detail(error),
+                },
+            };
+        };
+        Self::Unavailable {
+            problem: HostSandboxProblem::Missing,
+            detail: sandbox_error_detail(error),
+        }
+    }
+
+    /// Why the sandbox cannot run here, or `None` where it can.
+    pub fn unavailable_detail(&self) -> Option<&str> {
+        match self {
+            Self::Available => None,
+            Self::Unavailable { detail, .. } => Some(detail),
+        }
+    }
+
+    /// The two ways out of a machine that cannot sandbox, for a person
+    /// reading a refusal or a question; `None` where the sandbox runs.
+    pub fn ways_out(&self) -> Option<&'static str> {
+        match self {
+            Self::Available => None,
+            Self::Unavailable {
+                problem: HostSandboxProblem::Missing,
+                ..
+            } => Some(
+                "Install bubblewrap and restart the gateway, or turn the sandbox off for this install in Settings → Security.",
+            ),
+            Self::Unavailable {
+                problem: HostSandboxProblem::CannotStart,
+                ..
+            } => Some(
+                "Let bubblewrap start a sandbox on this machine and restart the gateway, or turn the sandbox off for this install in Settings → Security.",
+            ),
+        }
+    }
+
+    fn metadata(&self) -> serde_json::Value {
+        match self {
+            Self::Available => serde_json::json!({"available": true}),
+            Self::Unavailable { problem, detail } => serde_json::json!({
+                "available": false,
+                "problem": problem,
+                "detail": detail,
+            }),
+        }
+    }
+}
+
+/// What a person starting or checking the gateway is told about the
+/// sandbox: nothing where it runs or the install has turned it off;
+/// otherwise what stops it, the ways out, and what happens until one is
+/// taken.
+pub fn notice(response: &HostSandboxResponse) -> Option<String> {
+    let problem = response.problem?;
+    if !response.sandbox_enabled {
+        return None;
+    }
+    let detail = response.detail.clone().unwrap_or_default();
+    let ways_out = HostSandbox::Unavailable {
+        problem,
+        detail: detail.clone(),
+    }
+    .ways_out()?;
+    Some(format!(
+        "This machine cannot run the sandbox: {detail}\n{ways_out}\nUntil then, an attended session is asked once before its turns run without isolation, and an unattended turn fails."
+    ))
+}
+
+fn sandbox_error_detail(error: swage_core::SandboxError) -> String {
+    match error {
+        swage_core::SandboxError::Unavailable { message } => message,
+        other => other.to_string(),
+    }
+}
+
+const ENTITY_KIND: &str = "host";
+const ENTITY_ID: &str = "sandbox";
+const EVENT_KIND: &str = "host_sandbox_probed";
+
+/// Record what this start found, unless the last record already says it.
+/// A first start on a machine that can sandbox records that too, so the
+/// trail says when the machine stopped being able to.
+pub(crate) async fn record_probe(
+    state: &AppState,
+    found: &HostSandbox,
+) -> Result<(), swage_core::GatewayError> {
+    let metadata = found.metadata();
+    let last = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some(ENTITY_KIND.into()),
+            entity_id: Some(ENTITY_ID.into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await?
+        .into_iter()
+        .next();
+    if last.is_some_and(|event| event.metadata == metadata) {
+        return Ok(());
+    }
+    state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: format!("host-sandbox-{}", uuid::Uuid::new_v4()),
+            session_id: None,
+            entity_kind: ENTITY_KIND.into(),
+            entity_id: ENTITY_ID.into(),
+            event_kind: EVENT_KIND.into(),
+            summary: match found.unavailable_detail() {
+                None => "This machine can run the sandbox".into(),
+                Some(detail) => format!("This machine cannot run the sandbox: {detail}"),
+            },
+            metadata,
+        })
+        .await?;
+    Ok(())
+}
+
+/// `GET /api/host/sandbox` — what the gateway found at startup, and whether
+/// the install asks for the sandbox.
+pub async fn host_sandbox(State(state): State<AppState>) -> Json<HostSandboxResponse> {
+    let found = state.host_sandbox();
+    let (problem, detail) = match found {
+        HostSandbox::Available => (None, None),
+        HostSandbox::Unavailable { problem, detail } => (Some(*problem), Some(detail.clone())),
+    };
+    Json(HostSandboxResponse {
+        problem,
+        detail,
+        sandbox_enabled: state.active_config().sandbox.enabled,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unchanged_finding_is_recorded_once_and_a_change_again() {
+        let state = crate::turn::tests::make_state_with_session(Vec::new())
+            .await
+            .0;
+        let missing = HostSandbox::Unavailable {
+            problem: HostSandboxProblem::Missing,
+            detail: "bwrap not found on PATH".into(),
+        };
+        record_probe(&state, &missing).await.unwrap();
+        record_probe(&state, &missing).await.unwrap();
+        record_probe(&state, &HostSandbox::Available).await.unwrap();
+        let records: Vec<_> = state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == EVENT_KIND)
+            .collect();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(
+            records
+                .iter()
+                .any(|event| event.summary.contains("bwrap not found on PATH"))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|event| event.metadata["available"] == true)
+        );
+    }
+
+    #[test]
+    fn the_notice_speaks_only_while_the_install_asks_for_a_sandbox_it_cannot_have() {
+        let response = |problem, sandbox_enabled| HostSandboxResponse {
+            problem,
+            detail: problem.map(|_| "bwrap not found on PATH".to_owned()),
+            sandbox_enabled,
+        };
+        let told = notice(&response(Some(HostSandboxProblem::Missing), true)).unwrap();
+        assert!(told.contains("bwrap not found on PATH"), "{told}");
+        assert!(told.contains("Install bubblewrap"), "{told}");
+        assert!(notice(&response(Some(HostSandboxProblem::Missing), false)).is_none());
+        assert!(notice(&response(None, true)).is_none());
+    }
+
+    #[test]
+    fn each_problem_names_its_own_first_way_out_and_the_relaxation() {
+        for (problem, first) in [
+            (HostSandboxProblem::Missing, "Install bubblewrap"),
+            (HostSandboxProblem::CannotStart, "Let bubblewrap start"),
+        ] {
+            let ways_out = HostSandbox::Unavailable {
+                problem,
+                detail: String::new(),
+            }
+            .ways_out()
+            .unwrap();
+            assert!(ways_out.starts_with(first), "{ways_out}");
+            assert!(ways_out.contains("Settings → Security"), "{ways_out}");
+        }
+        assert!(HostSandbox::Available.ways_out().is_none());
+    }
+}

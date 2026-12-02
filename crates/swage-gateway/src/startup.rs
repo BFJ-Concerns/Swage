@@ -175,6 +175,27 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 std::process::exit(1);
             }),
     );
+    // Whether this machine can run the sandbox, found once, before any turn
+    // reads it; the trail gains a record when the finding differs from the
+    // last one recorded.
+    let host_sandbox = state.host_sandbox().clone();
+    if let (Some(detail), Some(ways_out)) =
+        (host_sandbox.unavailable_detail(), host_sandbox.ways_out())
+    {
+        if config.sandbox.enabled {
+            warn!(
+                "This machine cannot run the sandbox: {detail}. Until a way out is taken, an attended session is asked once before its turns run without isolation, and an unattended turn fails. {ways_out}"
+            );
+        } else {
+            info!(
+                "This machine cannot run the sandbox ({detail}); the install runs turns without it"
+            );
+        }
+    }
+    if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox).await {
+        eprintln!("Failed to record whether this machine can run the sandbox: {error}");
+        std::process::exit(1);
+    }
     // The install's security settings take effect now, for requests outside
     // any turn as much as for turns: a relaxation a hand edit made — the
     // access gate off, the sandbox off — is recorded before anything uses it.
@@ -911,8 +932,8 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
         knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
         knowledge::KnowledgeSearchTool, material::MaterialReadTool, memory::MemoryReadTool,
-        memory::MemoryWriteTool, python_execute::PythonExecuteTool, run_event::RunEventPostTool,
-        schedule::ScheduleTool, schedule::WakeMeLaterTool, session_variable::SessionVariableTool,
+        memory::MemoryWriteTool, run_event::RunEventPostTool, schedule::ScheduleTool,
+        schedule::WakeMeLaterTool, session_variable::SessionVariableTool,
         surface::SurfaceLibraryTool, surface::SurfaceReadTool, surface::SurfaceWriteTool,
         task_definition::TaskDefinitionTool, tool_result_read::ToolResultReadTool,
         url_fetch::UrlFetchTool, web_search::WebSearchTool,
@@ -1003,37 +1024,15 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 
     let mut all_tools = non_python_tools;
 
+    // Python is offered on every host where it is enabled: where it cannot
+    // run, the tool refuses each call with the reason rather than vanishing
+    // from the agent's tools.
     if !config.tools.python_execute.enabled {
         warn!(
             "tools.python_execute.enabled is false; python_execute was not registered; enable it unless this was intentional"
         );
     } else {
-        match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()) {
-            Ok(runtime) if runtime.python_execute_available() => {
-                let runtime = Arc::new(runtime);
-                match swage_python::WorkerPool::new(Arc::clone(&runtime)) {
-                    Ok(pool) => {
-                        all_tools.push(Arc::new(PythonExecuteTool::new(runtime, pool, storage)));
-                        info!("Python worker runtime available — python_execute tool registered");
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Python worker pool could not be initialised unexpectedly ({error}); python_execute was not registered; report this internal startup error"
-                        );
-                    }
-                }
-            }
-            Ok(_) => {
-                warn!(
-                    "bubblewrap is unavailable; python_execute was not registered; install it or set tools.python_execute.require_sandbox = false to run Python unsandboxed"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    "Python runtime could not be resolved ({e}); python_execute was not registered; install Python 3 or correct tools.python_execute.runtime_path"
-                );
-            }
-        }
+        all_tools.push(Arc::new(python_execute_tool(config, storage)));
     }
 
     info!(
@@ -1042,6 +1041,39 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     );
 
     crate::tool::ToolDispatcher::allow_all(all_tools)
+}
+
+/// The `python_execute` tool for this host. Host workers are kept warm
+/// where turns will run Python on the host: the install's sandbox off, or
+/// a machine that cannot sandbox.
+fn python_execute_tool(
+    config: &swage_config::ResolvedConfig,
+    storage: Arc<dyn swage_storage::store::Storage>,
+) -> crate::tool::python_execute::PythonExecuteTool {
+    use crate::tool::python_execute::PythonExecuteTool;
+    let runtime = match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone())
+    {
+        Ok(runtime) => Arc::new(runtime),
+        Err(error) => {
+            let reason = format!(
+                "no Python runtime was found ({error}); install Python 3 or correct tools.python_execute.runtime_path"
+            );
+            warn!("python_execute will refuse its calls: {reason}");
+            return PythonExecuteTool::unavailable(reason, storage);
+        }
+    };
+    let warm_host_workers = !config.sandbox.enabled || !runtime.sandbox_supported();
+    match swage_python::WorkerPool::new(Arc::clone(&runtime), warm_host_workers) {
+        Ok(pool) => {
+            info!("Python worker runtime available — python_execute tool registered");
+            PythonExecuteTool::new(runtime, pool, storage)
+        }
+        Err(error) => {
+            let reason = format!("the Python worker pool could not be started ({error})");
+            warn!("python_execute will refuse its calls: {reason}");
+            PythonExecuteTool::unavailable(reason, storage)
+        }
+    }
 }
 
 fn ensure_managed_secret_key(root: &std::path::Path) -> Result<PathBuf, String> {
@@ -3260,6 +3292,41 @@ mod tests {
         );
 
         assert!(dispatcher.registry().get("python_execute").is_none());
+    }
+
+    /// Where Python cannot run, `python_execute` is still offered and
+    /// refuses a call with the reason, rather than leaving the agent's
+    /// tools without it.
+    #[tokio::test]
+    async fn python_that_cannot_run_is_offered_and_refuses_with_the_reason() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let mut config = swage_config::ResolvedConfig::default();
+        config.tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
+
+        let dispatcher = build_tool_dispatcher(
+            &config,
+            storage as Arc<dyn swage_storage::store::Storage>,
+            std::path::Path::new(".swage"),
+            &std::sync::OnceLock::new(),
+            Vec::new(),
+        );
+
+        let tool = dispatcher
+            .registry()
+            .get("python_execute")
+            .expect("python_execute is offered where Python cannot run");
+        let ctx = swage_tool::context::MockToolContext::new("gateway", "session");
+        let error = tool
+            .execute(serde_json::json!({"code": "print(1)"}), &ctx)
+            .await
+            .expect_err("a Python that cannot run refuses the call");
+        let message = error.to_string();
+        assert!(
+            message.contains("Python cannot run on this host"),
+            "{message}"
+        );
+        assert!(message.contains("/definitely/missing/python"), "{message}");
     }
 
     #[tokio::test]

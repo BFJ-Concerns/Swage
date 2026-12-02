@@ -119,6 +119,17 @@ pub(super) async fn run_with_environment(
         "Detached output: {}",
         gateway_log_path(args.log_file.as_deref(), environment).display()
     );
+    // What the gateway found about this machine's sandbox, while it can
+    // still be acted on: the person starting it is the one to choose.
+    if let Some(notice) = GatewayClient::new(&address)
+        .host_sandbox()
+        .await
+        .ok()
+        .as_ref()
+        .and_then(crate::host_sandbox::notice)
+    {
+        eprintln!("{notice}");
+    }
     Ok(())
 }
 

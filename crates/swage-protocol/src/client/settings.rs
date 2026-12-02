@@ -298,7 +298,6 @@ pub struct PythonExecuteToolConfig {
     pub max_workers: usize,
     pub runtime_policy: PythonRuntimePolicy,
     pub runtime_path: Option<String>,
-    pub require_sandbox: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

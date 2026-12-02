@@ -9,6 +9,7 @@ pub mod conversation;
 pub mod delivery;
 pub mod docs;
 pub mod error;
+pub mod host;
 pub mod knowledge;
 pub mod material;
 pub mod memory;
@@ -116,6 +117,7 @@ pub struct ClientSurface {
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
     access_status: access::AccessStatusResponse,
+    host_sandbox: host::HostSandboxResponse,
     pairing_code: access::PairingCodeResponse,
     pair_client_request: access::PairClientRequest,
     pair_client_response: access::PairClientResponse,

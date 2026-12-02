@@ -101,7 +101,7 @@ impl PythonWorkerRuntime {
     }
 
     pub fn python_execute_available(&self) -> bool {
-        self.config.enabled && (!self.config.require_sandbox || self.sandbox_supported())
+        self.config.enabled
     }
 
     // Startup timeout only cancels the socket accept; the error path below
@@ -743,7 +743,6 @@ mod tests {
 
     fn unsandboxed_test_runtime(timeout_secs: u64) -> PythonWorkerRuntime {
         let config = PythonExecuteToolConfig {
-            require_sandbox: false,
             warm_target: 0,
             timeout_secs,
             ..PythonExecuteToolConfig::default()
@@ -757,7 +756,6 @@ mod tests {
         environment: BTreeMap<String, String>,
     ) -> PythonWorkerRuntime {
         let config = PythonExecuteToolConfig {
-            require_sandbox: false,
             warm_target: 0,
             startup_timeout_secs,
             timeout_secs: startup_timeout_secs,

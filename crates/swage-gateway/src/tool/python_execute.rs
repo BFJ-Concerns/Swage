@@ -1,4 +1,5 @@
-//! PythonExecuteTool — the `python_execute` tool backed by sandboxed child workers.
+//! PythonExecuteTool — the `python_execute` tool backed by child workers, run
+//! under the calling turn's sandbox where it has one.
 
 use std::sync::Arc;
 
@@ -14,9 +15,16 @@ use super::Tool;
 use crate::tool::nested_tool_runtime::NestedToolRuntime;
 
 pub struct PythonExecuteTool {
+    /// The runtime and pool that run programs, or why Python cannot run on
+    /// this host — the tool is offered either way, and refuses each call
+    /// with the reason.
+    engine: Result<PythonEngine, String>,
+    storage: Arc<dyn Storage>,
+}
+
+struct PythonEngine {
     runtime: Arc<PythonWorkerRuntime>,
     pool: Arc<WorkerPool>,
-    storage: Arc<dyn Storage>,
 }
 
 impl PythonExecuteTool {
@@ -26,8 +34,15 @@ impl PythonExecuteTool {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
-            runtime,
-            pool,
+            engine: Ok(PythonEngine { runtime, pool }),
+            storage,
+        }
+    }
+
+    /// The tool on a host where Python cannot run, for `reason`.
+    pub fn unavailable(reason: String, storage: Arc<dyn Storage>) -> Self {
+        Self {
+            engine: Err(reason),
             storage,
         }
     }
@@ -88,6 +103,14 @@ impl Tool for PythonExecuteTool {
             })?
             .to_string();
 
+        let engine = self
+            .engine
+            .as_ref()
+            .map_err(|reason| ToolError::ExecutionFailed {
+                name: self.name().to_owned(),
+                message: format!("Python cannot run on this host: {reason}"),
+            })?;
+
         let turn_id = ctx.turn_id().ok_or_else(|| ToolError::ExecutionFailed {
             name: self.name().to_owned(),
             message: "python_execute requires a turn ID".to_string(),
@@ -135,7 +158,7 @@ impl Tool for PythonExecuteTool {
             }
             None => None,
         };
-        let mut lease = self
+        let mut lease = engine
             .pool
             .acquire_for_turn(
                 policy.as_ref().map(|policy| policy.sandbox().clone()),
@@ -147,7 +170,7 @@ impl Tool for PythonExecuteTool {
                 message: error.to_string(),
             })?;
 
-        let result = self
+        let result = engine
             .runtime
             .execute_python(
                 lease.worker_mut(),

@@ -23,6 +23,7 @@ import type { DeleteSurfaceAnnotationResponse } from "./DeleteSurfaceAnnotationR
 import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse";
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
+import type { HostSandboxResponse } from "./HostSandboxResponse";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
@@ -435,6 +436,11 @@ export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsR
 /** Whether the gateway gates this connection and whether it is admitted. */
 export async function accessStatus(): Promise<AccessStatusResponse> {
   return request<AccessStatusResponse>("GET", `/api/access`);
+}
+
+/** Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it. */
+export async function hostSandbox(): Promise<HostSandboxResponse> {
+  return request<HostSandboxResponse>("GET", `/api/host/sandbox`);
 }
 
 /** Issue a one-time pairing code; from the gateway's own machine only, over loopback or from its bound address. */
