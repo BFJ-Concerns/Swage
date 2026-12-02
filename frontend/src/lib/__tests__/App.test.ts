@@ -16,6 +16,7 @@ import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
 import { createConversation, getConversation, listConversations } from "../api/conversations";
 import { listTopics } from "../api/topics";
+import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
@@ -99,6 +100,12 @@ vi.mock("../api/conversations", () => ({
   createBranch: vi.fn(),
   getThread: vi.fn(),
   abandonThread: vi.fn(),
+}));
+
+vi.mock("../api/materials", () => ({
+  archiveMaterial: vi.fn(),
+  createMaterial: vi.fn(),
+  listSessionMaterials: vi.fn(async () => []),
 }));
 
 vi.mock("../api/sessions", () => ({
@@ -344,6 +351,47 @@ describe("ambient channel control path", () => {
     expect(document.body.textContent).toContain("History of conv-2");
     expect(document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')?.value).toBe("conv-2");
     expect(wsClient.connect).not.toHaveBeenCalledWith("late");
+  });
+
+  it("does not install a delayed creation after selecting another session in the same topic", async () => {
+    component = await mountAppOnConversation();
+    let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    (document.querySelector('button.new-session') as HTMLButtonElement).click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+    selector.value = "conv-2";
+    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(window.location.pathname).toBe("/conversations/conv-2");
+    expect(document.body.textContent).toContain("History of conv-2");
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')?.value).toBe("conv-2");
+    expect(wsClient.connect).not.toHaveBeenCalledWith("late");
+  });
+
+  it("does not install a session created for a chosen file after the person has moved on", async () => {
+    component = await mountAppOnConversation();
+    let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    (document.querySelector('button.new-session') as HTMLButtonElement).click();
+    await tick();
+    const input = document.querySelector<HTMLInputElement>('input[type="file"][aria-label="Attach images or files"]')!;
+    Object.defineProperty(input, "files", { configurable: true, value: [new File(["notes"], "notes.txt", { type: "text/plain" })] });
+    flushSync(() => input.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+    selector.value = "conv-2";
+    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(window.location.pathname).toBe("/conversations/conv-2");
+    expect(document.body.textContent).toContain("History of conv-2");
+    expect(wsClient.connect).not.toHaveBeenCalledWith("late");
+    expect(createMaterial).not.toHaveBeenCalled();
   });
 
   it("shows a structured creation error while keeping the conversation usable", async () => {

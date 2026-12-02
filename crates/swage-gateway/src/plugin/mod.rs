@@ -17,6 +17,7 @@ mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
 pub mod process;
+pub mod provider;
 pub mod reply_control;
 pub mod slot;
 pub mod tool;
@@ -184,6 +185,13 @@ impl InstalledPlugin {
                         name: tool.name.clone(),
                         description: tool.description.clone(),
                     })
+                    .collect(),
+                providers: self
+                    .manifest
+                    .provides
+                    .providers
+                    .iter()
+                    .map(|p| p.name.clone())
                     .collect(),
                 slots: self
                     .manifest

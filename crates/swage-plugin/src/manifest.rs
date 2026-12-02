@@ -77,6 +77,17 @@ pub struct ToolDeclaration {
     pub parameters: serde_json::Value,
 }
 
+/// A model endpoint adapter. Route paths extend the configured base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDeclaration {
+    pub name: String,
+    /// GET this path and pass its JSON document to `models`.
+    pub models_path: String,
+    /// POST the JSON returned by `request` here and pass the reply to `reply`.
+    pub completion_path: String,
+}
+
 /// A named step of the turn the plugin fills: the embedder names the
 /// slots it has, and refuses a plugin that fills one it does not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +112,7 @@ pub struct HookDeclaration {
 #[serde(deny_unknown_fields, default)]
 pub struct Provides {
     pub tools: Vec<ToolDeclaration>,
+    pub providers: Vec<ProviderDeclaration>,
     /// Turn slots the script fills with `swage.provide.slot(name, handler)`.
     pub slots: Vec<SlotDeclaration>,
     /// Hook points the script attaches to with
@@ -290,14 +302,38 @@ impl PluginManifest {
             ));
         }
         if self.process.is_some()
-            && !(self.provides.slots.is_empty()
+            && !(self.provides.providers.is_empty()
+                && self.provides.slots.is_empty()
                 && self.provides.hooks.is_empty()
                 && self.provides.reply_controls.is_empty()
                 && self.provides.settings_sections.is_empty())
         {
             return Err(ManifestError::Invalid(
-                "a process plugin provides tools only".into(),
+                "a process plugin provides tools only; providers, slots, hooks, reply controls and settings sections run in an isolate".into(),
             ));
+        }
+        let mut providers = std::collections::HashSet::new();
+        for provider in &self.provides.providers {
+            validate_plugin_name(&provider.name)?;
+            if !providers.insert(&provider.name) {
+                return Err(ManifestError::Invalid(format!(
+                    "provider '{}' is declared twice",
+                    provider.name
+                )));
+            }
+            for path in [&provider.models_path, &provider.completion_path] {
+                if !path.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                }) {
+                    return Err(ManifestError::Invalid(format!(
+                        "provider '{}' requires a relative endpoint path of URL-unreserved segments, got '{path}'",
+                        provider.name
+                    )));
+                }
+            }
         }
         let mut seen_slots = std::collections::HashSet::new();
         for slot in &self.provides.slots {

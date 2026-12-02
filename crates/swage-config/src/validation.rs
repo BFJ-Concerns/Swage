@@ -1270,6 +1270,50 @@ pub fn validate_resolved_catalog_references(
         ));
     }
 
+    // A plugin provider is an adapter speaking for an endpoint: it needs both.
+    let mut plugin_providers = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| provider.protocol == crate::Protocol::Plugin)
+        .collect::<Vec<_>>();
+    plugin_providers.sort_by_key(|(provider_id, _)| *provider_id);
+    for (provider_id, provider) in plugin_providers {
+        let adapter_named = provider
+            .adapter
+            .as_deref()
+            .and_then(|adapter| adapter.split_once('/'))
+            .is_some_and(|(plugin, name)| !plugin.is_empty() && !name.is_empty());
+        if !adapter_named {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("providers.entries.{provider_id}.adapter")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "provider '{provider_id}' is served by a plugin and names its adapter \
+                         as '<plugin>/<provider>', the plugin's name and the provider it declares"
+                    ),
+                },
+            ));
+        }
+        if provider
+            .base_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("providers.entries.{provider_id}.base_url")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "provider '{provider_id}' is served by a plugin and needs the base URL \
+                         of the endpoint its adapter speaks for"
+                    ),
+                },
+            ));
+        }
+    }
+
     for (model_id, model) in &config.models.entries {
         if let Some(effort) = model.capabilities.effort.as_ref()
             && let Err(message) = effort.validate()
@@ -2728,6 +2772,47 @@ message_ttl_secs = 86400
             .filter_map(|problem| problem.field_path.as_deref())
             .collect();
         assert_eq!(fields, ["providers.entries.codex.protocol"], "{problems:?}");
+    }
+
+    #[test]
+    fn a_plugin_provider_names_its_adapter_and_endpoint() {
+        let mut config = ResolvedConfig::default();
+        let plugin =
+            |adapter: Option<&str>, base_url: Option<&str>| crate::ProviderEndpointConfig {
+                protocol: crate::Protocol::Plugin,
+                adapter: adapter.map(str::to_owned),
+                base_url: base_url.map(str::to_owned),
+                ..Default::default()
+            };
+        config.providers.entries.insert(
+            "served".into(),
+            plugin(
+                Some("catalogue-provider/catalogue"),
+                Some("http://127.0.0.1:8080/v1"),
+            ),
+        );
+        config.providers.entries.insert(
+            "unnamed".into(),
+            plugin(None, Some("http://127.0.0.1:8080/v1")),
+        );
+        config
+            .providers
+            .entries
+            .insert("half".into(), plugin(Some("catalogue-provider/"), None));
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let fields: Vec<_> = problems
+            .iter()
+            .filter_map(|problem| problem.field_path.as_deref())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "providers.entries.half.adapter",
+                "providers.entries.half.base_url",
+                "providers.entries.unnamed.adapter",
+            ],
+            "{problems:?}"
+        );
     }
 
     #[test]

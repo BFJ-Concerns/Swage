@@ -39,7 +39,7 @@ use crate::knowledge;
 use crate::state::AppState;
 use crate::tool::Tool;
 use crate::tool::tool_result_read::stored_tool_call_in_current_thread;
-use crate::tool::url_fetch::html_to_text;
+use crate::tool::url_fetch::{html_to_text, text_content_type};
 use crate::tool::workspace::validate_path;
 
 const SEARCH_TOOL: &str = "knowledge_search";
@@ -614,7 +614,7 @@ async fn retained_fetch(
 
 /// The platform's own extraction of a retained body, and its label.
 fn platform_extraction(media_type: &str, bytes: &[u8]) -> (String, &'static str) {
-    if media_type.contains("text/html") {
+    if text_content_type(media_type) == Some(true) {
         (html_to_text(bytes), "platform:html-to-text")
     } else {
         (String::from_utf8_lossy(bytes).into_owned(), "platform:text")

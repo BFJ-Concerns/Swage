@@ -11,6 +11,8 @@
 //! name and payload the plugin isolate's door takes, and is answered under
 //! the same grants.
 
+pub mod provider;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

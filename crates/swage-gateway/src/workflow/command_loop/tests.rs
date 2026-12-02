@@ -318,6 +318,7 @@ impl swage_provider::LlmProvider for BlockingGateProvider {
             content: r#"{"wake":true,"reasoning":"released"}"#.into(),
             input_tokens: 1,
             output_tokens: 1,
+            usage_reported: true,
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

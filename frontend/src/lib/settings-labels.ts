@@ -21,6 +21,7 @@ export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
   "voice.transcription_model": "Transcription model",
   "voice.speech_model": "Speech model",
   "providers.*.base_url": "Base URL",
+  "providers.*.adapter": "Adapter",
   "providers.*.api_key": API_KEY_LABEL,
   "providers.*.api_key_env": "API key environment variable",
   "providers.*.api_key_secret_ref": "Stored credential",

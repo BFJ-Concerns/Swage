@@ -33,15 +33,12 @@ impl PluginRuntime {
                 control.name
             )));
         }
-        let params =
-            serde_json::to_value(input).map_err(|error| PluginError::Engine(error.to_string()))?;
-        let result = self
+        let result: serde_json::Value = self
             .invoke(
                 InvocationKind::ReplyControl,
                 &control.name,
-                &params,
-                context,
-                host,
+                input,
+                Some((context, host)),
             )
             .await?;
         serde_json::from_value(result).map_err(|error| {

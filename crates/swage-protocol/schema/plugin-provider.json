@@ -1,0 +1,359 @@
+{
+  "$defs": {
+    "DiscoveredModel": {
+      "properties": {
+        "context_window": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Effort": {
+      "description": "Reasoning effort as the user means it: one provider-neutral intent,\nordered lowest to highest, resolved per model against that model's\ndeclared [`EffortCapability`] before anything reaches a provider.",
+      "oneOf": [
+        {
+          "enum": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "No reasoning at all — a true disable where the model has one.",
+          "type": "string"
+        }
+      ]
+    },
+    "EffortControl": {
+      "description": "The control a provider adapter puts on the wire.",
+      "oneOf": [
+        {
+          "description": "A named level the model accepts natively.",
+          "properties": {
+            "kind": {
+              "const": "level",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/Effort"
+            }
+          },
+          "required": [
+            "kind",
+            "level"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A numeric thinking budget, for a model whose control is a budget.",
+          "properties": {
+            "kind": {
+              "const": "budget",
+              "type": "string"
+            },
+            "tokens": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reasoning switched off through the model's own disable.",
+          "properties": {
+            "kind": {
+              "const": "disabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "No control sent: the model declares none.",
+          "properties": {
+            "kind": {
+              "const": "omitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FinishReason": {
+      "description": "Reason the model stopped generating tokens.",
+      "oneOf": [
+        {
+          "const": "stop",
+          "description": "Natural end of response.",
+          "type": "string"
+        },
+        {
+          "const": "length",
+          "description": "Hit the max_tokens limit.",
+          "type": "string"
+        },
+        {
+          "const": "tool_use",
+          "description": "Model chose to invoke a tool.",
+          "type": "string"
+        },
+        {
+          "const": "refusal",
+          "description": "The provider explicitly refused the request.",
+          "type": "string"
+        },
+        {
+          "const": "content_filter",
+          "description": "Content was filtered by safety systems.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Reason not recognised or not provided.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProviderInput": {
+      "description": "The input to `request`. Messages retain their content parts, reasoning,\ntool calls and correlated results in Swage's lossless conversation shape.",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortControl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "messages": {
+          "items": true,
+          "type": "array"
+        },
+        "metadata": {
+          "description": "The generation preset's free-form `metadata`, for the adapter to put\nwhere its endpoint takes it; absent when the preset sets none."
+        },
+        "model": {
+          "description": "The selected, provider-local model id.",
+          "type": "string"
+        },
+        "stop_sequences": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "temperature": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tool_definitions": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "model",
+        "messages",
+        "tool_definitions"
+      ],
+      "type": "object"
+    },
+    "ProviderOutput": {
+      "description": "Ordered model output. Tool calls pass to the turn's normal dispatcher.",
+      "oneOf": [
+        {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "details": true,
+            "kind": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ToolCall",
+          "properties": {
+            "kind": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProviderReply": {
+      "description": "What `reply` reads from one successful completion. Usage is absent\nwhen the endpoint gave no counts. The host supplies attempt evidence.",
+      "properties": {
+        "finish_reason": {
+          "$ref": "#/$defs/FinishReason"
+        },
+        "output": {
+          "items": {
+            "$ref": "#/$defs/ProviderOutput"
+          },
+          "type": "array"
+        },
+        "provider_stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "output",
+        "finish_reason"
+      ],
+      "type": "object"
+    },
+    "TokenUsage": {
+      "description": "Token usage statistics.",
+      "properties": {
+        "input_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    },
+    "ToolCall": {
+      "description": "A specific invocation of a tool by the model.\n\n`call_id` is assigned by the provider and used to correlate this call\nwith its `ToolResult` across async execution boundaries.",
+      "properties": {
+        "arguments": {
+          "description": "Arguments the model supplied, matching the tool's `input_schema`."
+        },
+        "call_id": {
+          "description": "Provider-assigned identifier; links this call to its result.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "models": {
+      "items": {
+        "$ref": "#/$defs/DiscoveredModel"
+      },
+      "type": "array"
+    },
+    "reply": {
+      "$ref": "#/$defs/ProviderReply"
+    },
+    "request_input": {
+      "$ref": "#/$defs/ProviderInput"
+    }
+  },
+  "required": [
+    "models",
+    "request_input",
+    "reply"
+  ],
+  "title": "PluginProviderSurface",
+  "type": "object"
+}

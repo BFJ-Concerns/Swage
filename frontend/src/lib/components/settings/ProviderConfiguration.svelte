@@ -7,9 +7,11 @@
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
   import ProviderModelManagement from "./ProviderModelManagement.svelte";
+  import type { ProviderAdapterChoice } from "./ProviderCreation.svelte";
 
   interface Props {
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
+    adapters: readonly ProviderAdapterChoice[];
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
     models: [string, ModelSettings][]; defaultModel: string; saved: boolean;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
@@ -20,7 +22,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
   let baseUrlDraft = $state("");
@@ -75,6 +77,14 @@
   </div>
   {#if !collapsed}
     <div class="provider-body">
+      {#if provider.protocol === "plugin"}
+        <div class="field"><div class="key"><label for={`provider-${id}-adapter`}>{SETTINGS_LABELS["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div><div class="val">
+          <select id={`provider-${id}-adapter`} class="text" value={provider.adapter ?? ""} onchange={(event) => provider.adapter = event.currentTarget.value}>
+            {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter} — not installed</option>{/if}
+            {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
+          </select>
+        </div></div>
+      {/if}
       {#if provider.protocol !== "codex"}
         <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${SETTINGS_LABELS["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlDraft} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
         <div class="field"><div class="key">Governed credential<small>Choose an existing governed provider credential.</small></div><div class="val">
