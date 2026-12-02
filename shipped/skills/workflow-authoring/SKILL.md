@@ -20,9 +20,10 @@ workflows and those the session's skills carry, a saved one winning a shared
 name. Either way `args` is the JSON value the script reads as `args`, and
 `budget` sets the run's limits (*Budgets* below). The call returns the run's
 record as soon as the run has started, the run's `id` and `state` among its
-fields. With `wait: true` it holds until the run is no longer running and
-returns the record as it then stands, with what the script returned in
-`final_output`. `workflow_run_status` shows the runs that have not ended and what
+fields. With `wait: true` it holds until the run stops running, for at most
+ten minutes, and returns the record as it then stands, with what the script
+returned in `final_output`; a run still going at ten minutes comes back with
+`state` `running`, and goes on. `workflow_run_status` shows the runs that have not ended and what
 each is waiting on, and `workflow_run_account` shows how a run ended and
 where each worker stood. A session holds whichever of these tools it was
 granted.

@@ -45,6 +45,44 @@ use tokio_util::sync::CancellationToken;
 static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_reads_an_article_without_actionable_refs() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), fixture.host());
+    config.max_snapshot_bytes = 700;
+    let host = BrowserHost::new(config);
+
+    let observation = host
+        .navigate("article-session", &fixture.url("/article"))
+        .await
+        .expect("navigate to the article");
+    host.shutdown().await;
+    assert!(
+        observation
+            .refs
+            .values()
+            .all(|entry| entry.role == "RootWebArea")
+    );
+    assert!(
+        observation
+            .output
+            .contains("Herons are long-legged wading birds."),
+        "{}",
+        observation.output
+    );
+    let full = observation.full_snapshot.expect("full article snapshot");
+    assert!(full.contains("The last heron takes flight."), "{full}");
+    assert_eq!(
+        full.matches("Herons are long-legged wading birds.").count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -74,8 +112,9 @@ async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_survives_settings_save_and_grant_update() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
-    let binary =
-        browser_binary_or_skip().expect("Chromium is required for the settings regression");
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -99,30 +138,66 @@ async fn browser_survives_settings_save_and_grant_update() {
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("initial settings");
-    let base = swage_tool::context::SerializableToolContext {
-        agent_id: "browser-test".into(),
-        session_id: "browser-settings".into(),
-        working_directory: temp.path().to_path_buf(),
-        allowed_paths: vec![temp.path().to_path_buf()],
-        tool_output_directory: None,
-        user_info: None,
-        call_id: None,
-        turn_id: None,
-    };
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, tx, storage);
-    async fn navigate(
-        state: &AppState,
-        ctx: &dyn swage_tool::context::ToolContext,
-        url: String,
-    ) -> Result<Value, swage_core::ToolError> {
-        state
-            .active_tool_dispatcher()
-            .registry()
-            .get("browser_navigate")
-            .expect("navigate tool")
-            .execute(json!({"url": url}), ctx)
-            .await
+    let router = build_router(state.clone());
+    let (status, conversation) = http(&router, "POST", "/api/conversations").await;
+    assert!(status.is_success(), "{conversation}");
+    let session_id = conversation["id"].as_str().unwrap().parse().unwrap();
+
+    async fn navigate(state: &AppState, session_id: uuid::Uuid, url: String) -> (String, Value) {
+        use swage_gateway::subscription::SubscriptionState;
+        use swage_protocol::client::websocket::ServerEvent;
+
+        let (tool_tx, tool_rx) = tokio::sync::mpsc::channel(2);
+        tool_tx
+            .try_send(StreamChunk::ToolUse {
+                call_id: uuid::Uuid::new_v4().to_string(),
+                name: "browser_navigate".into(),
+                arguments: json!({"url": url}),
+            })
+            .unwrap();
+        tool_tx
+            .try_send(StreamChunk::Done {
+                finish_reason: None,
+            })
+            .unwrap();
+        drop(tool_tx);
+        let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(2);
+        reply_tx
+            .try_send(StreamChunk::Delta {
+                content: "Done".into(),
+            })
+            .unwrap();
+        reply_tx
+            .try_send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            })
+            .unwrap();
+        drop(reply_tx);
+        *state.runtime_provider.write().unwrap() =
+            Arc::new(ChannelProvider::new(vec![tool_rx, reply_rx]));
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        swage_gateway::turn::process_turn(
+            state,
+            session_id,
+            None,
+            "Open the requested page",
+            event_tx,
+            Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .expect("browser turn");
+        std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                ServerEvent::ToolEnd {
+                    tool,
+                    status,
+                    result,
+                    ..
+                } if tool == "browser_navigate" => Some((status, result)),
+                _ => None,
+            })
+            .expect("recorded browser_navigate result")
     }
     fn profile_pids(root: &Path) -> Vec<u32> {
         let arg = format!(
@@ -142,9 +217,8 @@ async fn browser_survives_settings_save_and_grant_update() {
             })
             .collect()
     }
-    navigate(&state, &ctx, fixture.url("/set-cookie"))
-        .await
-        .expect("initial navigation");
+    let (status, initial) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
+    assert_eq!(status, "success", "{initial}");
     let pids = profile_pids(temp.path());
     struct ProfileOwnerCleanup(Vec<u32>);
     impl Drop for ProfileOwnerCleanup {
@@ -158,9 +232,8 @@ async fn browser_survives_settings_save_and_grant_update() {
     }
     let _cleanup = ProfileOwnerCleanup(pids.clone());
     assert_eq!(pids.len(), 1, "one browser owns the profile");
-    let before = navigate(&state, &ctx, fixture.url("/whoami"))
-        .await
-        .expect("login before save");
+    let (status, before) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    assert_eq!(status, "success", "{before}");
     assert!(
         before["output"]
             .as_str()
@@ -169,22 +242,13 @@ async fn browser_survives_settings_save_and_grant_update() {
     );
     // An in-flight turn can retain the old dispatcher while settings rebuild it.
     let _previous_dispatcher = state.active_tool_dispatcher();
-    swage_gateway::security_settings::save_security_settings(
-        &state,
-        swage_protocol::client::security_settings::SettingsScope::Install,
-        serde_json::from_value(json!({"require_approval": ["browser_navigate"]})).unwrap(),
-    )
-    .await
-    .expect("approval settings save");
-    request.tool_permissions =
-        Some(serde_json::from_value(json!({"allow": [], "deny": [], "bundles": {}})).unwrap());
-    let after = navigate(&state, &ctx, fixture.url("/whoami")).await;
+    swage_gateway::settings::save_settings(&state, request.clone())
+        .await
+        .expect("settings save");
+    let (status, after) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    assert_eq!(status, "success", "{after}");
     assert!(
-        after.is_ok(),
-        "navigation after settings save failed: {after:?}; previous browser PIDs: {pids:?}"
-    );
-    assert!(
-        after.unwrap()["output"]
+        after["output"]
             .as_str()
             .unwrap()
             .contains("Signed in as ben")
@@ -194,20 +258,39 @@ async fn browser_survives_settings_save_and_grant_update() {
         pids,
         "settings save replaced the profile owner"
     );
-    request.tool_permissions.as_mut().unwrap().allow =
-        vec!["browser_navigate".into(), "browser_snapshot".into()];
+    request.tool_permissions = Some(
+        serde_json::from_value(json!({"allow": ["browser_snapshot"], "deny": [], "bundles": {}}))
+            .unwrap(),
+    );
+    swage_gateway::settings::save_settings(&state, request.clone())
+        .await
+        .expect("remove navigation grant");
+    let (status, denied) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    assert_eq!(status, "error", "{denied}");
+    assert!(denied.to_string().contains("not permitted"), "{denied}");
+
+    request
+        .tool_permissions
+        .as_mut()
+        .unwrap()
+        .allow
+        .push("browser_navigate".into());
     swage_gateway::settings::save_settings(&state, request)
         .await
-        .expect("grant update");
-    let after = navigate(&state, &ctx, fixture.url("/whoami")).await;
-    let final_pids = profile_pids(temp.path());
+        .expect("restore navigation grant");
+    let (status, restored) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    assert_eq!(status, "success", "{restored}");
     assert!(
-        after.expect("navigation after grant update")["output"]
+        restored["output"]
             .as_str()
             .unwrap()
             .contains("Signed in as ben")
     );
-    assert_eq!(final_pids, pids, "grant update replaced the profile owner");
+    assert_eq!(
+        profile_pids(temp.path()),
+        pids,
+        "grant update replaced the profile owner"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1217,6 +1300,7 @@ impl FixtureServer {
     async fn spawn() -> Self {
         let saw_login = Arc::new(AtomicBool::new(false));
         let app = Router::new()
+            .route("/article", get(read_only_article))
             .route("/login", get(login_page).post(login_post))
             .route("/prefilled", get(prefilled_form))
             .route("/prefilled-result", get(prefilled_result))
@@ -1262,6 +1346,13 @@ impl Drop for FixtureServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
+}
+
+async fn read_only_article() -> Html<String> {
+    let discussion = "<section><p>Herons find food in shallow water.</p></section>".repeat(60);
+    Html(format!(
+        "<title>Herons</title><main><article><h1>Herons</h1>         <p>Herons are long-legged wading birds.</p>{discussion}         <p>The last heron takes flight.</p></article></main>"
+    ))
 }
 
 async fn prefilled_form() -> Html<&'static str> {

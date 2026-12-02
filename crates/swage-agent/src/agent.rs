@@ -2557,17 +2557,9 @@ impl Agent {
             None
         };
 
-        // 11. Store response, usage and the terminal state.
+        // 11. Store the response and the terminal state. Usage was stored as
+        // each round reported it.
         self.storage.update_response(turn.id, &safe_content).await?;
-        if usage_reported {
-            self.storage
-                .update_tokens(
-                    turn.id,
-                    total_input_tokens.into(),
-                    total_output_tokens.into(),
-                )
-                .await?;
-        }
         self.storage
             .update_turn_state(
                 turn.id,
@@ -2673,9 +2665,6 @@ impl Agent {
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
-                            if *usage_reported {
-                                self.storage.update_tokens(execution.turn_id, (*total_input_tokens).into(), (*total_output_tokens).into()).await?;
-                            }
                             self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -2714,6 +2703,13 @@ impl Agent {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
                             *total_output_tokens += usage.output_tokens;
+                            // Stored as reported, so a turn that ends on Stop or
+                            // a failed round keeps what it has already spent.
+                            self.storage.update_tokens(
+                                execution.turn_id,
+                                (*total_input_tokens).into(),
+                                (*total_output_tokens).into(),
+                            ).await?;
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
@@ -2725,7 +2721,12 @@ impl Agent {
                         }
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
-                            active_attempt = record.ended_at_ms.is_none().then(|| record.clone());
+                            active_attempt = if record.ended_at_ms.is_none() {
+                                provider_stop_reason = None;
+                                Some(record.clone())
+                            } else {
+                                None
+                            };
                             let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                         }
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {

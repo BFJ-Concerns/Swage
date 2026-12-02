@@ -39,11 +39,12 @@ impl Tool for WorkflowRunTool {
          The call returns the run's record once the run has started: `id` and `state` are \
          fields of the result itself, beside `view_url`, the address of the run's page, and \
          `workflow_run_status` reads the run by that id later. With `wait` the call holds \
-         until the run is no longer running and returns the record as it then stands: \
-         `final_output` holds what the script returned once `state` is `completed`, and a \
-         run that has parked on a wait of its own comes back `parked`, with no output yet. \
-         A run still running after ten minutes comes back with `state` `running`: it goes \
-         on, and `workflow_run_status` reads it by its `id` later. A run that \
+         until the run stops running or ten minutes have passed, whichever comes first, and \
+         returns the record as it then stands: `final_output` holds what the script returned \
+         once `state` is `completed`, and a run that has parked on a wait of its own comes \
+         back `parked`, with no output yet. A run still running at ten minutes comes back \
+         with `state` `running`: it goes on, and `workflow_run_status` reads it by its `id` \
+         later. A run that \
          has failed by the time the call returns is reported as a failed call. \
          A script's calls name models by the ids `model_list` returns. Each id comes with \
          its family and the effort levels it serves, which is what a script needs to put a \
@@ -105,7 +106,7 @@ impl Tool for WorkflowRunTool {
                 "wait": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Hold the call until the run is no longer running, and return its record as it then stands, for when this turn cannot go on without the run's result. Left out or false, the call returns once the run has started."
+                    "description": "Hold the call until the run stops running, for at most ten minutes, and return its record as it then stands, for when this turn cannot go on without the run's result. A run still going at ten minutes comes back with `state` `running`. Left out or false, the call returns once the run has started."
                 }
             },
             "additionalProperties": false

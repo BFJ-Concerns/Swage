@@ -152,7 +152,13 @@ pub enum StreamChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
-    /// Token usage for the request (sent with or after Done).
+    /// Tokens the provider has reported for the request. A stream may send
+    /// several; each adds to the ones before, so their sum is the request's
+    /// total. They come before the terminal chunk (`Done`, `Error` or
+    /// `ProviderAnomaly`), which ends the caller's read. An adapter may send
+    /// them as the provider reports them or only at the end, and a retry or
+    /// failover wrapper holds them until its attempt commits, so a caller
+    /// that stops reading early may not have every count reported.
     Usage(TokenUsage),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
