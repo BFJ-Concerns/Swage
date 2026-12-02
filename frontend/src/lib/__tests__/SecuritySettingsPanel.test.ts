@@ -131,3 +131,66 @@ it("reloads a topic's checks once for a save made elsewhere, and only then", asy
   await settle();
   expect(api.fetchTopicSecuritySettings).toHaveBeenCalledTimes(2);
 });
+
+function installReading(enabled: boolean): SecuritySettingsResponse {
+  return {
+    available_tools: ["shell"],
+    scope: { kind: "install" },
+    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    overrides: enabled ? {} : { sandbox_enabled: false },
+    relaxed: [],
+  };
+}
+
+it("shows a save made elsewhere while keeping the draft being edited", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(installReading(true));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
+  await settle();
+  const network = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox network for the install"]')!;
+  network.value = "none"; network.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  savedInstallSecurity.set(installReading(false));
+  await settle();
+  expect(document.body.textContent).toContain("Sandbox: Off");
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
+  expect(network.value, "the draft survives the save shown beneath it").toBe("none");
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(api.saveInstallSecuritySettings).toHaveBeenLastCalledWith({ sandbox_network: "none" });
+});
+
+it("keeps a save made elsewhere while its first reading was still on its way", async () => {
+  let answer!: (reading: SecuritySettingsResponse) => void;
+  vi.mocked(api.fetchInstallSecuritySettings).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: null } });
+  await settle();
+  savedInstallSecurity.set(installReading(false));
+  await settle();
+  // The reading was taken before the save, and still says the sandbox is on.
+  answer(installReading(true));
+  await settle();
+  expect(document.body.textContent).toContain("Sandbox: Off");
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for the install"]')!.value).toBe("off");
+});
+
+it("keeps a topic draft through the reading a save elsewhere starts", async () => {
+  const reading = (enabled: boolean): SecuritySettingsResponse => ({
+    ...installReading(enabled),
+    scope: { kind: "topic", topic_id: "topic-1" },
+    overrides: {},
+  });
+  vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValueOnce(reading(true));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
+  await settle();
+  let answer!: (value: SecuritySettingsResponse) => void;
+  vi.mocked(api.fetchTopicSecuritySettings).mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  savedInstallSecurity.set(installReading(false));
+  await settle();
+  // Edited while the topic's checks are being read again.
+  const sandbox = document.querySelector<HTMLSelectElement>('[aria-label="Sandbox for this topic"]')!;
+  sandbox.value = "on"; sandbox.dispatchEvent(new Event("change", { bubbles: true }));
+  answer(reading(false));
+  await settle();
+  expect(document.body.textContent).toContain("Sandbox: Off");
+  expect(sandbox.value, "the edit made during the read survives it").toBe("on");
+});

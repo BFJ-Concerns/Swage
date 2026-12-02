@@ -28,32 +28,52 @@
     proxy: "Through the recording proxy",
   };
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
-  function loaded(value: SecuritySettingsResponse): void {
-    edited.clear();
+  // Each reading this panel shows, newest last: a read applies only if no
+  // later save or read has been shown since it was asked for, so an older
+  // response never undoes a save.
+  let shownGeneration = 0;
+  // Show a reading: its effective checks always, and its own overrides in
+  // every control the person has not edited since the last save, so a
+  // draft survives any reading that arrives while it is being made.
+  function show(value: SecuritySettingsResponse): void {
+    shownGeneration += 1;
     security = value;
     const own = value.overrides;
-    sandbox = own.sandbox_enabled == null ? "inherit" : own.sandbox_enabled ? "on" : "off";
-    network = own.sandbox_network ?? "inherit";
-    approvalMode = own.require_approval == null ? "inherit" : "own";
-    approvals = own.require_approval ?? value.effective.require_approval;
-    access = own.access_gate ?? "inherit";
+    if (!edited.has("sandbox_enabled")) sandbox = own.sandbox_enabled == null ? "inherit" : own.sandbox_enabled ? "on" : "off";
+    if (!edited.has("sandbox_network")) network = own.sandbox_network ?? "inherit";
+    if (!edited.has("require_approval")) {
+      approvalMode = own.require_approval == null ? "inherit" : "own";
+      approvals = own.require_approval ?? value.effective.require_approval;
+    }
+    if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
   }
   async function reload(): Promise<void> {
-    try { loaded(await (topicId ? fetchTopicSecuritySettings(topicId) : fetchInstallSecuritySettings())); }
-    catch (err) { error = err instanceof Error ? err.message : "Failed to load security settings."; }
+    const asked = shownGeneration;
+    try {
+      const value = await (topicId ? fetchTopicSecuritySettings(topicId) : fetchInstallSecuritySettings());
+      if (asked === shownGeneration) show(value);
+    } catch (err) {
+      if (asked === shownGeneration) error = err instanceof Error ? err.message : "Failed to load security settings.";
+    }
   }
   // The install's checks saved elsewhere on the page — the host sandbox
   // notice — change what this panel shows: the install's own reading, or a
-  // topic's effective checks beneath it. A form with pending edits keeps
-  // them, as it does across its own save. Subscribed on mount, not in an
-  // effect, so the state the callback reads never re-runs the subscription.
+  // topic's effective checks beneath it, read again. Subscribed on mount,
+  // not in an effect, so the state the callback reads never re-runs the
+  // subscription; the value the store already held when this mounted is
+  // no newer than the read below.
   onMount(() => {
-    void reload();
-    return savedInstallSecurity.subscribe((saved) => {
-      if (!saved || !security || edited.size) return;
-      if (topicId) void reload();
-      else loaded(saved);
+    let subscribed = false;
+    const unsubscribe = savedInstallSecurity.subscribe((saved) => {
+      if (!subscribed || !saved) return;
+      if (topicId) {
+        shownGeneration += 1;
+        void reload();
+      } else show(saved);
     });
+    subscribed = true;
+    void reload();
+    return unsubscribe;
   });
   async function save(): Promise<void> {
     busy = true; error = null; notice = "";
@@ -63,7 +83,9 @@
     if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
     try {
-      loaded(await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides)));
+      const value = await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides));
+      edited.clear();
+      show(value);
       await onSaved?.();
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
     } catch (err) { error = err instanceof Error ? err.message : "Failed to save security settings."; }
