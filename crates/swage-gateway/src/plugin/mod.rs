@@ -801,22 +801,46 @@ impl PluginService {
 
     /// The values of `name`'s settings section `section` as its serving
     /// revision reads them.
-    pub fn settings_section_values(
+    pub async fn settings_section_values(
         &self,
         name: &str,
         section: &str,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
-        let installed = self.read();
-        let plugin = installed
-            .get(name)
-            .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-        let declared = plugin
-            .settings_section(section)
-            .ok_or_else(|| undeclared_section(name, section))?;
-        Ok(PluginSettingsSectionValues {
-            revision: plugin.active.revision,
-            values: declared.resolved_values(plugin.saved_settings.get(section)),
-        })
+        let values = {
+            let installed = self.read();
+            let plugin = installed
+                .get(name)
+                .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
+            PluginSettingsSectionValues {
+                revision: plugin.active.revision,
+                values: declared.resolved_values(plugin.saved_settings.get(section)),
+            }
+        };
+        self.settings_without_secrets(&values.values).await?;
+        Ok(values)
+    }
+
+    /// Refuse registered secret material before returning or storing ordinary
+    /// settings. Never echo the rejected material or substitute a value the
+    /// plugin would then read as its setting.
+    async fn settings_without_secrets(
+        &self,
+        values: &BTreeMap<String, PluginSettingValue>,
+    ) -> Result<serde_json::Value, PluginServiceError> {
+        let manager = crate::secret::SecretManager::new(Arc::clone(&self.storage));
+        let secrets = crate::turn::registered_secret_values(&manager).await?;
+        let document = serde_json::json!(values);
+        if !secrets.is_empty()
+            && swage_core::secret_masking::mask_record_text(&mut document.to_string(), &secrets)
+        {
+            return Err(PluginServiceError::Refused(
+                "Plugin settings contain registered secret material. Keep credentials in the secret store.".into(),
+            ));
+        }
+        Ok(document)
     }
 
     /// Save the complete values of `name`'s settings section `section`, as
@@ -833,20 +857,21 @@ impl PluginService {
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         // One save at a time, so the revision checked is the one recorded.
         let _saving = self.install_lock.lock().await;
+        let stored = self.settings_without_secrets(&values.values).await?;
         let prior = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            let declared = plugin
-                .settings_section(section)
-                .ok_or_else(|| undeclared_section(name, section))?;
             if values.revision != plugin.active.revision {
                 return Err(PluginServiceError::Stale(format!(
                     "plugin '{name}' is now at revision {}; these settings were edited for revision {}. Reload them and save again",
                     plugin.active.revision, values.revision
                 )));
             }
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
             declared
                 .validate_values(&values.values)
                 .map_err(PluginServiceError::Refused)?;
@@ -858,8 +883,6 @@ impl PluginService {
             )
         };
         let (declared, had_saved, prior_values) = prior;
-        let stored = serde_json::to_value(&values.values)
-            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         self.storage
             .save_plugin_settings(name, section, values.revision, stored)
             .await?;
@@ -1220,7 +1243,10 @@ mod tests {
         std::fs::write(source.join("plugin.js"), "").unwrap();
         service.install(&source, &[], None).await.expect("installs");
 
-        let read = service.settings_section_values("tuned", "main").unwrap();
+        let read = service
+            .settings_section_values("tuned", "main")
+            .await
+            .unwrap();
         assert_eq!(read.revision, 1);
         assert_eq!(read.values["path"], Value::Text("a.md".into()));
         assert_eq!(read.values["loud"], Value::Boolean(false));
@@ -1269,7 +1295,7 @@ mod tests {
             Err(PluginServiceError::Stale(_))
         ));
         assert!(matches!(
-            service.settings_section_values("tuned", "other"),
+            service.settings_section_values("tuned", "other").await,
             Err(PluginServiceError::Refused(_))
         ));
 
@@ -1319,7 +1345,10 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         reloaded.load().await.unwrap();
-        let read = reloaded.settings_section_values("tuned", "main").unwrap();
+        let read = reloaded
+            .settings_section_values("tuned", "main")
+            .await
+            .unwrap();
         assert_eq!(read.revision, 2);
         assert_eq!(read.values["path"], Value::Text("b.md".into()));
         assert_eq!(read.values["loud"], Value::Integer(2));

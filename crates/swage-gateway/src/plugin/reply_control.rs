@@ -699,6 +699,8 @@ impl PluginHost for ReplyControlHost {
 }
 
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 

@@ -75,6 +75,7 @@ pub async fn get_plugin_settings_section(
     state
         .plugins
         .settings_section_values(&name, &section)
+        .await
         .map(Json)
         .map_err(plugin_service_error)
 }
