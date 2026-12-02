@@ -29,9 +29,10 @@ A run progresses through these states:
 | `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
 | `parked` | A long timer tore the engine down. The wake loop relaunches it when the timer is due. |
 
-Three entry points create runs — an HTTP endpoint with inline source, an HTTP
-endpoint referencing a saved script, and a programmatic launcher used by agent
-dispatch — and all converge on a shared `start_run` path that validates the
+Three entry points create runs — an HTTP endpoint with inline source
+(`POST /api/topics/{id}/workflow-runs`), an HTTP endpoint referencing a saved
+script (`POST /api/workflow-scripts/{id}/runs`), and a programmatic launcher
+used by agent dispatch — and all converge on a shared `start_run` path that validates the
 budget, checks an active-run cap of four, and persists the
 run record before launching. The cap is a soft admission gate on `start_run`
 callers: child runs created through composition and resumed runs bypass it,
@@ -44,6 +45,23 @@ refusals, spawns the host-command loop, and starts a dedicated OS
 thread running the V8 isolate. When the engine finishes, the spawned
 completion task resolves the terminal state — recording the output, the error,
 or the handover depending on the outcome.
+
+### Starting a first run
+
+The shortest route is inline source against a topic. Send
+`POST /api/topics/{id}/workflow-runs`, from the gateway's machine or a paired
+client, with a body like this:
+
+```json
+{ "source": "export const meta = { name: \"hello\" };\nreturn { greeting: `hello ${args.who}` };", "args": { "who": "world" } }
+```
+
+The response is the new run, with its `id`. Read its state, result and
+terminal account from `GET /api/workflow-runs/{id}`, or open
+`/workflow-runs/{id}` in the web UI. To keep a script, save it with
+`POST /api/topics/{id}/workflow-scripts` (`name`, `description`, `source`) and
+start it with `POST /api/workflow-scripts/{id}/runs` and a body of
+`{ "args": … }`.
 
 ## Scripts
 
@@ -185,8 +203,9 @@ collapses to `null` rather than aborting the batch. `pipeline(items,
 ...stages)` chains stages per item with no cross-item barrier — an item whose
 worker fails stops at its failing stage while others continue.
 
-Author errors are the exception to that swallowing. An unknown or invalid
-agent option (`InvalidAgentOptionError`), an invalid prompt
+Author errors are the exception to that swallowing. An unknown agent option
+(`UnknownAgentOptionError`), an empty `agent` (`AgentRequiredError`), an
+invalid option value (`InvalidAgentOptionError`), an invalid prompt
 (`InvalidAgentPromptError`), a schema that does not compile
 (`InvalidAgentSchemaError`), an unresolvable `workflow()` reference
 (`WorkflowReferenceError`), and non-JSON `workflow()` arguments
@@ -345,12 +364,17 @@ sleeps run in-process.
 
 ### Parking conditions
 
-A timer parks the run only when all three conditions hold:
+A timer parks the run only when all four conditions hold:
 
 1. The remaining sleep is at least one minute.
 2. No other timer is armed (an armed sibling would die unfired).
 3. No host work — agent calls, workflow calls, gate evaluations — is
    outstanding (an in-flight call would be double-executed by wake replay).
+4. No other host command from the script is queued behind it.
+
+A decision hold or an event wait parks under conditions 2–4 as well. When
+any of them fails, the run stays up and waits in process instead; it parks
+on a later wait once the work around it has settled.
 
 When parking fires, the storage layer sets the run to `parked` with a
 `wake_at` timestamp, and the `park` cancellation token tears the engine down.
@@ -374,8 +398,7 @@ resume, not four.
 ## Run events and the wake gate
 
 Detached worker children post events to the run's durable pending queue via
-`postEvent(kind, payload)`. Three event kinds are accepted: `completion`,
-Event kinds are namespaced: two or more non-empty segments of ASCII
+`postEvent(kind, payload)`. Event kinds are namespaced: two or more non-empty segments of ASCII
 letters, digits, `_` and `-`, joined by `.`, `:` or `/` (`worker.report`,
 `decision.needed`); a bare word such as `completion` is refused. Events are
 journalled (exactly-once under replay) and assigned a monotonic sequence
@@ -402,7 +425,8 @@ delivered up to a sequence number, preventing them from triggering future gates.
 
 ### Decision holds
 
-`hold({ content, verdicts })` parks the run on a decision. The script names
+`hold({ content, verdicts })` waits on a decision, parking the run when
+nothing else in it is live (see *Parking conditions*). The script names
 the question and the verdicts it accepts — at least two distinct strings; a
 hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page lists it, and an agent granted the
@@ -465,8 +489,9 @@ The full handover (`classification: "interrupted"`) contains:
 - The journal's last sequence number, giving the next handler a sense of how
   far the run progressed.
 
-Two degraded classifications cover cases where full attribution is not
-possible: `interrupted_unattributed` when no agent-call reference was
+A run that failed on a pre-spawn author error is classified `author_error`,
+carrying that error as its `failure`. Two degraded classifications cover
+other cases where full attribution is not possible: `interrupted_unattributed` when no agent-call reference was
 captured, and `reconstruction_failed` when the reference existed but the
 journal read-back could not find the matching entry.
 
@@ -561,7 +586,8 @@ surface during execution.
 When a worker ran in an isolated worktree, the call detail and journal result
 carry the worktree's final Git state: `base_commit` (the commit the worktree
 was cut from), `tip_commit` (HEAD when the worker settled), `changed` (whether
-commits exist beyond the base), and `removed` (whether the worktree was cleaned
+the worktree differs from the base: new commits, or uncommitted or untracked
+files), and `removed` (whether the worktree was cleaned
 up after settlement). The completion is resolved after the worker settles by
 reading the worktree's state through the worktree host.
 
@@ -579,6 +605,9 @@ silence or the absence of a result:
 
 - **Returned** — the script returned its result.
 - **Threw** — the script threw an error, or the engine failed the run.
+- **Author error** — the run failed on invalid workflow input refused before
+  its worker spawned (one of the pre-spawn author errors above); the error's
+  first line is kept.
 - **Cancelled** — an operator or a parent run cancelled it.
 - **Wound down** — the working token allowance ran out and the run ended under
   wind-down rather than on its own terms.
@@ -597,8 +626,9 @@ state.
 
 ### Partial results
 
-A run that ended without its script returning also carries partial results:
-the completed workers' output, recoverable as work rather than the run's
+A run that ended without its script returning, and from which some workers'
+output was recovered, also carries partial results: the completed workers'
+output, recoverable as work rather than the run's
 result, with a reason saying what stopped the run from producing one. Each
 partial result names the worker, its output, and its directory.
 
@@ -656,7 +686,9 @@ To run a research sweep, start the carried workflow by name:
 - **`subject`** — what to research, as the user phrased it.
 - **`purpose`** — what the findings must serve; the synthesis is judged
   against this, so it should carry the user's actual need.
-- **`maxSources`** — optional ceiling on sources gathered (default 8).
+- **`maxSources`** — optional number of sources the planning step is asked to
+  choose (default 8). It is guidance to that step, not an enforced cap: the
+  sweep gathers every source the plan returns.
 
 The sweep runs unattended: sources are gathered as immutable observations,
 an organising pass signposts what landed using `knowledge_curate_orientation`

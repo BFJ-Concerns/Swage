@@ -99,7 +99,7 @@ override, but `undefined` at the call site falls back to the default.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `agent(prompt, options?)` | `Promise<Value>` | Synchronous (awaited) agent call. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key throws `UnknownAgentOptionError` before a worker spawns. `identity` (boolean) preserves the call's identity through fan-in, `phase` (string) groups the call in the journal, and `assembly` (string) selects the context assembly strategy. |
+| `agent(prompt, options?)` | `Promise<Value>` | Synchronous (awaited) agent call. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
 | `agentStart(prompt, options?)` | Handle | Fire-and-forget dispatch. Handle has `.done`, `.session`, `.result`, `.label`, and `.workingDirectory` after completion; the latter is the host-resolved child directory, including a provisioned isolated worktree. Accepts the same options as `agent()`. |
 | `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
@@ -120,6 +120,36 @@ override, but `undefined` at the call site falls back to the default.
 | `budget.remaining()` | `number \| undefined` | Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
+
+### `agent()` options
+
+Every option may be omitted; `defaults` in the script header merge
+beneath the call's own. Options must be JSON values, and an option of the
+wrong shape throws `InvalidAgentOptionError` before a worker spawns.
+
+| Option | Shape | Default | Meaning |
+|---|---|---|---|
+| `agent` | string | none (a bare worker) | Agent definition to run as; given but empty throws `AgentRequiredError`. |
+| `task` | string | none | Task definition; refused on a continued `session` (select it when the worker is created). |
+| `tools` | array of tool names | the worker's grants | Call-scoped allow-list, intersected with the dispatching context's and agent's grants: it narrows, never widens. |
+| `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
+| `model` | catalogue id or alias | the resolved default | Model to run on. |
+| `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
+| `effort` | `none` `minimal` `low` `medium` `high` `xhigh` `max` | the model's default | Requested effort, mapped to what the model serves. |
+| `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
+| `timeoutMs` | number | none | Per-call deadline. |
+| `cwd` | path string | none (no placement; the worker resolves its own working directory) | Worker directory; must lie within the dispatching context's granted roots. |
+| `isolation` | `"worktree"` | none | Run the worker in a fresh git worktree of the repository `cwd` names; without `cwd` the call fails with `WorkerPlacementError`. See *Worktree completion*. |
+| `schema` | JSON Schema object | none | The worker's answer must validate; see *Structured output extraction*. |
+| `maxAttempts` | number | `3` | Total schema-validation attempts, the first included. |
+| `label` | string | none | Name shown in the run detail and carried by identity envelopes. |
+| `phase` | string | none | Groups the call in the journal and run detail. |
+| `identity` | boolean | `false` | Resolve to the identity envelope (*Identified fan-in*). |
+| `session` | the `session` value from an earlier call's handle (`{ session_id, thread_id }`) | none | Land this turn in that worker's session, continuing its conversation. |
+| `worker` | held-worker id | none | Set by `send()`; must name a worker this run opened and has not closed. |
+| `elements` | array of context element names | every discovered element | Load only these named elements (`elements/<name>.md` in the configuration hierarchy); a name not found is skipped with a warning. |
+| `variables` | object of string to string | none | Template variables for this call, overriding session variables of the same name. |
+| `assembly` | string | the configured assembly | Context assembly to use: an operator's JS assembly by name, or `"default"` for the built-in one. |
 
 ### Agent model fallback
 
@@ -221,17 +251,34 @@ not a run-ending path: a parked run retains its workers for replay and resume.
 ### Identified fan-in
 
 Setting `identity: true` on an `agent()` or `agentStart()` call opts it
-into an envelope that preserves the call's identity through fan-in. When
-a call with `identity: true` exhausts its schema validation attempts, it
-returns a failure envelope carrying the call's `label` and `phase` rather
-than collapsing to `null`. Inside `parallel()` and `pipeline()`, the
-envelope is preserved so the script can distinguish which leg failed and
-why.
+into an envelope that preserves the call's identity through fan-in. Every
+outcome resolves to the same four fields; `failure` is the discriminant:
+
+```js
+{ label, phase, output, failure }
+// success: failure === null; output is the worker's value (which may itself be null)
+// failure: failure === { message }; output === null
+// label and phase are the call's own options, or null when it set none
+```
+
+A call that exhausts its schema validation attempts resolves to the failure
+form rather than collapsing to `null`. Inside `parallel()` and `pipeline()`,
+an identified call that throws an operational failure also becomes the
+failure form (a pre-spawn author error still propagates), and `pipeline()`
+stops that item at the failing stage and returns the envelope:
+
+```js
+const legs = await parallel(sources.map((s, i) => () =>
+  agent(`Read ${s}`, { identity: true, label: `source-${i}`, schema })));
+const failed = legs.filter((leg) => leg.failure !== null);
+const outputs = legs.filter((leg) => leg.failure === null).map((leg) => leg.output);
+```
 
 ### Pre-spawn author errors
 
-Certain call options are validated before dispatch. An unknown or invalid
-agent option (`InvalidAgentOptionError`), an invalid prompt
+Certain call options are validated before dispatch. An unknown agent option
+(`UnknownAgentOptionError`), an empty `agent` (`AgentRequiredError`), an
+invalid option value (`InvalidAgentOptionError`), an invalid prompt
 (`InvalidAgentPromptError`), a schema that does not compile
 (`InvalidAgentSchemaError`), an unresolvable `workflow()` reference
 (`WorkflowReferenceError`), and non-JSON `workflow()` arguments
@@ -450,11 +497,18 @@ this run as in-process sleeps.
 
 ### Parking conditions
 
-A timer parks the run when all three hold:
+A timer parks the run when all four hold:
 
 1. Remaining sleep ≥ `PARK_TIMER_THRESHOLD_MS`.
 2. No other timer is armed (`armed_timers` is empty).
 3. No host work is outstanding (`in_flight == 0`).
+4. No host command is queued or deferred (`ParkRefusal::QueuedCommand`).
+
+Conditions 2–4 are the park guard (`Parking::try_park`), which `hold()`
+and `awaitEvent()` also pass through; a hold additionally refuses to park
+while an answered concurrent sibling hold has not yet reached the script.
+When the guard refuses, the engine stays up and watches the wait in
+process.
 
 ### How parking works
 
@@ -517,8 +571,9 @@ event posted from outside the run through the `run_event_post` tool.
 
 ### Awaiting events
 
-`awaitEvent({ kinds })` parks the run — holding no process — until an
-undelivered event whose `kind` is in `kinds` arrives, and resolves to the
+`awaitEvent({ kinds })` waits — parking the run, holding no process, when
+the park guard admits it (see *Parking conditions*), and in process
+otherwise — until an undelivered event whose `kind` is in `kinds` arrives, and resolves to the
 earliest matching event in the `{ seq, kind, payload, source }` shape,
 marking it delivered so the next `awaitEvent` sees the next one. `kinds`
 must hold at least one namespaced kind. A replayed `awaitEvent` returns its
@@ -528,7 +583,8 @@ run must wait on is a hold (below), which validates the answer.
 
 ### Decision holds
 
-`hold({ content, verdicts })` parks the run on a decision. The script names
+`hold({ content, verdicts })` waits on a decision, parking the run when
+the park guard admits it. The script names
 the question and the verdicts it accepts — at least two distinct strings; a
 hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page shows it and takes no answer, and an
@@ -655,7 +711,8 @@ Result:
 | Classification | Condition |
 |---|---|
 | `interrupted` | Full handover — failed agent call identified, journal reconstructed. |
-| `interrupted_unattributed` | No `host_reference`, or the reference was not in `failed_agent_calls`. |
+| `author_error` | No attributable call, and the terminal error is a pre-spawn author error (`degraded_failed_run_handover`); carries `failure`. |
+| `interrupted_unattributed` | No `host_reference`, or the reference was not in `failed_agent_calls`, and the error is not an author error. |
 | `reconstruction_failed` | Reference existed but journal reconstruction returned `None`. |
 
 ### Persistence
@@ -699,8 +756,10 @@ a worker that dies mid-run still leaves evidence of the call it was serving.
 | `grants` | `Option<Vec<String>>` | Call-scoped tool grants after intersection with the dispatching context's authority. `None` means the call narrowed nothing. |
 | `attempts` | `Vec<WorkflowAgentCallResolution>` | Every attempt the call ran, oldest first. Each records the resolved `model`, `effort`, `session_id`, `thread_id`, and `turn_id`. A call interrupted and re-dispatched by replay has more than one attempt. Empty until the first turn resolves. |
 
-The dispatch record is absent only for calls journalled before this field
-existed.
+The dispatch record is written (`record_workflow_call_dispatch`) once the
+call has been resolved and admitted, before its worker starts. A call
+refused before that point — by the effort floor
+(`refuse_below_effort_floor`), for example — has no dispatch record.
 
 ### Provider rounds
 
@@ -779,7 +838,7 @@ journal result:
 |---|---|---|
 | `base_commit` | `String` | The commit the isolated worktree was cut from. |
 | `tip_commit` | `String` | The commit at the worktree's HEAD when the worker settled. |
-| `changed` | `bool` | Whether the worktree has commits beyond `base_commit`. |
+| `changed` | `bool` | Whether the worktree differs from `base_commit`: HEAD moved, or `git status --porcelain --untracked-files=all` reports uncommitted or untracked files. A changed worktree is kept. |
 | `removed` | `bool` | Whether the worktree was cleaned up after settlement. |
 
 The worktree completion is resolved after the worker settles: the host
@@ -807,6 +866,7 @@ no reader infers a run's end from silence or the absence of a result:
 |---|---|
 | `returned` | The script returned its result. |
 | `threw { error }` | The script threw, or the engine failed the run. |
+| `author_error { error }` | The run failed on a pre-spawn author error (`UnknownAgentOptionError`, `AgentRequiredError`, `InvalidAgentOptionError`, `InvalidAgentPromptError`, `InvalidAgentSchemaError`, `WorkflowReferenceError`, `WorkflowArgumentsError`); `error` is that error's first line (`ending::author_error_sentence`). |
 | `cancelled` | An operator or a parent run cancelled it. |
 | `wound_down { error }` | The working token allowance ran out and the run ended under wind-down. |
 | `interrupted_without_resume { reason }` | The gateway died with the run in flight and the run could not be resumed. `reason` says why the resume was refused. |
@@ -838,7 +898,8 @@ Each `WorkflowWorkerAccount` entry carries:
 ### Partial results
 
 `WorkflowPartialResults` is present exactly when the run ended without
-its script returning. It surfaces the completed workers' output as
+its script returning and at least one worker's output was recovered; a
+failed or cancelled run with nothing recovered carries none. It surfaces the completed workers' output as
 recoverable work — never the run's result — with a `reason` saying what
 stopped the run from producing one.
 
@@ -858,7 +919,8 @@ Three surfaces expose the terminal account:
 
 1. **Run detail response** — `WorkflowRunDetailResponse` carries the
    `WorkflowRun`, which includes `terminal_account`. Returned by
-   `GET /api/workflow-runs/{id}` (`server.rs:125`).
+   `GET /api/workflow-runs/{id}` (`WORKFLOW_RUN_PATH` in
+   `swage-protocol/src/client/routes.rs`).
 2. **Run view** — the frontend route `/workflow-runs/{id}` renders
    `WorkflowRunView.svelte`, which reads `run.terminal_account` and
    displays the ending, worker partition, and partial results in one
@@ -919,7 +981,10 @@ Start the carried workflow with `workflow_run`:
 - `subject` — what to research, as the user phrased it.
 - `purpose` — what the findings must serve; the synthesis is judged
   against this.
-- `maxSources` — optional ceiling on sources gathered (default 8).
+- `maxSources` — optional number of sources the scout is asked to choose
+  (default 8). Only the scout's prompt carries it: the plan schema sets no
+  `maxItems` and the gather stage takes every planned source, so a scout
+  that returns more gathers more. Only an empty plan is refused.
 
 The sweep runs unattended: sources are gathered as immutable
 observations, an organising pass signposts what landed using
