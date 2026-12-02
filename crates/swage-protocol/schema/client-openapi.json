@@ -2818,6 +2818,27 @@
         ],
         "type": "object"
       },
+      "InvokeReplyControlRequest": {
+        "additionalProperties": false,
+        "description": "Submit the named control on the addressed conversation message. The\ngateway resolves the assistant reply, effective settings and host context.",
+        "properties": {
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
       "JudgeConfig": {
         "additionalProperties": false,
         "description": "The judging model: who answers for a request a session's grants do\nnot cover — alone in an unattended turn, and first in an attended one,\nwhere the person takes the cases it is not sure of.",
@@ -3967,6 +3988,20 @@
             },
             "type": "array"
           },
+          "reply_controls": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PluginReplyControl"
+            },
+            "type": "array"
+          },
+          "settings_sections": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PluginSettingsSection"
+            },
+            "type": "array"
+          },
           "slots": {
             "default": [],
             "description": "Turn slots the plugin fills, by the slot's name.",
@@ -3984,6 +4019,30 @@
         },
         "required": [
           "tools"
+        ],
+        "type": "object"
+      },
+      "PluginReplyControl": {
+        "additionalProperties": false,
+        "description": "A control the client can draw on an assistant reply. Its name identifies\nthe handler within this plugin revision. Labels are plain text.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "text_label": {
+            "description": "When present, draw a text field with this accessible label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "label"
         ],
         "type": "object"
       },
@@ -4090,6 +4149,83 @@
             "type": "object"
           }
         ]
+      },
+      "PluginSettingField": {
+        "additionalProperties": false,
+        "properties": {
+          "default": {
+            "$ref": "#/components/schemas/PluginSettingValue"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "default"
+        ],
+        "type": "object"
+      },
+      "PluginSettingValue": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "format": "int32",
+            "type": "integer"
+          }
+        ],
+        "description": "The default determines the field's editor and the type accepted on save."
+      },
+      "PluginSettingsSection": {
+        "additionalProperties": false,
+        "description": "A section in this plugin's settings, with fields keyed by stable name.",
+        "properties": {
+          "fields": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PluginSettingField"
+            },
+            "type": "object"
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "PluginSettingsSectionValues": {
+        "additionalProperties": false,
+        "description": "The complete values read or written for a named section. Writes apply to\nthe revision the person edited.",
+        "properties": {
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PluginSettingValue"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "revision",
+          "values"
+        ],
+        "type": "object"
       },
       "PluginSummary": {
         "description": "An installed plugin with everything the settings surface shows.",
@@ -5469,6 +5605,37 @@
         },
         "required": [
           "title"
+        ],
+        "type": "object"
+      },
+      "ReplyActionRef": {
+        "description": "One invocation of a control on a stored reply.",
+        "properties": {
+          "invocation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "invocation_id",
+          "message_id"
+        ],
+        "type": "object"
+      },
+      "ReplyControlResult": {
+        "additionalProperties": false,
+        "description": "Plain-text feedback from the control's handler after its action finishes.",
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
         ],
         "type": "object"
       },
@@ -7456,6 +7623,31 @@
           },
           {
             "description": "A tool call (or other action) requires human approval before proceeding.\n\nDelivered when the agent's dispatch pipeline raises an approval gate.\nThe client should present the approval UI and respond with a\n`ClientEvent::ApprovalDecision`, before `timeout_at` where the\nquestion has a timer.",
+            "oneOf": [
+              {
+                "properties": {
+                  "turn_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "turn_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reply_action": {
+                    "$ref": "#/components/schemas/ReplyActionRef"
+                  }
+                },
+                "required": [
+                  "reply_action"
+                ],
+                "type": "object"
+              }
+            ],
             "properties": {
               "agent_id": {
                 "description": "Agent that raised the gate.",
@@ -7505,11 +7697,6 @@
                   "null"
                 ]
               },
-              "turn_id": {
-                "description": "Turn that triggered the approval gate.",
-                "format": "uuid",
-                "type": "string"
-              },
               "type": {
                 "const": "approval_required",
                 "type": "string"
@@ -7518,7 +7705,6 @@
             "required": [
               "type",
               "approval_id",
-              "turn_id",
               "agent_id",
               "subject",
               "offered",
@@ -13165,6 +13351,73 @@
         "summary": "Stop the conversation's running turn, whichever client holds its connection."
       }
     },
+    "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}": {
+      "post": {
+        "operationId": "invoke_reply_control",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "plugin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "control",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvokeReplyControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyControlResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Run a plugin's control on an assistant reply of the conversation."
+      }
+    },
     "/api/docs": {
       "get": {
         "operationId": "list_documents",
@@ -13563,6 +13816,92 @@
           }
         },
         "summary": "Enable or disable a plugin for the install, or for one topic."
+      }
+    },
+    "/api/plugins/{name}/settings/{section}": {
+      "get": {
+        "operationId": "get_plugin_settings_section",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "section",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginSettingsSectionValues"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A plugin settings section's values, with the plugin revision serving."
+      },
+      "put": {
+        "operationId": "save_plugin_settings_section",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "section",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginSettingsSectionValues"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginSettingsSectionValues"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Replace a plugin settings section's values, edited against the named revision."
       }
     },
     "/api/remembered-answers": {

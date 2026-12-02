@@ -525,7 +525,7 @@ mod tests {
         let event: ServerEvent = serde_json::from_str(&json).unwrap();
         let ServerEvent::ApprovalRequired {
             approval_id: parsed_approval_id,
-            turn_id: parsed_turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(parsed_turn_id),
             agent_id,
             subject,
             offered,

@@ -4059,7 +4059,7 @@ impl Agent {
         let approval = self
             .storage
             .create_approval(NewApprovalRequest {
-                turn_id: execution.turn_id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
                 agent_id: self.config.agent_id.clone(),
                 subject: subject.clone(),
                 offered: offered.clone(),

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use swage_core::GatewayError;
 use swage_protocol::client::question::{
-    AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
+    AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
     RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
 use swage_storage::model::ApprovalRequest;
@@ -39,10 +39,17 @@ pub(crate) async fn question_place(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    Ok(QuestionPlace {
+    Ok(session_question_place(session_id, &topic))
+}
+
+pub(crate) fn session_question_place(
+    session_id: Uuid,
+    topic: &swage_storage::Topic,
+) -> QuestionPlace {
+    QuestionPlace {
         session_id,
         topic_id: (!topic.is_general).then_some(topic.id),
-    })
+    }
 }
 
 /// The session a question was raised in.
@@ -50,19 +57,34 @@ pub(crate) async fn question_session_id(
     state: &AppState,
     approval: &ApprovalRequest,
 ) -> Result<Uuid, ApiError> {
-    let turn = state
-        .storage
-        .get_turn(approval.turn_id)
+    owner_session_id(state.storage.as_ref(), &approval.owner)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("turn", approval.turn_id))?;
-    let thread = state
-        .storage
-        .get(turn.thread_id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("thread", turn.thread_id))?;
-    Ok(thread.session_id)
+        .ok_or_else(|| ApiError::not_found("question's conversation", approval.id))
+}
+
+/// The session whose execution waits on a question: the turn's thread's, or
+/// the thread's of the reply a control acts on. `None` once that execution's
+/// record has gone.
+pub(crate) async fn owner_session_id(
+    storage: &dyn swage_storage::store::Storage,
+    owner: &QuestionOwner,
+) -> Result<Option<Uuid>, swage_core::StorageError> {
+    let thread_id = match owner {
+        QuestionOwner::Turn(turn_id) => {
+            storage.get_turn(*turn_id).await?.map(|turn| turn.thread_id)
+        }
+        QuestionOwner::ReplyAction(action) => storage
+            .get_message(action.message_id)
+            .await?
+            .map(|message| message.thread_id),
+    };
+    let Some(thread_id) = thread_id else {
+        return Ok(None);
+    };
+    Ok(swage_storage::store::ThreadStore::get(storage, thread_id)
+        .await?
+        .map(|thread| thread.session_id))
 }
 
 /// Keep the person's allowing answer to `approval` for the scope they
