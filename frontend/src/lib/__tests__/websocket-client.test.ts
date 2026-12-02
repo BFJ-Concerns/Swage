@@ -19,6 +19,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import { createConnectionStore } from "../stores/connection";
+import { createConversationStore } from "../stores/conversations";
+import { createStreamingStore } from "../stores/streaming";
 import type { ServerEvent } from "../types";
 import { createWebSocketClient } from "../api/websocket";
 import * as conversationsApi from "../api/conversations";
@@ -581,15 +583,12 @@ describe("connection failure classification", () => {
 
 describe("queued input transport", () => {
   it("updates queue, recorded rows and stream state from raw WebSocket frames", async () => {
-    const api = await import("../api/conversations");
-    const { createConversationStore } = await import("../stores/conversations");
-    const { createStreamingStore } = await import("../stores/streaming");
-    vi.spyOn(api, "createConversation").mockResolvedValue({
+    vi.spyOn(conversationsApi, "createConversation").mockResolvedValue({
       id: "conv-1", agent_id: "gateway",
       agent_display_name: "Swage default", topic_id: "topic-1",
       created_at: "2026-10-04T10:00:00Z", last_activity: "2026-10-04T10:00:00Z",
     });
-    vi.spyOn(api, "listConversations").mockResolvedValue([]);
+    vi.spyOn(conversationsApi, "listConversations").mockResolvedValue([]);
     const conversations = createConversationStore();
     await conversations.createConversation("topic-1");
     const streaming = createStreamingStore({ conversationStore: conversations });
