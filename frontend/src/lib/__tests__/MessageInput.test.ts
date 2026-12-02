@@ -40,10 +40,14 @@ function makeStreamingStore(isStreaming = false): StreamingStore {
     get pendingApproval() {
       return null;
     },
+    get turnAwaitingAnswer() {
+      return false;
+    },
     handleServerEvent: vi.fn(),
     startTurn: vi.fn(),
     cancelTurn: vi.fn(async () => {}),
     clearConnectionError: () => {},
+    awaitQuestionReplay: () => {},
     reconcileAfterReconnect: vi.fn(),
   };
 }

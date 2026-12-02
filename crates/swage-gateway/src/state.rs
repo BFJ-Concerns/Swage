@@ -139,6 +139,7 @@ pub struct AppState {
     pub approval_channels: Arc<Mutex<HashMap<Uuid, ApprovalWaiter>>>,
     /// Optional lifecycle hooks honoured by gateway-owned execution paths.
     pub hook_registry: Option<Arc<HookRegistry>>,
+    pub(crate) plugin_invocations: crate::plugin::invocation::PluginInvocations,
     /// The installed plugins: their isolates, tools and enablement.
     pub plugins: Arc<crate::plugin::PluginService>,
     /// The turn graph's revisions and the one that serves.
@@ -366,6 +367,7 @@ impl AppState {
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
+            plugin_invocations: Default::default(),
             plugins,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),

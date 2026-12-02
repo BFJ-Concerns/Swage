@@ -30,9 +30,9 @@ use swage_storage::{
         NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration, NewMaterial,
         NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread,
         NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
-        PluginRevisionRecord, Schedule, ScheduleRun, ScheduleRunState, ScheduleRunUpdate,
-        ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState, ToolCallRecord, Topic,
-        TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+        PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
+        ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
+        ToolCallRecord, Topic, TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
     },
     store::{
         AgentDefinitionStore, AgentMessageStore, ApprovalStore, AttachmentStore, AuditStore,
@@ -5912,6 +5912,20 @@ impl PluginStore for MockStorage {
             "plugin enablement is not exercised in turn tests".to_owned(),
         ))
     }
+    async fn save_plugin_settings(
+        &self,
+        _plugin_name: &str,
+        _section: &str,
+        _revision: u32,
+        _values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin settings are not exercised in turn tests".to_owned(),
+        ))
+    }
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
+        Ok(vec![])
+    }
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError> {
         Ok(vec![])
     }
@@ -5984,7 +5998,7 @@ impl ApprovalStore for MockStorage {
     ) -> Result<ApprovalRequest, StorageError> {
         let approval_req = ApprovalRequest {
             id: Uuid::new_v4(),
-            turn_id: approval.turn_id,
+            owner: approval.owner,
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,
@@ -6099,7 +6113,11 @@ impl ApprovalStore for MockStorage {
         let expired_ids: Vec<_> = db
             .approvals
             .iter()
-            .filter(|(_, a)| !db.turns.contains_key(&a.turn_id))
+            .filter(|(_, a)| {
+                a.owner
+                    .turn_id()
+                    .is_some_and(|turn_id| !db.turns.contains_key(&turn_id))
+            })
             .map(|(id, _)| *id)
             .collect();
         let count = expired_ids.len() as u64;
@@ -21881,7 +21899,7 @@ fn approval_required_routes_to_ws_tx() {
     match rx.try_recv().expect("ws_tx must receive the event") {
         ServerEvent::ApprovalRequired {
             approval_id: aid,
-            turn_id: tid,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(tid),
             agent_id,
             subject,
             offered,
@@ -23867,7 +23885,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
     let (approval_id, turn_id) = loop {
         if let ServerEvent::ApprovalRequired {
             approval_id,
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             ..
         } = rx.recv().await.unwrap()
         {
@@ -24020,7 +24038,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
     let path = root.path().join("outside").to_string_lossy().into_owned();
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: QuestionSubject::Location {
                 path,
@@ -24151,7 +24169,7 @@ async fn waiting_question(
     assert_eq!(place.topic_id, None, "the fixture's session has no topic");
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             offered: subject.offered_scopes(&place),
             subject,
@@ -24365,7 +24383,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     let (approval_id, turn_id) = loop {
         if let ServerEvent::ApprovalRequired {
             approval_id,
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             ..
         } = rx.recv().await.unwrap()
         {
@@ -24721,7 +24739,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
             .unwrap();
         let approval = storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "echo".into(),

@@ -38,7 +38,7 @@ pub async fn list_approvals(
         .into_iter()
         .map(|a| ApprovalSummary {
             id: a.id,
-            turn_id: a.turn_id,
+            owner: a.owner,
             agent_id: a.agent_id,
             subject: a.subject,
             offered: a.offered,

@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::context::AssemblyReport;
 
-use super::question::{AnswerScope, QuestionSubject};
+use super::question::{AnswerScope, QuestionOwner, QuestionSubject};
 
 // ---------------------------------------------------------------------------
 // Client → Server event types
@@ -335,8 +335,9 @@ pub enum ServerEvent {
     ApprovalRequired {
         /// Unique identifier for this approval request.
         approval_id: Uuid,
-        /// Turn that triggered the approval gate.
-        turn_id: Uuid,
+        /// The execution waiting for this answer.
+        #[serde(flatten)]
+        owner: QuestionOwner,
         /// Agent that raised the gate.
         agent_id: String,
         /// What the person is asked to allow.

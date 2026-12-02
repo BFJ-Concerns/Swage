@@ -172,4 +172,123 @@ describe("PluginsPanel", () => {
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh" });
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
   });
+
+  it("edits a declared settings section and saves it whole against the revision shown", async () => {
+    const notes = plugin("reply-notes", {
+      revision: 2,
+      provides: {
+        tools: [],
+        reply_controls: [{ name: "save_note", label: "Save to notes", text_label: "Note (optional)" }],
+        settings_sections: [{
+          name: "notes",
+          label: "Reply notes",
+          fields: {
+            destination: { label: "Notes file", default: "reply-notes.md" },
+            heading: { label: "Add a heading", default: false },
+            limit: { label: "Most entries", default: 10 },
+          },
+        }],
+      },
+    });
+    const requests: { url: string; init?: RequestInit }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      requests.push({ url, init });
+      if (url === "/api/plugins") return jsonResponse({ plugins: [notes] });
+      if (url === "/api/plugins/reply-notes/settings/notes" && init?.method === "GET") {
+        return jsonResponse({ revision: 2, values: { destination: "kept.md", heading: false, limit: 10 } });
+      }
+      if (url === "/api/plugins/reply-notes/settings/notes" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        if (body.values.limit === 0) {
+          return new Response(JSON.stringify({ code: "conflict", message: "plugin 'reply-notes' is now at revision 3" }), {
+            status: 409,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return jsonResponse(body);
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const form = await vi.waitFor(() => {
+      const found = document.querySelector<HTMLFormElement>('form[aria-label="Reply notes"]');
+      expect(found?.querySelector("input")).toBeInstanceOf(HTMLInputElement);
+      return found!;
+    });
+    expect(document.querySelector('[aria-label="reply-notes details"]')?.textContent).toContain("Save to notes");
+
+    const [destination, heading, limit] = Array.from(form.querySelectorAll("input"));
+    expect(destination.type).toBe("text");
+    expect(destination.value).toBe("kept.md");
+    expect(heading.type).toBe("checkbox");
+    expect(limit.type).toBe("number");
+
+    destination.value = "journal.md";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
+    heading.click();
+    limit.value = "2.5";
+    limit.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(form.textContent).toContain("Most entries must be a whole number");
+    expect(form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+
+    limit.value = "25";
+    limit.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    form.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
+    await vi.waitFor(() => expect(form.querySelector('[role="status"]')?.textContent).toContain("Saved for revision 2"));
+    const saved = requests.find((request) => request.init?.method === "PUT");
+    expect(JSON.parse(String(saved?.init?.body))).toEqual({
+      revision: 2,
+      values: { destination: "journal.md", heading: true, limit: 25 },
+    });
+
+    limit.value = "0";
+    limit.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    form.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
+    await vi.waitFor(() => expect(form.querySelector('[role="alert"]')?.textContent).toContain("now at revision 3"));
+    expect(destination.value).toBe("journal.md");
+  });
+
+  it("keeps settings edits in progress when the plugin's enablement changes", async () => {
+    const notes = plugin("reply-notes", {
+      provides: {
+        tools: [],
+        settings_sections: [{ name: "notes", label: "Reply notes", fields: { destination: { label: "Notes file", default: "reply-notes.md" } } }],
+      },
+    });
+    let settingsReads = 0;
+    let enablementAnswered = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/plugins") return jsonResponse({ plugins: [notes] });
+      if (url === "/api/plugins/reply-notes/settings/notes") {
+        settingsReads += 1;
+        return jsonResponse({ revision: 1, values: { destination: "reply-notes.md" } });
+      }
+      if (url === "/api/plugins/reply-notes/enablement" && init?.method === "PUT") {
+        enablementAnswered = true;
+        return jsonResponse({ ...notes, enabled_for_install: true });
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const input = await vi.waitFor(() => {
+      const found = document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input');
+      expect(found).toBeInstanceOf(HTMLInputElement);
+      return found!;
+    });
+    input.value = "journal.md";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector<HTMLInputElement>('[aria-label="Where the plugin is enabled"] input')!.click();
+    await vi.waitFor(() => expect(enablementAnswered).toBe(true));
+    // Let the answer replace the summary and any effect it wakes run.
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    await tick();
+    expect(settingsReads).toBe(1);
+    expect(document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input')?.value).toBe("journal.md");
+    expect(settingsReads).toBe(1);
+  });
 });

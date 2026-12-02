@@ -4,6 +4,7 @@ import type { AssemblyReport } from "./AssemblyReport";
 import type { MessageView } from "./MessageView";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { QueuedMessageView } from "./QueuedMessageView";
+import type { ReplyActionRef } from "./ReplyActionRef";
 import type { SchemaValidationError } from "./SchemaValidationError";
 import type { ToolExecution } from "./ToolExecution";
 import type { WorkflowEntryEvent } from "./WorkflowEntryEvent";
@@ -83,10 +84,6 @@ token_count: number, } | { "type": "skill_already_active", name: string, } | { "
  */
 approval_id: string,
 /**
- * Turn that triggered the approval gate.
- */
-turn_id: string,
-/**
  * Agent that raised the gate.
  */
 agent_id: string,
@@ -123,7 +120,7 @@ timeout_at?: string | null,
 /**
  * Policy applied on expiry: `"reject"` or `"interrupt"`.
  */
-timeout_policy: string, } | { "type": "approval_confirmed",
+timeout_policy: string, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef }) | { "type": "approval_confirmed",
 /**
  * Identifier of the resolved approval request.
  */

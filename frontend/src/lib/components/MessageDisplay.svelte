@@ -117,6 +117,8 @@
   } from "../display-preferences";
   import type { ToolCallView } from "../types";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
+  import ReplyControls from "./ReplyControls.svelte";
+  import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
   /**
@@ -233,6 +235,33 @@
     return () => cancelAnimationFrame(frame);
   });
 
+  // ---- Plugin reply controls ------------------------------------------------
+  // The controls plugins enabled in the conversation's topic draw on its
+  // replies. They are an addition to the conversation: when they cannot be
+  // listed the replies show none, and the reason goes to the console.
+  let replyControls = $state<AvailableReplyControl[]>([]);
+  let replyControlsGeneration = 0;
+  const conversationTopic = $derived(store?.activeConversation?.topic_id ?? null);
+  const conversationInView = $derived(store?.activeConversation?.id ?? null);
+
+  $effect(() => {
+    const generation = ++replyControlsGeneration;
+    const topic = conversationTopic;
+    if (conversationInView === null) {
+      replyControls = [];
+      return;
+    }
+    void listReplyControls(topic)
+      .then((controls) => {
+        if (generation === replyControlsGeneration) replyControls = controls;
+      })
+      .catch((err: unknown) => {
+        if (generation !== replyControlsGeneration) return;
+        replyControls = [];
+        console.warn("Plugin reply controls could not be listed", err);
+      });
+  });
+
   // ---- Derived display state ------------------------------------------------
   // These will become fully reactive once the stores are converted to $state.
 
@@ -295,9 +324,10 @@
   );
   const shouldRenderMarkdown = $derived(displayPreferences.conversation_rendering === "markdown");
   // A turn blocked on the user's decision is not generating: its approval
-  // card speaks for it, so no empty generating bubble stands in.
+  // card speaks for it, so no empty generating bubble stands in. A reply
+  // action's question does not hold the turn, which keeps generating.
   const awaitingApproval = $derived(
-    streamInView && (stream?.pendingApproval ?? streamingStore?.pendingApproval ?? null) !== null,
+    streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
   const isGenerating = $derived(isStreaming && !awaitingApproval);
   // Live tool calls for the current in-progress turn.
@@ -530,6 +560,15 @@
             turnId={message.turn_id}
             presentation="message"
             {inspectorTarget}
+          />
+        {/if}
+        {#if isReply && (message.id !== undefined || message.turn_id) && conversationInView !== null && replyControls.length > 0}
+          <ReplyControls
+            conversationId={conversationInView}
+            messageId={message.id}
+            turnId={message.turn_id}
+            threadId={message.thread_id ?? threadInView ?? null}
+            controls={replyControls}
           />
         {/if}
         {#if message.id !== undefined && store?.branchFrom}

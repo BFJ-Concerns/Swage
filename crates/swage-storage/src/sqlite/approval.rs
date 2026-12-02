@@ -6,7 +6,7 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use swage_protocol::client::question::{
-    QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+    QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor, ReplyActionRef,
 };
 
 use crate::model::{
@@ -74,7 +74,7 @@ fn parse_json(text: &str, col: usize) -> rusqlite::Result<serde_json::Value> {
 
 /// The columns every SELECT of an approval row reads, in the order
 /// `row_to_approval` takes them.
-const APPROVAL_COLUMNS: &str = "id, turn_id, agent_id, subject, offered, tool_name, \
+const APPROVAL_COLUMNS: &str = "id, turn_id, reply_message_id, reply_invocation_id, agent_id, subject, offered, tool_name, \
      tool_arguments, hook_name, prompt, context, state, timeout_at, timeout_policy, \
      decision_reason, created_at, decided_at";
 
@@ -95,46 +95,64 @@ fn to_json_text<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
 
 fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let id: String = row.get(0)?;
-    let turn_id: String = row.get(1)?;
-    let agent_id: String = row.get(2)?;
-    let subject_text: String = row.get(3)?;
-    let offered_text: String = row.get(4)?;
-    let tool_name: Option<String> = row.get(5)?;
-    let tool_arguments_text: Option<String> = row.get(6)?;
-    let hook_name: Option<String> = row.get(7)?;
-    let prompt: String = row.get(8)?;
-    let context_text: Option<String> = row.get(9)?;
-    let state_str: String = row.get(10)?;
-    let timeout_at_str: Option<String> = row.get(11)?;
-    let timeout_policy_str: String = row.get(12)?;
-    let decision_reason: Option<String> = row.get(13)?;
-    let created_at_str: String = row.get(14)?;
-    let decided_at_str: Option<String> = row.get(15)?;
+    let turn_id: Option<String> = row.get(1)?;
+    let reply_message_id: Option<String> = row.get(2)?;
+    let reply_invocation_id: Option<String> = row.get(3)?;
+    let owner = match (turn_id, reply_message_id, reply_invocation_id) {
+        (Some(turn_id), None, None) => QuestionOwner::Turn(parse_uuid(&turn_id)?),
+        (None, Some(message_id), Some(invocation_id)) => {
+            QuestionOwner::ReplyAction(ReplyActionRef {
+                invocation_id: parse_uuid(&invocation_id)?,
+                message_id: parse_uuid(&message_id)?,
+            })
+        }
+        _ => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(ParseError("a question without exactly one owner".into())),
+            ));
+        }
+    };
+    let agent_id: String = row.get(4)?;
+    let subject_text: String = row.get(5)?;
+    let offered_text: String = row.get(6)?;
+    let tool_name: Option<String> = row.get(7)?;
+    let tool_arguments_text: Option<String> = row.get(8)?;
+    let hook_name: Option<String> = row.get(9)?;
+    let prompt: String = row.get(10)?;
+    let context_text: Option<String> = row.get(11)?;
+    let state_str: String = row.get(12)?;
+    let timeout_at_str: Option<String> = row.get(13)?;
+    let timeout_policy_str: String = row.get(14)?;
+    let decision_reason: Option<String> = row.get(15)?;
+    let created_at_str: String = row.get(16)?;
+    let decided_at_str: Option<String> = row.get(17)?;
 
     let tool_arguments = tool_arguments_text
         .as_deref()
-        .map(|t| parse_json(t, 6))
+        .map(|t| parse_json(t, 8))
         .transpose()?;
 
     let context = context_text
         .as_deref()
-        .map(|t| parse_json(t, 9))
+        .map(|t| parse_json(t, 11))
         .transpose()?;
 
     Ok(ApprovalRequest {
         id: parse_uuid(&id)?,
-        turn_id: parse_uuid(&turn_id)?,
+        owner,
         agent_id,
-        subject: parse_typed_json(&subject_text, 3)?,
-        offered: parse_typed_json(&offered_text, 4)?,
+        subject: parse_typed_json(&subject_text, 5)?,
+        offered: parse_typed_json(&offered_text, 6)?,
         tool_name,
         tool_arguments,
         hook_name,
         prompt,
         context,
-        state: parse_str(&state_str, 10)?,
+        state: parse_str(&state_str, 12)?,
         timeout_at: timeout_at_str.as_deref().map(parse_dt).transpose()?,
-        timeout_policy: parse_str(&timeout_policy_str, 12)?,
+        timeout_policy: parse_str(&timeout_policy_str, 14)?,
         decision_reason,
         created_at: parse_dt(&created_at_str)?,
         decided_at: decided_at_str.as_deref().map(parse_dt).transpose()?,
@@ -197,6 +215,10 @@ impl ApprovalStore for SqliteStorage {
             let state_str = ApprovalState::Pending.to_string();
             let timeout_at_str = approval.timeout_at.map(|at| at.to_rfc3339());
             let timeout_policy_str = approval.timeout_policy.to_string();
+            let reply_action = match approval.owner {
+                QuestionOwner::Turn(_) => None,
+                QuestionOwner::ReplyAction(action) => Some(action),
+            };
 
             // Serialise optional JSON fields to text.
             let tool_arguments_text = approval
@@ -219,12 +241,15 @@ impl ApprovalStore for SqliteStorage {
 
             conn.execute(
                 "INSERT INTO approval_requests
-                 (id, turn_id, agent_id, subject, offered, tool_name, tool_arguments,
-                  hook_name, prompt, context, state, timeout_at, timeout_policy, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (id, turn_id, reply_message_id, reply_invocation_id, agent_id, subject,
+                  offered, tool_name, tool_arguments, hook_name, prompt, context, state,
+                  timeout_at, timeout_policy, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     id.to_string(),
-                    approval.turn_id.to_string(),
+                    approval.owner.turn_id().map(|id| id.to_string()),
+                    reply_action.map(|action| action.message_id.to_string()),
+                    reply_action.map(|action| action.invocation_id.to_string()),
                     &approval.agent_id,
                     &subject_text,
                     &offered_text,
@@ -242,7 +267,7 @@ impl ApprovalStore for SqliteStorage {
 
             Ok(ApprovalRequest {
                 id,
-                turn_id: approval.turn_id,
+                owner: approval.owner,
                 agent_id: approval.agent_id,
                 subject: approval.subject,
                 offered: approval.offered,
@@ -297,15 +322,20 @@ impl ApprovalStore for SqliteStorage {
     ) -> Result<Vec<ApprovalRequest>, StorageError> {
         let session_id_str = session_id.to_string();
         self.with_conn(move |conn| {
-            // Join through turns → threads to scope approvals to this session.
+            // Join through the owning turn or reply → thread to scope approvals
+            // to this session.
             let mut stmt = conn.prepare(&format!(
                 "SELECT {APPROVAL_COLUMNS} FROM approval_requests
                  WHERE state = 'pending'
-                   AND turn_id IN (
+                   AND (turn_id IN (
                        SELECT t.id FROM turns t
                        INNER JOIN threads th ON th.id = t.thread_id
                        WHERE th.session_id = ?1
-                   )
+                   ) OR reply_message_id IN (
+                       SELECT m.id FROM messages m
+                       INNER JOIN threads th ON th.id = m.thread_id
+                       WHERE th.session_id = ?1
+                   ))
                  ORDER BY created_at ASC"
             ))?;
             let rows = stmt.query_map(params![&session_id_str], row_to_approval)?;
@@ -566,7 +596,7 @@ mod tests {
 
     fn tool_request(turn_id: Uuid) -> NewApprovalRequest {
         NewApprovalRequest {
-            turn_id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             agent_id: "test-agent".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
@@ -595,7 +625,7 @@ mod tests {
             .create_approval(tool_request(turn_id))
             .await
             .unwrap();
-        assert_eq!(created.turn_id, turn_id);
+        assert_eq!(created.owner.turn_id(), Some(turn_id));
         assert_eq!(created.agent_id, "test-agent");
         assert_eq!(created.tool_name.as_deref(), Some("shell"));
         assert_eq!(created.state, ApprovalState::Pending);
@@ -604,7 +634,7 @@ mod tests {
 
         let fetched = storage.get_approval(created.id).await.unwrap().unwrap();
         assert_eq!(fetched.id, created.id);
-        assert_eq!(fetched.turn_id, turn_id);
+        assert_eq!(fetched.owner.turn_id(), Some(turn_id));
         assert_eq!(fetched.state, ApprovalState::Pending);
         assert_eq!(fetched.subject, created.subject);
         assert_eq!(

@@ -1154,7 +1154,8 @@ reaches the session only through the host API — `swage.callTool(name,
 arguments)` under the `tools` grant, which runs the named tool through the
 session's own dispatcher with the session's grants, approvals and record, and
 `swage.log(message)`. A handler's parameters are the model's arguments; its
-second argument carries the session, agent, call id and working directory.
+second argument carries the session, agent, call id and working directory,
+and the plugin's saved `settings`.
 A call ends when the isolate is idle, not when the handler's promise
 settles: work a handler starts and does not await still completes inside
 that call, and a failure in it is that call's failure. An isolate that
@@ -1258,6 +1259,128 @@ swage.provide.tool("echo", async (params, context) => {
   return { echoed: params.text };
 });
 ```
+
+#### Reply controls and settings sections
+
+A reply control names an isolate handler and gives the button its label.
+Omit `text_label` for a button alone; with it, the button opens a short form
+for optional text first. The web client draws the controls of every plugin
+serving and enabled in the conversation's topic on each assistant reply.
+
+Settings fields take their type and initial value from `default`, which can
+be text, a boolean or a 32-bit signed integer; the plugin's entry in
+Settings draws a text box, a checkbox or a whole-number box to match.
+`GET /api/plugins/{name}/settings/{section}` reads a section as the serving
+revision sees it, and `PUT` to the same path replaces it whole. The gateway
+refuses a save made against a revision that no longer serves (409), and one
+whose keys or value types do not match the declaration (422), naming the
+field. Each accepted save is a `configuration_change` audit event for
+`plugin_settings` `{name}/{section}`. Its prior and new states give the
+revision and section label, and each field's label and value, the prior state
+saying whether its values were saved or the defaults. A later revision keeps each saved value
+whose field it still declares with the same type, and reads its declared
+default for the rest. Each isolate handler receives these values in its
+second argument as `context.settings[section][field]`, a provider
+adapter's functions included, whose context carries the settings alone
+since they serve no session. A queued invocation keeps the values it
+received.
+
+This package appends the selected reply and an optional note to a file
+chosen in settings.
+
+```toml
+name = "reply-notes"
+version = "1.0.0"
+description = "Collect replies in a notes file."
+script = "plugin.js"
+grants = ["tools"]
+
+[[provides.reply_controls]]
+name = "save_note"
+label = "Save to notes"
+text_label = "Note (optional)"
+
+[[provides.settings_sections]]
+name = "notes"
+label = "Reply notes"
+[provides.settings_sections.fields.destination]
+label = "Notes file"
+default = "reply-notes.md"
+```
+
+```js
+swage.provide.replyControl("save_note", async ({ content, text }, { settings }) => {
+  const entry = text ? content + "\n" + text : content;
+  const result = await swage.callTool("file_write", {
+    path: settings.notes.destination,
+    content: entry + "\n\n",
+    append: true,
+    justification: "Append the selected reply to the configured notes file.",
+  });
+  return { message: result.output };
+});
+```
+
+The client runs a control with
+`POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}`,
+sending the revision it displayed and the optional text. The gateway finds
+the stored assistant reply in that conversation, and checks that the plugin
+is enabled in the conversation's topic and still serving that revision. A
+revision that no longer serves is refused with 409. The gateway then calls
+the handler with the reply's `content` and the `text`; the plugin's
+settings arrive in its context, as for every handler.
+
+A `swage.callTool` from the handler runs on the reply's session with the
+session's registry, grants, deny list, sandbox and file-location checks,
+the same gates a turn's calls meet, the session agent's stored
+definition included. No turn runs for the action, and the action owns
+what it does: a `tool_result_read` reads a stored result only of the
+reply's own thread, and a `python_execute` program's calls run as calls of
+the action under the program's call. Pressing the control answers no
+question. A call that needs the person's approval, such as `file_write`
+under the default settings, or that reaches a location outside what the
+session may reach, is asked in the reply's conversation as the action's
+own question — the tool first, then the location, as for a turn's call.
+A Python program's call is covered by the answer to its `python_execute`
+call, except for a location, which is asked about the same way. An
+`approval_required` event names the action
+(`reply_action`, with its `invocation_id` and `message_id`) where a turn's
+names `turn_id`, and the person answers it through the same decision
+routes, with the same remembered scopes. The call runs once allowed; a
+decline fails it, and so does a timer that runs out under the `reject`
+policy. Under the `interrupt` policy a timer that runs out ends the whole
+action: the handler is stopped where it is, even one that caught the
+failed call, a Python program it is running is ended with it, nothing
+more reaches the model, and the action is recorded `interrupted`. Stopping
+the gateway ends a running action the same way, a question it is waiting
+on included, and the gateway exits once its account is written. The
+action runs to its end even if the request that started it goes, such as
+the page being reloaded while its question waits, and its outcome is
+still recorded. A question the action asks waits beside any turn of the
+conversation: it does not hold the turn, and the questions still waiting
+are offered again whenever the conversation reconnects. An answer already remembered for
+the conversation, its topic or everywhere is taken without asking; a
+remembered location is weighed as for a turn, so an answer for a
+directory never opens a protected place inside it, such as Swage's own
+data directory, which is asked about itself. A Python program's time
+limit counts the program's own running, not a call it waits on, so a
+question from the program waits under its own timer. Should whatever
+runs a call end before it does, the call is recorded as an error and a
+question it was waiting on expires. The
+handler's returned
+`message` is shown beside the reply; a failure is shown there instead.
+
+Each invocation is recorded in the session's audit trail before anything
+can take effect: a `plugin_reply_control_started` event, then a
+`plugin_reply_control_call` event for each tool call before it runs and a
+`plugin_reply_control_call_settled` event with its outcome after; a call
+from a Python program carries the program's call as its `parent_call_id`.
+A call whose start cannot be written does not run, and one whose outcome
+cannot be written fails. A question the action asks is recorded as any
+question is, with the reply it belongs to. When the handler finishes, a
+`plugin_reply_control_invoked` event carries the revision, control, message
+and its thread, text, every tool call with its arguments and outcome, and
+the handler's message or error.
 
 ### The turn graph
 
