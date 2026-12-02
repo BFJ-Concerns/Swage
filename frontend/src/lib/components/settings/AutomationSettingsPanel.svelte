@@ -89,5 +89,4 @@
 
 <style>
   .search-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-  .search-row { display: flex; gap: 8px; flex-wrap: wrap; }
 </style>

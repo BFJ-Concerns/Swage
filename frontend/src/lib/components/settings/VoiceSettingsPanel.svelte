@@ -49,9 +49,6 @@
 <style>
   .prereq { margin: 0 0 12px; color: var(--ink-soft); font-size: 13px; line-height: 1.55; }
   .speech { flex-direction: column; align-items: flex-start; }
-  .btn { background: var(--paper); color: var(--ink); border: 1px solid var(--ink); padding: 8px 16px; font-family: var(--font-display); font-size: 14px; line-height: 1; letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }
-  .btn:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
-  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
   .feedback { margin: 0; }
   .feedback.error { color: var(--error); }
 </style>

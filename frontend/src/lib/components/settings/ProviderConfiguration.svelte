@@ -132,9 +132,7 @@
   .provider-collapse:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .chevron { font-family: var(--font-mono); font-size: 14px; line-height: 1; color: var(--ink-soft); transition: transform 120ms ease; }
   .provider-head-text { min-width: 0; }
-  .credential-status { font-family: var(--font-mono); font-weight: 500; font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; padding: 3px 8px; border: 1px solid var(--ink-soft); color: var(--ink-soft); }
   .provider-collapse .credential-status { justify-self: end; }
-  .credential-status.set { border-color: var(--ink); color: var(--ink); background: color-mix(in srgb, var(--success) 14%, transparent); }
   .provider-remove { flex-shrink: 0; align-self: center; background: transparent; border: 1px solid transparent; color: var(--ink-soft); font-size: 16px; line-height: 1; padding: 4px 8px; cursor: pointer; opacity: 0.6; transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease; }
   .provider-remove:hover, .provider-remove:focus-visible { opacity: 1; color: var(--error); border-color: var(--rule-soft); }
   .provider-remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -145,6 +143,5 @@
   .provider-meta-line span { display: inline-flex; align-items: center; gap: 14px; }
   .provider-meta-line span + span::before { content: "·"; color: var(--rule-soft); }
   .provider-meta-line .meta-protocol { color: var(--ink); letter-spacing: 0.06em; text-transform: uppercase; }
-  .field-error { margin: 0; font-family: var(--font-mono); font-size: var(--font-label-sm); color: var(--error); }
   .key-val { align-items: center; }
 </style>

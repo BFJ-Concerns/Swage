@@ -56,11 +56,7 @@
   .opt { position: relative; }
   .opt-add,.opt-warn { color: var(--accent); }
   .refusal { flex-basis: 100%; }
-  .model-row { display: grid; grid-template-columns: minmax(160px,240px) 1fr; gap: 14px; align-items: center; padding: 8px 0; border-bottom: 1px dotted var(--rule-soft); }
-  .model-id { font-family: var(--font-mono); font-size: 12px; word-break: break-all; }
-  .opt-row { display: flex; gap: 8px; flex-wrap: wrap; }
   @media (max-width: 760px) {
-    .model-row { grid-template-columns: 1fr; }
     .field { gap: 24px; }
   }
 </style>
