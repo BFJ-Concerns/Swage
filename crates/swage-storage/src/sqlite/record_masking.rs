@@ -23,6 +23,10 @@ pub(super) fn install(conn: &Connection, values: &RegisteredSecretValues) -> rus
             super::context_snapshot::redaction::mask,
         ),
         ("swage_mask_session_metadata", super::session::mask_metadata),
+        (
+            "swage_mask_attachments",
+            crate::message_attachments::mask_attachment_record,
+        ),
     ] {
         let values = values.clone();
         conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
@@ -70,7 +74,11 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         )
         | ("threads", "state" | "created_at" | "updated_at")
         | ("turns", "state" | "isolation_kind" | "created_at" | "completed_at")
-        | ("messages", "role" | "origin" | "created_at") => None,
+        | ("messages", "role" | "origin" | "created_at")
+        | ("turn_queue", "origin" | "created_at")
+        | ("tool_calls", "execution" | "status" | "created_at")
+        | ("thread_branches", "created_at") => None,
+        ("messages" | "turn_queue", "attachments") => Some("swage_mask_attachments"),
         ("sessions", "metadata_json") => Some("swage_mask_session_metadata"),
         ("context_snapshots", "report_json") => Some("swage_mask_context_snapshot"),
         _ => Some("swage_mask"),

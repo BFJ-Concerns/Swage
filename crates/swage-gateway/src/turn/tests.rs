@@ -8759,12 +8759,17 @@ async fn read_failed_reply(
             _ => {}
         }
     }
-    let crate::error::Json(conversation) = crate::handlers::conversations::get_conversation(
+    let response = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
         crate::error::Path(session_id),
     )
     .await
     .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let conversation: swage_protocol::client::conversation::ConversationDetail =
+        serde_json::from_slice(&body).unwrap();
     let mut replies = conversation
         .messages
         .into_iter()

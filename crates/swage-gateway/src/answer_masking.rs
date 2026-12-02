@@ -16,7 +16,11 @@ use axum::{
 use serde::Serialize;
 use swage_core::secret_masking::{answer_key_candidates, mask_answer, mask_record_text};
 use swage_protocol::client::{
-    conversation::{ConversationListResponse, RecentSessionsResponse, RecentSessionsSource},
+    conversation::{
+        ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
+        ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessageView,
+        RecentSessionsResponse, RecentSessionsSource,
+    },
     websocket::ServerEvent,
 };
 use swage_storage::store::SecretStore;
@@ -35,6 +39,67 @@ pub(crate) fn typed_response<T: Serialize>(
         mask_content(&mut response, &secrets);
     }
     (Extension(MaskedResponse(())), crate::error::Json(response)).into_response()
+}
+
+pub(crate) fn mask_conversation_created(response: &mut ConversationResponse, secrets: &[String]) {
+    mask_record_text(&mut response.agent_display_name, secrets);
+}
+
+pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secrets: &[String]) {
+    mask_record_text(&mut response.agent_display_name, secrets);
+    mask_messages(&mut response.messages, secrets);
+    for message in &mut response.queued {
+        mask_record_text(&mut message.content, secrets);
+        swage_storage::mask_message_attachments(&mut message.attachments, secrets);
+    }
+}
+
+pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
+    mask_messages(&mut response.messages, secrets);
+    if let Some(branch) = &mut response.branch {
+        mask_conversation_branch(branch, secrets);
+    }
+}
+
+pub(crate) fn mask_conversation_branch(
+    response: &mut ConversationBranchResponse,
+    secrets: &[String],
+) {
+    if let Some(preview) = &mut response.branched_from_preview {
+        mask_record_text(preview, secrets);
+    }
+}
+
+pub(crate) fn mask_conversation_branches(
+    response: &mut ConversationBranchListResponse,
+    secrets: &[String],
+) {
+    for branch in &mut response.branches {
+        mask_conversation_branch(branch, secrets);
+    }
+}
+
+fn mask_messages(messages: &mut [MessageView], secrets: &[String]) {
+    // Tool arguments and outputs are supplied content, including any
+    // identifier-shaped fields they happen to contain.
+    let stored_keys = Default::default();
+    for message in messages {
+        mask_record_text(&mut message.content, secrets);
+        if let Some(failure) = &mut message.failure_message {
+            mask_record_text(failure, secrets);
+        }
+        swage_storage::mask_message_attachments(&mut message.attachments, secrets);
+        for call in &mut message.tool_calls {
+            mask_record_text(&mut call.tool, secrets);
+            if let Some(summary) = &mut call.summary {
+                mask_record_text(summary, secrets);
+            }
+            mask_answer(&mut call.arguments, secrets, &stored_keys);
+            if let Some(result) = &mut call.result {
+                mask_answer(result, secrets, &stored_keys);
+            }
+        }
+    }
 }
 
 pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, secrets: &[String]) {

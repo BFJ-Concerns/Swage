@@ -460,6 +460,172 @@ async fn a_credential_matching_failed_keeps_both_conversation_lists_readable() {
     assert_eq!(session.message_preview, summary.message_preview);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collide() {
+    use swage_protocol::client::conversation::{
+        ConversationBranchResponse, ConversationThreadDetail, MessageOrigin, ToolExecution,
+        TurnState,
+    };
+
+    let (provider, _) = CapturingProvider::new(
+        "history-masking-fixture",
+        vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "history-echo".into(),
+                    name: "echo".into(),
+                    arguments: json!({"text": "only the user sees this"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "fixture reply".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::Stop),
+                },
+            ],
+        ],
+    );
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
+        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
+    ]);
+    let (_, addr, _) = start_test_server_with_dispatcher(provider, dispatcher).await;
+    let base = format!("http://{addr}");
+    let client = swage_client::http::GatewayClient::new(&base);
+    let topic = client
+        .create_topic("A topic for the conversation")
+        .await
+        .unwrap();
+    let credential_dir = scratch_tempdir();
+    let year = chrono::Utc::now().format("%Y").to_string();
+    for value in [year.as_str(), "user", "completed", "succeeded", "success"] {
+        let path = credential_dir.path().join(value);
+        std::fs::write(&path, value).unwrap();
+        let (status, credential) = live_http_json(
+            addr,
+            reqwest::Method::POST,
+            "/api/secrets",
+            Some(json!({
+                "name": format!("Fixture credential {value}"),
+                "material_kind": "provider_key",
+                "owner_kind": "service",
+                "backend_kind": "file",
+                "scope_kind": "gateway",
+                "external_reference": path,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{credential}");
+    }
+
+    let conversation = client
+        .create_conversation()
+        .await
+        .expect("creation timestamps must decode");
+    let topic_response = reqwest::Client::new()
+        .post(format!("{base}/api/topics/{}/sessions", topic.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(topic_response.status(), StatusCode::CREATED);
+    let topic_conversation: swage_protocol::client::conversation::ConversationResponse =
+        topic_response
+            .json()
+            .await
+            .expect("topic session timestamps must decode");
+    assert_eq!(topic_conversation.topic_id, Some(topic.id));
+
+    let turn = client
+        .submit_turn(
+            conversation.id,
+            None,
+            &format!("hello user in {year}"),
+            None,
+        )
+        .await
+        .unwrap()
+        .turn_id
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .poll_turn(turn)
+                .await
+                .unwrap()
+                .assistant_response
+                .as_deref()
+                == Some("fixture reply")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture reply should be recorded");
+
+    let history = client
+        .get_conversation(conversation.id)
+        .await
+        .expect("history must decode");
+    assert_eq!(history.created_at, conversation.created_at);
+    let input = &history.messages[0];
+    assert_eq!(input.role, "user");
+    assert_eq!(input.origin, MessageOrigin::User);
+    assert_eq!(input.turn_state, Some(TurnState::Completed));
+    assert_eq!(
+        input.content,
+        "hello [REDACTED_SECRET] in [REDACTED_SECRET]"
+    );
+
+    let call = history
+        .messages
+        .iter()
+        .flat_map(|message| &message.tool_calls)
+        .next()
+        .expect("history should include the echo call");
+    assert_eq!(call.call_id, "history-echo");
+    assert_eq!(call.status.as_deref(), Some("success"));
+    assert_eq!(call.execution, Some(ToolExecution::succeeded()));
+    assert_eq!(
+        call.arguments["text"],
+        "only the [REDACTED_SECRET] sees this"
+    );
+    assert_eq!(
+        call.result.as_ref().unwrap()["output"],
+        "only the [REDACTED_SECRET] sees this"
+    );
+
+    let (status, branch) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        &format!("/api/conversations/{}/branches", conversation.id),
+        Some(json!({"thread_id": history.root_thread_id, "from_message_id": input.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branch}");
+    let branch: ConversationBranchResponse = serde_json::from_value(branch).unwrap();
+    assert_eq!(
+        branch.branched_from_preview.as_deref(),
+        Some(input.content.as_str())
+    );
+    let branch_history: ConversationThreadDetail =
+        reqwest::get(format!("{base}/api/threads/{}", branch.child_thread_id))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(branch_history.messages[0].origin, MessageOrigin::User);
+    assert_eq!(branch_history.messages[0].content, input.content);
+}
+
 /// Full conversation lifecycle through HTTP and WebSocket.
 ///
 /// Journey: Conversational Assistance

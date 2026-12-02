@@ -2,6 +2,8 @@
 
 mod context_report;
 pub use context_report::mask_context_report;
+mod message_attachments;
+pub use message_attachments::mask_message_attachments;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
