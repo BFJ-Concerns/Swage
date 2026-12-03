@@ -1,13 +1,12 @@
 //! The settings snapshot queued with each isolate invocation.
 
-use std::{collections::BTreeMap, sync::RwLock};
+use std::sync::RwLock;
 
-use serde::Serialize;
-use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSection};
+use swage_protocol::client::plugin::PluginSettingsSection;
+use swage_protocol::plugin::isolate::PluginHandlerContext;
+pub use swage_protocol::plugin::isolate::PluginSettings;
 
 use super::InvocationContext;
-
-pub type PluginSettings = BTreeMap<String, BTreeMap<String, PluginSettingValue>>;
 
 pub(super) struct InvocationSettings {
     sections: Vec<PluginSettingsSection>,
@@ -40,16 +39,14 @@ impl InvocationSettings {
 
     /// Provider translations can read settings without a session host.
     pub(super) fn context_json(&self, session: Option<&InvocationContext>) -> String {
-        #[derive(Serialize)]
-        struct HandlerContext<'a> {
-            #[serde(flatten)]
-            session: Option<&'a InvocationContext>,
-            settings: &'a PluginSettings,
-        }
-        serde_json::to_string(&HandlerContext {
-            session,
-            settings: &self.values.read().expect("plugin settings lock"),
-        })
-        .expect("typed plugin context serialises")
+        let settings = self.values.read().expect("plugin settings lock").clone();
+        let context = match session {
+            Some(call) => PluginHandlerContext::Session {
+                call: call.clone(),
+                settings,
+            },
+            None => PluginHandlerContext::Provider { settings },
+        };
+        serde_json::to_string(&context).expect("typed plugin context serialises")
     }
 }

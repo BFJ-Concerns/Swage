@@ -1,0 +1,142 @@
+//! Lossless conversation messages used in completion requests.
+
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use ts_rs::TS;
+use uuid::Uuid;
+
+use super::ToolCall;
+
+/// Role of a participant in a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    /// Tool result messages — produced by the execution layer after a tool invocation.
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown chat role: {value}")]
+pub struct RoleParseError {
+    value: String,
+}
+
+impl RoleParseError {
+    fn new(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        };
+        write!(f, "{s}")
+    }
+}
+
+impl FromStr for Role {
+    type Err = RoleParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "system" => Ok(Role::System),
+            "user" => Ok(Role::User),
+            "assistant" => Ok(Role::Assistant),
+            "tool" => Ok(Role::Tool),
+            other => Err(RoleParseError::new(other)),
+        }
+    }
+}
+
+/// A single piece of content within a message — text or image reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    /// Plain text content.
+    Text { text: String },
+
+    /// Reference to an image by URL.
+    ///
+    /// An empty URL is representable but semantically invalid — providers
+    /// will reject it. Callers should validate before sending.
+    ImageUrl { url: String },
+}
+
+/// A single message in a conversation, potentially containing multimodal content.
+///
+/// The `content` field holds structured `ContentPart`s for text and image input.
+/// Tool replay is carried in a provider-neutral shape so adapters do not need
+/// to reverse-engineer another provider's wire blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderMessage {
+    /// Provider-independent message identifier.
+    pub id: Uuid,
+    /// Who sent the message.
+    pub role: Role,
+    /// Content parts — may be empty for messages that only carry tool calls.
+    pub content: Vec<ContentPart>,
+    /// When the message was created (UTC).
+    pub created_at: DateTime<Utc>,
+    /// Optional display name for the participant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Identifies which tool call this message responds to (Role::Tool messages).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Tool calls requested by the assistant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Provider-neutral replay of a tool-use round.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tool_replay: Option<Vec<ToolReplayPart>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolReplayPart {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "unknown")]
+        details: Option<serde_json::Value>,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        #[ts(type = "unknown")]
+        arguments: serde_json::Value,
+    },
+    ToolResult {
+        call_id: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        #[ts(optional, as = "Option<_>")]
+        is_error: bool,
+    },
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes the field by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}

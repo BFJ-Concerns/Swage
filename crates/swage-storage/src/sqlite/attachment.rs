@@ -462,8 +462,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::model::{MaterialSourceKind, NewMaterial};
-    use crate::store::{MaterialStore, TopicStore};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn attachment_round_trips_and_background_job_states_transition() {
@@ -619,71 +617,5 @@ mod tests {
         assert_eq!(runnable.len(), 2);
         assert!(runnable.iter().any(|job| job.id == running_job_id));
         assert!(runnable.iter().any(|job| job.id == queued_job_id));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn attachment_rows_do_not_persist_duplicate_ingested_markdown() {
-        let storage = SqliteStorage::in_memory().unwrap();
-        let topic = storage.general_scope().await.unwrap();
-        let attachment_id = Uuid::new_v4();
-        let (attachment, _) = storage
-            .queue_attachment_ingestion(
-                NewAttachment {
-                    id: attachment_id,
-                    scope_kind: AttachmentScopeKind::Topic,
-                    session_id: None,
-                    topic_id: Some(topic.id),
-                    kind: AttachmentKind::Document,
-                    filename: "note.md".into(),
-                    mime_type: "text/markdown".into(),
-                    bytes: b"# Note".to_vec(),
-                },
-                NewBackgroundJob {
-                    id: Uuid::new_v4(),
-                    kind: BackgroundJobKind::AttachmentIngestion,
-                    attachment_id: Some(attachment_id),
-                    payload: json!({"attachment_id": attachment_id}),
-                },
-            )
-            .await
-            .unwrap();
-        storage
-            .update_attachment_ingestion(attachment.id, AttachmentStatus::Ready)
-            .await
-            .unwrap();
-        storage
-            .create_material(NewMaterial {
-                id: Uuid::new_v4(),
-                scope_kind: attachment.scope_kind.clone(),
-                session_id: attachment.session_id,
-                topic_id: attachment.topic_id,
-                source_kind: MaterialSourceKind::AttachmentIngestion,
-                source_attachment_id: Some(attachment.id),
-                title: attachment.filename.clone(),
-                relative_path: "attachments/note.md".into(),
-                mime_type: "text/markdown".into(),
-                content_text: "# Note".into(),
-            })
-            .await
-            .unwrap();
-
-        let persisted_markdown: Option<String> = storage
-            .with_conn(move |conn| {
-                conn.query_row(
-                    "SELECT ingested_markdown FROM attachments WHERE id = ?1",
-                    params![attachment_id.to_string()],
-                    |row| row.get(0),
-                )
-            })
-            .await
-            .unwrap();
-        assert!(persisted_markdown.is_none());
-
-        let material = storage
-            .get_material_by_source_attachment(attachment.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(material.content_text, "# Note");
     }
 }

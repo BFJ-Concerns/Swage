@@ -57,8 +57,6 @@
 
 <style>
   .notice { display: flex; padding: 10px 14px; background: var(--accent); color: var(--paper); border: 2px solid var(--ink); font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; }
-  .shell-section { padding: 16px 18px; border: 1px solid var(--rule-soft); background: var(--paper); display: flex; flex-direction: column; gap: 10px; }
-  .shell-section-title { margin: 0; font-family: var(--font-display); font-weight: 400; font-size: 18px; line-height: 1.05; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink); }
   .shell-grid { display: flex; flex-direction: column; }
   .shell-row { display: grid; grid-template-columns: minmax(180px, 0.4fr) 1fr; gap: 16px; padding: 10px 0; border-bottom: 1px dotted var(--rule-soft); }
   .shell-row:last-child { border-bottom: none; }

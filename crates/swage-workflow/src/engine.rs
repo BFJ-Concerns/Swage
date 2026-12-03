@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +7,8 @@ use swage_isolate::{HostCalls, IsolateError, IsolateLimits, Program, Termination
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::WorkflowHost;
 use crate::host_calls::WorkflowHostCalls;
+use crate::{ModelRole, WorkflowHost};
 
 pub(crate) fn named_host_error(error: &str, fallback: &str) -> (String, String) {
     const NAMES: [(&str, &str); 20] = [
@@ -86,8 +87,7 @@ pub struct ScriptCapabilities {
     pub captured_sources: bool,
 }
 
-/// Metadata carried by portable workflow scripts. It is deliberately save-time
-/// information: the caged runtime never exposes it to the script.
+/// Portable declarations the host reads from a workflow before execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptMeta {
     pub name: Option<String>,
@@ -98,8 +98,8 @@ pub struct ScriptMeta {
     /// Optional JSON Schema governing the value passed as this workflow's
     /// arguments. Header metadata stays outside the caged runtime.
     pub argument_schema: Option<Value>,
-    /// Model roles this script selects from the installation at run creation.
-    pub model_roles: Vec<String>,
+    /// Model choices keyed by the role name used in `workerModel(role)`.
+    pub model_roles: BTreeMap<String, ModelRole>,
 }
 
 /// Read an optional leading portable `export const meta = { … };` header.
@@ -202,9 +202,7 @@ fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Read one metadata value as JSON. Schema values deliberately use JSON even
-/// though metadata accepts JavaScript-style unquoted keys around them: JSON
-/// Schema itself is a JSON document and must be portable across script hosts.
+/// Structured metadata is JSON even when the enclosing header uses bare keys.
 fn meta_json_field<T: serde::de::DeserializeOwned>(
     object: &str,
     field: &str,
@@ -2218,7 +2216,7 @@ mod tests {
                 description: Some("runs unchanged".into()),
                 task: None,
                 argument_schema: None,
-                model_roles: Vec::new(),
+                model_roles: Default::default(),
             }
         );
     }
@@ -2240,7 +2238,7 @@ mod tests {
                 description: Some("quoted keys".into()),
                 task: None,
                 argument_schema: None,
-                model_roles: Vec::new(),
+                model_roles: Default::default(),
             }
         );
         assert_eq!(
@@ -2250,7 +2248,7 @@ mod tests {
                 description: Some("bare keys".into()),
                 task: None,
                 argument_schema: None,
-                model_roles: Vec::new(),
+                model_roles: Default::default(),
             }
         );
 

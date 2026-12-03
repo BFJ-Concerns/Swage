@@ -1,4 +1,5 @@
-//! PythonExecuteTool — the `python_execute` tool backed by sandboxed child workers.
+//! PythonExecuteTool — the `python_execute` tool backed by child workers, run
+//! under the calling turn's sandbox where it has one.
 
 use std::sync::Arc;
 
@@ -6,7 +7,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use swage_core::ToolError;
-use swage_python::{PythonWorkerRuntime, WorkerPool};
+use swage_python::{PythonWorkerRuntime, WorkerBoundary, WorkerPool};
+
+use crate::tool_executor::PythonBoundary;
 use swage_storage::store::Storage;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 
@@ -16,9 +19,16 @@ use crate::tool::nested_tool_runtime::NestedToolRuntime;
 use crate::tool_executor::ToolInvocation;
 
 pub struct PythonExecuteTool {
+    /// The runtime and pool that run programs, or why Python cannot run on
+    /// this host — the tool is offered either way, and refuses each call
+    /// with the reason.
+    engine: Result<PythonEngine, String>,
+    storage: Arc<dyn Storage>,
+}
+
+struct PythonEngine {
     runtime: Arc<PythonWorkerRuntime>,
     pool: Arc<WorkerPool>,
-    storage: Arc<dyn Storage>,
 }
 
 impl PythonExecuteTool {
@@ -28,8 +38,15 @@ impl PythonExecuteTool {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
-            runtime,
-            pool,
+            engine: Ok(PythonEngine { runtime, pool }),
+            storage,
+        }
+    }
+
+    /// The tool on a host where Python cannot run, for `reason`.
+    pub fn unavailable(reason: String, storage: Arc<dyn Storage>) -> Self {
+        Self {
+            engine: Err(reason),
             storage,
         }
     }
@@ -90,6 +107,14 @@ impl Tool for PythonExecuteTool {
             })?
             .to_string();
 
+        let engine = self
+            .engine
+            .as_ref()
+            .map_err(|reason| ToolError::ExecutionFailed {
+                name: self.name().to_owned(),
+                message: format!("Python cannot run on this host: {reason}"),
+            })?;
+
         let parent_call_id = ctx.call_id().ok_or_else(|| ToolError::ExecutionFailed {
             name: self.name().to_owned(),
             message: "python_execute requires a tool call ID".to_string(),
@@ -141,31 +166,38 @@ impl Tool for PythonExecuteTool {
         // The policy the turn's commands run under at this call, held to
         // the call's end: the host services it names live as long as it
         // does.
-        let policy = match &execution.sandbox {
-            Some(sandbox) => {
+        let turn_policy = |sandbox: &Arc<crate::turn::TurnSandbox>| {
+            let sandbox = Arc::clone(sandbox);
+            async move {
                 sandbox
                     .policy()
                     .await
                     .map_err(|error| ToolError::ExecutionFailed {
-                        name: self.name().to_owned(),
+                        name: "python_execute".to_owned(),
                         message: error.to_string(),
-                    })?
+                    })
             }
-            None => None,
         };
-        let mut lease = self
+        let (policy, governed) = match &execution.boundary {
+            PythonBoundary::Host => (None, false),
+            PythonBoundary::Sandboxed(sandbox) => (turn_policy(sandbox).await?, false),
+            PythonBoundary::Governed(sandbox) => (turn_policy(sandbox).await?, true),
+        };
+        let boundary = match (&policy, governed) {
+            (None, _) => WorkerBoundary::Host,
+            (Some(policy), false) => WorkerBoundary::Sandboxed(policy.sandbox().clone()),
+            (Some(policy), true) => WorkerBoundary::Governed(policy.sandbox().clone()),
+        };
+        let mut lease = engine
             .pool
-            .acquire_for_turn(
-                policy.as_ref().map(|policy| policy.sandbox().clone()),
-                execution.egress.clone(),
-            )
+            .acquire_for_turn(boundary, execution.egress.clone())
             .await
             .map_err(|error| ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
                 message: error.to_string(),
             })?;
 
-        let result = self
+        let result = engine
             .runtime
             .execute_python(
                 lease.worker_mut(),

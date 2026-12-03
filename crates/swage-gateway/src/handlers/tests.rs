@@ -150,16 +150,16 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
     assert!(!context.report.elements.is_empty());
 
     let turns = client
-        .list_turns(conversation.id, None, None)
+        .list_turns(conversation.id, Some("completed"), None)
         .await
         .expect("list turns through live gateway");
-    let turn_rows = turns["turns"].as_array().expect("turn list array");
+    let turn_rows = turns.turns;
     assert_eq!(
         turn_rows.len(),
         1,
         "async REST path should surface one turn record"
     );
-    assert_eq!(turn_rows[0]["turn_id"], turn_id.to_string());
+    assert_eq!(turn_rows[0].turn_id, turn_id);
 
     let default_topic = storage.general_scope().await.expect("get default topic");
     let sent_message = client

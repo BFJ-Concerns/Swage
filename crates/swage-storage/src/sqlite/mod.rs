@@ -423,6 +423,7 @@ mod tests {
             .unwrap();
         storage
             .enqueue_turn_input(NewQueuedTurnInput {
+                unattended_only: false,
                 requested_model: None,
                 delivery_targets: Vec::new(),
                 client_id: None,
