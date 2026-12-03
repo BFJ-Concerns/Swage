@@ -3,6 +3,7 @@
 //! local endpoint that speaks only its custom shape.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -14,7 +15,7 @@ use swage_storage::SqliteStorage;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TurnState};
 use swage_storage::store::{
-    AuditStore, ContextSnapshotStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+    AuditStore, ContextSnapshotStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -370,14 +371,18 @@ async fn an_installed_plugin_serves_a_tool_using_turn_through_the_provider_path(
         !snapshot.contains(KEY),
         "the governed key stays out of the record"
     );
-    let completions = storage
-        .list_audit_events_by_session(session_id)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|event| event.event_kind == "completion")
-        .count();
-    assert_eq!(completions, 2, "each round is recorded as a completion");
+    let completions = recorded(
+        storage.as_ref(),
+        session_id,
+        "completion",
+        seen.bodies.len(),
+    )
+    .await;
+    assert_eq!(
+        completions.len(),
+        2,
+        "each round is recorded as a completion"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -538,28 +543,30 @@ async fn a_plugin_enabled_for_the_topic_serves_there_though_the_install_is_off()
     assert_eq!(requests, 2);
 }
 
-/// The session's audit events of `kind`, once at least one is written:
-/// a completion is recorded off the caller's task.
+/// Wait for the expected audit writes, which run on detached tasks.
 async fn recorded(
-    state: &AppState,
+    storage: &dyn Storage,
     session_id: Uuid,
     kind: &str,
+    expected: usize,
 ) -> Vec<swage_storage::model::AuditEvent> {
-    for _ in 0..100 {
-        let events: Vec<_> = state
-            .storage
-            .list_audit_events_by_session(session_id)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.event_kind == kind)
-            .collect();
-        if !events.is_empty() {
-            return events;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let events: Vec<_> = storage
+                .list_audit_events_by_session(session_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_kind == kind)
+                .collect();
+            if events.len() >= expected {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("no '{kind}' event was recorded for the session");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected} '{kind}' events for session {session_id}"))
 }
 
 /// A plugin's host completion made for the test session, with the plugin
@@ -660,7 +667,7 @@ async fn a_host_completion_for_a_session_is_served_where_its_topic_enables_the_p
         ),
         (json!(30), json!(9))
     );
-    let completions = recorded(&state, session_id, "completion").await;
+    let completions = recorded(state.storage.as_ref(), session_id, "completion", 1).await;
     assert_eq!(
         completions.len(),
         1,
@@ -687,9 +694,9 @@ async fn a_host_completion_the_endpoint_gave_no_counts_for_says_so() {
     assert_eq!(requests.len(), 1);
     assert_eq!(reply["input_tokens"], Value::Null, "{reply}");
     assert_eq!(reply["output_tokens"], Value::Null, "{reply}");
-    let plugin = &recorded(&state, session_id, "plugin_completion").await[0];
+    let plugin = &recorded(state.storage.as_ref(), session_id, "plugin_completion", 1).await[0];
     assert_eq!(plugin.metadata["input_tokens"], Value::Null);
-    let completion = &recorded(&state, session_id, "completion").await[0];
+    let completion = &recorded(state.storage.as_ref(), session_id, "completion", 1).await[0];
     assert_eq!(completion.metadata["input_tokens"], Value::Null);
     assert_eq!(
         completion.metadata["usage_unavailable_reason"],
@@ -746,7 +753,14 @@ async fn a_failed_host_completion_keeps_the_body_sent_and_the_usage_reported() {
         // The retry layer may send the request again; each attempt is
         // recorded beneath it as a completion of its own.
         assert!(!requests.is_empty(), "{status}");
-        let completions = recorded(&state, session_id, "completion").await;
+        let completions = recorded(
+            state.storage.as_ref(),
+            session_id,
+            "completion",
+            requests.len(),
+        )
+        .await;
+        assert_eq!(completions.len(), requests.len(), "{status}");
         for completion in &completions {
             assert!(completion.metadata["error"].is_string(), "{status}");
             assert_eq!(

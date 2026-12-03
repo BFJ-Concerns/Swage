@@ -206,7 +206,11 @@ export interface StreamingStoreOptions {
 
 export function createStreamingStore(
   options?: StreamingStoreOptions,
-): StreamingStore {
+): StreamingStore & {
+  streamFor(conversationId: string | null): ConversationStreamState;
+  recordedTurnEnding(conversationId: string): (messages: MessageView[], turnId?: string) => boolean;
+  handleServerEvent(event: ServerEvent, conversationId?: string, recovering?: boolean): void;
+} {
   interface InternalStreamState {
     isStreamingStore: Writable<boolean>;
     streamedContentStore: Writable<string>;
@@ -229,7 +233,7 @@ export function createStreamingStore(
     /** The running turn, once an event has named it. */
     runningTurnId: string | null;
     pendingRequest?: {
-      message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0];
+      message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0] & { client_id: string };
       queued?: boolean;
     };
     /** The thread the running turn was sent on; null is the root thread. */
@@ -394,22 +398,21 @@ export function createStreamingStore(
   function pushAssistantMessage(
     conversationId: string | null,
     content: string,
-    turn_state: Extract<
-      MessageView["turn_state"],
-      "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled"
-    >,
+    turn_state: Parameters<ConversationStore["appendAssistantMessage"]>[0]["turn_state"],
     turn_id?: string,
     tool_calls?: ToolCallView[],
     failure_message?: string,
   ): void {
     // The reply belongs to the thread the turn was sent on, whatever the
     // person is looking at when it completes.
-    const threadId = streams.get(conversationId)?.threadId ?? null;
+    const conversation = options?.conversationStore?.activeConversation;
+    const threadId = streams.get(conversationId)?.threadId ??
+      (conversation?.id === conversationId ? conversation?.root_thread_id : undefined);
     options?.conversationStore?.appendAssistantMessage({
       content,
       timestamp: new Date().toISOString(),
       turn_state,
-      ...(threadId === null ? {} : { thread_id: threadId }),
+      ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(turn_id === undefined ? {} : { turn_id }),
       ...(tool_calls === undefined ? {} : { tool_calls }),
       ...(failure_message === undefined ? {} : { failure_message }),
@@ -433,6 +436,7 @@ export function createStreamingStore(
         {
           turn_state: turnState,
           tool_calls: [],
+          thread_id: stream.threadId,
           ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
           ...(stream.pendingRequest && !stream.pendingRequest.queued ? { client_id: stream.pendingRequest.message.client_id } : {}),
           ...(failureMessage ? { failure_message: failureMessage } : {}),
@@ -440,6 +444,14 @@ export function createStreamingStore(
       );
     }
     stream.streamedContentStore.set("");
+  }
+
+  function recordedRequestFor(
+    request: InternalStreamState["pendingRequest"],
+    messages: MessageView[],
+  ): MessageView | undefined {
+    if (!request) return;
+    return messages.find((message) => message.id !== undefined && message.client_id === request.message.client_id);
   }
 
   // ---- Public interface -------------------------------------------------------
@@ -485,7 +497,7 @@ export function createStreamingStore(
       return streamView(currentStreamState()).turnAwaitingAnswer;
     },
 
-    handleServerEvent(event: ServerEvent, conversationId?: string): void {
+    handleServerEvent(event: ServerEvent, conversationId?: string, recovering = false): void {
       const ownerId = conversationId ?? currentConversationId();
       const stream = streamStateFor(ownerId);
       switch (event.type) {
@@ -627,7 +639,7 @@ export function createStreamingStore(
           const settleCalls = interrupted || refused || code === "agent_error";
           if (interrupted && !get(stream.streamedContentStore) && options?.conversationStore?.settleUnansweredRequest) {
             options.conversationStore.settleUnansweredRequest(
-              { turn_state: "interrupted", tool_calls: toolCalls }, ownerId,
+              { turn_state: "interrupted", tool_calls: toolCalls, thread_id: stream.threadId }, ownerId,
             );
           } else {
             settleResponse(
@@ -688,6 +700,7 @@ export function createStreamingStore(
             options.conversationStore.settleUnansweredRequest({
               turn_state: state,
               turn_id: event.turn_id,
+              thread_id: stream.threadId,
               client_id: stream.pendingRequest?.queued ? undefined : stream.pendingRequest?.message.client_id,
               failure_message: explanation,
               tool_calls: settledCalls,
@@ -782,6 +795,16 @@ export function createStreamingStore(
           // startTurn for it.
           options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
           if (stream.runningTurnId === event.turn_id) break;
+          if (recovering) {
+            // The previous turn ended while we were away. Keep the part
+            // we saw until the record supplies its output and outcome.
+            const content = get(stream.streamedContentStore);
+            const calls = get(stream.activeToolCallsStore);
+            if (content || calls.length) {
+              pushAssistantMessage(ownerId, content, null, stream.runningTurnId ?? undefined, calls);
+            }
+            dropTurnQuestions(stream, stream.runningTurnId);
+          }
           stream.runningTurnId = event.turn_id;
           stream.pendingRequest = undefined;
           stream.threadId = event.thread_id;
@@ -793,10 +816,7 @@ export function createStreamingStore(
           break;
 
         case "queued_message_sent":
-          options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id, {
-            id: event.queued_id,
-            clientId: event.client_id,
-          });
+          options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id, event.queued_id);
           break;
 
         case "messages_removed":
@@ -804,11 +824,11 @@ export function createStreamingStore(
           break;
 
         case "request_recorded":
-          if (event.client_id && stream.pendingRequest?.message.client_id === event.client_id) {
+          if (event.message.client_id && stream.pendingRequest?.message.client_id === event.message.client_id) {
             stream.runningTurnId = event.message.turn_id ?? stream.runningTurnId;
           }
           adoptEndingRow(stream, event.message, event.session_id, () =>
-            options?.conversationStore?.adoptRecordedRequest?.(event.message, event.client_id, event.session_id));
+            options?.conversationStore?.adoptRecordedRequest?.(event.message, event.session_id));
           break;
 
         case "message_appended":
@@ -862,6 +882,17 @@ export function createStreamingStore(
       }
     },
 
+    recordedTurnEnding(conversationId) {
+      const stream = streams.get(conversationId);
+      const request = stream?.pendingRequest;
+      const runningTurnId = stream?.runningTurnId;
+      const approvalTurnId = stream && !request ? get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id : undefined;
+      return (messages, turnId) => {
+        const id = turnId ?? runningTurnId ?? recordedRequestFor(request, messages)?.turn_id ?? approvalTurnId;
+        return !!id && messages.some((row) => row.turn_id === id && isTerminal(row));
+      };
+    },
+
     reconcileAfterReconnect(
       recoveredTurnGeneration: number,
       conversationId = currentConversationId(),
@@ -875,31 +906,29 @@ export function createStreamingStore(
       const hadTurnQuestion = approvals.some(isTurnQuestion);
       if (!get(stream.isStreamingStore) && !hadTurnQuestion) return;
 
+      const latest = recoveredMessages.at(-1);
       const request = stream.pendingRequest;
-      const clientId = request?.message.client_id;
-      const recordedRequest = clientId && recoveredMessages.find((row) => row.client_id === clientId && row.id);
-      const turnId = stream.runningTurnId ?? (recordedRequest ? recordedRequest.turn_id : undefined);
-      const isQueued = clientId && queued?.some((input) => input.client_id === clientId);
+      const isQueued = request && queued?.some((input) => input.client_id === request.message.client_id);
+      const recordedRequest = isQueued ? undefined : recordedRequestFor(request, recoveredMessages);
+      const turnId = stream.runningTurnId ?? recordedRequest?.turn_id ??
+        (!request ? approvals.find(isTurnQuestion)?.turn_id : undefined);
       stream.pendingApprovalsStore.set(approvals.filter((approval) =>
         !isTurnQuestion(approval) || !recoveredMessages.some((row) =>
           row.turn_id === approval.turn_id && isTerminal(row)),
       ));
-      if (turnId) {
-        stream.runningTurnId = turnId;
-        if (recoveredMessages.some((row) => row.turn_id === turnId && isTerminal(row))) {
-          finishStream(conversationId, stream);
-          return;
-        }
-        if (recordedRequest || !request) return;
-      }
-      if (isQueued) {
+      if (turnId) stream.runningTurnId = turnId;
+      const terminal = turnId
+        ? recoveredMessages.some((row) => row.turn_id === turnId && isTerminal(row))
+        : !request && latest && isTerminal(latest) && (latest.role === "assistant" || latest.origin === "platform");
+      if (terminal || isQueued) {
         finishStream(conversationId, stream);
         return;
       }
-      if (request) {
-        const unconfirmed = !turnId && reportMissingRequest;
+      if (request && !recordedRequest) {
+        const unconfirmed = !turnId && reportMissingRequest &&
+          !runningStates.has(latest?.turn_state ?? "");
         const visibleMessages = options?.conversationStore?.activeConversation?.messages ?? [];
-        if (!visibleMessages.some((row) => row.client_id === clientId)) {
+        if (unconfirmed || !visibleMessages.some((row) => row.client_id === request.message.client_id)) {
           options?.conversationStore?.appendOptimisticUserMessage({
             ...request.message,
             ...(unconfirmed ? { failure_message: UNCONFIRMED_SEND } : {}),
@@ -979,16 +1008,15 @@ export function createStreamingStore(
 // Conversation auto-create wrapper
 // ---------------------------------------------------------------------------
 
+export type ConversationCreation =
+  | { status: "created"; id: string }
+  | { status: "failed" }
+  | { status: "superseded" };
+
 export interface ConversationAutoCreateOptions {
-  /** Whether a conversation is currently in scope to receive the turn. */
-  hasActiveConversation(): boolean;
-  /**
-   * Create (and connect to) a conversation for the turn. Resolves to the new
-   * conversation's id, or null when creation failed. The WebSocket client
-   * queues frames during the handshake, so the turn can be dispatched as soon
-   * as this resolves without racing the connection.
-   */
-  createConversation(selectedModelId?: string | null, agentId?: string | null, effort?: Effort | null): Promise<string | null>;
+  activeConversationId(): string | null;
+  /** Create and connect to a conversation while its composer is still in view. */
+  createConversation(selectedModelId?: string | null, agentId?: string | null, effort?: Effort | null): Promise<ConversationCreation>;
 }
 
 // Wraps a streaming store so the composer works in a topic with no
@@ -1004,17 +1032,16 @@ export function withConversationAutoCreate(
   const isCreatingStore = writable(false);
   const isCreatingState = fromStore(isCreatingStore);
 
-  let creating: Promise<string | null> | null = null;
-  async function ensureConversation(
+  let creating: Promise<ConversationCreation> | null = null;
+  function createConversation(
     selectedModelId?: string | null,
     agentId?: string | null,
     effort?: Effort | null,
-  ): Promise<string | null> {
-    if (options.hasActiveConversation()) return base.ensureConversation?.() ?? null;
+  ): Promise<ConversationCreation> {
     if (!creating) {
       isCreatingStore.set(true);
       creating = options.createConversation(selectedModelId, agentId, effort)
-        .catch(() => null)
+        .catch((): ConversationCreation => ({ status: "failed" }))
         .finally(() => {
           creating = null;
           isCreatingStore.set(false);
@@ -1024,7 +1051,14 @@ export function withConversationAutoCreate(
   }
 
   return {
-    ensureConversation,
+    async ensureConversation(selectedModelId, agentId, effort) {
+      const active = options.activeConversationId();
+      if (active !== null) return active;
+      const creation = await createConversation(selectedModelId, agentId, effort);
+      return creation.status === "created" && options.activeConversationId() === creation.id
+        ? creation.id
+        : null;
+    },
     get isStreaming(): boolean {
       return isCreatingState.current || base.isStreaming;
     },
@@ -1084,18 +1118,20 @@ export function withConversationAutoCreate(
     ): void | Promise<string | null> {
       // With no conversation in scope, resolves with the session created for
       // the message, or null when none could be.
-      if (options.hasActiveConversation()) {
+      if (options.activeConversationId() !== null) {
         base.startTurn(content, selectedModelId, undefined, undefined, attachments);
         return;
       }
       if (get(isCreatingStore)) return Promise.resolve(null);
 
       return (async () => {
-        const id = await ensureConversation(selectedModelId, agentId, effort);
-        if (id) {
+        const creation = await createConversation(selectedModelId, agentId, effort);
+        if (creation.status === "created") {
+          if (options.activeConversationId() !== creation.id) return null;
           base.startTurn(content, selectedModelId, undefined, undefined, attachments);
-          return id;
+          return creation.id;
         }
+        if (creation.status === "superseded" || options.activeConversationId() !== null) return null;
         const imageCount = attachments?.length ?? 0;
         const unsent = [content, imageCount ? `${imageCount} image${imageCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
         base.handleServerEvent({

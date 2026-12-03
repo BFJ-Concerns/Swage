@@ -19,107 +19,31 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import { createConnectionStore } from "../stores/connection";
+import { createConversationStore } from "../stores/conversations";
+import { createStreamingStore } from "../stores/streaming";
 import type { ServerEvent } from "../types";
 import { createWebSocketClient } from "../api/websocket";
 import * as conversationsApi from "../api/conversations";
 import { ApiError } from "../api/error";
+import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
-
-// ---------------------------------------------------------------------------
-// Mock WebSocket
-// ---------------------------------------------------------------------------
-
-// Plain objects stand in for CloseEvent/MessageEvent so the tests run in a
-// standard node environment without needing jsdom.
-
-class MockWebSocket {
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSING = 2;
-  static CLOSED = 3;
-
-  /** Ordered list of all instances created during a test — newest is last. */
-  static instances: MockWebSocket[] = [];
-
-  static reset() {
-    MockWebSocket.instances = [];
-  }
-
-  url: string;
-  readyState = MockWebSocket.CONNECTING;
-  sentMessages: string[] = [];
-
-  onopen: ((e: unknown) => void) | null = null;
-  onclose: ((e: unknown) => void) | null = null;
-  onerror: ((e: unknown) => void) | null = null;
-  onmessage: ((e: unknown) => void) | null = null;
-
-  constructor(url: string) {
-    this.url = url;
-    MockWebSocket.instances.push(this);
-  }
-
-  send(data: string): void {
-    this.sentMessages.push(data);
-  }
-
-  close(code = 1000, _reason = ""): void {
-    this.readyState = MockWebSocket.CLOSED;
-    this.onclose?.({ code, wasClean: code === 1000 });
-  }
-
-  // ---- Test simulation helpers ----
-
-  /** Simulate the server accepting the connection. */
-  simulateOpen(): void {
-    this.readyState = MockWebSocket.OPEN;
-    this.onopen?.({});
-  }
-
-  /** Simulate a valid server message. */
-  simulateMessage(data: unknown): void {
-    this.onmessage?.({ data: JSON.stringify(data) });
-  }
-
-  /** Simulate a raw (potentially malformed) message. */
-  simulateRawMessage(raw: string): void {
-    this.onmessage?.({ data: raw });
-  }
-
-  /** Simulate an unexpected connection drop after being open. */
-  simulateUnexpectedClose(code = 1006): void {
-    this.readyState = MockWebSocket.CLOSED;
-    this.onclose?.({ code, wasClean: false });
-  }
-
-  /** Simulate an error event (always followed by close in real WS). */
-  simulateError(): void {
-    this.onerror?.({});
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Setup / teardown
 // ---------------------------------------------------------------------------
 
 beforeEach(() => {
-  // Replace the global WebSocket with the mock before each test.
-  vi.stubGlobal("WebSocket", MockWebSocket);
-  MockWebSocket.reset();
+  installMockWebSocket();
   vi.spyOn(conversationsApi, "getConversation").mockRejectedValue(new TypeError("Network unavailable"));
   vi.useFakeTimers();
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-
-// Convenience: get the most recently created MockWebSocket instance.
-function latestWs(): MockWebSocket {
-  return MockWebSocket.instances[MockWebSocket.instances.length - 1];
-}
 
 // ---------------------------------------------------------------------------
 // connect()
@@ -659,15 +583,13 @@ describe("connection failure classification", () => {
 
 describe("queued input transport", () => {
   it("updates queue, recorded rows and stream state from raw WebSocket frames", async () => {
-    const api = await import("../api/conversations");
-    const { createConversationStore } = await import("../stores/conversations");
-    const { createStreamingStore } = await import("../stores/streaming");
-    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace",
+    vi.spyOn(conversationsApi, "createConversation").mockResolvedValue({
+      permission_preset: "workspace",
       id: "conv-1", agent_id: "gateway",
       agent_display_name: "Swage default", topic_id: "topic-1",
       created_at: "2026-10-04T10:00:00Z", last_activity: "2026-10-04T10:00:00Z",
     });
-    vi.spyOn(api, "listConversations").mockResolvedValue([]);
+    vi.spyOn(conversationsApi, "listConversations").mockResolvedValue([]);
     const conversations = createConversationStore();
     await conversations.createConversation("topic-1");
     const streaming = createStreamingStore({ conversationStore: conversations });

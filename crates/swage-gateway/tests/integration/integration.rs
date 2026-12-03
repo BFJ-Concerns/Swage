@@ -457,6 +457,7 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .unwrap();
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: thread.id,
             turn_id: Some(turn.id),
             role: Role::User,

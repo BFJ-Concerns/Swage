@@ -4,7 +4,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { createClassComponent } from "svelte/legacy";
 import MessageInput from "../components/MessageInput.svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
-import { createStreamingStore, withConversationAutoCreate } from "../stores/streaming";
+import { createStreamingStore, withConversationAutoCreate, type ConversationCreation } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import type { CreateMaterialRequest } from "../types";
 
@@ -47,16 +47,16 @@ async function setup(fresh = false) {
   const sendMessage = vi.fn();
   const base = createStreamingStore({ conversationStore: conversations, connectionStore: { sendMessage } });
   let finishCreation: (() => void) | null = null;
-  const createConversation = vi.fn(async (): Promise<string | null> => {
+  const createConversation = vi.fn(async (): Promise<ConversationCreation> => {
     // Creation completes when the test says so, as a gateway round trip would.
     await new Promise<void>((resolve) => { finishCreation = resolve; });
     await conversations.selectConversation("session-created");
     input.$set({ sessionId: "session-created" });
     flushSync();
-    return "session-created";
+    return { status: "created", id: "session-created" };
   });
   const stream = withConversationAutoCreate(base, {
-    hasActiveConversation: () => !!conversations.activeConversation,
+    activeConversationId: () => conversations.activeConversation?.id ?? null,
     createConversation,
   });
   const input = createClassComponent({ component: MessageInput, target: document.body, props: {
@@ -248,17 +248,17 @@ describe("composer attachments", () => {
 
   it("drops the draft when another session is chosen while the composer creates one", async () => {
     const { input, conversations, createConversation, sendMessage } = await setup(true);
-    let settle!: (id: string | null) => void;
-    createConversation.mockImplementationOnce(() => new Promise<string | null>((resolve) => { settle = resolve; }));
+    let settle!: (result: ConversationCreation) => void;
+    createConversation.mockImplementationOnce(() => new Promise<ConversationCreation>((resolve) => { settle = resolve; }));
     paste();
     await previews(1);
     choose([new File(["note"], "note.txt", { type: "text/plain" })]);
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalledTimes(1));
-    // The person opens an existing session; the overtaken creation then fails.
+    // The person opens an existing session before creation settles.
     await conversations.selectConversation("session-two");
     input.$set({ sessionId: "session-two" });
     flushSync();
-    settle(null);
+    settle({ status: "superseded" });
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("Attaching…"));
     expect(document.querySelector(".attached-image")).toBeNull();
     send("for session two");

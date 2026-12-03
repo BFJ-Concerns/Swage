@@ -19,7 +19,7 @@ use crate::store::MessageStore;
 
 /// Column order consumed by `row_to_message`.
 const MESSAGE_COLUMNS: &str = "id, thread_id, turn_id, role, content, position, agent_id,
-                        tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only";
+                        tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id";
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let id: String = row.get(0)?;
@@ -29,11 +29,13 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let attachments: String = row.get(10)?;
     let origin: String = row.get(11)?;
     let delivered: bool = row.get(12)?;
+    let client_id: Option<String> = row.get(14)?;
 
     let role: String = row.get(3)?;
 
     Ok(Message {
         id: parse_uuid(&id)?,
+        client_id: client_id.as_deref().map(parse_uuid).transpose()?,
         thread_id: parse_uuid(&thread_id)?,
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
         role: Role::from_str(&role).map_err(|err| {
@@ -122,6 +124,7 @@ impl MessageStore for SqliteStorage {
 
             Ok(Message {
                 id,
+                client_id: None,
                 thread_id: message.thread_id,
                 attachments: message.attachments,
                 turn_id: message.turn_id,
@@ -160,8 +163,8 @@ impl MessageStore for SqliteStorage {
 
             conn.execute(
                 "INSERT INTO messages
-                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     id.to_string(),
                     message.thread_id.to_string(),
@@ -177,11 +180,13 @@ impl MessageStore for SqliteStorage {
                     message.origin.as_str(),
                     message.delivered,
                     history == MessageHistory::TranscriptOnly,
+                    message.client_id.map(|id| id.to_string()),
                 ],
             )?;
 
             Ok(Message {
                 id,
+                client_id: message.client_id,
                 thread_id: message.thread_id,
                 attachments: message.attachments,
                 turn_id: message.turn_id,
@@ -235,6 +240,12 @@ impl MessageStore for SqliteStorage {
                             continue;
                         }
                         tx.execute(
+                            "UPDATE messages SET content = ?2, transcript_only = 0,
+                                 branch_input_source_id = NULL
+                             WHERE branch_input_source_id = ?1",
+                            params![id.to_string(), content],
+                        )?;
+                        tx.execute(
                             "UPDATE turn_input_accounts SET outcome = 'admitted'
                              WHERE batch_turn_id = ?1 AND message_id = ?2 AND outcome = 'awaiting'",
                             params![turn_id, id.to_string()],
@@ -243,7 +254,11 @@ impl MessageStore for SqliteStorage {
                 }
                 QueuedInputAdmission::Refused => {
                     tx.execute(
-                        &format!("UPDATE messages SET attachments = '[]' WHERE {AWAITING}"),
+                        &format!(
+                            "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                             WHERE ({AWAITING}) OR branch_input_source_id IN
+                                 (SELECT id FROM messages WHERE {AWAITING})"
+                        ),
                         params![turn_id],
                     )?;
                 }
@@ -343,10 +358,17 @@ impl MessageStore for SqliteStorage {
                 params![message_id.to_string(), refused_turn_id.to_string()],
             )?;
             match refusal {
-                QueuedMessageRefusal::Kept => tx.execute(
-                    "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
-                    params![message_id.to_string(), refused_turn_id.to_string()],
-                )?,
+                QueuedMessageRefusal::Kept => {
+                    tx.execute(
+                        "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
+                        params![message_id.to_string(), refused_turn_id.to_string()],
+                    )?;
+                    tx.execute(
+                        "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                         WHERE branch_input_source_id = ?1",
+                        params![message_id.to_string()],
+                    )?
+                }
                 QueuedMessageRefusal::Discarded => tx.execute(
                     "DELETE FROM messages WHERE id = ?1",
                     params![message_id.to_string()],
@@ -396,7 +418,7 @@ impl MessageStore for SqliteStorage {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT m.id, m.thread_id, m.turn_id, m.role, m.content, m.position, m.agent_id,
-                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered, m.transcript_only
+                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered, m.transcript_only, m.client_id
                  FROM messages m
                  JOIN threads t ON m.thread_id = t.id
                  WHERE t.session_id = ?1
@@ -508,6 +530,7 @@ mod tests {
 
     fn append_msg(thread_id: Uuid, role: Role, content: &str) -> AppendMessage {
         AppendMessage {
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,
