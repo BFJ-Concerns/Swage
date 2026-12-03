@@ -687,6 +687,7 @@ describe("App", () => {
 
     finishCreation({
       id: "superseded",
+      permission_preset: "workspace",
       topic_id: topic.id,
       agent_id: "gateway",
       agent_display_name: "Swage default",
