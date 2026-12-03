@@ -71,12 +71,14 @@ pub async fn get_turn_context(
             let report: swage_protocol::client::context::AssemblyReport =
                 serde_json::from_str(&report_json)
                     .map_err(|e| ApiError::from(GatewayError::ConfigError(e.to_string())))?;
-            Ok(Json(swage_protocol::client::context::TurnContextResponse {
-                turn_id,
-                report,
-                running,
-            })
-            .into_response())
+            Ok(crate::answer_masking::context_response(
+                state.storage.as_ref(),
+                swage_protocol::client::context::TurnContextResponse {
+                    turn_id,
+                    report,
+                    running,
+                },
+            ))
         }
     }
 }

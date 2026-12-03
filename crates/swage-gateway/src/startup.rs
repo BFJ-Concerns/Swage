@@ -2126,11 +2126,12 @@ mod tests {
 
         assert_eq!(provider.model_id(), "primary-wire");
         assert_eq!(response.content, "secondary response");
+        assert_eq!(response.model.as_deref(), Some("mock-model"));
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
         assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
 
-        // Each attempt is recorded under the model that made it: the answer
-        // under the secondary's, the refused attempt under the primary's.
+        // The secondary reports its serving model. The failed primary
+        // supplied no model identity, so its record names the requested model.
         let mut recorded = Vec::new();
         for _ in 0..200 {
             recorded = storage
@@ -2163,8 +2164,8 @@ mod tests {
         assert_eq!(
             recorded,
             vec![
+                ("mock-model".to_owned(), "finished".to_owned()),
                 ("primary-wire".to_owned(), "failed".to_owned()),
-                ("secondary-wire".to_owned(), "finished".to_owned()),
             ]
         );
     }

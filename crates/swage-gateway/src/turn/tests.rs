@@ -338,8 +338,8 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             calls: vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: Some(0),
+                output_tokens: Some(0),
                 cost: None,
                 report: None,
                 failure_reason: Some("filtered".into()),
@@ -441,6 +441,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         started_at_ms: 1,
         ended_at_ms: None,
         outcome: ProviderAttemptOutcome::Outstanding,
+        usage: None,
         error: None,
     };
     apply_provider_snapshot_event(
@@ -2658,6 +2659,18 @@ impl LlmProvider for MockProvider {
             cost: None,
             model: None,
         })
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: self.model_id().to_owned(),
+            request: self.provider_request_snapshot(&request, false),
+        });
+        self.complete(request).await
     }
 
     async fn complete_with_tools(
@@ -24543,7 +24556,11 @@ async fn spawn_fixed_body_endpoint(
 async fn turn_against_single_provider(
     protocol: swage_config::Protocol,
     base_url: &str,
-) -> (TurnState, Vec<String>) {
+) -> (
+    TurnState,
+    Vec<String>,
+    swage_protocol::client::context::AssemblyReport,
+) {
     let (storage, session_id) = make_storage_with_session().await;
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(
@@ -24609,7 +24626,163 @@ async fn turn_against_single_provider(
             _ => None,
         })
         .collect();
-    (turn.state, errors)
+    let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    (turn.state, errors, serde_json::from_str(&snapshot).unwrap())
+}
+
+#[tokio::test]
+async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_account() {
+    use axum::{Json, Router, routing::post};
+    use swage_protocol::client::{
+        context::{SuccessionStage, TurnContextResponse},
+        turn_graph::SuccessionAccount,
+    };
+    use swage_provider::{
+        ProviderConfig,
+        responses::ResponsesProvider,
+        retry::{RetryConfig, RetryProvider},
+    };
+    use tower::ServiceExt;
+
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let endpoint = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let sent = sent.clone();
+            async move {
+                assert!(body["stream"] != true);
+                sent.send(body).unwrap();
+                Json(serde_json::json!({
+                    "model": "served-snapshot",
+                    "status": "failed",
+                    "error": {"message": "summary failed upstream"},
+                    "usage": {"input_tokens": 37, "output_tokens": 0},
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.context.compaction_threshold =
+        Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
+    let native = ResponsesProvider::from_config(ProviderConfig::keyless("requested", url));
+    let recording = crate::completion_record::RecordingProvider::new(
+        Arc::new(native),
+        Arc::clone(&state.storage),
+        (*state.secret_manager).clone(),
+    );
+    *state.runtime_provider.write().unwrap() = Arc::new(RetryProvider::new(
+        recording,
+        RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+    ));
+    seed_history(&storage, session_id, 90).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let response = crate::server::build_router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/turns/{}/context", turn.id))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let report: TurnContextResponse = serde_json::from_slice(&bytes).unwrap();
+    let report = report.report;
+    let call = report
+        .compaction_applied
+        .iter()
+        .flat_map(|record| &record.calls)
+        .find(|call| call.stage == SuccessionStage::Summary)
+        .expect("failed summary recorded");
+    let first_sent = requests.try_recv().expect("summary request sent");
+    assert_eq!(call.request.as_ref().unwrap()["body"], first_sent);
+    assert_eq!(call.model, "served-snapshot");
+    assert_eq!((call.input_tokens, call.output_tokens), (Some(37), Some(0)));
+    assert!(
+        call.failure_reason
+            .as_ref()
+            .unwrap()
+            .contains("summary failed upstream")
+    );
+    assert!(matches!(
+        report.turn_graph.unwrap().succession,
+        SuccessionAccount::Configured {
+            served: None,
+            summary_failed: true,
+            ..
+        },
+    ));
+}
+
+#[tokio::test]
+async fn a_responses_failure_before_output_keeps_the_attempts_usage() {
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    let url = spawn_fixed_body_endpoint(
+        "/v1/responses",
+        "text/event-stream",
+        concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"},",
+            "\"usage\":{\"input_tokens\":21,\"output_tokens\":0}}}\n\n"
+        ),
+    )
+    .await;
+    let (state, errors, report) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &url).await;
+    assert_eq!(state, TurnState::Failed, "{errors:?}");
+    let attempts = &report.provider_attempts;
+    let attempt = attempts
+        .iter()
+        .find(|attempt| attempt.outcome == ProviderAttemptOutcome::Failed)
+        .unwrap_or_else(|| panic!("failed attempt missing from {attempts:?}: {errors:?}"));
+    assert_eq!(
+        attempt.usage,
+        Some(swage_core::TokenUsage {
+            input_tokens: 21,
+            output_tokens: 0
+        })
+    );
+    assert!(
+        attempt
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("generation failed")
+    );
 }
 
 #[tokio::test]
@@ -24621,7 +24794,7 @@ async fn html_from_a_chat_completions_endpoint_fails_the_turn_naming_provider_an
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAi, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -24650,7 +24823,7 @@ async fn chat_completions_stream_at_a_responses_endpoint_fails_the_turn_naming_p
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");

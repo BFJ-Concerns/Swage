@@ -9,8 +9,45 @@
 //! same name holding anything else — what a tool printed, what a model or a
 //! person wrote — is masked like the rest.
 
+use axum::{
+    Extension,
+    response::{IntoResponse, Response},
+};
 use swage_core::secret_masking::{answer_key_candidates, mask_answer, mask_record_text};
+use swage_protocol::client::{context::TurnContextResponse, websocket::ServerEvent};
 use swage_storage::store::SecretStore;
+
+/// Marks a context response whose report was masked while still typed.
+#[derive(Clone)]
+pub(crate) struct MaskedContextReport(());
+
+pub(crate) fn context_response(
+    store: &dyn SecretStore,
+    mut response: TurnContextResponse,
+) -> Response {
+    swage_storage::mask_context_report(
+        &mut response.report,
+        &store.registered_secret_values().current(),
+    );
+    (
+        Extension(MaskedContextReport(())),
+        crate::error::Json(response),
+    )
+        .into_response()
+}
+
+pub(crate) async fn server_event_text(
+    store: &dyn SecretStore,
+    mut event: ServerEvent,
+) -> Result<String, serde_json::Error> {
+    if let ServerEvent::ContextAssembled { report, .. } = &mut event {
+        swage_storage::mask_context_report(report, &store.registered_secret_values().current());
+        return serde_json::to_string(&event);
+    }
+    let mut text = serde_json::to_string(&event)?;
+    mask_answer_text(store, &mut text).await;
+    Ok(text)
+}
 
 /// Mask every registered value in `text`, an answer the gateway is about to
 /// send. Returns whether anything was replaced.

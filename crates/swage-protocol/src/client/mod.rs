@@ -94,6 +94,7 @@ pub struct ClientSurface {
     recent_sessions_query: conversation::RecentSessionsQuery,
     turn_list_query: turn::TurnListQuery,
     turn_list: turn::TurnListResponse,
+    translated_request: provider_account::TranslatedRequestEnvelope,
     conversation_list: conversation::ConversationListResponse,
     recent_sessions: conversation::RecentSessionsResponse,
     conversation_detail: conversation::ConversationDetail,
