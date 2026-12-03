@@ -37,6 +37,9 @@ pub(crate) fn gateway_bind_address(
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod isolated_origin;
+
 /// Run the gateway to completion.
 ///
 /// Loads configuration, initialises all subsystems, binds the TCP listener,
