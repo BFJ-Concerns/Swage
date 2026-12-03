@@ -1056,7 +1056,7 @@ async fn coordinate_turn(
                     &session_variables,
                     &tokeniser,
                     &assembly_name,
-                    &config.context,
+                    &config.runtime.context,
                     kernel,
                 ) {
                     Ok(output) => {
@@ -1287,7 +1287,7 @@ async fn coordinate_turn(
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let activity_tracker = state.activity_tracker.clone();
-    let pricing_config = state.active_config().pricing.clone();
+    let pricing_config = state.active_config().runtime.pricing.clone();
     let requested_effort = requested_effort(
         effort_override,
         session.metadata.as_ref(),
@@ -1890,8 +1890,8 @@ mod output_scratch_regressions {
         // nobody answers here.
         config.permission_preset =
             swage_protocol::client::permission::PermissionPreset::Unrestricted;
-        config.tools.max_output_bytes = 4;
-        config.tools.permissions.require_approval.clear();
+        config.runtime.tools.max_output_bytes = 4;
+        config.runtime.tools.permissions.require_approval.clear();
         let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
             &config,
             storage.clone(),

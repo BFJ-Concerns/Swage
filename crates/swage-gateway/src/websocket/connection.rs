@@ -117,7 +117,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
     // force_on from config so all events are delivered when the gateway is
     // running in development/debug mode without requiring explicit subscriptions.
     let subscription = Arc::new(Mutex::new(SubscriptionState::new(
-        state.active_config().observability.force_on,
+        state.active_config().runtime.observability.force_on,
     )));
 
     // Subscribe to the server-wide broadcast channel before spawning the

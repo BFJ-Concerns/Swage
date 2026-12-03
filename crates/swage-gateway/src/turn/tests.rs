@@ -1366,7 +1366,7 @@ async fn a_turn_within_its_room_records_no_summary_instruction_selection() {
 async fn token_threshold_triggers_succession_for_a_turn() {
     let storage = Arc::new(MockStorage::new());
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
     let (state, session_id) =
         make_state_with_config_and_storage(provider_witness_chunks(), config, Arc::clone(&storage))
@@ -1875,7 +1875,7 @@ async fn a_turn_whose_walls_changed_is_diagnosed_afresh_on_the_configured_models
             ..Default::default()
         },
     );
-    config.context.diagnosis_reader_model = Some("reader".to_string());
+    config.runtime.context.diagnosis_reader_model = Some("reader".to_string());
     state.replace_runtime(
         config,
         state.active_provider(),
@@ -2346,7 +2346,7 @@ async fn a_configured_message_threshold_succeeds_a_short_thread() {
     let (state, session_id) =
         make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
     let mut config = state.active_config();
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(6));
     state.replace_runtime(
         config,
@@ -2451,7 +2451,7 @@ async fn the_successor_s_briefing_carries_a_session_variable_from_the_store() {
     let mut config = state.active_config();
     // Leave room for the baseline, briefing, summary and retained input.
     // A six-message limit is smaller than that minimum once the clock is present.
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(16));
     state.replace_runtime(
         config,
@@ -7747,7 +7747,7 @@ async fn session_config_uses_root_retained_at_state_construction() {
 
     let loaded = load_session_config(&state, &ScopeLocation::General, "gateway")
         .expect("load config from retained root");
-    assert_eq!(loaded.communication.message_ttl_secs, 111);
+    assert_eq!(loaded.runtime.communication.message_ttl_secs, 111);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10182,8 +10182,8 @@ async fn declined_unsandboxed_start_records_its_failure_without_claiming_executi
 #[tokio::test]
 async fn an_unanswered_unsandboxed_question_that_expires_is_not_recorded_as_declined() {
     let mut config = sandboxed_turn_config();
-    config.hitl.timeout = Some(0);
-    config.hitl.timeout_policy = ApprovalTimeoutPolicy::Reject;
+    config.runtime.hitl.timeout = Some(0);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Reject;
     let (state, session_id) = make_state_with_config(vec![], config).await;
     state.fail_next_dispatcher_builds(1);
 
@@ -10707,8 +10707,8 @@ async fn make_state_offering_memory_read(
         },
     ]);
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.allow = allow.iter().map(|tool| tool.to_string()).collect();
-    config.tools.permissions.deny = deny.iter().map(|tool| tool.to_string()).collect();
+    config.runtime.tools.permissions.allow = allow.iter().map(|tool| tool.to_string()).collect();
+    config.runtime.tools.permissions.deny = deny.iter().map(|tool| tool.to_string()).collect();
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
@@ -10957,8 +10957,8 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         make_state_offering_memory_read(&["*"], &[], None, None).await;
     let agent_config = swage_agent::AgentConfig::new("gateway");
     let mut gated = swage_config::ResolvedConfig::default();
-    gated.tools.permissions.allow = vec!["*".into()];
-    gated.tools.permissions.require_approval =
+    gated.runtime.tools.permissions.allow = vec!["*".into()];
+    gated.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             MEMORY_READ_TOOL.into(),
         )];
@@ -10971,7 +10971,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     );
 
     let mut codex = codex_turn_config();
-    codex.tools.permissions = gated.tools.permissions.clone();
+    codex.runtime.tools.permissions = gated.runtime.tools.permissions.clone();
     assert!(
         !turn_offered_tools(&state, &codex, &agent_config, None, &no_answers)
             .await
@@ -11014,7 +11014,7 @@ async fn make_state_with_capturing_approval_gated_echo(
 ) {
     let (state, session_id, captured) = make_state_with_capturing_tools(rounds).await;
     let mut runtime_config = state.active_config();
-    runtime_config.tools.permissions.require_approval =
+    runtime_config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -13091,7 +13091,7 @@ async fn approval_resumption_keeps_structured_tool_messages() {
     let (state, session_id, captured) =
         make_state_with_capturing_tools(vec![round_1, round_2]).await;
     let mut runtime_config = state.active_config();
-    runtime_config.tools.permissions.require_approval =
+    runtime_config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -13651,12 +13651,14 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
                 .into_iter()
                 .collect(),
             },
-            communication: swage_config::CommunicationConfig {
-                context_transfer: swage_config::ContextTransferConfig {
-                    mode: swage_config::ContextTransferMode::Explicit,
-                    allowed_fields: vec![swage_config::ContextTransferField::User],
-                    summary_budget: None,
-                    targets: std::collections::HashMap::new(),
+            runtime: swage_protocol::client::settings::RuntimeSettings {
+                communication: swage_config::CommunicationConfig {
+                    context_transfer: swage_config::ContextTransferConfig {
+                        mode: swage_config::ContextTransferMode::Explicit,
+                        allowed_fields: vec![swage_config::ContextTransferField::User],
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -15974,7 +15976,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     ]);
     let worktree_root = fixture.path().join("worker-worktrees");
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "delegated_marker_write".into(),
         )];
@@ -17207,7 +17209,7 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let runtime_config = swage_config::ResolvedConfig {
+    let mut runtime_config = swage_config::ResolvedConfig {
         models: swage_config::ModelCatalogConfig {
             default: "fast".to_string(),
             entries: [(
@@ -17238,15 +17240,11 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
             .into_iter()
             .collect(),
         },
-        context: swage_config::ContextConfig {
-            assembly: "default".to_string(),
-            alternatives: Vec::new(),
-            timeout: 7,
-            budget: Some(2048),
-            compaction_threshold: None,
-            diagnosis_reader_model: None,
-            diagnosis_synthesis_model: None,
-        },
+        ..Default::default()
+    };
+    runtime_config.runtime.context = swage_config::ContextConfig {
+        timeout: 7,
+        budget: Some(2048),
         ..Default::default()
     };
     state.replace_runtime(
@@ -17457,7 +17455,7 @@ async fn session_variant_registered_context_assembly_alternative_can_be_selected
     let (state, _) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let session_id = Uuid::from_u128(1);
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.alternatives = vec!["candidate".to_owned()];
+    config.runtime.context.alternatives = vec!["candidate".to_owned()];
 
     let choices = select_context_assembly(&state, &config, session_id, Uuid::nil(), None)
         .await
@@ -17616,7 +17614,7 @@ async fn session_variant_working_norms_honours_disabled_forced_and_seeded_choice
 async fn session_variant_context_assembly_survives_control_and_candidate_changes() {
     let (state, session_id) = make_state_with_session(vec![]).await;
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.alternatives = vec!["candidate".into()];
+    config.runtime.context.alternatives = vec!["candidate".into()];
     config.experimentation.locations.insert(
         crate::experimentation::LOCATION_CONTEXT_ASSEMBLY.to_owned(),
         swage_config::model::ExperimentLocationConfig {
@@ -17645,7 +17643,7 @@ async fn session_variant_context_assembly_survives_control_and_candidate_changes
     );
 
     config.experimentation.enabled = false;
-    config.context.alternatives.clear();
+    config.runtime.context.alternatives.clear();
     config
         .experimentation
         .locations
@@ -17854,7 +17852,7 @@ async fn process_turn_uses_hot_swapped_runtime_tool_policy_for_next_turn() {
     );
 
     let mut runtime_config = swage_config::ResolvedConfig::default();
-    runtime_config.tools.permissions.deny = vec!["file_read".to_string()];
+    runtime_config.runtime.tools.permissions.deny = vec!["file_read".to_string()];
     state.replace_runtime(
         runtime_config,
         Arc::new(provider) as Arc<dyn LlmProvider>,
@@ -18944,7 +18942,7 @@ fn build_permission_config_for_test(config: &swage_config::ResolvedConfig) -> Pe
 fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
     let matching_topic_id = Uuid::new_v4();
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "file_write".into(),
         )];
@@ -18979,7 +18977,7 @@ fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
 fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
     let granting_session_id = Uuid::new_v4();
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "file_write".into(),
         )];
@@ -19013,7 +19011,7 @@ fn allowing_a_location_leaves_every_tool_gate_in_place() {
         topic_id: None,
     };
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "shell".into(),
         )];
@@ -19312,7 +19310,7 @@ fn sandbox_config_carries_the_session_shell_timeout_and_waits_for_its_reply() {
     );
     for seconds in [1, 75] {
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.shell_timeout_secs = seconds;
+        config.runtime.tools.shell_timeout_secs = seconds;
         let roots = PolicyRoots {
             home: std::env::temp_dir().join("swage-no-home"),
             data_root: std::env::temp_dir().join("swage-no-data-root"),
@@ -20533,7 +20531,7 @@ async fn general_scratch_authorises_worker_placement() {
 #[test]
 fn permission_config_does_not_duplicate_already_denied_tools() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.deny = vec!["file_write".into()];
+    config.runtime.tools.permissions.deny = vec!["file_write".into()];
 
     let policy = build_permission_config_for_test(&config);
 
@@ -20788,7 +20786,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
     .expect("save delegated session value");
 
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.assembly = "default".into();
+    config.runtime.context.assembly = "default".into();
     config.instructions = "Task: {{task}}; owner: {{owner}}".into();
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
@@ -21242,7 +21240,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
         );
         let output = swage_context::assembly::assemble(
             &elements,
-            &config.context,
+            &config.runtime.context,
             &swage_context::tokeniser::TiktokenTokeniser::new("gpt-test-model"),
         );
         let prompts = output
@@ -22519,8 +22517,8 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = Some(7);
-    turn_config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    turn_config.runtime.hitl.timeout = Some(7);
+    turn_config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let mut signals = state.broadcast.subscribe();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -22762,8 +22760,8 @@ async fn sandbox_degradation_approval_preserves_cancelled_wait() {
 #[tokio::test]
 async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
     let mut config = sandboxed_turn_config();
-    config.hitl.timeout = Some(0);
-    config.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.hitl.timeout = Some(0);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
     let (state, session_id) = make_state_with_config(vec![], config).await;
     state.fail_next_dispatcher_builds(1);
     let (listener, mut events) = mpsc::unbounded_channel();
@@ -22835,8 +22833,8 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
         .unwrap();
 
     let mut turn_config = state.config.clone();
-    turn_config.hitl.timeout = Some(0);
-    turn_config.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    turn_config.runtime.hitl.timeout = Some(0);
+    turn_config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel_token = CancellationToken::new();
@@ -24875,7 +24873,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
     )
     .await;
     let mut config = state.active_config();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -25372,8 +25370,8 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     )
     .await;
     let mut config = state.active_config();
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
-    config.tools.permissions.require_approval =
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -25746,7 +25744,7 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
         )
         .await;
         let mut config = state.active_config();
-        config.tools.max_identical_failures = u32::try_from(limit).unwrap();
+        config.runtime.tools.max_identical_failures = u32::try_from(limit).unwrap();
         std::fs::write(
             _home.path().join("config.toml"),
             toml::to_string(&swage_config::PartialConfig::from(config)).unwrap(),
@@ -26123,9 +26121,9 @@ async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, U
     )
     .await;
     let mut config = state.active_config();
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
-    config.tools.permissions.require_approval =
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "echo".into(),
         )];
@@ -26309,7 +26307,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
     let (storage, turn, events, requests) = operation_outcome_turn_with_config(
         vec![
@@ -26978,10 +26976,10 @@ async fn exercise_delegation_bound(
     let expected_limit = limit.unwrap_or(4);
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
-    config.tools.permissions.allow = vec!["delegate".into()];
-    config.tools.permissions.require_approval = vec![];
+    config.runtime.tools.permissions.allow = vec!["delegate".into()];
+    config.runtime.tools.permissions.require_approval = vec![];
     if let Some(limit) = limit {
-        config.sessions = serde_json::from_value(
+        config.runtime.sessions = serde_json::from_value(
             serde_json::json!({"archive_after_days": 7, "max_delegation_depth": limit}),
         )
         .unwrap();
@@ -27327,8 +27325,8 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
     let _home = SwageHomeGuard::isolate();
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
-    config.tools.permissions.allow = vec!["delegate".into()];
-    config.tools.permissions.require_approval = vec![];
+    config.runtime.tools.permissions.allow = vec!["delegate".into()];
+    config.runtime.tools.permissions.require_approval = vec![];
     config.experimentation.enabled = true;
     config.experimentation.locations.insert(
         crate::experimentation::LOCATION_TASK_PROMPT.into(),
@@ -28474,7 +28472,7 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
         },
     ]);
     let mut config = state.active_config();
-    config.tools.permissions.allow = if offered {
+    config.runtime.tools.permissions.allow = if offered {
         vec!["*".into()]
     } else {
         vec!["echo".into()]

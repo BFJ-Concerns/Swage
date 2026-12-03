@@ -387,17 +387,24 @@ pub(super) fn build_permission_config(
 ) -> PermissionConfig {
     let policy = session_policy(config, startup_config);
 
-    let mut deny = config.tools.permissions.deny.clone();
-    for entry in &startup_config.tools.permissions.deny {
+    let mut deny = config.runtime.tools.permissions.deny.clone();
+    for entry in &startup_config.runtime.tools.permissions.deny {
         if !deny.contains(entry) {
             deny.push(entry.clone());
         }
     }
 
     let mut permissions = PermissionConfig {
-        allow: config.tools.permissions.allow.clone(),
+        allow: config.runtime.tools.permissions.allow.clone(),
         deny,
-        bundles: config.tools.permissions.bundles.clone(),
+        bundles: config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .clone()
+            .into_iter()
+            .collect(),
         require_approval: Vec::new(),
     };
     if policy.reviews_calls() {
@@ -464,6 +471,7 @@ pub(crate) fn expand_require_approval_entries(
     config: &swage_config::ResolvedConfig,
 ) -> Vec<ToolRequireApprovalEntry> {
     config
+        .runtime
         .tools
         .permissions
         .require_approval
@@ -480,11 +488,13 @@ pub(crate) fn expand_require_approval_entries(
                         timeout_policy: None,
                     }
                 }
-                swage_config::model::RequireApprovalEntry::WithOptions {
-                    tool,
-                    timeout,
-                    timeout_policy,
-                } => ToolRequireApprovalEntry {
+                swage_config::model::RequireApprovalEntry::WithOptions(
+                    swage_config::model::RequireApprovalOptions {
+                        tool,
+                        timeout,
+                        timeout_policy,
+                    },
+                ) => ToolRequireApprovalEntry {
                     tool_name: tool.clone(),
                     timeout_secs: *timeout,
                     timeout_policy: timeout_policy.clone(),
@@ -492,6 +502,7 @@ pub(crate) fn expand_require_approval_entries(
             };
 
             match config
+                .runtime
                 .tools
                 .permissions
                 .bundles

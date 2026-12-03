@@ -27,7 +27,7 @@ export type Topic = TopicResponse & {
 };
 export type WorkspaceAttachment = WorkspaceAttachmentResponse;
 export type { ProviderProtocol } from "./protocol/ProviderProtocol";
-export type { ToolRuntimeSettings } from "./protocol/ToolRuntimeSettings";
+export type { ToolConfig } from "./protocol/ToolConfig";
 export type { PythonExecuteToolConfig } from "./protocol/PythonExecuteToolConfig";
 export type { SearchProviderConfig } from "./protocol/SearchProviderConfig";
 export type { PricingConfig } from "./protocol/PricingConfig";
@@ -38,7 +38,6 @@ export type { ContextTransferConfig } from "./protocol/ContextTransferConfig";
 export type { ContextTransferTargetConfig } from "./protocol/ContextTransferTargetConfig";
 export type { ContextTransferMode } from "./protocol/ContextTransferMode";
 export type { ContextTransferField } from "./protocol/ContextTransferField";
-export type { ToolPermissionConfig } from "./protocol/ToolPermissionConfig";
 export type { ApprovalTimeoutPolicy } from "./protocol/ApprovalTimeoutPolicy";
 export type { RequireApprovalEntry } from "./protocol/RequireApprovalEntry";
 export type { HitlConfig } from "./protocol/HitlConfig";

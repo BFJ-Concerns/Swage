@@ -553,8 +553,8 @@ impl AppState {
         provider: Arc<dyn LlmProvider>,
         tool_dispatcher: ToolDispatcher,
     ) {
-        let previous_communication = self.active_config().communication;
-        let next_communication = config.communication.clone();
+        let previous_communication = self.active_config().runtime.communication;
+        let next_communication = config.runtime.communication.clone();
         *self
             .runtime_config
             .write()
@@ -591,7 +591,7 @@ impl AppState {
     }
 
     pub fn start_agent_message_expiry(&self) {
-        self.replace_agent_message_expiry(self.active_config().communication);
+        self.replace_agent_message_expiry(self.active_config().runtime.communication);
     }
 
     pub fn stop_agent_message_expiry(&self) {

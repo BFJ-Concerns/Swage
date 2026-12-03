@@ -295,7 +295,7 @@ async fn external_delegate_post_executes_granted_approval_gated_tool_without_par
     let topic = storage.general_scope().await.expect("create default topic");
     let executions = Arc::new(AtomicUsize::new(0));
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::RequireApprovalEntry::Simple("echo".into())];
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,

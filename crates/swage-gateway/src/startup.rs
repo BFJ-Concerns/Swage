@@ -321,7 +321,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 
     // Step 8c: Settle every question left open when the gateway stopped:
     // no gate that could take its answer survived the restart.
-    let message_ttl = std::time::Duration::from_secs(config.communication.message_ttl_secs);
+    let message_ttl = std::time::Duration::from_secs(config.runtime.communication.message_ttl_secs);
     match crate::shutdown::recover_expired_approvals(&*raw_storage, message_ttl).await {
         Ok(counts) => {
             if counts.rejected_by_timeout > 0 {
@@ -614,8 +614,8 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::OpenRouter => Arc::new(swage_provider::OpenAiVoiceProvider::new(
             provider_config,
             swage_provider::VoiceModelRoutes {
-                transcription_model: config.voice.transcription_model.clone(),
-                speech_model: config.voice.speech_model.clone(),
+                transcription_model: config.runtime.voice.transcription_model.clone(),
+                speech_model: config.runtime.voice.speech_model.clone(),
             },
         )),
         swage_config::Protocol::Anthropic
@@ -882,10 +882,10 @@ pub fn workspace_tools(
     };
     use std::time::Duration;
 
-    let max_output = config.tools.max_output_bytes;
+    let max_output = config.runtime.tools.max_output_bytes;
     vec![
         Arc::new(ShellTool {
-            timeout: Duration::from_secs(config.tools.shell_timeout_secs),
+            timeout: Duration::from_secs(config.runtime.tools.shell_timeout_secs),
             max_output_bytes: max_output,
             environment: shell_environment,
         }),
@@ -914,7 +914,7 @@ pub(crate) fn build_tool_dispatcher(
 ) -> crate::tool::ToolDispatcher {
     let browser_host = browser_host.get_or_init(|| {
         crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
-            &config.tools.browser,
+            &config.runtime.tools.browser,
             config_root,
         ))
     });
@@ -945,13 +945,13 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         url_fetch::UrlFetchTool, web_search::WebSearchTool,
     };
 
-    let max_output = config.tools.max_output_bytes;
+    let max_output = config.runtime.tools.max_output_bytes;
 
     let mut base_tools: Vec<Arc<dyn Tool>> =
         workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool {
-            provider_config: config.tools.search.clone(),
+            provider_config: config.runtime.tools.search.clone(),
         }),
         Arc::new(UrlFetchTool::default()),
         Arc::new(ToolResultReadTool {
@@ -1035,7 +1035,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     // from the agent's tools.
     // Python switched off in the configuration is the operator's choice,
     // and nothing to warn about.
-    if config.tools.python_execute.enabled {
+    if config.runtime.tools.python_execute.enabled {
         all_tools.push(Arc::new(python_execute_tool(config, storage)));
     } else {
         info!("tools.python_execute.enabled is false; python_execute is not offered");
@@ -1058,8 +1058,9 @@ fn python_execute_tool(
     storage: Arc<dyn swage_storage::store::Storage>,
 ) -> crate::tool::python_execute::PythonExecuteTool {
     use crate::tool::python_execute::PythonExecuteTool;
-    let runtime = match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone())
-    {
+    let runtime = match swage_python::PythonWorkerRuntime::new(
+        config.runtime.tools.python_execute.clone(),
+    ) {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
             let reason = format!(
@@ -3287,8 +3288,9 @@ mod tests {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.python_execute.enabled = false;
-        config.tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
+        config.runtime.tools.python_execute.enabled = false;
+        config.runtime.tools.python_execute.runtime_path =
+            Some("/definitely/missing/python".to_string());
 
         let dispatcher = build_tool_dispatcher(
             &config,
@@ -3309,7 +3311,8 @@ mod tests {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
+        config.runtime.tools.python_execute.runtime_path =
+            Some("/definitely/missing/python".to_string());
 
         let dispatcher = build_tool_dispatcher(
             &config,

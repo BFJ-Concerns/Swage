@@ -257,7 +257,7 @@ describe("createConversation", () => {
     ]);
     await store.loadConversations("proj-1");
 
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -273,7 +273,7 @@ describe("createConversation", () => {
 
   it("threads the selected agent and effort to the creation API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -710,7 +710,7 @@ describe("loadConversations (topic-scoped)", () => {
 describe("createConversation (topic-scoped)", () => {
   it("passes the topicId through to the API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",

@@ -180,7 +180,7 @@ impl Tool for WebSearchTool {
             unsupported => {
                 return Err(ToolError::ExecutionFailed {
                     name: self.name().to_owned(),
-                    message: swage_config::validation::unsupported_search_provider_message(
+                    message: swage_protocol::client::settings::unsupported_search_provider_message(
                         unsupported,
                     ),
                 });

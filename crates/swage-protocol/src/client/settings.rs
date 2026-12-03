@@ -7,9 +7,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::settings_section::SettingsProblem;
-use crate::settings_section;
-
 /// Reasoning effort as the user means it: one provider-neutral intent,
 /// ordered lowest to highest, resolved per model against that model's
 /// declared [`EffortCapability`] before anything reaches a provider.
@@ -275,58 +272,16 @@ impl GenerationPresetConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum PythonRuntimePolicy {
-    BundledThenSystem,
+super::settings_section::settings_choice! {
+    #[derive(Default)]
+    pub enum ApprovalTimeoutPolicy {
+        #[default]
+        Reject => "reject",
+        Interrupt => "interrupt",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct PythonExecuteToolConfig {
-    pub enabled: bool,
-    #[ts(type = "number")]
-    pub timeout_secs: u64,
-    #[ts(type = "number")]
-    pub startup_timeout_secs: u64,
-    #[ts(type = "number")]
-    pub idle_ttl_secs: u64,
-    #[ts(type = "number")]
-    pub warm_target: usize,
-    #[ts(type = "number")]
-    pub max_workers: usize,
-    pub runtime_policy: PythonRuntimePolicy,
-    pub runtime_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct SearchProviderConfig {
-    pub provider_type: String,
-    pub base_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[ts(optional_fields = nullable)]
-pub struct ToolRuntimeSettings {
-    #[ts(type = "number")]
-    pub shell_timeout_secs: u64,
-    pub python_execute: PythonExecuteToolConfig,
-    #[ts(type = "number")]
-    pub max_output_bytes: usize,
-    pub search: Option<SearchProviderConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalTimeoutPolicy {
-    Reject,
-    Interrupt,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct RequireApprovalOptions {
@@ -336,7 +291,7 @@ pub struct RequireApprovalOptions {
     pub timeout_policy: Option<ApprovalTimeoutPolicy>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(untagged)]
 #[ts(optional_fields = nullable)]
 pub enum RequireApprovalEntry {
@@ -352,56 +307,6 @@ impl RequireApprovalEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ToolPermissionConfig {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub bundles: BTreeMap<String, Vec<String>>,
-    pub require_approval: Vec<RequireApprovalEntry>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct HitlConfig {
-    /// Seconds a question waits before `timeout_policy` is applied; absent,
-    /// it waits until answered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
-    pub timeout: Option<u64>,
-    pub timeout_policy: ApprovalTimeoutPolicy,
-    /// One kind of question's timer, in place of the one above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub tool_call: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub location: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub site: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub unsandboxed: Option<QuestionTimerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub unrestricted: Option<QuestionTimerConfig>,
-}
-
-/// One kind of question's timer. A field left out is taken from the timer
-/// for every kind.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct QuestionTimerConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
-    pub timeout: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
@@ -454,52 +359,6 @@ impl Default for SandboxConfig {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ContextConfig {
-    pub assembly: String,
-    /// Named context assemblies registered as hidden alternatives to the
-    /// configured default. Selection records the chosen name locally.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(optional, as = "Option<_>")]
-    pub alternatives: Vec<String>,
-    #[ts(type = "number")]
-    pub timeout: u64,
-    #[ts(optional, type = "number | null")]
-    pub budget: Option<usize>,
-    /// When a turn's context is too large and the turn continues on a
-    /// successor: a message count or a token count. Unset, a turn compacts
-    /// once its thread holds more than 100 messages.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub compaction_threshold: Option<CompactionThresholdConfig>,
-    /// The model entry (a catalogue name or alias) that reads the history
-    /// for where things went wrong when a session keeps hitting walls.
-    /// Unset, the session's own model reads it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub diagnosis_reader_model: Option<String>,
-    /// The model entry (a catalogue name or alias) that writes the diagnosis
-    /// a stalled session continues from, out of the readers' reports. Unset,
-    /// the session's own model writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub diagnosis_synthesis_model: Option<String>,
-}
-impl Default for ContextConfig {
-    fn default() -> Self {
-        Self {
-            assembly: "default".to_string(),
-            alternatives: Vec::new(),
-            timeout: 5,
-            budget: None,
-            compaction_threshold: None,
-            diagnosis_reader_model: None,
-            diagnosis_synthesis_model: None,
-        }
-    }
-}
 /// The size past which a turn's context is compacted, counted in messages or
 /// in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -508,202 +367,41 @@ pub enum CompactionThresholdConfig {
     Messages(u32),
     Tokens(#[ts(type = "number")] u64),
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[ts(optional_fields = nullable)]
-pub struct ModelPricing {
-    #[ts(type = "number")]
-    pub input_price_per_mtok: i64,
-    #[ts(type = "number")]
-    pub output_price_per_mtok: i64,
-}
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct PricingConfig {
-    pub models: HashMap<String, ModelPricing>,
-}
-impl PricingConfig {
-    pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {
-        let pricing = self.models.get(model)?;
-        Some(
-            (input_tokens as i64) * pricing.input_price_per_mtok / 1_000_000
-                + (output_tokens as i64) * pricing.output_price_per_mtok / 1_000_000,
-        )
+
+super::settings_section::settings_choice! {
+    #[derive(Default)]
+    pub enum ContextTransferMode {
+        #[default]
+        None => "none",
+        Explicit => "explicit",
+        Summary => "summary",
     }
 }
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ObservabilityConfig {
-    pub force_on: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferMode {
-    None,
-    Explicit,
-    Summary,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferField {
-    System,
-    User,
-    Assistant,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ContextTransferTargetConfig {
-    pub mode: ContextTransferMode,
-    pub allowed_fields: Vec<ContextTransferField>,
-    pub summary_budget: Option<u32>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ContextTransferConfig {
-    pub mode: ContextTransferMode,
-    pub allowed_fields: Vec<ContextTransferField>,
-    pub summary_budget: Option<u32>,
-    pub targets: HashMap<String, ContextTransferTargetConfig>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct CommunicationConfig {
-    pub context_transfer: ContextTransferConfig,
-    #[ts(type = "number")]
-    pub message_ttl_secs: u64,
-    #[ts(type = "number")]
-    pub expiry_interval_secs: u64,
-}
-
-/// The longest archive delay a session list may be set to, in days.
-pub const MAX_ARCHIVE_AFTER_DAYS: u64 = 3650;
-
-settings_section! {
-    /// Session list housekeeping.
-    section "sessions" as SessionsConfig / PartialSessionsConfig {
-        /// Days without a user or assistant message after which a session leaves
-        /// the recent list. Only a session with a turn executing is exempt, and
-        /// a new turn on an archived session brings it back. Archiving is
-        /// visibility only — nothing is cancelled and nothing queued is blocked.
-        #[ts(type = "number")]
-        archive_after_days: u64 = 7,
-        /// Maximum number of child levels in a delegation chain.
-        #[ts(type = "number")]
-        #[schemars(range(min = 1))]
-        max_delegation_depth: u64 = 4,
-    }
-    problems(section) {
-        let mut problems = Vec::new();
-        if !(1..=MAX_ARCHIVE_AFTER_DAYS).contains(&section.archive_after_days) {
-            problems.push(SettingsProblem {
-                field: "archive_after_days",
-                message: format!(
-                    "sessions.archive_after_days must be between 1 and {MAX_ARCHIVE_AFTER_DAYS}, got {}",
-                    section.archive_after_days
-                ),
-            });
-        }
-        if section.max_delegation_depth == 0 {
-            problems.push(SettingsProblem {
-                field: "max_delegation_depth",
-                message: "sessions.max_delegation_depth must be at least 1".into(),
-            });
-        }
-        problems
+super::settings_section::settings_choice! {
+    pub enum ContextTransferField {
+        System => "system",
+        User => "user",
+        Assistant => "assistant",
     }
 }
 
-settings_section! {
-    /// Admission policy for image references submitted with a turn.
-    section "attachments" as AttachmentsConfig / PartialAttachmentsConfig {
-        /// URI schemes accepted before checking the selected provider's capabilities.
-        accepted_schemes: Vec<String> = vec!["https".into(), "data".into()],
-    }
-    problems(section) {
-        let mut problems = Vec::new();
-        if section.accepted_schemes.is_empty() {
-            problems.push(SettingsProblem {
-                field: "accepted_schemes",
-                message: "at least one image reference scheme is required".into(),
-            });
-        }
-        for scheme in &section.accepted_schemes {
-            let mut bytes = scheme.bytes();
-            if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
-                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-            {
-                problems.push(SettingsProblem {
-                    field: "accepted_schemes",
-                    message: format!("invalid URI scheme `{scheme}`: use a letter followed by letters, digits, +, - or . (without a colon)"),
-                });
-            }
-        }
-        problems
-    }
-}
-
-/// The longest idle wait before a memory curation pass, in minutes: a week.
-pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
-
-settings_section! {
-    /// Memory curation: when the platform's curator reads an attended
-    /// conversation into the operator's memory.
-    section "memory" as MemoryConfig / PartialMemoryConfig {
-        /// Minutes a conversation the operator is in must have been idle before
-        /// the curator passes over what was said since its last pass.
-        #[ts(type = "number")]
-        curator_idle_minutes: u64 = 10,
-    }
-    problems(section) {
-        let mut problems = Vec::new();
-        if !(1..=MAX_CURATOR_IDLE_MINUTES).contains(&section.curator_idle_minutes) {
-            problems.push(SettingsProblem {
-                field: "curator_idle_minutes",
-                message: format!(
-                    "memory.curator_idle_minutes must be between 1 and {MAX_CURATOR_IDLE_MINUTES}, got {}",
-                    section.curator_idle_minutes
-                ),
-            });
-        }
-        problems
-    }
-}
-
-settings_section! {
-    /// The judging model: who answers for a request a session's grants do
-    /// not cover — alone in an unattended turn, and first in an attended one,
-    /// where the person takes the cases it is not sure of.
-    section "judge" as JudgeConfig / PartialJudgeConfig {
-        /// The model catalogue key, or an alias, of the model that judges
-        /// such requests. Empty means no judge, and an unattended request
-        /// beyond the session's grants then fails closed.
-        model: String = String::new(),
-    }
-    problems(_section) {
-        Vec::new()
-    }
-}
-
-/// Model routes for voice, served by the default provider's endpoint. An
-/// unset id leaves that capability unavailable.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct VoiceConfig {
-    /// Model id sent with speech-to-text requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub transcription_model: Option<String>,
-    /// Model id sent with text-to-speech requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub speech_model: Option<String>,
-}
+pub use super::runtime_settings::{
+    ACCEPTED_SCHEME_PATTERN, AttachmentsConfig, CommunicationConfig, ContextConfig,
+    ContextTransferConfig, ContextTransferTargetConfig, HitlConfig, JudgeConfig,
+    MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, MemoryConfig, ModelPricing,
+    ObservabilityConfig, PartialAttachmentsConfig, PartialCommunicationConfig,
+    PartialContextConfig, PartialContextTransferConfig, PartialContextTransferTargetConfig,
+    PartialHitlConfig, PartialJudgeConfig, PartialMemoryConfig, PartialModelPricing,
+    PartialObservabilityConfig, PartialPricingConfig, PartialQuestionTimerConfig,
+    PartialSessionsConfig, PartialToolConfig, PartialVoiceConfig, PricingConfig,
+    QuestionTimerConfig, RuntimeSettings, RuntimeSettingsUpdate, SessionsConfig, ToolConfig,
+    ToolConfigUpdate, VoiceConfig,
+};
+pub use super::runtime_settings::{
+    BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PythonExecuteToolConfig,
+    PythonRuntimePolicy, SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig,
+    ToolPermissionUpdate, default_high_risk_tool_approvals, unsupported_search_provider_message,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
@@ -713,33 +411,11 @@ pub struct SettingsResponse {
     pub models: BTreeMap<String, ModelSettings>,
     pub default_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
-    pub tool_runtime: ToolRuntimeSettings,
-    pub tool_permissions: ToolPermissionConfig,
-    pub hitl: HitlConfig,
     pub sandbox: SandboxConfig,
-    pub context: ContextConfig,
-    pub pricing: PricingConfig,
-    pub observability: ObservabilityConfig,
-    pub communication: CommunicationConfig,
-    pub sessions: SessionsConfig,
-    pub memory: MemoryConfig,
-    pub judge: JudgeConfig,
-    pub attachments: AttachmentsConfig,
-    pub voice: VoiceConfig,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettings,
     pub restart_required: bool,
     pub can_restart: bool,
-}
-
-/// Tool grants editable through general settings. Approval requirements are
-/// saved through the scoped security settings, and a save carrying them here
-/// is refused.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(optional_fields = nullable)]
-pub struct ToolGrantSettings {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub bundles: BTreeMap<String, Vec<String>>,
 }
 
 /// A general settings save. The sandbox and approval requirements are saved
@@ -757,42 +433,8 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub tool_runtime: Option<ToolRuntimeSettings>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub tool_permissions: Option<ToolGrantSettings>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub hitl: Option<HitlConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub context: Option<ContextConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub pricing: Option<PricingConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub observability: Option<ObservabilityConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub communication: Option<CommunicationConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub sessions: Option<SessionsConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub memory: Option<MemoryConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub judge: Option<JudgeConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub attachments: Option<AttachmentsConfig>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub voice: Option<VoiceConfig>,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettingsUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

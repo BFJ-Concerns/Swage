@@ -58,12 +58,19 @@ impl GatewayRequestJudge {
 #[async_trait]
 impl RequestJudge for GatewayRequestJudge {
     fn is_configured(&self) -> bool {
-        !self.state.active_config().judge.model.trim().is_empty()
+        !self
+            .state
+            .active_config()
+            .runtime
+            .judge
+            .model
+            .trim()
+            .is_empty()
     }
 
     async fn judge(&self, request: JudgeRequest) -> Judgement {
         let config = self.state.active_config();
-        let selected = config.judge.model.trim();
+        let selected = config.runtime.judge.model.trim();
         if selected.is_empty() {
             return Judgement::unavailable(
                 "no judge model is configured ([judge] model in settings)",
@@ -447,7 +454,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        config.judge.model = judge_model.to_owned();
+        config.runtime.judge.model = judge_model.to_owned();
         // Two instructions are registered, so a session's draw could serve
         // either; the fixture pins the default and a test that wants the
         // other pins it in `configure`.

@@ -279,7 +279,7 @@ describe("ambient channel control path", () => {
       expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
     });
 
-    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace", 
+    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",

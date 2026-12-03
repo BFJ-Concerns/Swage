@@ -9,6 +9,7 @@
 //! any other. Every switch is recorded once in the audit trail, when it is
 //! made; a refusal is recorded by the question's own state change.
 
+use swage_config::QuestionTimers;
 use swage_core::GatewayError;
 use swage_protocol::client::approval::ApprovalDecision;
 use swage_protocol::client::permission::{
@@ -269,11 +270,15 @@ async fn ask_confirmation(
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("topic", session.topic_id))?;
     let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
-    let timer = config.hitl.timer_for(subject.kind()).and_then(|timer| {
-        let at =
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
-        Some((at, timer.policy))
-    });
+    let timer = config
+        .runtime
+        .hitl
+        .timer_for(subject.kind())
+        .and_then(|timer| {
+            let at = chrono::Utc::now()
+                .checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
+            Some((at, timer.policy))
+        });
     let (timeout_at, timeout_policy) = timer
         .map(|(at, policy)| (Some(at), policy))
         .unwrap_or_default();
@@ -667,6 +672,7 @@ mod tests {
             .runtime_config
             .write()
             .unwrap()
+            .runtime
             .tools
             .permissions
             .allow = vec!["file_write".into()];
@@ -730,7 +736,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unrestricted_confirmation_expires_and_refuses_a_late_answer() {
         let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
-        state.runtime_config.write().unwrap().hitl.timeout = Some(1);
+        state.runtime_config.write().unwrap().runtime.hitl.timeout = Some(1);
 
         let id = approval_id(&ask(&state, session_id, PermissionPreset::Unrestricted).await);
         let issued = storage.get_approval(id).await.unwrap().unwrap();

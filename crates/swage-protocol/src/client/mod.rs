@@ -22,6 +22,7 @@ pub mod provider_signin;
 pub mod question;
 pub mod recovery;
 pub mod routes;
+pub mod runtime_settings;
 pub mod schedule;
 pub mod security_settings;
 pub mod settings;

@@ -227,23 +227,7 @@ impl StorageError {
 // Tool errors
 // ---------------------------------------------------------------------------
 
-/// Policy applied when an approval request times out.
-///
-/// Determines what happens to the pending tool call (and the turn) when the
-/// human reviewer does not respond within the configured timeout window.
-// Serialise as lowercase strings ("reject", "interrupt") to match the Display
-// and FromStr implementations used for storage and TOML config round-trips.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ApprovalTimeoutPolicy {
-    /// Treat the timeout as a rejection: the agent receives feedback that the
-    /// approval was not granted, and the turn continues normally.
-    #[default]
-    Reject,
-    /// Mark the turn as Interrupted: no further tool calls or completions are
-    /// issued, and the turn ends with an Interrupted state.
-    Interrupt,
-}
+pub use swage_protocol::client::settings::ApprovalTimeoutPolicy;
 
 /// A question's timer: how long it waits for an answer, and what is done
 /// to the turn when it runs out.
@@ -251,27 +235,6 @@ pub enum ApprovalTimeoutPolicy {
 pub struct QuestionTimer {
     pub after: std::time::Duration,
     pub policy: ApprovalTimeoutPolicy,
-}
-
-impl std::fmt::Display for ApprovalTimeoutPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ApprovalTimeoutPolicy::Reject => write!(f, "reject"),
-            ApprovalTimeoutPolicy::Interrupt => write!(f, "interrupt"),
-        }
-    }
-}
-
-impl std::str::FromStr for ApprovalTimeoutPolicy {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "reject" => Ok(ApprovalTimeoutPolicy::Reject),
-            "interrupt" => Ok(ApprovalTimeoutPolicy::Interrupt),
-            other => Err(format!("unknown approval timeout policy: {other:?}")),
-        }
-    }
 }
 
 /// The reason a tool was denied by the permission resolver.

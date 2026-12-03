@@ -7,7 +7,8 @@ export function emptySettings(): SettingsResponse {
     models: {},
     default_model: "",
     generation_presets: {},
-    tool_runtime: {
+    tools: {
+      max_identical_failures: 3,
       shell_timeout_secs: 30,
       python_execute: {
         enabled: true,
@@ -21,8 +22,14 @@ export function emptySettings(): SettingsResponse {
       },
       max_output_bytes: 100_000,
       search: null,
-    },
-    tool_permissions: {
+      browser: {
+        binary_path: null,
+        page_idle_secs: 300,
+        process_idle_secs: 600,
+        max_snapshot_bytes: 40_000,
+        screenshots: "actions",
+        allow_hosts: [],
+      },
       allow: ["*"],
       deny: [],
       bundles: {},
@@ -41,6 +48,7 @@ export function emptySettings(): SettingsResponse {
     },
     context: {
       assembly: "default",
+      alternatives: [],
       timeout: 5,
       budget: null,
     },

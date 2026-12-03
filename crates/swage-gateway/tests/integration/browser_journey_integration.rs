@@ -489,9 +489,9 @@ async fn browser_survives_settings_save_and_grant_update() {
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.browser.binary_path = Some(binary);
-    config.tools.browser.allow_hosts = vec![fixture.host()];
-    config.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
+    config.runtime.tools.browser.binary_path = Some(binary);
+    config.runtime.tools.browser.allow_hosts = vec![fixture.host()];
+    config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
     let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),
@@ -628,10 +628,14 @@ async fn browser_survives_settings_save_and_grant_update() {
         pids,
         "settings save replaced the profile owner"
     );
-    request.tool_permissions = Some(
-        serde_json::from_value(json!({"allow": ["browser_snapshot"], "deny": [], "bundles": {}}))
-            .unwrap(),
-    );
+    // A general save of `[tools]` carries every general field, so it starts
+    // from the running browser settings.
+    let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
+    tools.as_object_mut().unwrap().remove("require_approval");
+    tools["allow"] = json!(["browser_snapshot"]);
+    tools["deny"] = json!([]);
+    tools["bundles"] = json!({});
+    request.runtime.tools = Some(serde_json::from_value(tools).unwrap());
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("remove navigation grant");
@@ -640,9 +644,11 @@ async fn browser_survives_settings_save_and_grant_update() {
     assert!(denied.to_string().contains("not permitted"), "{denied}");
 
     request
-        .tool_permissions
+        .runtime
+        .tools
         .as_mut()
         .unwrap()
+        .permissions
         .allow
         .push("browser_navigate".into());
     swage_gateway::settings::save_settings(&state, request)
@@ -1241,7 +1247,7 @@ fn browser_permission_bundles_split_read_from_actions() {
     let read_only = PermissionConfig {
         allow: vec!["browsing".to_string()],
         deny: Vec::new(),
-        bundles: defaults.bundles,
+        bundles: defaults.bundles.into_iter().collect(),
         require_approval: Vec::new(),
     };
     assert!(check_permission(&read_only, "browser_snapshot").is_ok());
@@ -1463,7 +1469,7 @@ async fn start_browser_tool_server(
     let mut config = swage_config::ResolvedConfig::default();
     // Approval prompting defaults off; this attended-session journey asserts
     // the approval flow, so opt the typed-secret tool in explicitly.
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "browser_type".to_string(),
         )];

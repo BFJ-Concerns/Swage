@@ -25,32 +25,3 @@
   <h2 class="shell-section-title">{content.title}</h2>
   <p class="shell-empty">{content.body}</p>
 </section>
-
-<style>
-  .shell-section {
-    padding: 16px 18px;
-    border: 1px solid var(--rule-soft);
-    background: var(--paper);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .shell-section-title {
-    margin: 0;
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 18px;
-    line-height: 1.05;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--ink);
-  }
-
-  .shell-empty {
-    margin: 0;
-    color: var(--ink-soft);
-    font-size: 13px;
-    line-height: 1.55;
-  }
-</style>

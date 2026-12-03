@@ -662,7 +662,7 @@ describe("queued input transport", () => {
     const api = await import("../api/conversations");
     const { createConversationStore } = await import("../stores/conversations");
     const { createStreamingStore } = await import("../stores/streaming");
-    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace", 
+    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace",
       id: "conv-1", agent_id: "gateway",
       agent_display_name: "Swage default", topic_id: "topic-1",
       created_at: "2026-10-04T10:00:00Z", last_activity: "2026-10-04T10:00:00Z",

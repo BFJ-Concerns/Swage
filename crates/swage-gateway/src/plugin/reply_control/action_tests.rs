@@ -71,7 +71,7 @@ impl crate::tool::Tool for EchoShell {
 
 async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::Fixture {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     config.sandbox.enabled = false;
     fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
@@ -483,8 +483,8 @@ async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::test
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let fixture = persistent_fixture(config).await;
 
     let error = invoke(
@@ -552,8 +552,8 @@ async fn recorded_completion(fixture: &super::tests::Fixture, action_outcome: &s
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lapsed_question_under_the_reject_policy_fails_only_its_call() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
     let fixture = persistent_fixture(config).await;
 
     let result = invoke(
@@ -882,7 +882,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
     use swage_storage::ApprovalStore;
 
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
@@ -1006,7 +1006,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_python_question_waits_beyond_the_program_time_limit() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
@@ -1191,10 +1191,10 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     config.sandbox.enabled = false;
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,

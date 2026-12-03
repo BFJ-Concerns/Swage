@@ -145,9 +145,9 @@ async fn start_ptc_test_server_with_permissions(
     // run on the host, python_execute is gated only where a test asks for it,
     // and the topic has full workspace permissions. An unsandboxed workspace
     // session asks before each program runs; an unrestricted one does not.
-    config.tools.permissions.require_approval = ask;
+    config.runtime.tools.permissions.require_approval = ask;
     config.sandbox.enabled = false;
-    config.tools.permissions.deny = deny;
+    config.runtime.tools.permissions.deny = deny;
 
     let default_topic = storage
         .general_scope()
