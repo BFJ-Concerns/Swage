@@ -15,9 +15,12 @@ use swage_safety::LeakDetector;
 
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
-use crate::permission::{PermissionCheckResult, PermissionConfig, check_permission};
+use crate::permission::{
+    PermissionCheckResult, PermissionConfig, RequireApprovalEntry, check_permission,
+};
 use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::registry::ToolRegistry;
+use crate::session_policy::TurnCallPolicy;
 use crate::tool::Tool;
 use crate::validation::validate_tool_schema;
 
@@ -131,6 +134,87 @@ pub struct ToolDispatcher {
     advertisement_filter: Option<Arc<ToolAdvertisementFilter>>,
     /// Sees every call before the gates: a plugin's hook at `tool_call`.
     call_hook: Option<Arc<dyn ToolCallHook>>,
+    /// The session's preset as this turn applies it. Without one, the grants
+    /// and their approval entries alone decide.
+    call_policy: Option<TurnCallPolicy>,
+}
+
+/// The review a call of `tool` with `params` meets at dispatch: the session
+/// policy's check where the turn has one, the grants alone otherwise. A
+/// remembered answer passes the review where the review is held — the agent
+/// loop, or a Python program's nested runtime — which knows the answers
+/// given during the turn as well.
+fn review_call(
+    permissions: &PermissionConfig,
+    policy: Option<&TurnCallPolicy>,
+    tool: &dyn crate::tool::Tool,
+    params: &Value,
+) -> Result<PermissionCheckResult, ToolError> {
+    match policy {
+        Some(policy) => policy.session.check_call(
+            permissions,
+            tool,
+            params,
+            policy.attendance,
+            policy.sandboxed,
+            |_| false,
+        ),
+        None => check_permission(permissions, tool.name()),
+    }
+}
+
+/// The approvals calls meet under `permissions` and `policy`, one entry per
+/// tool, sorted by name: each of `tools` whose call is reviewed at dispatch
+/// (at the effect of a call with no arguments), with that review's timer;
+/// and each approval entry naming no tool among `tools`, where a call of it
+/// would be reviewed — the grants reach it and the policy asks. A tool the
+/// policy asks nothing about, or refuses, is not listed.
+pub fn enforced_approvals(
+    permissions: &PermissionConfig,
+    policy: Option<&TurnCallPolicy>,
+    tools: &[Arc<dyn crate::tool::Tool>],
+) -> Vec<RequireApprovalEntry> {
+    let entry = |tool_name: &str, review| match review {
+        Ok(PermissionCheckResult::RequiresApproval {
+            timeout_secs,
+            timeout_policy,
+        }) => Some(RequireApprovalEntry {
+            tool_name: tool_name.to_string(),
+            timeout_secs,
+            timeout_policy,
+        }),
+        _ => None,
+    };
+    let asks = policy.is_none_or(|policy| {
+        policy.session.reviews_calls()
+            && policy.attendance == crate::session_policy::TurnAttendance::Attended
+    });
+    let mut approvals: Vec<RequireApprovalEntry> = tools
+        .iter()
+        .filter_map(|tool| {
+            entry(
+                tool.name(),
+                review_call(permissions, policy, tool.as_ref(), &Value::Null),
+            )
+        })
+        .collect();
+    if asks {
+        for configured in &permissions.require_approval {
+            let named = permissions
+                .bundles
+                .get(&configured.tool_name)
+                .cloned()
+                .unwrap_or_else(|| vec![configured.tool_name.clone()]);
+            for tool_name in named {
+                if !tools.iter().any(|tool| tool.name() == tool_name) {
+                    approvals.extend(entry(&tool_name, check_permission(permissions, &tool_name)));
+                }
+            }
+        }
+    }
+    approvals.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
+    approvals.dedup_by(|a, b| a.tool_name == b.tool_name);
+    approvals
 }
 
 impl ToolDispatcher {
@@ -153,6 +237,7 @@ impl ToolDispatcher {
             execution_strategy: None,
             call_hook: None,
             advertisement_filter: None,
+            call_policy: None,
         }
     }
 
@@ -183,6 +268,7 @@ impl ToolDispatcher {
             execution_strategy: None,
             call_hook: None,
             advertisement_filter: None,
+            call_policy: None,
         }
     }
 
@@ -213,6 +299,28 @@ impl ToolDispatcher {
     /// calling `tool.execute()` directly. This is the injection point for
     /// sandbox-aware execution in the gateway layer.
     /// Attach a hook that sees every call before the dispatcher's gates.
+    /// Decide each call under the session's preset, within the grants.
+    pub fn with_call_policy(mut self, policy: TurnCallPolicy) -> Self {
+        self.call_policy = Some(policy);
+        self
+    }
+
+    pub fn call_policy(&self) -> Option<&TurnCallPolicy> {
+        self.call_policy.as_ref()
+    }
+
+    /// The approvals this dispatcher's calls meet (`enforced_approvals`
+    /// over its registered tools).
+    pub fn enforced_approvals(&self) -> Vec<RequireApprovalEntry> {
+        let tools: Vec<_> = self
+            .registry
+            .list()
+            .into_iter()
+            .filter_map(|name| self.registry.get(name))
+            .collect();
+        enforced_approvals(&self.permissions, self.call_policy.as_ref(), &tools)
+    }
+
     pub fn with_call_hook(mut self, hook: Arc<dyn ToolCallHook>) -> Self {
         self.call_hook = Some(hook);
         self
@@ -327,7 +435,12 @@ impl ToolDispatcher {
         // The agent loop owns the approval lifecycle — suspending the turn,
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
-        match check_permission(&self.permissions, tool_name)? {
+        match review_call(
+            &self.permissions,
+            self.call_policy.as_ref(),
+            tool.as_ref(),
+            &params,
+        )? {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {
                 timeout_secs,

@@ -37,6 +37,7 @@ use super::{
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
     },
     page_token::PageTokenResponse,
+    permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
         PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
@@ -552,6 +553,42 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<TurnListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_permission_preset",
+            method: Method::Get,
+            path: "/api/conversations/{id}/permission-preset",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the preset a conversation runs under.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<PermissionPresetResponse>(),
+            },
+        },
+        Route {
+            operation_id: "switch_permission_preset",
+            method: Method::Put,
+            path: "/api/conversations/{id}/permission-preset",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Switch the preset a conversation runs under, or say what confirms the switch.",
+            request_optional: false,
+
+            request: schema::<SwitchPermissionPresetRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<PermissionPresetResponse>(),
             },
         },
         Route {

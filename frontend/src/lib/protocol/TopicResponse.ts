@@ -14,4 +14,8 @@ tags?: Array<string>,
 /**
  * Default model selected by the topic's configuration cascade.
  */
-effective_default_model?: string | null, created_at: string, };
+effective_default_model?: string | null,
+/**
+ * Why the topic's configuration could not be resolved, if it was refused.
+ */
+configuration_error?: string | null, created_at: string, };

@@ -96,6 +96,7 @@ export type ProviderDiscoveryDraft = Omit<ProviderSettings, "has_credential" | "
 
 import type { ConversationSummary as WireConversationSummary } from "./protocol/ConversationSummary";
 import type { ConversationDetail as WireConversationDetail } from "./protocol/ConversationDetail";
+import type { PermissionPreset } from "./protocol/PermissionPreset";
 import type { ConversationResponse as WireConversationResponse } from "./protocol/ConversationResponse";
 import type { MessageView as WireMessageView } from "./protocol/MessageView";
 import type { MessageOrigin } from "./protocol/MessageOrigin";
@@ -114,9 +115,12 @@ export type { QueuedMessageView } from "./protocol/QueuedMessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "./protocol/QueuedMessageView";
 export type ConversationDetail = Omit<
   WireConversationDetail,
-  "messages" | "selected_model_id" | "root_thread_id" | "queued"
+  "messages" | "selected_model_id" | "root_thread_id" | "queued" | "permission_preset"
 > & {
   selected_model_id?: string | null;
+  // The preset the session runs under; a detail built locally for a
+  // just-created conversation learns it on the first fetch.
+  permission_preset?: PermissionPreset;
   // The thread the detail's messages belong to; a detail built locally for
   // a just-created conversation learns it on the first fetch.
   root_thread_id?: string;

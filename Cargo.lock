@@ -3719,6 +3719,7 @@ name = "swage-tool"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "glob",
  "jsonschema",
  "serde",
  "serde_json",

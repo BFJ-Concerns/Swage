@@ -35,11 +35,11 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission, build_sandbox_config,
-    build_turn_sandbox, grant_remembered_locations, hold_read_only_attachments, masked_paths,
+    build_turn_sandbox, grant_remembered_locations,
 };
 use super::{
-    AgentConfig, AppState, Arc, ExecutionIsolation, PathBuf, Sandbox, TrustedWorkspacePolicy, Uuid,
-    load_trusted_workspace_policy, load_workspace_attachment_access,
+    AgentConfig, AppState, Arc, ExecutionIsolation, Sandbox, TrustedWorkspacePolicy, Uuid,
+    load_workspace_attachment_access,
 };
 
 /// Counts the changes made to what sandbox policies are derived from. One
@@ -83,34 +83,11 @@ impl PolicySource {
     /// The locations the record grants the turn now, with the access each
     /// is granted for. Every grant a sandboxed command is to see joins the
     /// policy here.
-    async fn workspace_policy(&self, masked_paths: &[PathBuf]) -> Option<TrustedWorkspacePolicy> {
-        let mut policy = match self.topic_id {
-            Some(topic_id) => Some(
-                load_trusted_workspace_policy(
-                    &self.state.storage,
-                    topic_id,
-                    self.active_workspace_attachment_id,
-                )
-                .await,
-            ),
-            None => None,
-        };
-        if let Some(policy) = policy.as_mut() {
-            apply_worker_placement_permission(
-                policy,
-                &self.agent_config,
-                self.session_metadata.as_ref(),
-            );
-        }
-        let answers =
-            crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
-                .await;
-        // The attachments' declared access, trusted or not, bounds what an
-        // answer may write; none could be read, nothing it names is written.
+    async fn workspace_policy(&self) -> TrustedWorkspacePolicy {
         let attachments = match self.topic_id {
             Some(topic_id) => {
                 match load_workspace_attachment_access(&self.state.storage, topic_id).await {
-                    Ok(access) => Some(access.into_iter().map(|access| access.grant).collect()),
+                    Ok(access) => Some(access),
                     Err(error) => {
                         tracing::warn!(%topic_id, %error, "cannot read the topic's attachments; remembered locations are mounted read-only");
                         None
@@ -119,16 +96,25 @@ impl PolicySource {
             }
             None => Some(Vec::new()),
         };
+        let attachments_known = attachments.is_some();
+        let mut policy = TrustedWorkspacePolicy::from_attachments(
+            attachments.unwrap_or_default(),
+            self.active_workspace_attachment_id,
+        );
+        apply_worker_placement_permission(
+            &mut policy,
+            &self.agent_config,
+            self.session_metadata.as_ref(),
+        );
+        let answers =
+            crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
+                .await;
         grant_remembered_locations(
             &mut policy,
             &answers,
             self.session_metadata.as_ref(),
-            attachments.as_deref(),
-            masked_paths,
+            attachments_known,
         );
-        if let Some(attachments) = attachments.as_deref() {
-            hold_read_only_attachments(&mut policy, attachments, masked_paths);
-        }
         policy
     }
 
@@ -137,10 +123,10 @@ impl PolicySource {
     /// every change.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
-        let workspace_policy = self.workspace_policy(&masked_paths(&roots)).await;
+        let workspace_policy = self.workspace_policy().await;
         build_sandbox_config(
             &self.agent_config,
-            workspace_policy.as_ref(),
+            Some(&workspace_policy),
             &roots,
             &self.config,
         )
@@ -262,7 +248,11 @@ impl TurnSandbox {
                 })?;
         }
         let grants = source.state.sandbox_grants.clone();
-        if !source.config.sandbox.enabled {
+        // The session's preset decides with the configuration, for every
+        // build a delegated one included: unrestricted runs unsandboxed.
+        let requested = super::workspace::session_policy(&source.config, &source.state.config)
+            .requests_sandbox();
+        if !requested {
             return Ok(Self {
                 source,
                 egress,
@@ -581,6 +571,7 @@ mod tests {
             &state,
             GatewayDispatcherRequest {
                 tool_surface: None,
+                browser: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
@@ -648,12 +639,14 @@ mod tests {
 
         let fixture = tempfile::tempdir().unwrap();
         let folder = fixture.path().join("folder");
-        let reference = fixture.path().join("reference");
         std::fs::create_dir(&folder).unwrap();
-        std::fs::create_dir(&reference).unwrap();
-        let reference = reference.canonicalize().unwrap();
         let config = sandboxed_turn_config();
         let (state, topic_id) = sandboxed_gateway(fixture.path(), config.clone(), Vec::new()).await;
+        // Keep the reference outside existing grants even when the fixture
+        // lives under a host TMPDIR the sandbox mounts writable.
+        let reference = state.config_root.join("reference");
+        std::fs::create_dir(&reference).unwrap();
+        let reference = reference.canonicalize().unwrap();
         let session = state
             .storage
             .create_session(swage_storage::fixtures::new_session(topic_id))

@@ -1,4 +1,5 @@
 use swage_agent::approval::ApprovalDecisionValue;
+use swage_protocol::client::question::QuestionOwner;
 use swage_storage::model::ApprovalRequest;
 
 use crate::{error::ApiError, state::AppState};
@@ -6,29 +7,21 @@ use crate::{error::ApiError, state::AppState};
 /// Validate and claim a waiting call in one map operation. A claimed slot
 /// remains present until the agent finishes its gate, so a competing decision
 /// cannot mistake an in-flight decision for an abandoned gate.
-pub(crate) async fn claim_approval_waiter(
+async fn claim_approval_waiter(
     state: &AppState,
     approval: &ApprovalRequest,
+    waiting_turn: Option<uuid::Uuid>,
 ) -> Result<tokio::sync::oneshot::Sender<swage_agent::ApprovalDecision>, ApiError> {
-    use swage_storage::{ApprovalState, TurnState};
-
-    if approval.state != ApprovalState::Pending {
-        return Err(ApiError::conflict(format!(
-            "approval request is {}; retry the operation",
-            approval.state
-        )));
-    }
-    // A turn's gate is live only while the turn waits on it; a reply
-    // action's has no turn, and its waiter alone says it is waiting.
-    let turn = match approval.owner.turn_id() {
-        Some(turn_id) => state
+    use swage_storage::TurnState;
+    let turn = match waiting_turn {
+        Some(id) => state
             .storage
-            .get_turn(turn_id)
+            .get_turn(id)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?,
         None => None,
     };
-    let owner_waiting = approval.owner.turn_id().is_none()
+    let owner_waiting = waiting_turn.is_none()
         || turn
             .as_ref()
             .is_some_and(|turn| turn.state == TurnState::AwaitingApproval);
@@ -111,18 +104,35 @@ pub(crate) async fn decide_approval(
 ) -> Result<(), ApiError> {
     use swage_storage::ApprovalState;
 
-    let sender = claim_approval_waiter(state, approval).await?;
+    if approval.state != ApprovalState::Pending {
+        return Err(ApiError::conflict(format!(
+            "approval request is {}; retry the operation",
+            approval.state
+        )));
+    }
+    let offers_scope = !decision.is_approved() || approval.offered.contains(&decision.scope);
+    let refused_scope = || {
+        ApiError::validation("this question does not offer an answer with that scope".to_string())
+    };
+    let waiting_turn = match approval.owner {
+        QuestionOwner::Turn(id) => Some(id),
+        QuestionOwner::ReplyAction(_) => None,
+        // A session's question has no live waiter: the answer itself makes
+        // the change it asked about, or records its refusal.
+        QuestionOwner::Session(_) => {
+            return crate::permission_preset::decide(state, approval, decision).await;
+        }
+    };
+    // The waiter is claimed first, so that an answer to a question whose
+    // time has run out expires it whatever the answer's scope.
+    let sender = claim_approval_waiter(state, approval, waiting_turn).await?;
     // An allowing answer is given with one of the scopes the question was
     // raised with. Any other is refused before the decision settles, with
-    // the waiter put back, so the question stays open for an answer it
-    // does offer and nothing is decided that cannot be remembered as asked.
-    if decision.decision == ApprovalDecisionValue::Approved
-        && !approval.offered.contains(&decision.scope)
-    {
+    // the waiter put back, so the question stays open for an answer it does
+    // offer.
+    if !offers_scope {
         restore_approval_waiter(state, approval, sender);
-        return Err(ApiError::validation(
-            "this question does not offer an answer with that scope".to_string(),
-        ));
+        return Err(refused_scope());
     }
     let outcome = match decision.decision {
         ApprovalDecisionValue::Approved => ApprovalState::Approved,

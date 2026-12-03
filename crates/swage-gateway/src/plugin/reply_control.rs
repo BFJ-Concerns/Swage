@@ -225,6 +225,11 @@ async fn invoke_control(
     text: Option<String>,
 ) -> Result<ReplyControlResult, ReplyControlError> {
     let internal = |error: swage_core::StorageError| ReplyControlError::Internal(error.to_string());
+    let authority_stop = tokio_util::sync::CancellationToken::new();
+    let authority = state
+        .session_authority
+        .admit(session_id, authority_stop.clone())
+        .await;
     let session = load_session(state, session_id).await?;
     let message_missing =
         || ReplyControlError::NotFound("message in this conversation", message_id.to_string());
@@ -246,8 +251,8 @@ async fn invoke_control(
             "a reply control acts on an assistant reply".to_owned(),
         ));
     }
-    let (topic, config) = session_config(state, &session).await?;
-    let scope = SessionScope::build(state, &session, topic, config).await;
+    let (topic, config, browser) = session_config_with_browser(state, &session).await?;
+    let scope = SessionScope::build(state, &session, topic, config, browser).await;
     let (plugin, target) = match admission {
         ControlAdmission::Private {
             plugin,
@@ -343,6 +348,7 @@ async fn invoke_control(
     // its own: a person who leaves the page while the action waits on their
     // answer, or a dropped request, leaves the action and its record whole.
     tokio::spawn(async move {
+        let _admission = authority;
         // The invocation is on the record before the plugin can act, so an
         // action cut short — a gateway stopped mid-way — still left a trace.
         state
@@ -374,15 +380,21 @@ async fn invoke_control(
                     control
                 ))
             })?;
-        let outcome = target
-            .runtime
-            .invoke_reply_control(
-                &target.declaration,
-                &input,
-                &context,
-                Arc::clone(&host) as Arc<dyn PluginHost>,
-            )
-            .await;
+        let run = target.runtime.invoke_reply_control(
+            &target.declaration,
+            &input,
+            &context,
+            Arc::clone(&host) as Arc<dyn PluginHost>,
+        );
+        tokio::pin!(run);
+        let outcome = tokio::select! {
+            biased;
+            () = authority_stop.cancelled() => {
+                action.lifetime.interrupt("the session permission preset changed".to_owned());
+                run.await
+            }
+            outcome = &mut run => outcome,
+        };
         let interruption = action.lifetime.finish().await;
         host.release().await;
 
@@ -460,6 +472,7 @@ async fn invoke_control(
 /// Where the reply's session works: its topic, the configuration a turn of
 /// it runs under, and the agent configuration with its workspace.
 struct SessionScope {
+    browser: Arc<crate::browser::BrowserTurn>,
     topic: swage_storage::model::Topic,
     config: swage_config::ResolvedConfig,
     agent_config: swage_agent::AgentConfig,
@@ -485,14 +498,35 @@ async fn session_config(
     Ok((topic, config))
 }
 
+async fn session_config_with_browser(
+    state: &AppState,
+    session: &swage_storage::Session,
+) -> Result<
+    (
+        swage_storage::Topic,
+        swage_config::ResolvedConfig,
+        Arc<crate::browser::BrowserTurn>,
+    ),
+    ReplyControlError,
+> {
+    let _settings = state.config_updates.lock().await;
+    let (topic, config) = session_config(state, session).await?;
+    let browser = state
+        .browser_runtime
+        .for_turn(session.id.to_string(), &config.runtime.tools.browser)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    Ok((topic, config, Arc::new(browser)))
+}
+
 impl SessionScope {
     #[cfg(test)]
     async fn resolve(
         state: &AppState,
         session: &swage_storage::Session,
     ) -> Result<Self, ReplyControlError> {
-        let (topic, config) = session_config(state, session).await?;
-        Ok(Self::build(state, session, topic, config).await)
+        let (topic, config, browser) = session_config_with_browser(state, session).await?;
+        Ok(Self::build(state, session, topic, config, browser).await)
     }
 
     async fn build(
@@ -500,6 +534,7 @@ impl SessionScope {
         session: &swage_storage::Session,
         topic: swage_storage::Topic,
         config: swage_config::ResolvedConfig,
+        browser: Arc<crate::browser::BrowserTurn>,
     ) -> Self {
         let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
@@ -512,6 +547,7 @@ impl SessionScope {
         )
         .await;
         Self {
+            browser,
             topic,
             config,
             agent_config,
@@ -545,6 +581,7 @@ impl ReplyControlHost {
     async fn session_tools(&self) -> Result<SessionTools, String> {
         let state = &self.state;
         let SessionScope {
+            browser,
             topic,
             config,
             agent_config,
@@ -558,6 +595,7 @@ impl ReplyControlHost {
             state,
             crate::turn::GatewayDispatcherRequest {
                 tool_surface: None,
+                browser: Some(Arc::clone(browser)),
                 config,
                 agent_config,
                 session_metadata: self.session.metadata.as_ref(),
@@ -607,7 +645,12 @@ impl ReplyControlHost {
         };
         let context = GatewayToolContext::new(&context, ws_tx, Arc::clone(&state.storage))
             .with_app_state(Some(state.clone()))
-            .for_reply_action(Arc::clone(&self.action));
+            .for_reply_action(Arc::clone(&self.action))
+            .with_questions(Some(Arc::new(action::ReplyActionQuestions {
+                state: state.clone(),
+                action: Arc::clone(&self.action),
+                agent_id: agent_config.agent_id.clone(),
+            })));
         Ok(SessionTools { build, context })
     }
 
@@ -663,6 +706,7 @@ impl ReplyControlHost {
                 tools.context.clone().with_call_id(call_id),
                 name,
                 arguments.clone(),
+                None,
             )
             .await
     }
@@ -848,8 +892,6 @@ mod tests {
         state.replace_tool_dispatcher(crate::startup::build_tool_dispatcher(
             &state.config,
             state.storage.clone(),
-            &state.config_root,
-            &state.browser_host,
         ));
         prepare(&storage).await;
         let topic = storage.general_scope().await.unwrap();
@@ -925,6 +967,27 @@ mod tests {
     }
 
     /// The next question the conversation is asked, as its listeners see it.
+    pub(super) async fn remember_tool(fixture: &Fixture, tool: &str) {
+        use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+        use swage_storage::ApprovalStore;
+
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: tool.to_owned(),
+                    },
+                    remembered_for: RememberedFor::Session {
+                        session_id: fixture.session_id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     pub(super) async fn next_question(
         listened: &mut tokio::sync::mpsc::UnboundedReceiver<crate::websocket::ServerEvent>,
     ) -> (
@@ -1205,6 +1268,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn save_to_notes_appends_the_reply_to_the_saved_destination_and_is_recorded() {
         let fixture = fixture().await;
+        remember_tool(&fixture, "file_write").await;
         let saved = fixture
             .state
             .plugins
@@ -1653,7 +1717,8 @@ mod permission_tests {
             asked
                 .iter()
                 .all(|event| event.session_id == Some(fixture.session_id)
-                    && event.metadata["reply_message_id"] == fixture.reply_id.to_string())
+                    && event.metadata["owner"]["reply_action"]["message_id"]
+                        == fixture.reply_id.to_string())
         );
     }
 }

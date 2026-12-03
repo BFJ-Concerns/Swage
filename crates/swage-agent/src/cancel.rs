@@ -314,10 +314,7 @@ mod tests {
             unimplemented!()
         }
 
-        async fn expire_stale_messages(
-            &self,
-            _max_age: std::time::Duration,
-        ) -> Result<u64, StorageError> {
+        async fn expire_due_messages(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
     }
@@ -549,6 +546,8 @@ mod tests {
         // Create a delegate message to establish the correlation chain.
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -560,6 +559,8 @@ mod tests {
 
         // Create a cancel correlated to the delegate.
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -600,6 +601,8 @@ mod tests {
         let (storage, _turn_id) = setup_with_turn("agent-b").await;
 
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -651,6 +654,8 @@ mod tests {
         // Create a delegate with _thread_id annotation pointing to thread_a.
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -668,6 +673,8 @@ mod tests {
             .unwrap();
 
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -720,6 +727,8 @@ mod tests {
         // Create a delegate with a malformed _thread_id — not a valid UUID.
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -736,6 +745,8 @@ mod tests {
             .unwrap();
 
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -794,6 +805,8 @@ mod tests {
         // Create the delegate message for the first delegation.
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -819,6 +832,8 @@ mod tests {
             .await;
 
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -868,6 +883,8 @@ mod tests {
             .unwrap();
         let delegate = inner
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -891,6 +908,8 @@ mod tests {
             )
             .await;
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -931,6 +950,8 @@ mod tests {
         let (storage, turn_id) = setup_with_turn("agent-b").await;
 
         let shutdown = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -971,6 +992,8 @@ mod tests {
             .await;
 
         let shutdown = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -1000,6 +1023,8 @@ mod tests {
 
         let delegate = inner
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -1014,6 +1039,8 @@ mod tests {
             .unwrap();
 
         let cancel = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
@@ -1049,6 +1076,8 @@ mod tests {
         let (inner, _turn_id) = setup_with_turn("agent-b").await;
 
         let shutdown = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),

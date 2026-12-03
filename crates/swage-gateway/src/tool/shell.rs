@@ -48,6 +48,10 @@ pub enum ShellEnvironment {
 
 #[async_trait]
 impl Tool for ShellTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Run
+    }
+
     fn name(&self) -> &str {
         "shell"
     }

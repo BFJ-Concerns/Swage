@@ -9,15 +9,14 @@ use std::collections::BTreeMap;
 /// The most identical failing calls `tools.max_identical_failures` may allow.
 pub const MAX_IDENTICAL_FAILURES: u32 = 100;
 
-/// The search backends the web search tool implements.
-pub const SUPPORTED_SEARCH_PROVIDERS: &[&str] = &["searxng"];
-
-/// Why a search backend is refused, wherever it is named.
-pub fn unsupported_search_provider_message(provider_type: &str) -> String {
-    format!(
-        "unsupported search provider '{provider_type}'; expected one of: {}",
-        SUPPORTED_SEARCH_PROVIDERS.join(", ")
-    )
+settings_choice! {
+    /// The backends supported by web search.
+    #[derive(Default)]
+    #[schemars(inline)]
+    pub enum SearchBackend {
+        #[default]
+        SearxNg => "searxng",
+    }
 }
 
 settings_choice! {
@@ -117,10 +116,10 @@ crate::settings_section! {
     /// The web search backend. Unset, web search is off.
     section "tools.search" as SearchProviderConfig / PartialSearchProviderConfig {
         /// Which search backend answers.
-        provider_type: String = "searxng".into() => {
+        #[ts(inline)]
+        provider_type: SearchBackend = SearchBackend::default() => {
             label: "Search provider",
             levels: [Global, Topic, Agent],
-            choices: SUPPORTED_SEARCH_PROVIDERS,
         },
         /// The backend's endpoint, such as http://localhost:8080.
         base_url: String = String::new(),
@@ -209,18 +208,9 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
     ])
 }
 
-/// Tools that run commands or code or write files, and so prompt before each
-/// call in an attended session. Unattended sessions run on their grants alone.
-pub fn default_high_risk_tool_approvals() -> Vec<RequireApprovalEntry> {
-    ["shell", "file_edit", "file_write", "python_execute"]
-        .into_iter()
-        .map(|tool| RequireApprovalEntry::Simple(tool.to_string()))
-        .collect()
-}
-
 declare_section! {
-    /// Which tools an agent may call. With nothing configured at any level,
-    /// tools are broadly available and the high-risk ones ask first.
+    /// Which tools an agent may call and which granted tools ask for review.
+    /// The session's preset decides what asks at the workspace boundary.
     ///
     /// `allow` and `deny` replace an inherited list; `bundles` merge by
     /// name. The same shape narrows an agent or task definition's grants,
@@ -257,6 +247,6 @@ declare_section! {
         /// with `tool` and its own `timeout` and `timeout_policy`.
         #[serde(default)]
         #[ts(optional, as = "Option<_>")]
-        require_approval: Vec<RequireApprovalEntry> = default_high_risk_tool_approvals(),
+        require_approval: Vec<RequireApprovalEntry> = Vec::new(),
     } update ToolPermissionUpdate / PartialToolPermissionUpdate
 }

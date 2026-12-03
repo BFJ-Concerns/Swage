@@ -1,0 +1,97 @@
+//! A tool waits inside its dispatch while the turn services its question.
+//! Dropping the dispatch receiver closes the capability and any queued waits.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    agent::{Agent, TurnApprovalScope},
+    approval::{AnswerScope, ApprovalGateOutcome, QuestionSubject},
+    context::TurnExecutionContext,
+    error::AgentError,
+    event::AgentEvent,
+};
+
+pub(crate) struct PendingQuestion {
+    question: ToolQuestion,
+    answer: oneshot::Sender<Result<AnswerScope, QuestionError>>,
+}
+
+struct TurnQuestions(mpsc::Sender<PendingQuestion>);
+
+pub(crate) fn channel() -> (Arc<dyn AskQuestion>, mpsc::Receiver<PendingQuestion>) {
+    let (tx, rx) = mpsc::channel(1);
+    (Arc::new(TurnQuestions(tx)), rx)
+}
+
+#[async_trait]
+impl AskQuestion for TurnQuestions {
+    async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+        let (answer, rx) = oneshot::channel();
+        self.0
+            .send(PendingQuestion { question, answer })
+            .await
+            .map_err(|_| QuestionError::Unavailable)?;
+        rx.await.map_err(|_| QuestionError::Unavailable)?
+    }
+}
+
+impl Agent {
+    pub(crate) async fn answer_tool_question(
+        &self,
+        pending: PendingQuestion,
+        execution: &TurnExecutionContext,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &CancellationToken,
+        scope: &mut TurnApprovalScope,
+    ) -> Result<(), AgentError> {
+        let PendingQuestion { question, answer } = pending;
+        if answer.is_closed() {
+            return Ok(());
+        }
+        // Session settings and sandbox fallback have their own operator
+        // entry points. A tool may ask only about its call or its reach.
+        if !matches!(
+            question.subject,
+            QuestionSubject::ToolCall { .. }
+                | QuestionSubject::Location { .. }
+                | QuestionSubject::Site { .. }
+        ) {
+            let _ = answer.send(Err(QuestionError::UnsupportedSubject));
+            return Ok(());
+        }
+        let timer = self.question_timer(
+            question.subject.kind(),
+            question.timeout_secs.map(std::time::Duration::from_secs),
+            question.timeout_policy,
+        );
+        let outcome = self
+            .handle_approval_gate(
+                execution,
+                question.subject,
+                Some(question.tool_name),
+                Some(question.arguments),
+                None,
+                question.prompt,
+                question.context,
+                timer,
+                event_tx,
+                cancel_token,
+                scope,
+            )
+            .await?;
+        let result = match outcome {
+            ApprovalGateOutcome::Approved { scope } => Ok(scope),
+            ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
+            ApprovalGateOutcome::Expired { .. } => Err(QuestionError::Expired),
+            ApprovalGateOutcome::TimedOut => return Err(AgentError::ToolQuestionTimedOut),
+            ApprovalGateOutcome::Interrupted => return Err(AgentError::Cancelled),
+        };
+        let _ = answer.send(result);
+        Ok(())
+    }
+}

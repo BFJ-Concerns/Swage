@@ -15,4 +15,4 @@ offered: Array<AnswerScope>, tool_name?: string | null,
 /**
  * That call's parsed arguments, shown with the question.
  */
-tool_arguments?: unknown, prompt: string, timeout_at?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef });
+tool_arguments?: unknown, prompt: string, timeout_at?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });

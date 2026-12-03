@@ -433,6 +433,7 @@
   let globalModelOptions = $state<string[]>([]);
   let modelCatalogueReady = $state(false);
   let globalDefaultModelId = $state<string | null>(null);
+  const topicConfigurationError = $derived(topicStore.currentTopic?.configuration_error ?? null);
   const defaultModelId = $derived(topicStore.currentTopic
     ? topicStore.currentTopic.effective_default_model ?? null : globalDefaultModelId);
   const modelOptions = $derived(topicStore.currentTopic && !defaultModelId ? []
@@ -762,6 +763,7 @@
     onSelectTheme={setThemeMode}
     {modelOptions}
     {modelCatalogueReady}
+    {topicConfigurationError}
     {defaultModelId}
     {agentDefinitions}
     onNewConversation={startNewConversation}

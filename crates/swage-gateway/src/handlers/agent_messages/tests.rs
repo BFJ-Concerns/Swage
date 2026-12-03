@@ -89,6 +89,8 @@ async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_p
     let router = MessageRouter::new(state.storage.clone(), None);
     let malformed = router
         .send_message(swage_storage::NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -113,6 +115,8 @@ async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_p
 
     let valid = router
         .send_message(swage_storage::NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -184,6 +188,8 @@ async fn external_delegate_setup_refusal_is_recorded_under_its_sender() {
     for sender_turn_id in [Some(sender_turn.id), None] {
         let message = router
             .send_message(swage_storage::NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -413,6 +419,8 @@ async fn external_delegate_message_uses_shared_context_assembly() {
     let router = MessageRouter::new(state.storage.clone(), None);
     let delegate_msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Delegate,
@@ -577,6 +585,8 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
     let router = MessageRouter::new(state.storage.clone(), None);
     let delegate_msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Delegate,
@@ -733,6 +743,8 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
     let normal_router = MessageRouter::new(storage_for_router.clone(), None);
     let delegate_msg = normal_router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Delegate,
@@ -743,6 +755,8 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
         .expect("create delegate message");
     let result_msg = normal_router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-b".to_string(),
             recipient_agent_id: "agent-a".to_string(),
             kind: MessageKind::Result,
@@ -1118,4 +1132,129 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
         assert_eq!(definition["description"], "Read a marker.");
         assert!(!definition.to_string().contains("marker-b"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_http_delivery_deadlines_survive_install_changes_and_restart() {
+    use swage_storage::model::{NewTopic, TopicSlug};
+    use swage_storage::store::AgentMessageStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("messages.sqlite");
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&db).unwrap());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.communication.message_ttl_secs = 3600;
+    config.runtime.communication.expiry_interval_secs = 1;
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    async fn topic(storage: &dyn TopicStore, root: &std::path::Path, slug: &str, ttl: u64) -> Uuid {
+        let topic = storage
+            .create(NewTopic {
+                name: slug.into(),
+                slug: slug.parse::<TopicSlug>().unwrap(),
+            })
+            .await
+            .unwrap();
+        let directory = topic.location().data_dir(root);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("config.toml"),
+            format!("[communication]\nmessage_ttl_secs = {ttl}\n"),
+        )
+        .unwrap();
+        topic.id
+    }
+    let short = topic(&*storage, root.path(), "short", 1).await;
+    let long = topic(&*storage, root.path(), "long", 3600).await;
+    let router = build_router(state.clone());
+    async fn send(router: &axum::Router, topic: Uuid) -> Uuid {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/messages")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "sender_agent_id": "agent-a", "recipient_agent_id": "agent-b",
+                            "kind": "shutdown", "topic_id": topic, "payload": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        assert_eq!(body["status"], "pending");
+        body["id"].as_str().unwrap().parse().unwrap()
+    }
+    async fn status(router: &axum::Router, id: Uuid) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/messages/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await["status"].clone()
+    }
+
+    state.start_agent_message_expiry();
+    let short_id = send(&router, short).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while status(&router, short_id).await != "failed" {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the installation sweeper uses the topic's deadline");
+    state.stop_agent_message_expiry();
+
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .runtime
+        .communication
+        .message_ttl_secs = 1;
+    let long_id = send(&router, long).await;
+    let restart_id = send(&router, short).await;
+    let message = storage.get_agent_message(long_id).await.unwrap().unwrap();
+    assert_eq!(message.topic_id, Some(long));
+    assert_eq!(
+        message.expires_at_ms,
+        Some(message.created_at.timestamp_millis() + 3_600_000)
+    );
+    drop(router);
+    drop(state);
+    drop(storage);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    let reopened = swage_storage::SqliteStorage::open(&db).unwrap();
+    crate::shutdown::recover_expired_approvals(&reopened)
+        .await
+        .unwrap();
+    let short_message = reopened
+        .get_agent_message(restart_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let long_message = reopened.get_agent_message(long_id).await.unwrap().unwrap();
+    assert_eq!(short_message.status, swage_core::MessageStatus::Failed);
+    assert_eq!(
+        short_message.failure_reason.as_deref(),
+        Some("delivery timeout")
+    );
+    assert_eq!(long_message.status, swage_core::MessageStatus::Pending);
 }

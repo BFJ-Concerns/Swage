@@ -23,6 +23,7 @@ pub struct TurnExecutionContext {
 /// agent's config and active session state.
 #[derive(Clone)]
 pub struct AgentToolContext {
+    pub questions: Option<std::sync::Arc<dyn swage_tool::question::AskQuestion>>,
     /// Exact durable row for this invocation, independent of provider call IDs.
     pub tool_call_record_id: Option<Uuid>,
     pub execution_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -51,6 +52,7 @@ impl AgentToolContext {
         working_directory: impl Into<PathBuf>,
     ) -> Self {
         Self {
+            questions: None,
             tool_call_record_id: None,
             execution_started: Default::default(),
             agent_id: agent_id.into(),
@@ -85,6 +87,10 @@ impl AgentToolContext {
 }
 
 impl ToolContext for AgentToolContext {
+    fn questions(&self) -> Option<std::sync::Arc<dyn swage_tool::question::AskQuestion>> {
+        self.questions.clone()
+    }
+
     fn mark_execution_started(&self) {
         self.execution_started
             .store(true, std::sync::atomic::Ordering::SeqCst);
