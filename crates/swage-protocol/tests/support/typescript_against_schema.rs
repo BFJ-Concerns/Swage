@@ -105,13 +105,7 @@ fn object_shapes(
     definitions: &serde_json::Map<String, Value>,
 ) -> Vec<BTreeMap<String, SchemaProperty>> {
     if let Some(properties) = definition.get("properties").and_then(Value::as_object) {
-        // A plain object has no arms to tell apart, so a property allowing
-        // one value is a single choice, not a tag its TypeScript must spell.
-        let mut own = shape(definition, properties, definitions);
-        for property in own.values_mut() {
-            property.literal = None;
-        }
-        return vec![own];
+        return vec![shape(definition, properties, definitions)];
     }
     ["oneOf", "anyOf"]
         .iter()

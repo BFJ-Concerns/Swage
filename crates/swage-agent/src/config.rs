@@ -61,6 +61,11 @@ pub struct AgentConfig {
     /// have explicitly opted out of the approval system.
     #[serde(default)]
     pub skip_permissions: bool,
+    /// The session's permission preset: read-only refuses reach nobody has
+    /// answered for without asking, and unrestricted allows it and records
+    /// it. Calls themselves are decided by the dispatcher's policy.
+    #[serde(default)]
+    pub permission_preset: swage_protocol::client::permission::PermissionPreset,
     /// Whether this turn may pause for an operator approval decision.
     /// Unattended callers disable this while retaining normal tool grant
     /// evaluation and call auditing.
@@ -76,8 +81,10 @@ pub struct AgentConfig {
     /// covers is passed without a prompt.
     #[serde(default)]
     pub remembered_answers: Vec<swage_protocol::client::question::QuestionSubject>,
-    /// How long each kind of question waits for an answer. A question with
-    /// no timer waits until answered or the turn is stopped.
+    /// How long a pending message from this agent waits for delivery.
+    #[serde(default = "default_message_lifetime_secs")]
+    pub message_lifetime_secs: u64,
+    /// How long each kind of question waits for an answer.
     #[serde(default)]
     pub question_timers: swage_config::HitlConfig,
     /// The request put to the model when its final round after tool rounds
@@ -128,9 +135,11 @@ impl AgentConfig {
             replay_reasoning: false,
             model_id: None,
             skip_permissions: false,
+            permission_preset: Default::default(),
             approval_prompts_enabled: true,
             session_has_topic: false,
             remembered_answers: Vec::new(),
+            message_lifetime_secs: default_message_lifetime_secs(),
             question_timers: swage_config::HitlConfig::default(),
             closing_account_request: default_closing_account_request(),
             delivered_material_frame: swage_core::DeliveredMaterialFrame::authored(),
@@ -380,4 +389,8 @@ mod compaction_threshold_tests {
             serde_json::from_str(&json).expect("deserialise MessageCount");
         assert_eq!(original, decoded);
     }
+}
+
+fn default_message_lifetime_secs() -> u64 {
+    swage_config::CommunicationConfig::default().message_ttl_secs
 }

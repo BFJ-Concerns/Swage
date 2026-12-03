@@ -129,6 +129,40 @@ pub async fn recover_orphaned_turns(
     topic_store: &dyn TopicStore,
     router: &MessageRouter,
 ) -> Result<usize, StorageError> {
+    recover_orphaned_turns_with_lifetime(storage, topic_store, router, |_, _| {
+        swage_config::CommunicationConfig::default().message_ttl_secs
+    })
+    .await
+}
+
+pub(crate) async fn recover_orphaned_turns_at_startup(
+    state: &AppState,
+) -> Result<usize, StorageError> {
+    let install_lifetime = state.active_config().runtime.communication.message_ttl_secs;
+    recover_orphaned_turns_with_lifetime(
+        state.storage.as_ref(),
+        state.topic_store.as_ref(),
+        &state.message_router(),
+        |scope, agent| match crate::turn::load_session_config(state, scope, agent) {
+            Ok(config) => config.runtime.communication.message_ttl_secs,
+            Err(error) => {
+                tracing::warn!(
+                    %error, ?scope, agent, install_lifetime,
+                    "using the install message lifetime for a recovered delegation result"
+                );
+                install_lifetime
+            }
+        },
+    )
+    .await
+}
+
+async fn recover_orphaned_turns_with_lifetime(
+    storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
+    router: &MessageRouter,
+    lifetime: impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+) -> Result<usize, StorageError> {
     let mut recovered_turns = 0;
     let mut seen_turn_ids = HashSet::new();
     // Parents cut off while waiting on a delegated child: interrupted like
@@ -202,7 +236,8 @@ pub async fn recover_orphaned_turns(
     }
 
     for (session, parent) in delegating_parents {
-        resume_delegating_parent(storage, router, &session, &parent).await?;
+        resume_delegating_parent(storage, topic_store, router, &session, &parent, &lifetime)
+            .await?;
     }
 
     Ok(recovered_turns)
@@ -234,9 +269,11 @@ async fn incomplete_account(storage: &dyn Storage, child: &Turn) -> Result<Strin
 /// conversation's continuation with its original attendance and destinations.
 async fn resume_delegating_parent(
     storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
     router: &MessageRouter,
     session: &Session,
     parent: &Turn,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
 ) -> Result<(), StorageError> {
     for child in storage.list_child_turns(parent.id).await? {
         let Some(delegate) = storage
@@ -302,8 +339,20 @@ async fn resume_delegating_parent(
         payload["parent_session_id"] = serde_json::json!(session.id);
         payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
         payload["parent_turn_id"] = serde_json::json!(parent.id);
+        let scope = match delegate.topic_id {
+            Some(id) => topic_store
+                .get(id)
+                .await?
+                .ok_or_else(|| {
+                    StorageError::QueryFailed(format!("delegation topic {id} no longer exists"))
+                })?
+                .location(),
+            None => swage_core::ScopeLocation::General,
+        };
         router
             .send_message(NewAgentMessage {
+                topic_id: delegate.topic_id,
+                lifetime_secs: lifetime(&scope, &child.agent_id),
                 sender_agent_id: child.agent_id,
                 recipient_agent_id: parent.agent_id.clone(),
                 kind: MessageKind::Result,
@@ -412,18 +461,9 @@ pub struct ApprovalRecoveryCounts {
     pub orphaned_cleaned: u64,
 }
 
-/// Settle every question left open when the gateway stopped.
-///
-/// Called during startup — before the server begins accepting connections.
-/// A question is waited on by its turn's gate in the gateway process, so no
-/// question outlives a restart: each pending one is marked Expired, with a
-/// reason that says whether its timer had run out during the downtime or
-/// the gateway restarted before anyone answered it, and its turn is
-/// Interrupted. Left pending, it would be offered to a person whose answer
-/// nothing is waiting for.
-///
-/// Also calls `cleanup_orphaned_approvals` to handle approvals whose turns
-/// were deleted while the gateway was offline.
+/// Expire questions whose turn or reply action stopped with the gateway,
+/// interrupt any waiting turn and clean up questions whose parent was lost.
+/// A session question remains pending across a restart until its deadline.
 ///
 /// Errors during individual approval/turn updates are logged and skipped
 /// (fail-open) — a single storage problem should not prevent the rest of
@@ -431,8 +471,9 @@ pub struct ApprovalRecoveryCounts {
 /// `list_all_pending` or `cleanup_orphaned_approvals` query fails.
 pub async fn recover_expired_approvals(
     storage: &dyn Storage,
-    message_ttl: std::time::Duration,
 ) -> Result<ApprovalRecoveryCounts, StorageError> {
+    use swage_protocol::client::question::QuestionOwner;
+
     let mut counts = ApprovalRecoveryCounts::default();
 
     let pending = storage.list_all_pending().await?;
@@ -440,6 +481,24 @@ pub async fn recover_expired_approvals(
 
     for approval in pending {
         let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
+        if let QuestionOwner::Session(session_id) = approval.owner {
+            match storage
+                .refresh_session_question(session_id, approval.id)
+                .await
+            {
+                Ok(swage_storage::model::SessionQuestionResult::ExpiredNow) => {
+                    match approval.timeout_policy {
+                        ApprovalTimeoutPolicy::Reject => counts.rejected_by_timeout += 1,
+                        ApprovalTimeoutPolicy::Interrupt => counts.interrupted_by_timeout += 1,
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(approval_id = %approval.id, %error, "failed to expire a session question during startup recovery")
+                }
+            }
+            continue;
+        }
         let reason = if timed_out {
             "approval timed out during gateway downtime"
         } else {
@@ -469,25 +528,24 @@ pub async fn recover_expired_approvals(
         }
         // A reply action's question has no turn to settle: the control's
         // request ended with the gateway.
-        let Some(turn_id) = approval.owner.turn_id() else {
-            counts.unanswered_at_restart += u64::from(!timed_out);
-            continue;
-        };
-
         // Both policies result in Interrupted at startup — no live agent
         // exists to consume a rejection, so Processing would orphan the turn
         // permanently (blocking the conversation with TurnInProgress).
-        let target_state = TurnState::Interrupted;
-
-        if let Err(e) = storage.update_turn_state(turn_id, target_state).await {
+        if let QuestionOwner::Turn(turn_id) = approval.owner
+            && let Err(e) = storage
+                .update_turn_state(turn_id, TurnState::Interrupted)
+                .await
+        {
             warn!(
                 approval_id = %approval.id,
-                turn_id = %turn_id,
+                %turn_id,
                 policy = ?approval.timeout_policy,
                 error = %e,
-                "failed to set turn to Interrupted after approval timeout"
+                "failed to interrupt the turn whose question expired"
             );
-        } else if !timed_out {
+            continue;
+        }
+        if !timed_out {
             counts.unanswered_at_restart += 1;
         } else {
             match approval.timeout_policy {
@@ -501,7 +559,7 @@ pub async fn recover_expired_approvals(
     counts.orphaned_cleaned = storage.cleanup_orphaned_approvals().await?;
 
     // Expire stale agent messages that outlived their TTL during downtime.
-    match storage.expire_stale_messages(message_ttl).await {
+    match storage.expire_due_messages().await {
         Ok(0) => {}
         Ok(n) => {
             info!(
@@ -853,6 +911,8 @@ mod tests {
             // child's turn, as the executor writes them.
             let delegate = storage
                 .create_agent_message(NewAgentMessage {
+                    topic_id: None,
+                    lifetime_secs: 86_400,
                     sender_agent_id: "lead".to_string(),
                     recipient_agent_id: agent.to_string(),
                     kind: MessageKind::Delegate,
@@ -909,6 +969,8 @@ mod tests {
                 // not yet claimed: the record of its fate already.
                 storage
                     .create_agent_message(NewAgentMessage {
+                        topic_id: None,
+                        lifetime_secs: 86_400,
                         sender_agent_id: "scout".to_string(),
                         recipient_agent_id: "lead".to_string(),
                         kind: MessageKind::Result,
@@ -1110,6 +1172,88 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn startup_recovers_delegation_results_with_an_invalid_child_config() {
+        use swage_storage::store::{AgentMessageStore, TurnQueueStore};
+
+        let root = tempfile::tempdir().expect("configuration root");
+        let storage = make_storage(0, 1, 0).await;
+        let topic = storage.general_scope().await.expect("general scope");
+        let session = storage
+            .list_by_topic(topic.id)
+            .await
+            .expect("sessions")
+            .remove(0);
+        let thread = storage
+            .list_by_session(session.id)
+            .await
+            .expect("threads")
+            .remove(0);
+        let parent = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("turns")
+            .remove(0);
+        let mut delegates = Vec::new();
+        for (agent, settings, expected_lifetime) in [
+            ("broken", "invalid TOML =", 3600),
+            ("valid", "[communication]\nmessage_ttl_secs = 73\n", 73),
+        ] {
+            let dir = topic.location().agent_dir(root.path(), agent);
+            std::fs::create_dir_all(&dir).expect("agent directory");
+            std::fs::write(dir.join("config.toml"), settings).expect("agent configuration");
+            let (_, delegate) =
+                delegated_child(&storage, topic.id, &parent, agent, TurnState::Processing).await;
+            delegates.push((delegate.id, expected_lifetime));
+        }
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.communication.message_ttl_secs = 3600;
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+
+        recover_orphaned_turns_at_startup(&state)
+            .await
+            .expect("startup recovery");
+        recover_orphaned_turns_at_startup(&state)
+            .await
+            .expect("repeated startup recovery");
+
+        for (delegate, expected_lifetime) in delegates {
+            let messages = storage
+                .list_by_correlation(delegate)
+                .await
+                .expect("correlated messages");
+            let results: Vec<_> = messages
+                .iter()
+                .filter(|msg| msg.kind == MessageKind::Result)
+                .collect();
+            assert_eq!(results.len(), 1);
+            let result = results[0];
+            assert_eq!(
+                result.expires_at_ms,
+                Some(result.created_at.timestamp_millis() + expected_lifetime * 1000),
+            );
+            assert!(
+                result.payload["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("gateway restart"))
+            );
+        }
+        let queued = storage
+            .list_queued_turn_inputs(session.id)
+            .await
+            .expect("continuation queue");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].thread_id, thread.id);
+    }
+
     /// A child of `parent` on its own session: its delegate message, then
     /// its turn in `state`, as the executor writes them.
     async fn delegated_child(
@@ -1139,6 +1283,8 @@ mod tests {
         .unwrap();
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: parent.agent_id.clone(),
                 recipient_agent_id: agent.to_string(),
                 kind: MessageKind::Delegate,
@@ -1367,6 +1513,8 @@ mod tests {
             .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "gateway".into(),
                 recipient_agent_id: "worker".into(),
                 kind: MessageKind::Delegate,
@@ -1600,6 +1748,8 @@ mod tests {
             delegated_child(&storage, topic.id, &parent, "scout", TurnState::Completed).await;
         let delivered = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "scout".to_string(),
                 recipient_agent_id: "lead".to_string(),
                 kind: MessageKind::Result,
@@ -1903,6 +2053,8 @@ mod tests {
         .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "lead".to_string(),
                 recipient_agent_id: "worker".to_string(),
                 kind: MessageKind::Delegate,
@@ -1992,6 +2144,8 @@ mod tests {
             if let Some((parent_agent, _, _)) = tiers.last() {
                 storage
                     .create_agent_message(NewAgentMessage {
+                        topic_id: None,
+                        lifetime_secs: 86_400,
                         sender_agent_id: parent_agent.to_string(),
                         recipient_agent_id: agent.to_string(),
                         kind: MessageKind::Delegate,
@@ -2460,7 +2614,7 @@ mod tests {
         )
         .await;
 
-        let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+        let counts = recover_expired_approvals(&*storage)
             .await
             .expect("recovery should not fail");
 
@@ -2496,7 +2650,7 @@ mod tests {
         )
         .await;
 
-        let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+        let counts = recover_expired_approvals(&*storage)
             .await
             .expect("recovery should not fail");
 
@@ -2531,7 +2685,7 @@ mod tests {
             )
             .await;
 
-            let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+            let counts = recover_expired_approvals(&*storage)
                 .await
                 .expect("recovery should not fail");
 
@@ -2553,7 +2707,7 @@ mod tests {
     async fn no_pending_approvals_returns_zero_counts() {
         let storage = swage_storage::SqliteStorage::in_memory().unwrap();
 
-        let counts = recover_expired_approvals(&storage, swage_agent::DEFAULT_MESSAGE_TTL)
+        let counts = recover_expired_approvals(&storage)
             .await
             .expect("recovery on empty storage should not fail");
 

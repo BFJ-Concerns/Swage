@@ -32,6 +32,10 @@ struct DeviceIdentityTool {
 
 #[async_trait]
 impl Tool for DeviceIdentityTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "device_identity"
     }
@@ -282,8 +286,12 @@ async fn run_turn_and_collect_tool_result(
         let event = tokio::time::timeout(Duration::from_secs(5), ws_recv(&mut ws_read))
             .await
             .expect("timed out waiting for turn completion");
-        if event["type"] == "turn_complete" {
-            break;
+        match event["type"].as_str() {
+            Some("turn_complete") => break,
+            Some("approval_required" | "error") => {
+                panic!("the device marker lookup should complete without an approval: {event}");
+            }
+            _ => {}
         }
     }
 

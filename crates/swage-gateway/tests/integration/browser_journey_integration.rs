@@ -20,7 +20,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ToolPermissionConfig};
 use swage_core::{FinishReason, StreamChunk};
-use swage_gateway::browser::{BrowserConfig, BrowserHost, render_snapshot};
+use swage_gateway::browser::{BrowserConfig, BrowserHost, BrowserTurn, render_snapshot};
 use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::secret::{CreateSecretRequest, SecretManager};
 use swage_gateway::{server::build_router, state::AppState};
@@ -49,10 +49,11 @@ async fn browser_reads_an_article_without_actionable_refs() {
     let temp = TempDir::new().expect("temporary browser root");
     let mut config = browser_config(&binary, temp.path(), fixture.host());
     config.max_snapshot_bytes = 700;
-    let host = BrowserHost::new(config);
+    let host = FixtureBrowser::new(config);
 
     let observation = host
-        .navigate("article-session", &fixture.url("/article"))
+        .turn("article-session")
+        .navigate(&fixture.url("/article"))
         .await
         .expect("navigate to the article");
     host.shutdown().await;
@@ -77,6 +78,366 @@ async fn browser_reads_an_article_without_actionable_refs() {
     );
 }
 
+/// A server on 127.0.0.1 whose pages send the browser on to `localhost`:
+/// `/away` redirects there, and `/form` posts a field there. `/landing`
+/// counts the requests that reach it and shows what was posted.
+struct CrossSiteFixture {
+    port: u16,
+    landed: Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: CancellationToken,
+}
+
+impl CrossSiteFixture {
+    async fn spawn() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        let landed = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind cross-site fixture");
+        let port = listener
+            .local_addr()
+            .expect("cross-site fixture address")
+            .port();
+        let counter = Arc::clone(&landed);
+        let land = move |body: String| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Html(format!(
+                    "<title>Landing</title><main><p>Landed with {body}.</p></main>"
+                ))
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/away",
+                get(move || async move {
+                    Redirect::temporary(&format!("http://localhost:{port}/landing"))
+                }),
+            )
+            .route(
+                "/form",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Form</title><main><form method="post" action="http://localhost:{port}/landing"><input type="hidden" name="proof" value="preset-review"><button type="submit">Send</button></form></main>"#
+                    ))
+                }),
+            )
+            .route(
+                "/landing",
+                get({
+                    let land = land.clone();
+                    move || land(String::from("nothing"))
+                })
+                .post(move |body: String| land(body)),
+            );
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { stop.cancelled().await })
+                .await
+                .expect("cross-site fixture");
+        });
+        Self {
+            port,
+            landed,
+            shutdown,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn landed(&self) -> usize {
+        self.landed.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CrossSiteFixture {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+/// The call policy of an attended turn in an unrestricted session.
+fn unrestricted() -> swage_tool::session_policy::TurnCallPolicy {
+    swage_tool::session_policy::TurnCallPolicy {
+        session: swage_tool::session_policy::SessionPolicy {
+            preset: swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        },
+        attendance: swage_tool::session_policy::TurnAttendance::Attended,
+        sandboxed: false,
+    }
+}
+
+/// The hosts and addresses a page asked about, in order.
+type AskedSites = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// Answer each site request with `outcome`, keeping the hosts asked about.
+fn answer_sites(
+    outcome: Result<(), String>,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<swage_gateway::browser::SiteRequest>,
+    AskedSites,
+) {
+    let (asker, mut requests) =
+        tokio::sync::mpsc::unbounded_channel::<swage_gateway::browser::SiteRequest>();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            seen.lock()
+                .expect("asked sites")
+                .push((request.host.clone(), request.url.clone()));
+            request.answer(outcome.clone());
+        }
+    });
+    (asker, asked)
+}
+
+/// A page goes on to another site only once that site is decided: a
+/// redirect or a form's POST waits, unsent, while the running call decides,
+/// and a refusal fails it with no request reaching the site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_going_on_to_another_site_waits_for_its_decision() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let landing = format!("http://localhost:{}/landing", fixture.port);
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+
+    // A refused redirect is never sent.
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let hold = host.hold_sites("cross-site", asker, true, unrestricted());
+    let error = host
+        .turn("cross-site")
+        .navigate(&fixture.url("/away"))
+        .await
+        .expect_err("the refused redirect fails the navigation");
+    assert!(error.to_string().contains("refused here"), "{error}");
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        vec![("localhost".to_string(), landing.clone())]
+    );
+    assert_eq!(fixture.landed(), 0, "no request reached the site");
+    drop(hold);
+
+    // A form's submission is held the same way when a click starts it. An
+    // allowed site still meets the address checks, which refuse a loopback
+    // host that is not configured, so nothing lands here either.
+    let (asker, asked) = answer_sites(Ok(()));
+    let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
+    let form = host
+        .turn("cross-site")
+        .navigate(&fixture.url("/form"))
+        .await
+        .expect("the form's own site is configured");
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+    let (after, _) = host
+        .turn("cross-site")
+        .click(&send)
+        .await
+        .expect("click send");
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        1,
+        "the submission was asked about"
+    );
+    assert!(after.output.contains("localhost"), "{}", after.output);
+    assert_eq!(fixture.landed(), 0);
+    host.shutdown().await;
+
+    // Where no site policy applies, each hop still meets the address checks.
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    host.turn("cross-site")
+        .navigate(&fixture.url("/away"))
+        .await
+        .expect_err("the address checks refuse the redirect");
+    assert_eq!(fixture.landed(), 0);
+    host.shutdown().await;
+
+    // A request let go on is the page's own: a form's POST arrives with its
+    // body.
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let (asker, _) = answer_sites(Ok(()));
+    let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
+    let form = host
+        .turn("cross-site")
+        .navigate(&fixture.url("/form"))
+        .await
+        .unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+    let (after, _) = host
+        .turn("cross-site")
+        .click(&send)
+        .await
+        .expect("click send");
+    assert!(
+        after.output.contains("Landed with proof=preset-review"),
+        "{}",
+        after.output
+    );
+    assert_eq!(fixture.landed(), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_site_question_leaves_another_conversation_free_to_browse() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (first_tx, first_rx) = tokio::sync::mpsc::channel(4);
+    let (second_tx, second_rx) = tokio::sync::mpsc::channel(4);
+    let (first_reply_tx, first_reply_rx) = tokio::sync::mpsc::channel(4);
+    let (second_reply_tx, second_reply_rx) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![first_rx, second_rx, second_reply_rx, first_reply_rx],
+    );
+    let (router, addr, host) =
+        start_browser_tool_server(temp.path(), provider, browser.clone(), storage).await;
+
+    let (_, first) = http(&router, "POST", "/api/conversations").await;
+    let (_, second) = http(&router, "POST", "/api/conversations").await;
+    let first = first["id"].as_str().expect("first conversation");
+    let second = second["id"].as_str().expect("second conversation");
+    BrowserTurn::new(host.clone(), second.into(), &browser)
+        .navigate(&fixture.url("/form"))
+        .await
+        .expect("second page");
+
+    let send_message = |content: &str| json!({"type": "send_message", "content": content});
+    let subscribe_tools = json!({"type": "subscribe", "channels": ["tools"]});
+    let send_tool = |call_id: &str, name: &str, arguments| {
+        [
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    };
+    for chunk in send_tool(
+        "held-navigation",
+        "browser_navigate",
+        json!({"url": fixture.url("/away")}),
+    ) {
+        first_tx.send(chunk).await.unwrap();
+    }
+    drop(first_tx);
+    let (mut first_write, mut first_read) = connect_ws(addr, first).await;
+    ws_send(&mut first_write, subscribe_tools.clone()).await;
+    ws_send(&mut first_write, send_message("Open the redirect")).await;
+    let question = ws_recv_until(&mut first_read, |event| {
+        event["type"] == "approval_required"
+    })
+    .await;
+    assert_eq!(
+        question["subject"],
+        json!({"kind": "site", "host": "localhost"})
+    );
+    assert_eq!(fixture.landed(), 0);
+
+    let second_url = fixture.url("/form?second-navigation");
+    for chunk in [
+        StreamChunk::ToolUse {
+            call_id: "snapshot".into(),
+            name: "browser_snapshot".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "second-navigation".into(),
+            name: "browser_navigate".into(),
+            arguments: json!({"url": second_url}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ] {
+        second_tx.send(chunk).await.unwrap();
+    }
+    drop(second_tx);
+    let (mut second_write, mut second_read) = connect_ws(addr, second).await;
+    ws_send(&mut second_write, subscribe_tools).await;
+    ws_send(&mut second_write, send_message("Read the form")).await;
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let snapshot = ws_recv_until(&mut second_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "snapshot"
+        })
+        .await;
+        let navigation = ws_recv_until(&mut second_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "second-navigation"
+        })
+        .await;
+        (snapshot, navigation)
+    })
+    .await;
+
+    second_reply_tx
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    drop(second_reply_tx);
+    ws_send(
+        &mut first_write,
+        json!({
+            "type": "approval_decision",
+            "approval_id": question["approval_id"],
+            "decision": "rejected",
+        }),
+    )
+    .await;
+    let refused = ws_recv_until(&mut first_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "held-navigation"
+    })
+    .await;
+    first_reply_tx
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    drop(first_reply_tx);
+    host.shutdown().await;
+
+    let (snapshot, navigation) =
+        observed.expect("the second conversation can browse while the first awaits an answer");
+    assert_eq!(snapshot["status"], "success", "{snapshot}");
+    assert!(
+        snapshot["result"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Send"),
+        "{snapshot}"
+    );
+    assert_eq!(navigation["status"], "success", "{navigation}");
+    assert_eq!(navigation["result"]["url"], second_url);
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert_eq!(fixture.landed(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -85,15 +446,17 @@ async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = BrowserHost::new(browser_config(&binary, temp.path(), fixture.host()));
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
 
     let page = host
-        .navigate("typing-session", &fixture.url("/prefilled"))
+        .turn("typing-session")
+        .navigate(&fixture.url("/prefilled"))
         .await
         .expect("navigate to prefilled form");
     let reference = extract_ref_for_name(&page.output, "Name").expect("field ref");
     let (submitted, _) = host
-        .type_text("typing-session", &reference, "surname", false, true)
+        .turn("typing-session")
+        .type_text(&reference, "surname", false, true)
         .await
         .expect("append and submit");
     host.shutdown().await;
@@ -114,8 +477,7 @@ async fn browser_survives_settings_save_and_grant_update() {
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.browser.binary_path = Some(binary);
-    config.runtime.tools.browser.allow_hosts = vec![fixture.host()];
+    config.runtime.tools.browser.binary_path = Some(isolated_browser_binary(&binary, temp.path()));
     config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
     let state = AppState::new_with_config_root(
         storage.clone(),
@@ -138,7 +500,11 @@ async fn browser_survives_settings_save_and_grant_update() {
     assert!(status.is_success(), "{conversation}");
     let session_id = conversation["id"].as_str().unwrap().parse().unwrap();
 
-    async fn navigate(state: &AppState, session_id: uuid::Uuid, url: String) -> (String, Value) {
+    async fn navigate(
+        state: &AppState,
+        session_id: uuid::Uuid,
+        url: String,
+    ) -> (String, Value, Option<uuid::Uuid>) {
         use swage_gateway::subscription::SubscriptionState;
         use swage_protocol::client::websocket::ServerEvent;
 
@@ -184,17 +550,26 @@ async fn browser_survives_settings_save_and_grant_update() {
         )
         .await
         .expect("browser turn");
-        std::iter::from_fn(|| events.try_recv().ok())
-            .find_map(|event| match event {
+        let mut approval = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                ServerEvent::ApprovalRequired {
+                    approval_id,
+                    subject: swage_protocol::client::question::QuestionSubject::Site { .. },
+                    ..
+                } => approval = Some(approval_id),
                 ServerEvent::ToolEnd {
                     tool,
                     status,
                     result,
                     ..
-                } if tool == "browser_navigate" => Some((status, result)),
-                _ => None,
-            })
-            .expect("recorded browser_navigate result")
+                } if tool == "browser_navigate" => {
+                    return (status, result, approval);
+                }
+                _ => {}
+            }
+        }
+        panic!("no recorded browser_navigate result");
     }
     fn profile_pids(root: &Path) -> Vec<u32> {
         let arg = format!(
@@ -214,22 +589,54 @@ async fn browser_survives_settings_save_and_grant_update() {
             })
             .collect()
     }
-    let (status, initial) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
+    let (status, initially_blocked, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    assert_eq!(status, "error", "{initially_blocked}");
+    assert!(
+        initially_blocked.to_string().contains("Blocked private"),
+        "{initially_blocked}"
+    );
+    let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
+    tools.as_object_mut().unwrap().remove("require_approval");
+    tools["browser"]["allow_hosts"] = json!([fixture.host()]);
+    request.runtime.tools = Some(serde_json::from_value(tools).unwrap());
+    request.runtime.hitl = Some(swage_config::HitlConfig {
+        site: Some(swage_config::model::QuestionTimerConfig {
+            timeout: Some(1),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Reject),
+        }),
+        ..Default::default()
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::put("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: swage_protocol::client::settings::SettingsResponse =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(!response.restart_required);
+
+    let (status, initial, _) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
     assert_eq!(status, "success", "{initial}");
     let pids = profile_pids(temp.path());
-    struct ProfileOwnerCleanup(Vec<u32>);
-    impl Drop for ProfileOwnerCleanup {
+    struct ProfileOwnerCleanup<'a>(&'a Path);
+    impl Drop for ProfileOwnerCleanup<'_> {
         fn drop(&mut self) {
-            for pid in &self.0 {
+            for pid in profile_pids(self.0) {
                 let _ = std::process::Command::new("kill")
                     .arg(pid.to_string())
                     .status();
             }
         }
     }
-    let _cleanup = ProfileOwnerCleanup(pids.clone());
+    let _cleanup = ProfileOwnerCleanup(temp.path());
     assert_eq!(pids.len(), 1, "one browser owns the profile");
-    let (status, before) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    let (status, before, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "success", "{before}");
     assert!(
         before["output"]
@@ -242,7 +649,7 @@ async fn browser_survives_settings_save_and_grant_update() {
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("settings save");
-    let (status, after) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    let (status, after, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "success", "{after}");
     assert!(
         after["output"]
@@ -266,7 +673,7 @@ async fn browser_survives_settings_save_and_grant_update() {
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("remove navigation grant");
-    let (status, denied) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    let (status, denied, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "error", "{denied}");
     assert!(denied.to_string().contains("not permitted"), "{denied}");
 
@@ -278,10 +685,10 @@ async fn browser_survives_settings_save_and_grant_update() {
         .permissions
         .allow
         .push("browser_navigate".into());
-    swage_gateway::settings::save_settings(&state, request)
+    swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("restore navigation grant");
-    let (status, restored) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    let (status, restored, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "success", "{restored}");
     assert!(
         restored["output"]
@@ -294,6 +701,55 @@ async fn browser_survives_settings_save_and_grant_update() {
         pids,
         "grant update replaced the profile owner"
     );
+
+    let old_host = state.browser_host_for_tests().await.unwrap();
+    request
+        .runtime
+        .tools
+        .as_mut()
+        .unwrap()
+        .browser
+        .process_idle_secs += 1;
+    swage_gateway::settings::save_settings(&state, request)
+        .await
+        .unwrap();
+    assert!(old_host.browser_pid_for_tests().await.is_none());
+    assert!(
+        profile_pids(temp.path()).is_empty(),
+        "retirement must reap Chromium before another launch"
+    );
+    let (status, reopened, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    assert_eq!(status, "success", "{reopened}");
+    assert_eq!(profile_pids(temp.path()).len(), 1);
+    let cross_site = CrossSiteFixture::spawn().await;
+    let (status, timed_out, question_id) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        navigate(&state, session_id, cross_site.url("/away")),
+    )
+    .await
+    .expect("the Site timer rejects the redirect without a reply");
+    assert_eq!(status, "error", "{timed_out}");
+    let question = swage_storage::store::ApprovalStore::get_approval(
+        &*state.storage,
+        question_id.expect("site approval event"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Expired);
+    let deadline = question.timeout_at.unwrap() - question.created_at;
+    assert!(
+        (900..=1000).contains(&deadline.num_milliseconds()),
+        "{deadline}"
+    );
+    assert_eq!(cross_site.landed(), 0);
+
+    state
+        .browser_host_for_tests()
+        .await
+        .unwrap()
+        .shutdown()
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -304,12 +760,12 @@ async fn real_browser_drives_fixture_and_persists_profile() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = BrowserHost::new(browser_config(&binary, temp.path(), fixture.host()));
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
 
     let form_url = fixture.url("/login");
     let first = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        host.navigate("session-a", &form_url),
+        host.turn("session-a").navigate(&form_url),
     )
     .await
     .expect("navigate login page timed out")
@@ -337,7 +793,8 @@ async fn real_browser_drives_fixture_and_persists_profile() {
     // targets from each action's returned snapshot, exactly as a model must.
     let (after_username, _) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        host.type_text("session-a", &username, "ben", true, false),
+        host.turn("session-a")
+            .type_text(&username, "ben", true, false),
     )
     .await
     .expect("type username timed out")
@@ -351,7 +808,8 @@ async fn real_browser_drives_fixture_and_persists_profile() {
         .clone();
     let (after_password, _) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        host.type_text("session-a", &password, "secret", true, false),
+        host.turn("session-a")
+            .type_text(&password, "secret", true, false),
     )
     .await
     .expect("type password timed out")
@@ -370,7 +828,7 @@ async fn real_browser_drives_fixture_and_persists_profile() {
     );
     let (after_submit, audit) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        host.click("session-a", &submit),
+        host.turn("session-a").click(&submit),
     )
     .await
     .expect("click submit timed out")
@@ -385,7 +843,7 @@ async fn real_browser_drives_fixture_and_persists_profile() {
 
     let same_process_whoami = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        host.navigate("session-a", &fixture.url("/whoami")),
+        host.turn("session-a").navigate(&fixture.url("/whoami")),
     )
     .await
     .expect("same-process whoami timed out")
@@ -398,9 +856,10 @@ async fn real_browser_drives_fixture_and_persists_profile() {
 
     host.shutdown().await;
 
-    let relaunched = BrowserHost::new(browser_config(&binary, temp.path(), fixture.host()));
+    let relaunched = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
     let whoami = relaunched
-        .navigate("session-b", &fixture.url("/whoami"))
+        .turn("session-b")
+        .navigate(&fixture.url("/whoami"))
         .await
         .expect("navigate whoami after restart");
     assert!(
@@ -522,10 +981,11 @@ async fn browser_reports_dynamic_stale_refs() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = BrowserHost::new(browser_config(&binary, temp.path(), fixture.host()));
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
 
     let login = host
-        .navigate("stale-session", &fixture.url("/login"))
+        .turn("stale-session")
+        .navigate(&fixture.url("/login"))
         .await
         .expect("navigate login");
     let old_ref = login
@@ -535,11 +995,13 @@ async fn browser_reports_dynamic_stale_refs() {
         .expect("password ref")
         .reference
         .clone();
-    host.navigate("stale-session", &fixture.url("/single-action"))
+    host.turn("stale-session")
+        .navigate(&fixture.url("/single-action"))
         .await
         .expect("navigate single action");
     let old_ref_error = host
-        .click("stale-session", &old_ref)
+        .turn("stale-session")
+        .click(&old_ref)
         .await
         .expect_err("old snapshot ref should be rejected");
     assert!(
@@ -548,7 +1010,8 @@ async fn browser_reports_dynamic_stale_refs() {
     );
 
     let mutating = host
-        .navigate("stale-session", &fixture.url("/mutate"))
+        .turn("stale-session")
+        .navigate(&fixture.url("/mutate"))
         .await
         .expect("navigate mutating page");
     let doomed_ref = mutating
@@ -560,7 +1023,8 @@ async fn browser_reports_dynamic_stale_refs() {
         .clone();
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     let gone_error = host
-        .click("stale-session", &doomed_ref)
+        .turn("stale-session")
+        .click(&doomed_ref)
         .await
         .expect_err("removed element should fail resolution");
     assert!(
@@ -580,9 +1044,10 @@ async fn browser_recovers_after_process_crash_with_lost_state_error() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = BrowserHost::new(browser_config(&binary, temp.path(), fixture.host()));
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
 
-    host.navigate("crash-session", &fixture.url("/login"))
+    host.turn("crash-session")
+        .navigate(&fixture.url("/login"))
         .await
         .expect("navigate before crash");
     let pid = host
@@ -595,7 +1060,8 @@ async fn browser_recovers_after_process_crash_with_lost_state_error() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     let crash_error = host
-        .navigate("crash-session", &fixture.url("/whoami"))
+        .turn("crash-session")
+        .navigate(&fixture.url("/whoami"))
         .await
         .expect_err("first call after browser crash should report lost state");
     assert!(
@@ -606,7 +1072,8 @@ async fn browser_recovers_after_process_crash_with_lost_state_error() {
     );
 
     let recovered = host
-        .navigate("crash-session", &fixture.url("/login"))
+        .turn("crash-session")
+        .navigate(&fixture.url("/login"))
         .await
         .expect("fresh navigate after crash should respawn browser");
     assert!(
@@ -635,7 +1102,6 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         BrowserScreenshotPolicy::default(),
     );
     browser_config.max_snapshot_bytes = 700;
-    let browser_host = BrowserHost::new(browser_config);
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let secret = SecretManager::new(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>)
         .create_secret(CreateSecretRequest {
@@ -655,11 +1121,9 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let (tx2, rx2) = tokio::sync::mpsc::channel(8);
     let (tx3, rx3) = tokio::sync::mpsc::channel(8);
     let provider = ChannelProvider::new("browser-channel-model", vec![rx1, rx2, rx3]);
-    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
-        swage_gateway::tool::browser::browser_tools(Arc::clone(&browser_host)),
-    );
-    let (router, addr) =
-        start_browser_tool_server(temp.path(), provider, dispatcher, Arc::clone(&storage)).await;
+    let (router, addr, browser_host) =
+        start_browser_tool_server(temp.path(), provider, browser_config, Arc::clone(&storage))
+            .await;
 
     let (_, body) = http(&router, "POST", "/api/conversations").await;
     let conv_id = body["id"].as_str().expect("conversation id").to_string();
@@ -813,11 +1277,12 @@ async fn ax_typed_field_stays_masked_when_snapshot_falls_back_to_dom() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = BrowserHost::new(browser_config(&binary, temp.path(), fixture.host()));
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
 
     let first = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        host.navigate("mask-session", &fixture.url("/fallback-mask")),
+        host.turn("mask-session")
+            .navigate(&fixture.url("/fallback-mask")),
     )
     .await
     .expect("navigate fallback mask page timed out")
@@ -834,17 +1299,13 @@ async fn ax_typed_field_stays_masked_when_snapshot_falls_back_to_dom() {
         first.output
     );
 
-    host.type_text(
-        "mask-session",
-        &token.reference,
-        "dom-fallback-secret",
-        true,
-        false,
-    )
-    .await
-    .expect("type token");
+    host.turn("mask-session")
+        .type_text(&token.reference, "dom-fallback-secret", true, false)
+        .await
+        .expect("type token");
     let fallback = host
-        .snapshot("mask-session")
+        .turn("mask-session")
+        .snapshot()
         .await
         .expect("fallback snapshot");
     assert!(
@@ -884,6 +1345,51 @@ fn browser_permission_bundles_split_read_from_actions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "hand-run live check against the public web; never run in CI"]
+async fn live_form_post_to_a_decided_site_keeps_its_body() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new().route(
+        "/form",
+        get(|| async {
+            Html(r#"<title>Form</title><main><form method="post" action="https://httpbingo.org/post"><input type="hidden" name="proof" value="preset-review"><button type="submit">Send</button></form></main>"#)
+        }),
+    );
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .expect("form fixture");
+    });
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let (asker, asked) = answer_sites(Ok(()));
+    let _hold = host.hold_sites("live-post", asker, true, unrestricted());
+    let form = host
+        .turn("live-post")
+        .navigate(&format!("http://127.0.0.1:{port}/form"))
+        .await
+        .unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+    let (after, _) = host
+        .turn("live-post")
+        .click(&send)
+        .await
+        .expect("click send");
+    println!("{}", after.output);
+    assert_eq!(asked.lock().unwrap()[0].0, "httpbingo.org");
+    assert!(after.output.contains("preset-review"), "{}", after.output);
+    host.shutdown().await;
+    shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "hand-run live smoke against the public web; never run in CI"]
 async fn live_smoke_public_site() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -891,13 +1397,14 @@ async fn live_smoke_public_site() {
         return;
     };
     let temp = TempDir::new().expect("tempdir");
-    let host = BrowserHost::new(browser_config(
+    let host = FixtureBrowser::new(browser_config(
         &binary,
         temp.path(),
         "example.com".to_string(),
     ));
     let snapshot = host
-        .navigate("live-smoke", "https://example.com/")
+        .turn("live-smoke")
+        .navigate("https://example.com/")
         .await
         .expect("navigate example.com");
     println!("{}", snapshot.output);
@@ -905,7 +1412,7 @@ async fn live_smoke_public_site() {
     host.shutdown().await;
 }
 
-fn browser_config(binary: &str, root: &std::path::Path, host: String) -> BrowserConfig {
+fn browser_config(binary: &str, root: &std::path::Path, host: String) -> BrowserToolConfig {
     browser_config_with_screenshots(binary, root, host, BrowserScreenshotPolicy::Off)
 }
 
@@ -914,23 +1421,45 @@ fn browser_config_with_screenshots(
     root: &std::path::Path,
     host: String,
     screenshots: BrowserScreenshotPolicy,
-) -> BrowserConfig {
-    let tool_config = BrowserToolConfig {
+) -> BrowserToolConfig {
+    BrowserToolConfig {
         binary_path: Some(isolated_browser_binary(binary, root)),
         page_idle_secs: 30,
         process_idle_secs: 30,
         max_snapshot_bytes: 40_000,
         screenshots,
         allow_hosts: vec![host],
-    };
-    BrowserConfig {
-        binary_path: tool_config.binary_path,
-        profile_root: root.join("profiles"),
-        page_idle: std::time::Duration::from_secs(tool_config.page_idle_secs),
-        process_idle: std::time::Duration::from_secs(tool_config.process_idle_secs),
-        max_snapshot_bytes: tool_config.max_snapshot_bytes,
-        screenshots: tool_config.screenshots,
-        allow_hosts: tool_config.allow_hosts,
+    }
+}
+
+struct FixtureBrowser {
+    host: Arc<BrowserHost>,
+    settings: BrowserToolConfig,
+}
+
+impl FixtureBrowser {
+    fn new(settings: BrowserToolConfig) -> Self {
+        let binary = settings
+            .binary_path
+            .as_deref()
+            .expect("fixture sets an isolated Chromium launcher");
+        let root = std::path::Path::new(binary)
+            .parent()
+            .expect("fixture launcher lives under the browser test root");
+        let host = BrowserHost::new(BrowserConfig::from_tool_config(&settings, root));
+        Self { host, settings }
+    }
+
+    fn turn(&self, session: &str) -> BrowserTurn {
+        BrowserTurn::new(self.host.clone(), session.into(), &self.settings)
+    }
+}
+
+impl std::ops::Deref for FixtureBrowser {
+    type Target = BrowserHost;
+
+    fn deref(&self) -> &Self::Target {
+        &self.host
     }
 }
 
@@ -1002,10 +1531,14 @@ fn which(binary: &str) -> Option<String> {
 async fn start_browser_tool_server(
     root: &std::path::Path,
     provider: impl LlmProvider + 'static,
-    dispatcher: swage_gateway::tool::ToolDispatcher,
+    browser: BrowserToolConfig,
     storage: Arc<SqliteStorage>,
-) -> (Router, SocketAddr) {
+) -> (Router, SocketAddr, Arc<BrowserHost>) {
     let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser;
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
+        swage_gateway::tool::browser::browser_tools(None),
+    );
     // Approval prompting defaults off; this attended-session journey asserts
     // the approval flow, so opt the typed-secret tool in explicitly.
     config.runtime.tools.permissions.require_approval =
@@ -1021,9 +1554,13 @@ async fn start_browser_tool_server(
         None,
         root.to_path_buf(),
     );
+    let browser = state
+        .browser_host_for_tests()
+        .await
+        .expect("the fixture gateway owns a browser host");
     let router = build_router(state);
     let (addr, _server) = start_live_server(router.clone()).await;
-    (router, addr)
+    (router, addr, browser)
 }
 
 async fn http(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {

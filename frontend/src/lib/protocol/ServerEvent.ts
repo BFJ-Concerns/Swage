@@ -120,7 +120,7 @@ timeout_at?: string | null,
 /**
  * Policy applied on expiry: `"reject"` or `"interrupt"`.
  */
-timeout_policy: string, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef }) | { "type": "approval_confirmed",
+timeout_policy: string, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string }) | { "type": "approval_confirmed",
 /**
  * Identifier of the resolved approval request.
  */

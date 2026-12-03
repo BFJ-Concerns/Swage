@@ -161,7 +161,10 @@ const KNOWN_SECTIONS: &[&str] = &[
 
 /// Top-level scalar keys (i.e. fields that live above any [section] header).
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
-const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[("dangerously_skip_permissions", "boolean")];
+const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[
+    ("dangerously_skip_permissions", "boolean"),
+    ("permission_preset", "string"),
+];
 
 /// Valid field names for each known section.
 fn known_fields_for(section: &str) -> &'static [&'static str] {
@@ -991,7 +994,9 @@ fn validate_toml_at_level(
         }
     }
 
-    problems.extend(validate_catalog_references(&table, file_path));
+    if *level == HierarchyLevel::Global {
+        problems.extend(validate_catalog_references(&table, file_path));
+    }
 
     problems
 }
@@ -1053,16 +1058,28 @@ struct InstallOnlySetting {
     is_set: fn(&PartialConfig) -> bool,
 }
 
-const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
-    field: "sandbox.environment_passthrough",
-    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
-    is_set: |partial| {
-        partial
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[
+    InstallOnlySetting {
+        field: "sandbox.environment_passthrough",
+        why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
+        is_set: |partial| {
+            partial
+                .sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+        },
     },
-}];
+    InstallOnlySetting {
+        field: "server.access",
+        why: "the access gate admits clients before they choose a topic or agent",
+        is_set: |partial| {
+            partial
+                .server
+                .as_ref()
+                .is_some_and(|server| server.access.is_some())
+        },
+    },
+];
 
 /// A problem for each install-only setting a topic's or an agent's file sets.
 fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
@@ -1315,9 +1332,9 @@ model_id = "claude-sonnet-4-20250514"
         let problems = validate_toml_string(unsupported, &path("config.toml"));
         assert!(
             problems.iter().any(|problem| {
-                problem.field_path.as_deref() == Some("tools.search.provider_type")
+                problem.field_path.as_deref() == Some("tools")
                     && matches!(&problem.kind, ConfigProblemKind::SemanticError { message }
-                    if message.contains("brave") && message.contains("searxng"))
+                    if message.contains("search.provider_type") && message.contains("brave") && message.contains("searxng"))
             }),
             "unsupported provider must name the accepted set: {problems:?}"
         );
@@ -1961,6 +1978,14 @@ allowed_fields = ["user"]
             )
             .is_empty()
         );
+        let parsed = parse_and_validate("[hitl.site]\ntimeout = 5", &path("config.toml"))
+            .expect("the loader accepts a Site timer");
+        let timer = crate::merge::resolve(parsed)
+            .runtime
+            .hitl
+            .site
+            .expect("the resolved settings contain the Site timer");
+        assert_eq!(timer.timeout, Some(5));
     }
 
     #[test]
@@ -1986,7 +2011,6 @@ allowed_fields = ["user"]
                 "{toml} must be refused, as the loader refuses it"
             );
         }
-        assert!(parse_and_validate("[hitl.site]\ntimeout = 5", &path("config.toml")).is_err());
     }
 
     #[test]

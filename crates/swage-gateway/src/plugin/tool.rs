@@ -162,7 +162,8 @@ impl Tool for PluginTool {
                     call_id.clone(),
                     serialise_tool_context(ctx),
                 )
-                .with_app_state(gateway_ctx.app_state().cloned()),
+                .with_app_state(gateway_ctx.app_state().cloned())
+                .with_questions(ctx.questions()),
             )
         } else {
             None
@@ -362,6 +363,26 @@ mod tests {
     /// applies to it, and another plugin's tool is refused before dispatch.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plugin_call_through_the_session_dispatcher_meets_the_session_gates() {
+        use swage_protocol::client::{
+            permission::PermissionPreset,
+            question::{AnswerScope, QuestionSubject},
+        };
+        use swage_tool::{
+            question::{AskQuestion, QuestionError, ToolQuestion},
+            session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy},
+        };
+
+        #[derive(Default)]
+        struct Answers(std::sync::Mutex<Vec<QuestionSubject>>);
+
+        #[async_trait]
+        impl AskQuestion for Answers {
+            async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+                self.0.lock().unwrap().push(question.subject);
+                Ok(AnswerScope::Once)
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let (session_id, turn_id) = turn_in_a_session(&storage).await;
@@ -462,6 +483,16 @@ mod tests {
                 Arc::new(LeakDetector::default()),
                 false,
             )
+            .with_call_policy(TurnCallPolicy {
+                session: SessionPolicy {
+                    preset: PermissionPreset::Workspace,
+                    sandbox_enabled: false,
+                    skip_questions: false,
+                    allow_unanswered_unattended: false,
+                },
+                attendance: TurnAttendance::Attended,
+                sandboxed: false,
+            })
             .with_execution_strategy(Arc::new(GatewayExecutionStrategy::new(
                 None,
                 ws_tx.clone(),
@@ -484,11 +515,25 @@ mod tests {
         ctx.call_id = Some("call-probe".into());
         ctx.turn_id = Some(turn_id);
 
+        let answers = Arc::new(Answers::default());
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &ctx,
+            tokio::sync::mpsc::unbounded_channel().0,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+        )
+        .with_questions(Some(Arc::clone(&answers) as Arc<dyn AskQuestion>));
+
         let result = turn_strategy
             .execute(&probe, "probe", &serde_json::json!({}), &ctx)
             .await
             .expect("the plugin's call is served");
         assert_eq!(result["ran"], serde_json::json!({ "ran": "probe_shell" }));
+        assert_eq!(
+            *answers.0.lock().unwrap(),
+            [QuestionSubject::ToolCall {
+                tool: "probe_shell".into(),
+            }]
+        );
         let denied = result["denied"]
             .as_str()
             .expect("the denied call is a catchable error");

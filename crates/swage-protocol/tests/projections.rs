@@ -71,6 +71,9 @@ fn typescript_bindings_are_regenerated() {
     client::host::HostSandboxResponse::export_all(&cfg).expect("export host sandbox");
     client::question::RememberedAnswerListResponse::export_all(&cfg)
         .expect("export remembered answers");
+    client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
+        .expect("export preset switch");
+    client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
     client::topic::CreateTopicRequest::export_all(&cfg).expect("export create topic");

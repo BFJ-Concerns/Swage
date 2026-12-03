@@ -170,6 +170,20 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         workspace_id: Option<Uuid>,
     ) -> Result<Session, StorageError>;
+    /// Keep the preset the session runs under: the default it started with,
+    /// or the one the person switched it to.
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError>;
+    /// Give the session `preset` only where it has none yet, in one write,
+    /// and return the session as stored: a preset set meanwhile stands.
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
         id: Uuid,
@@ -1108,6 +1122,23 @@ pub trait ApprovalStore: Send + Sync {
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
 
+    /// Reconcile a session-owned question with its stored deadline for a
+    /// pending view or a timer wake. An answer checks again inside the
+    /// transaction that applies it.
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
+
+    /// Settle a session question and apply its authorised changes together, if in time.
+    async fn decide_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
+
     /// List all pending approval requests for a specific agent.
     ///
     /// Used by the agent runtime to check which of its own turns are
@@ -1178,8 +1209,8 @@ pub trait ApprovalStore: Send + Sync {
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
 
     /// Stop remembering an answer, so that what it allowed is asked about
-    /// again. Returns whether an answer was kept under `id`.
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// again. Returns the deleted answer so callers can refresh its scope.
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError>;
 }
 
 /// Persistent mailbox for inter-agent messages.
@@ -1248,12 +1279,10 @@ pub trait AgentMessageStore: Send + Sync {
         correlation_id: Uuid,
     ) -> Result<Vec<AgentMessage>, StorageError>;
 
-    /// Expire pending messages older than `max_age`, transitioning them to
-    /// Failed with reason "delivery timeout". Returns the count of expired messages.
-    async fn expire_stale_messages(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Result<u64, StorageError>;
+    /// Fail each pending message whose recorded deadline has arrived with
+    /// reason "delivery timeout". Sweeps and restart recovery use this same
+    /// transition. Returns the number of rows that changed state.
+    async fn expire_due_messages(&self) -> Result<u64, StorageError>;
 }
 
 /// Durable schedule and run storage.
@@ -2073,6 +2102,20 @@ mod tests {
             &self,
             _: Uuid,
             _: Option<Uuid>,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn set_session_permission_preset(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::permission::PermissionPreset,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn initialise_session_permission_preset(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::permission::PermissionPreset,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
@@ -3205,6 +3248,23 @@ mod tests {
 
     #[async_trait]
     impl ApprovalStore for StubStorage {
+        async fn decide_session_question(
+            &self,
+            _session_id: Uuid,
+            _id: Uuid,
+            _decision: crate::model::SessionQuestionDecision,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            unimplemented!("session decisions require SQLite in these tests")
+        }
+
+        async fn refresh_session_question(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            Ok(crate::model::SessionQuestionResult::Closed)
+        }
+
         async fn create_approval(
             &self,
             _: NewApprovalRequest,
@@ -3261,7 +3321,7 @@ mod tests {
         ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
             unimplemented!()
         }
-        async fn forget_answer(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn forget_answer(&self, _: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
             unimplemented!()
         }
     }
@@ -3366,7 +3426,7 @@ mod tests {
         async fn list_by_correlation(&self, _: Uuid) -> Result<Vec<AgentMessage>, StorageError> {
             unimplemented!()
         }
-        async fn expire_stale_messages(&self, _: std::time::Duration) -> Result<u64, StorageError> {
+        async fn expire_due_messages(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
     }

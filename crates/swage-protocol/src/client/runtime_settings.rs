@@ -17,9 +17,8 @@ use save::{GeneralSettingsSave, declare_section};
 pub use tool_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PartialBrowserToolConfig,
     PartialPythonExecuteToolConfig, PartialSearchProviderConfig, PartialToolPermissionConfig,
-    PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy,
-    SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
-    default_high_risk_tool_approvals, unsupported_search_provider_message,
+    PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy, SearchBackend,
+    SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
 };
 
 use super::settings::{
@@ -544,8 +543,12 @@ runtime_settings! {
         tool_call: Option<QuestionTimerConfig> = None,
         /// The timer for a question about a location outside the granted ones.
         location: Option<QuestionTimerConfig> = None,
+        /// The timer for a question about an unfamiliar site.
+        site: Option<QuestionTimerConfig> = None,
         /// The timer for the question whether to run without the sandbox.
         unsandboxed: Option<QuestionTimerConfig> = None,
+        /// The timer for switching to unrestricted.
+        unrestricted: Option<QuestionTimerConfig> = None,
     }
 
     /// Messaging between agents: what a delegation carries and how long a

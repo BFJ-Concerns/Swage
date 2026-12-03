@@ -25,7 +25,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   const reading: SecuritySettingsResponse = {
     available_tools: ["shell", "file_write"],
     scope: topic ? { kind: "topic", topic_id: "topic-1" } : { kind: "install" },
-    effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "warn", require_approval: ["shell", "file_write"] },
+    effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "warn", require_approval: ["shell", "file_write"] },
     overrides: { sandbox_enabled: true, access_gate: topic ? undefined : "warn", require_approval: ["shell", "file_write"] },
     relaxed: [],
   };
@@ -71,7 +71,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
 it("sends explicit null only for controls changed to inherit", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
     available_tools: [], scope: { kind: "install" },
-    effective: { sandbox_enabled: false, sandbox_network: "open" as const, access_gate: "off", require_approval: [] },
+    effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: false, sandbox_network: "open" as const, access_gate: "off", require_approval: [] },
     overrides: { sandbox_enabled: false, access_gate: "off", require_approval: [] }, relaxed: [],
   });
   component = mount(SecuritySettingsPanel, { target: document.body });
@@ -84,13 +84,14 @@ it("sends explicit null only for controls changed to inherit", async () => {
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
     sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
+    permission_preset: null,
   });
 });
 
 it("confines the sandbox network for the install", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
     available_tools: [], scope: { kind: "install" },
-    effective: { sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
     overrides: {}, relaxed: [],
   });
   component = mount(SecuritySettingsPanel, { target: document.body });
@@ -107,7 +108,7 @@ it("follows the install's sandbox saved elsewhere on the page", async () => {
   const reading = (enabled: boolean): SecuritySettingsResponse => ({
     available_tools: ["shell"],
     scope: { kind: "install" },
-    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: enabled ? {} : { sandbox_enabled: false },
     relaxed: [],
   });
@@ -126,7 +127,7 @@ it("reloads a topic's checks once for a save made elsewhere, and only then", asy
   const reading = (): SecuritySettingsResponse => ({
     available_tools: ["shell"],
     scope: { kind: "topic", topic_id: "topic-1" },
-    effective: { sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: {},
     relaxed: [],
   });
@@ -146,7 +147,7 @@ function installReading(enabled: boolean): SecuritySettingsResponse {
   return {
     available_tools: ["shell"],
     scope: { kind: "install" },
-    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: enabled ? {} : { sandbox_enabled: false },
     relaxed: [],
   };

@@ -202,6 +202,8 @@ async fn a_delegated_completion_notice_is_the_delegations_and_only_typed_prompts
     // in the parent agent's mailbox for the parent's next turn.
     router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "researcher".into(),
             recipient_agent_id: parent_agent,
             kind: MessageKind::Result,

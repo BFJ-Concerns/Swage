@@ -253,6 +253,15 @@ async fn changed(
 
 #[async_trait]
 impl Tool for AgentDefinitionTool {
+    fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
+        use swage_tool::session_policy::CallEffect;
+        if params.get("action").and_then(Value::as_str) == Some("list") {
+            CallEffect::Observe
+        } else {
+            CallEffect::Act
+        }
+    }
+
     fn name(&self) -> &str {
         NAME
     }

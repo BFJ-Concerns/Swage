@@ -364,6 +364,10 @@ pub struct Session {
     /// surfaces or queued continuations changes, and the next turn on the
     /// session clears it.
     pub archived_at: Option<DateTime<Utc>>,
+    /// The permission preset the session runs under, kept when it is first
+    /// resolved from its scope's default and when the person switches it.
+    /// `None` until then.
+    pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -2032,18 +2036,37 @@ impl FromStr for ApprovalState {
     }
 }
 
+/// What a transaction found when it took a pending session question for
+/// observation or decision. Only the writer of `ExpiredNow` announces expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionQuestionResult<T> {
+    InTime(T),
+    ExpiredNow,
+    /// Already settled, absent, or owned by someone else.
+    Closed,
+}
+
+pub enum SessionQuestionDecision {
+    Reject {
+        reason: Option<String>,
+    },
+    AllowPreset {
+        preset: swage_protocol::client::permission::PermissionPreset,
+        remember: Option<swage_protocol::client::question::RememberedAnswer>,
+        reason: Option<String>,
+    },
+}
+
 /// A persisted question to the person — one row in the `approval_requests`
 /// table.
 ///
-/// Created when an agent turn, or a plugin's control acting on a stored
-/// reply, reaches a gate. A turn is suspended in
-/// `TurnState::AwaitingApproval` until this record reaches a terminal state
-/// (Approved / Rejected / Expired); a reply action waits on it without one.
+/// The owner identifies what an answer resumes or changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: Uuid,
-    /// What is waiting for the answer.
     pub owner: QuestionOwner,
+    /// Resolved from the owner. Absent for a row whose parent was lost.
+    pub session_id: Option<Uuid>,
     /// Agent that triggered the gate.
     pub agent_id: String,
     /// What the person is asked to allow. Its kind, the answers it offers
@@ -2120,6 +2143,11 @@ pub struct StoredRememberedAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
     pub id: Uuid,
+    /// Topic of the send, retained so a correlated reply can use the same topic.
+    pub topic_id: Option<Uuid>,
+    /// UTC delivery deadline in Unix milliseconds. Only an ephemeral Notify
+    /// returned directly by the router has no deadline.
+    pub expires_at_ms: Option<i64>,
     /// The agent that originated this message.
     pub sender_agent_id: String,
     /// The intended recipient agent.
@@ -2147,6 +2175,14 @@ pub struct AgentMessage {
 /// the fields they control.
 #[derive(Debug, Clone)]
 pub struct NewAgentMessage {
+    /// A Result or Cancel belongs to its delegate's recorded topic, including
+    /// during restart recovery. A turn sends in its session topic. A direct
+    /// send without either uses the request topic, or the Global and Agent
+    /// layers alone when absent. An explicit topic must agree with the owner.
+    pub topic_id: Option<Uuid>,
+    /// The sending agent's effective communication.message_ttl_secs in that
+    /// scope. Each durable send starts its own lifetime when enqueued.
+    pub lifetime_secs: u64,
     pub sender_agent_id: String,
     pub recipient_agent_id: String,
     pub kind: swage_core::MessageKind,
@@ -2156,6 +2192,18 @@ pub struct NewAgentMessage {
 }
 
 impl NewAgentMessage {
+    /// Stamp the deadline from the same clock reading used for creation.
+    pub fn expires_at_ms(&self, created_at: DateTime<Utc>) -> Result<i64, StorageError> {
+        self.lifetime_secs
+            .checked_mul(1000)
+            .and_then(|ms| created_at.timestamp_millis().checked_add_unsigned(ms))
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation(
+                    "message lifetime exceeds the supported deadline".into(),
+                )
+            })
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
         match self.kind {
             swage_core::MessageKind::Result | swage_core::MessageKind::Cancel => {
@@ -3598,6 +3646,8 @@ mod tests {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let msg = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
@@ -3619,6 +3669,8 @@ mod tests {
         use swage_core::{MessageKind, MessageStatus};
         let now = Utc::now();
         let msg = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "a".to_string(),
             recipient_agent_id: "b".to_string(),
@@ -3645,6 +3697,8 @@ mod tests {
         let sender = Uuid::new_v4();
         let _ = sender; // correlation_id is Option<Uuid>, not necessarily sender
         let nm = NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Cancel,

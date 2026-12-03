@@ -216,7 +216,7 @@ describe("createConversation", () => {
     await store.refreshConversations!();
     expect(store.conversations).toEqual([recorded]);
 
-    finishCreation({ ...makeDetail(recorded.id), topic_id: "proj-1" });
+    finishCreation({ permission_preset: "workspace",  ...makeDetail(recorded.id), topic_id: "proj-1" });
     await creating;
     expect(store.conversations).toEqual([recorded]);
     expect(store.activeConversation?.id).toBe(recorded.id);
@@ -229,6 +229,7 @@ describe("createConversation", () => {
       agent_id: "gateway",
       agent_display_name: "Swage default",
       topic_id: "default",
+      permission_preset: "workspace" as const,
       created_at: "2026-01-05T00:00:00Z",
       last_activity: "2026-01-05T00:00:00Z",
     };
@@ -256,7 +257,7 @@ describe("createConversation", () => {
     ]);
     await store.loadConversations("proj-1");
 
-    vi.mocked(api.createConversation).mockResolvedValueOnce({
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -272,7 +273,7 @@ describe("createConversation", () => {
 
   it("threads the selected agent and effort to the creation API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -758,7 +759,7 @@ describe("loadConversations (topic-scoped)", () => {
 describe("createConversation (topic-scoped)", () => {
   it("passes the topicId through to the API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",

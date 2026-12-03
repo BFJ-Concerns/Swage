@@ -30,7 +30,7 @@
   function metadataText(presetId: string): string {
     if (presetId in metadataDrafts) return metadataDrafts[presetId];
     const metadata = settings.generation_presets[presetId]?.metadata;
-    return metadata == null ? "" : JSON.stringify(metadata, null, 2);
+    return metadata === undefined ? "" : JSON.stringify(metadata, null, 2);
   }
   // Metadata is any JSON value, passed through to the provider as written;
   // empty text clears it. Text that does not parse stays a draft.
@@ -47,7 +47,8 @@
       metadataDrafts = { ...metadataDrafts, [presetId]: text };
       return;
     }
-    settings.generation_presets[presetId].metadata = text.trim() ? JSON.parse(text) : null;
+    if (text.trim()) settings.generation_presets[presetId].metadata = JSON.parse(text);
+    else delete settings.generation_presets[presetId].metadata;
     const { [presetId]: _dropped, ...rest } = metadataDrafts;
     metadataDrafts = rest;
     changed();
