@@ -686,6 +686,7 @@ describe("App", () => {
     expect(client.connect).toHaveBeenCalledWith(destination.id);
 
     finishCreation({
+      permission_preset: "workspace",
       id: "superseded",
       topic_id: topic.id,
       agent_id: "gateway",
