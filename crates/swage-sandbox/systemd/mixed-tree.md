@@ -54,6 +54,28 @@ without stable backing names or complete alias information must withhold the
 affected object or refuse the placement. A one-time scan of a concurrently
 writable host tree cannot establish these conditions.
 
+## Registering an installation-managed project
+
+Use a backing filesystem whose only ordinary writable entrance is the
+operator mount. Put the raw tree under a root-owned 0700 parent and give
+its files their ordinary operator ownership. The visible directory is an
+empty mountpoint. The supervisor mounts the operator view before starting
+the gateway.
+
+```toml
+[[managed_exports]]
+visible = "/srv/project"
+backing = "/srv/swage-private/project"
+operator_only = ["/srv/project/operator"]
+```
+
+Each operator-only entry exists when the export starts. The supervisor
+reserves the entry and the directories leading to it. Read-only grants
+come from the placement request. Direct exports and managed backings use
+separate filesystems, so a direct mount cannot supply an alternate route
+to a managed object. The supervisor refuses a view whose grants would
+overlap a fixed runtime path or exceed a registered export.
+
 ## Worked layout
 
 All entries below live on one host filesystem. The effective grant covers

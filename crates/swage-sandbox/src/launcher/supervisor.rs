@@ -26,14 +26,14 @@ mod worker;
 
 use network::OpenNetworkLease;
 pub use network::{OpenToolNetwork, ToolSubnets};
-pub use view::{RegisteredExport, RegisteredView, WorkerIdMap};
+pub use view::{ManagedExport, PlacementExports, RegisteredExport, RegisteredView, WorkerIdMap};
 use worker::WorkerProcess;
 pub use worker::{ToolUnit, start_tool_unit};
 
 /// Installation-owned inputs for a worker whose grants are independent
 /// registered exports.
 pub struct RegisteredToolWorker {
-    pub exports: Vec<RegisteredExport>,
+    pub exports: PlacementExports,
     pub runtime: PathBuf,
     pub plugins: PathBuf,
     pub ids: WorkerIdMap,

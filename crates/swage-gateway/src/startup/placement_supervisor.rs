@@ -13,8 +13,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use swage_protocol::client::question::LocationAccess;
 use swage_sandbox::launcher::supervisor::{
-    GatewayGeneration, OpenToolNetwork, RegisteredExport, RegisteredToolWorker, ToolSubnets,
-    WorkerIdMap,
+    GatewayGeneration, ManagedExport, OpenToolNetwork, PlacementExports, RegisteredExport,
+    RegisteredToolWorker, ToolSubnets, WorkerIdMap,
 };
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -33,6 +33,8 @@ struct Installation {
     tool_gid: u32,
     tool_runtime: PathBuf,
     exports: Vec<Export>,
+    #[serde(default)]
+    managed_exports: Vec<ManagedExportConfig>,
     uplink: Option<Uplink>,
     #[serde(default)]
     control_aliases: Vec<IpAddr>,
@@ -44,6 +46,15 @@ struct Export {
     visible: PathBuf,
     backing: PathBuf,
     access: LocationAccess,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedExportConfig {
+    visible: PathBuf,
+    backing: PathBuf,
+    #[serde(default)]
+    operator_only: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -77,10 +88,9 @@ pub async fn run(config: &Path) -> io::Result<()> {
     let mut config_text = String::new();
     owned_file(config)?.read_to_string(&mut config_text)?;
     let installation: Installation = toml::from_str(&config_text).map_err(io::Error::other)?;
-    let tools = Arc::new(installation.tool_worker()?);
-
     let directory = prepare_directory()?;
     let _lock = lock_directory(directory)?;
+    let tools = Arc::new(installation.tool_worker()?);
     let (origins, origin_path) = Endpoint::bind(directory, "supervisor.sock", &installation)?;
     let (placements, placement_path) = Endpoint::bind(directory, "placement.sock", &installation)?;
     let excluded = installation
@@ -164,7 +174,13 @@ impl Installation {
         {
             return Err(refused("the installation paths must be absolute"));
         }
-        let exports = self
+        let ids = WorkerIdMap {
+            operator_uid: self.operator_uid,
+            operator_gid: self.operator_gid,
+            tool_uid: self.tool_uid,
+            tool_gid: self.tool_gid,
+        };
+        let registered = self
             .exports
             .iter()
             .map(|export| {
@@ -175,6 +191,42 @@ impl Installation {
                 RegisteredExport::new(export.visible.clone(), backing, export.access)
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let mut managed = Vec::new();
+        for (index, export) in self.managed_exports.iter().enumerate() {
+            let backing = export.backing.canonicalize()?;
+            let metadata = fs::metadata(&backing)?;
+            // Keep raw registered views away from the filesystem that holds
+            // a managed backing tree, including through alternate mounts.
+            for raw in &self.exports {
+                if fs::metadata(&raw.backing)?.dev() == metadata.dev()
+                    || export.visible.starts_with(&raw.visible)
+                    || raw.visible.starts_with(&export.visible)
+                {
+                    return Err(refused("a raw export overlaps a managed filesystem"));
+                }
+            }
+            for other in &self.managed_exports[..index] {
+                let other_backing = other.backing.canonicalize()?;
+                if fs::metadata(&other_backing)?.dev() == metadata.dev()
+                    || export.visible.starts_with(&other.visible)
+                    || other.visible.starts_with(&export.visible)
+                {
+                    return Err(refused(
+                        "managed exports must have independent backing filesystems and mountpoints",
+                    ));
+                }
+            }
+            managed.push(ManagedExport::mount(
+                &backing,
+                export.visible.clone(),
+                &export.operator_only,
+                ids,
+            )?);
+        }
+        let exports = PlacementExports {
+            registered,
+            managed,
+        };
         let open_network = self
             .uplink
             .as_ref()
@@ -198,12 +250,7 @@ impl Installation {
             exports,
             runtime: self.tool_runtime.clone(),
             plugins: self.data_directory.join(crate::plugin::PLUGINS_DIR),
-            ids: WorkerIdMap {
-                operator_uid: self.operator_uid,
-                operator_gid: self.operator_gid,
-                tool_uid: self.tool_uid,
-                tool_gid: self.tool_gid,
-            },
+            ids,
             open_network,
         })
     }

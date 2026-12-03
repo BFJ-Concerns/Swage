@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink,
@@ -13,9 +13,12 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use swage_protocol::client::question::LocationAccess;
-use swage_protocol::sandbox::placement::PlacementRequest;
+use swage_protocol::sandbox::placement::{PlacementGrant, PlacementRequest};
 
 use crate::launcher::ToolPlacement;
+
+mod mixed;
+pub use mixed::ManagedExport;
 
 /// A root selected by the installation. The backing directory is a pinned
 /// export containing only grantable data, with private mount propagation.
@@ -46,6 +49,7 @@ impl RegisteredExport {
 }
 
 /// The numeric ownership map for this installation's project files.
+#[derive(Clone, Copy)]
 pub struct WorkerIdMap {
     pub operator_uid: u32,
     pub operator_gid: u32,
@@ -53,10 +57,17 @@ pub struct WorkerIdMap {
     pub tool_gid: u32,
 }
 
+#[derive(Default)]
+pub struct PlacementExports {
+    pub registered: Vec<RegisteredExport>,
+    pub managed: Vec<ManagedExport>,
+}
+
 /// A view and its namespace lease. Only release it after the tool unit stops.
 pub struct RegisteredView<Network> {
     directory: PathBuf,
     has_root_mount: bool,
+    managed: Vec<mixed::ManagedLease>,
     _network: Network,
 }
 
@@ -96,7 +107,7 @@ impl<Network> RegisteredView<Network> {
     pub fn prepare(
         placement: &ToolPlacement,
         request: &PlacementRequest,
-        exports: &[RegisteredExport],
+        exports: &PlacementExports,
         runtime: &Path,
         ids: &WorkerIdMap,
         namespace: &File,
@@ -116,7 +127,7 @@ impl<Network> RegisteredView<Network> {
     fn prepare_in(
         directory: PathBuf,
         request: &PlacementRequest,
-        exports: &[RegisteredExport],
+        exports: &PlacementExports,
         runtime: &Path,
         ids: &WorkerIdMap,
         namespace: &File,
@@ -124,9 +135,32 @@ impl<Network> RegisteredView<Network> {
     ) -> io::Result<Self> {
         validate_ids(ids)?;
         validate_namespace(namespace)?;
-        let plan = plan(request, exports)?;
+        validate_grants(request)?;
+        let mut direct = Vec::new();
+        let mut mediated = BTreeMap::<usize, Vec<PlacementGrant>>::new();
+        for grant in &request.grants {
+            if let Some(index) = exports
+                .managed
+                .iter()
+                .position(|export| grant.path.starts_with(&export.visible))
+            {
+                mediated.entry(index).or_default().push(grant.clone());
+            } else {
+                direct.push(grant.clone());
+            }
+        }
+        let plan = plan_direct(&direct, &exports.registered)?;
         let runtime_paths = runtime_entries(runtime)?;
-        for (_, path, _) in &plan {
+        let managed_paths = mediated
+            .keys()
+            .map(|index| worker_relative(&exports.managed[*index].visible));
+        for path in plan
+            .iter()
+            .map(|(_, path, _)| Ok(path.as_path()))
+            .chain(managed_paths)
+        {
+            let path = path?;
+            validate_mount_destination(path)?;
             if runtime_paths.iter().any(|entry| {
                 path.components()
                     .next()
@@ -135,6 +169,15 @@ impl<Network> RegisteredView<Network> {
                 return Err(refused(
                     "a workspace grant overlaps the installed worker runtime",
                 ));
+            }
+        }
+        for index in mediated.keys() {
+            let path = worker_relative(&exports.managed[*index].visible)?;
+            if plan
+                .iter()
+                .any(|(_, other, _)| path.starts_with(other) || other.starts_with(path))
+            {
+                return Err(refused("a direct grant overlaps a managed export"));
             }
         }
 
@@ -150,6 +193,7 @@ impl<Network> RegisteredView<Network> {
         let mut view = Self {
             directory,
             has_root_mount: false,
+            managed: Vec::new(),
             _network: network,
         };
         let root = view.directory.join("root");
@@ -164,7 +208,6 @@ impl<Network> RegisteredView<Network> {
         for directory in [
             "home",
             "home/tool",
-            "work",
             "tmp",
             "dev",
             "proc",
@@ -257,19 +300,42 @@ impl<Network> RegisteredView<Network> {
         fs::remove_dir(&staging)?;
         fs::remove_file(&staging_file)?;
 
+        let mut managed_work = false;
+        for (index, grants) in mediated {
+            let export = &exports.managed[index];
+            let staging = view.directory.join(format!("managed-{index}"));
+            fs::create_dir(&staging)?;
+            let lease = export.project_at(&staging, &grants)?;
+            let destination = root.join(worker_relative(&export.visible)?);
+            fs::create_dir_all(&destination)?;
+            let fd = lease.as_fd().as_raw_fd();
+            mount(
+                Path::new(&format!("/proc/{}/fd/{fd}", std::process::id())),
+                &destination,
+                &["--no-canonicalize", "--bind"],
+            )?;
+            view.managed.push(lease);
+            managed_work |= request.working_directory.starts_with(&export.visible);
+        }
+
         let relative = worker_relative(&request.working_directory)?;
         let work = pin_directory(&root, relative)?;
         if let Some(directory) = &request.settings.tool_output_directory {
             let output = worker_relative(directory)?;
             pin_directory(&root, output)?;
         }
-        // The complete tree and its mount flags travel together. In
-        // particular a read-only child must cover the same slot at /work.
-        mount(
-            &fd_path(&work),
-            &root.join("work"),
-            &["--no-canonicalize", "--rbind"],
-        )?;
+        if managed_work {
+            // A single mount gives both spellings the same rename domain.
+            symlink(&request.working_directory, root.join("work"))?;
+        } else {
+            // The complete tree and its mount flags travel together.
+            fs::create_dir(root.join("work"))?;
+            mount(
+                &fd_path(&work),
+                &root.join("work"),
+                &["--no-canonicalize", "--rbind"],
+            )?;
+        }
         let net = view.directory.join("net");
         File::create_new(&net)?;
         mount(&fd_path(namespace), &net, &["--no-canonicalize", "--bind"])?;
@@ -297,6 +363,7 @@ impl<Network> Drop for RegisteredView<Network> {
             tracing::error!(%error, "retaining placement after tool network unmount failed");
             return;
         }
+        self.managed.clear();
         if let Err(error) = fs::remove_dir_all(&self.directory) {
             tracing::warn!(%error, "could not remove the placement directory");
         }
@@ -355,31 +422,22 @@ fn attach_at(source: &Path, destination: &File) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn plan(
     request: &PlacementRequest,
     exports: &[RegisteredExport],
 ) -> io::Result<Vec<(File, PathBuf, LocationAccess)>> {
+    validate_grants(request)?;
+    plan_direct(&request.grants, exports)
+}
+
+fn plan_direct(
+    requested: &[PlacementGrant],
+    exports: &[RegisteredExport],
+) -> io::Result<Vec<(File, PathBuf, LocationAccess)>> {
     let mut grants = BTreeMap::<PathBuf, (File, LocationAccess, u64)>::new();
-    for grant in &request.grants {
+    for grant in requested {
         let path = worker_relative(&grant.path)?;
-        if path.as_os_str().is_empty()
-            || [
-                "work",
-                "tmp",
-                "dev",
-                "proc",
-                "sys",
-                "run",
-                "home/tool",
-                "usr",
-            ]
-            .iter()
-            .any(|reserved| path.starts_with(reserved) || Path::new(reserved).starts_with(path))
-        {
-            return Err(refused(
-                "a requested grant overlaps a reserved worker location",
-            ));
-        }
         let export = exports
             .iter()
             .filter(|export| grant.path.starts_with(&export.visible))
@@ -422,6 +480,21 @@ fn plan(
             return Err(refused("the placement repeats a location grant"));
         }
     }
+    Ok(grants
+        .into_iter()
+        .map(|(path, (backing, access, _))| (backing, path, access))
+        .collect())
+}
+
+fn validate_grants(request: &PlacementRequest) -> io::Result<()> {
+    let mut grants = BTreeMap::new();
+    for grant in &request.grants {
+        let path = worker_relative(&grant.path)?;
+        validate_mount_destination(path)?;
+        if grants.insert(path, grant.access).is_some() {
+            return Err(refused("the placement repeats a location grant"));
+        }
+    }
     let directory = worker_relative(&request.working_directory)?;
     if !grants.keys().any(|root| directory.starts_with(root)) {
         return Err(refused(
@@ -433,17 +506,36 @@ fn plan(
         let access = grants
             .iter()
             .rev()
-            .find_map(|(root, (_, access, _))| relative.starts_with(root).then_some(*access));
+            .find_map(|(root, access)| relative.starts_with(root).then_some(*access));
         if access != Some(LocationAccess::Write) {
             return Err(refused(
                 "the tool output directory requires a writable grant",
             ));
         }
     }
-    Ok(grants
-        .into_iter()
-        .map(|(path, (backing, access, _))| (backing, path, access))
-        .collect())
+    Ok(())
+}
+
+fn validate_mount_destination(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty()
+        || [
+            "work",
+            "tmp",
+            "dev",
+            "proc",
+            "sys",
+            "run",
+            "home/tool",
+            "usr",
+        ]
+        .iter()
+        .any(|reserved| path.starts_with(reserved) || Path::new(reserved).starts_with(path))
+    {
+        return Err(refused(
+            "a requested grant overlaps a reserved worker location",
+        ));
+    }
+    Ok(())
 }
 
 fn worker_relative(path: &Path) -> io::Result<&Path> {
@@ -499,11 +591,15 @@ fn pin_beneath(root: &File, relative: &Path) -> io::Result<File> {
 }
 
 fn open_beneath(root: &File, relative: &Path, directory: bool, extra: u64) -> io::Result<File> {
+    let flags = if directory { libc::O_DIRECTORY } else { 0 };
+    open_beneath_with(root, relative, flags, extra)
+}
+
+fn open_beneath_with(root: &File, relative: &Path, flags: i32, extra: u64) -> io::Result<File> {
     let path = CString::new(relative.as_os_str().as_bytes())?;
     // SAFETY: all integer fields of open_how accept zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    let directory_flag = if directory { libc::O_DIRECTORY } else { 0 };
-    how.flags = (libc::O_PATH | directory_flag | libc::O_CLOEXEC) as u64;
+    how.flags = (libc::O_PATH | flags | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | extra;
     // SAFETY: root is open and path and how are valid for the call.
     let fd = unsafe {
@@ -765,19 +861,22 @@ mod tests {
             tool_uid: 62001,
             tool_gid: 62001,
         };
-        let exports = [
-            RegisteredExport::new(
-                project.clone(),
-                File::open(&backing).unwrap(),
-                LocationAccess::Write,
-            )
-            .unwrap(),
-            export(&reference, LocationAccess::Read),
-            export(&auxiliary, LocationAccess::Read),
-        ];
+        let exports = PlacementExports {
+            registered: vec![
+                RegisteredExport::new(
+                    project.clone(),
+                    File::open(&backing).unwrap(),
+                    LocationAccess::Write,
+                )
+                .unwrap(),
+                export(&reference, LocationAccess::Read),
+                export(&auxiliary, LocationAccess::Read),
+            ],
+            managed: Vec::new(),
+        };
         let namespace = private_loopback().unwrap();
         let operator_grant = request(&protected, vec![grant(&protected, LocationAccess::Read)]);
-        assert!(plan(&operator_grant, &exports).is_err());
+        assert!(plan(&operator_grant, &exports.registered).is_err());
         for access in [LocationAccess::Read, LocationAccess::Write] {
             let directory = fixture.path().join("placement");
             let view = RegisteredView::prepare_in(
@@ -829,7 +928,7 @@ mod tests {
             ],
         );
         mixed.settings.tool_output_directory = Some(reference.clone());
-        assert!(plan(&mixed, &exports).is_err());
+        assert!(plan(&mixed, &exports.registered).is_err());
         mixed.settings.tool_output_directory = Some(project.clone());
         let view = RegisteredView::prepare_in(
             directory.clone(),
