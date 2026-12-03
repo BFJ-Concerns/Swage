@@ -20,6 +20,9 @@ import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
+import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
+
+vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
 
 const topic = {
   id: "topic-1",
@@ -163,6 +166,7 @@ describe("ambient channel control path", () => {
     window.localStorage.clear();
     window.localStorage.setItem("swage:active-topic", JSON.stringify(topic.id));
     vi.clearAllMocks();
+    installMockWebSocket();
   });
 
   afterEach(() => {
@@ -171,6 +175,8 @@ describe("ambient channel control path", () => {
       component = undefined;
     }
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     document.body.replaceChildren();
     window.history.replaceState({}, "", "/");
   });
@@ -547,17 +553,12 @@ describe("ambient channel control path", () => {
   }
 
   function openRunView(id: string) {
-    let listener: (event: ServerEvent) => void = () => {};
-    let reconnect: () => void = () => {};
-    const close = vi.fn();
-    vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
-      onSignal: (handler) => { listener = handler; },
-      onReconnect: (handler) => { reconnect = handler; },
-      close,
-    });
+    vi.useFakeTimers();
     window.history.replaceState({}, "", `/workflow-runs/${id}`);
     component = mount(App, { target: document.body });
-    return { signal: (event: ServerEvent) => listener(event), reconnect: () => reconnect(), close };
+    flushSync();
+    // Connect the shared signal socket while the shell is still initialising.
+    latestWs().simulateOpen();
   }
 
   it("refreshes an open run on its change signal and catches up on reconnect", async () => {
@@ -565,22 +566,26 @@ describe("ambient channel control path", () => {
       .mockImplementationOnce(async () => runResponse("live"))
       .mockImplementationOnce(async () => runResponse("live", "parked"))
       .mockImplementationOnce(async () => runResponse("live", "completed"));
-    const channel = openRunView("live");
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("running"));
+    openRunView("live");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("running");
 
-    channel.signal({ type: "workflow_run_updated", run_id: "another-run" });
-    vi.useFakeTimers();
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(fetch).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    const socket = latestWs();
+    socket.simulateMessage({ type: "workflow_run_updated", run_id: "another-run" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
 
-    channel.signal({ type: "workflow_run_updated", run_id: "live" });
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("parked"));
-    channel.reconnect();
-    await vi.waitFor(() => expect(document.querySelector(".ending-line")?.textContent).toBe("Returned"));
+    socket.simulateMessage({ type: "workflow_run_updated", run_id: "live" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("parked");
+
+    socket.simulateUnexpectedClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    const replacement = latestWs();
+    expect(replacement).not.toBe(socket);
+    replacement.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
@@ -589,54 +594,83 @@ describe("ambient channel control path", () => {
       .mockImplementationOnce(async () => runResponse("recovering"))
       .mockImplementationOnce(async () => new Response("Unavailable", { status: 503 }))
       .mockImplementationOnce(async () => runResponse("recovering", "completed"));
-    const channel = openRunView("recovering");
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("running"));
+    openRunView("recovering");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("running");
 
-    vi.useFakeTimers();
-    try {
-      channel.signal({ type: "workflow_run_updated", run_id: "recovering" });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(document.querySelector('.run [role="alert"]')?.textContent).toContain("Unavailable");
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(fetch).toHaveBeenCalledTimes(3);
-    } finally {
-      vi.useRealTimers();
-    }
+    latestWs().simulateMessage({ type: "workflow_run_updated", run_id: "recovering" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('.run [role="alert"]')?.textContent).toContain("Unavailable");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("rereads after a run signal received during an outstanding read", async () => {
-    let release!: (response: Response) => void;
+    const firstRead = Promise.withResolvers<Response>();
     const fetch = vi.spyOn(globalThis, "fetch")
-      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockReturnValueOnce(firstRead.promise)
       .mockImplementationOnce(async () => runResponse("in-flight", "cancelled"));
-    const channel = openRunView("in-flight");
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-    channel.signal({ type: "workflow_run_updated", run_id: "in-flight" });
-    channel.signal({ type: "lagged", dropped: 1 });
+    openRunView("in-flight");
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetch).toHaveBeenCalledTimes(1);
-    release(runResponse("in-flight"));
-    await vi.waitFor(() => expect(document.querySelector(".ending-line")?.textContent).toBe("Cancelled"));
+
+    const socket = latestWs();
+    socket.simulateMessage({ type: "workflow_run_updated", run_id: "in-flight" });
+    socket.simulateMessage({ type: "lagged", dropped: 1 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    firstRead.resolve(runResponse("in-flight"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".ending-line")?.textContent).toBe("Cancelled");
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("releases the run subscription and ignores a pending read when leaving the route", async () => {
-    let release!: (response: Response) => void;
+    const openChannel = workSurface.openSharedWorkSurfaceChannel;
+    const subscribe = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockImplementation(() => {
+      const subscription = openChannel();
+      vi.spyOn(subscription, "close");
+      return subscription;
+    });
+    const pendingRead = Promise.withResolvers<Response>();
+    let runSubscription: workSurface.WorkSurfaceChannel | undefined;
     const fetch = vi.spyOn(globalThis, "fetch")
-      .mockImplementationOnce(async () => runResponse("leaving"))
-      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }));
-    const channel = openRunView("leaving");
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("running"));
-    channel.signal({ type: "workflow_run_updated", run_id: "leaving" });
-    channel.signal({ type: "workflow_run_updated", run_id: "leaving" });
+      .mockImplementationOnce(async () => {
+        // The run view registers its subscription before starting its first GET.
+        runSubscription = subscribe.mock.results.at(-1)?.value;
+        return runResponse("leaving");
+      })
+      .mockReturnValueOnce(pendingRead.promise);
+    openRunView("leaving");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("running");
+    expect(runSubscription?.close).not.toHaveBeenCalled();
+
+    const update = { type: "workflow_run_updated", run_id: "leaving" };
+    const socket = latestWs();
+    socket.simulateMessage(update);
+    socket.simulateMessage(update);
+    expect(fetch).toHaveBeenCalledTimes(2);
+
     window.history.pushState({}, "", "/");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(document.querySelector(".workflow-run")).toBeNull());
-    expect(channel.close).toHaveBeenCalledOnce();
-    release(runResponse("leaving", "completed"));
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".workflow-run")).toBeNull();
+    expect(runSubscription?.close).toHaveBeenCalledOnce();
+    expect(socket.readyState).toBe(MockWebSocket.OPEN);
+
+    socket.simulateMessage(update);
+    pendingRead.resolve(runResponse("leaving", "completed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".workflow-run")).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(2);
+
+    await unmount(component!);
+    component = undefined;
+    expect(socket.readyState).toBe(MockWebSocket.CLOSED);
   });
 
   it.each([

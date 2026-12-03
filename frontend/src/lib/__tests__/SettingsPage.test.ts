@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buttonContaining } from "./fixtures/buttons";
 import { flushSync, mount, unmount } from "svelte";
 import { compile } from "svelte/compiler";
 import defaultModelSource from "../components/settings/ProviderDefaultModel.svelte?raw";
@@ -84,16 +85,6 @@ function buttonNamed(name: string): HTMLButtonElement {
     (candidate) => candidate.textContent?.trim() === name,
   );
   if (!button) throw new Error(`Button not found: ${name}\n${document.body.textContent ?? ""}`);
-  return button as HTMLButtonElement;
-}
-
-function buttonContaining(text: string): HTMLButtonElement {
-  const button = Array.from(document.querySelectorAll("button")).find((candidate) =>
-    candidate.textContent?.includes(text),
-  );
-  if (!button) {
-    throw new Error(`Button not found containing: ${text}\n${document.body.textContent ?? ""}`);
-  }
   return button as HTMLButtonElement;
 }
 
@@ -1676,11 +1667,12 @@ describe("SettingsPage", () => {
   });
 
   it("saves the session archive delay from the automation tab", async () => {
+    vi.useFakeTimers();
     component = mount(SettingsPage, {
       target: document.body,
       props: { tab: "automation", topicId: null },
     });
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
 
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
@@ -1689,18 +1681,19 @@ describe("SettingsPage", () => {
     expect(delay.value).toBe("7");
     delay.value = "14";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
+    await vi.advanceTimersByTimeAsync(700);
 
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.sessions).toEqual({ archive_after_days: 14, max_delegation_depth: 4 });
   });
 
   it("explains the archive delay range before editing", async () => {
+    vi.useFakeTimers();
     component = mount(SettingsPage, {
       target: document.body,
       props: { tab: "automation", topicId: null },
     });
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
 
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
@@ -1710,6 +1703,7 @@ describe("SettingsPage", () => {
   });
 
   it.each([0, -1, 2.5, 4000])("refuses archive delay %s without changing the saved value", async (days) => {
+    vi.useFakeTimers();
     // Only the save API can change this persisted snapshot; mounting or
     // reloading reads it without replacing it with the working draft.
     let persisted = structuredClone(emptySettings());
@@ -1723,7 +1717,7 @@ describe("SettingsPage", () => {
       target: document.body,
       props: { tab: "automation", topicId: null },
     });
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
 
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
@@ -1731,8 +1725,7 @@ describe("SettingsPage", () => {
     delay.value = String(days);
     delay.dispatchEvent(new Event("input", { bubbles: true }));
     // No blur: input alone triggers the real autosave timer.
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     expect(delay.value).toBe(String(days));
@@ -1747,32 +1740,31 @@ describe("SettingsPage", () => {
       target: document.body,
       props: { tab: "automation", topicId: null },
     });
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
     expect(document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )?.value).toBe("7");
   });
 
   it("announces the saved archive delay after correcting a refused draft", async () => {
+    vi.useFakeTimers();
     component = mount(SettingsPage, {
       target: document.body,
       props: { tab: "automation", topicId: null },
     });
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
 
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
     delay.value = "0";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    vi.mocked(settingsApi.saveSettings).mockClear();
+    await vi.advanceTimersByTimeAsync(700);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
 
     delay.value = "14";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].sessions)
@@ -1783,38 +1775,36 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.saveSettings).mockClear();
     delay.value = "1";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(700);
     expect(document.body.textContent).toContain("Archive delay saved as 1 day.");
   });
 
   it("saves voice edits after leaving an invalid archive draft", async () => {
+    vi.useFakeTimers();
     const tab = writable<"automation" | "voice">("automation");
     const currentTab = fromStore(tab);
     component = mount(SettingsPage, {
       target: document.body,
       props: { get tab() { return currentTab.current; }, topicId: null },
     });
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
 
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
     delay.value = "0";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(700);
 
     tab.set("voice");
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
     expect(document.querySelector('input[aria-label="Archive sessions after days"]')).toBeNull();
     const transcription = document.querySelector<HTMLInputElement>(
       'input[aria-label="Transcription model"]',
     )!;
     transcription.value = "whisper-1";
     transcription.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
       sessions: expect.objectContaining({ archive_after_days: 7 }),
@@ -1824,14 +1814,13 @@ describe("SettingsPage", () => {
     expect(document.querySelector('[role="alert"]')).toBeNull();
 
     tab.set("automation");
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(0);
     const correction = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
     correction.value = "14";
     correction.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitForSaveCall();
-    await flushUi();
+    await vi.advanceTimersByTimeAsync(700);
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].voice)
       .toEqual({ transcription_model: "whisper-1" });
     expect(document.querySelector('[role="alert"]')).toBeNull();

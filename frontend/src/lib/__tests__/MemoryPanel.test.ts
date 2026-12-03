@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { findButtonContaining } from "./fixtures/buttons";
 import { flushSync, mount, unmount } from "svelte";
 import MemoryPanel from "../components/MemoryPanel.svelte";
 import { writable, fromStore } from "svelte/store";
@@ -52,10 +53,6 @@ function gateway(options: {
   });
 }
 
-function buttonNamed(text: string): HTMLButtonElement | undefined {
-  return Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes(text));
-}
-
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((settle) => { resolve = settle; });
@@ -73,7 +70,7 @@ function enterInstruction(text: string, topicId?: string) {
     input.value = text;
     input.dispatchEvent(new Event("input"));
   });
-  flushSync(() => buttonNamed("Send to curator")!.click());
+  flushSync(() => findButtonContaining("Send to curator")!.click());
 }
 
 describe("MemoryPanel", () => {
@@ -110,7 +107,7 @@ describe("MemoryPanel", () => {
     expect(kitchen?.textContent).not.toContain("topic/conventions");
     expect(garden?.textContent).not.toContain("topic/stock");
 
-    flushSync(() => buttonNamed("topic/conventions")?.click());
+    flushSync(() => findButtonContaining("topic/conventions")?.click());
     await vi.waitFor(() =>
       expect(document.querySelector('[aria-label="Memory page topic/conventions"]')?.textContent)
         .toContain("Beds are labelled north to south."),
@@ -250,7 +247,7 @@ describe("MemoryPanel", () => {
       input!.value = "Beds run south to north now";
       input!.dispatchEvent(new Event("input"));
     });
-    flushSync(() => buttonNamed("Send to curator")?.click());
+    flushSync(() => findButtonContaining("Send to curator")?.click());
 
     await vi.waitFor(() => expect(document.body.textContent).toContain("Removed the note about Fridays."));
     expect(sent).toEqual({
@@ -297,7 +294,7 @@ describe("MemoryPanel", () => {
       input.value = "forget my birthday";
       input.dispatchEvent(new Event("input"));
     });
-    flushSync(() => buttonNamed("Send to curator")?.click());
+    flushSync(() => findButtonContaining("Send to curator")?.click());
     await vi.waitFor(() => expect(document.body.textContent).toContain("Nothing matched."));
     expect(document.body.textContent).toContain("No page changed.");
 
@@ -305,7 +302,7 @@ describe("MemoryPanel", () => {
       input.value = "forget my birthday";
       input.dispatchEvent(new Event("input"));
     });
-    flushSync(() => buttonNamed("Send to curator")?.click());
+    flushSync(() => findButtonContaining("Send to curator")?.click());
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
     expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/curator pass failed|502/);
   });
@@ -323,9 +320,9 @@ describe("MemoryPanel", () => {
         ? late.promise : serve(input, init);
     });
     component = mount(MemoryPanel, { target: document.body, props: { topics, page: null } });
-    await vi.waitFor(() => expect(buttonNamed("general/profile")).toBeDefined());
-    flushSync(() => buttonNamed("general/profile")!.click());
-    flushSync(() => buttonNamed("topic/conventions")!.click());
+    await vi.waitFor(() => expect(findButtonContaining("general/profile")).toBeDefined());
+    flushSync(() => findButtonContaining("general/profile")!.click());
+    flushSync(() => findButtonContaining("topic/conventions")!.click());
     await vi.waitFor(() => expect(document.querySelector(".detail pre")?.textContent).toBe("Current selection"));
     late.resolve(json(status === 200
       ? { reference: "general/profile", body: "Obsolete selection" }
@@ -426,8 +423,8 @@ describe("MemoryPanel", () => {
       instruct: (body) => { sent = body; return json({ reply: "Done", pages_changed: [] }); },
     });
     component = mount(MemoryPanel, { target: document.body, props: { topics, page: notice ? { scope: TOPIC_ID, reference: "topic/conventions" } : null } });
-    await vi.waitFor(() => expect(buttonNamed("topic/conventions")).toBeDefined());
-    if (!notice) flushSync(() => buttonNamed("topic/conventions")!.click());
+    await vi.waitFor(() => expect(findButtonContaining("topic/conventions")).toBeDefined());
+    if (!notice) flushSync(() => findButtonContaining("topic/conventions")!.click());
     await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("Topic page"));
     enterInstruction("Change this convention");
     await vi.waitFor(() => expect(sent).toBeDefined());
@@ -444,8 +441,8 @@ describe("MemoryPanel", () => {
     fetch.mockImplementation((input, init) => new URL(String(input), "http://swage.test").pathname === "/api/memory/page"
       ? late.promise : serve(input, init));
     component = mount(MemoryPanel, { target: document.body, props: { topics: [], page: null } });
-    await vi.waitFor(() => expect(buttonNamed("general/profile")).toBeDefined());
-    flushSync(() => buttonNamed("general/profile")!.click());
+    await vi.waitFor(() => expect(findButtonContaining("general/profile")).toBeDefined());
+    flushSync(() => findButtonContaining("general/profile")!.click());
     enterInstruction("Update my profile");
     await vi.waitFor(() => expect(document.querySelector(".reply")?.textContent).toBe("Updated"));
     late.resolve(json({ reference: "general/profile", body: "Before the edit" }));
@@ -464,13 +461,13 @@ describe("MemoryPanel", () => {
       instruct: (body) => { sent = body; return json({ reply: "Done", pages_changed: [] }); },
     });
     component = mount(MemoryPanel, { target: document.body, props: { topics, page: null } });
-    await vi.waitFor(() => expect(buttonNamed("topic/conventions")).toBeDefined());
+    await vi.waitFor(() => expect(findButtonContaining("topic/conventions")).toBeDefined());
     // An explicit topic choice predates opening the general page.
     flushSync(() => {
       const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Memory to instruct about"]')!;
       scope.value = TOPIC_ID;
       scope.dispatchEvent(new Event("change"));
-      buttonNamed("general/profile")!.click();
+      findButtonContaining("general/profile")!.click();
     });
     await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("General page"));
     enterInstruction("Update this profile");

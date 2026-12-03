@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buttonContaining } from "./fixtures/buttons";
 import { mount, unmount } from "svelte";
 
 import TopicOperations from "../components/TopicOperations.svelte";
@@ -42,13 +43,6 @@ function textareaByPlaceholder(placeholder: string): HTMLTextAreaElement {
 function setFieldValue(field: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   field.value = value;
   field.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
-function clickButton(label: string): void {
-  const button = [...document.querySelectorAll<HTMLButtonElement>("button")]
-    .find((candidate) => candidate.textContent?.includes(label));
-  if (!button) throw new Error(`missing button ${label}`);
-  button.click();
 }
 
 describe("TopicOperations", () => {
@@ -144,7 +138,7 @@ describe("TopicOperations", () => {
       textareaByPlaceholder("Capture a constraint, checklist, or topic note."),
       "Ship it.",
     );
-    clickButton("Save material");
+    buttonContaining("Save material").click();
     await flushUi();
 
     expect(materialsApi.createMaterial).toHaveBeenCalledWith(
@@ -174,7 +168,7 @@ describe("TopicOperations", () => {
       value: [new File(["hello"], "notes.txt", { type: "text/plain" })],
     });
     fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-    clickButton("Queue ingestion");
+    buttonContaining("Queue ingestion").click();
     await flushUi();
 
     expect(workflowApi.bytesToBase64).toHaveBeenCalledWith(new Uint8Array([104, 101, 108, 108, 111]));
@@ -214,7 +208,7 @@ describe("TopicOperations", () => {
     });
     await flushUi();
 
-    clickButton("Export recovery");
+    buttonContaining("Export recovery").click();
     await flushUi();
 
     expect(workflowApi.exportRecoveryBundle).toHaveBeenCalled();
