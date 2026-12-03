@@ -157,7 +157,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
             for approval in pending {
                 let event = ServerEvent::ApprovalRequired {
                     approval_id: approval.id,
-                    turn_id: approval.turn_id,
+                    owner: approval.owner,
                     agent_id: approval.agent_id.clone(),
                     subject: approval.subject.clone(),
                     offered: approval.offered.clone(),
@@ -354,6 +354,12 @@ pub(super) fn broadcast_event_matches_session(session_id: Uuid, event: &ServerEv
         | ServerEvent::QueuedMessageSent {
             session_id: target, ..
         }
+        | ServerEvent::RequestRecorded {
+            session_id: target, ..
+        }
+        | ServerEvent::MessagesRemoved {
+            session_id: target, ..
+        }
         | ServerEvent::QueueDrained {
             session_id: target, ..
         } => *target == session_id,
@@ -516,15 +522,11 @@ mod tests {
                     structured_output: None,
                 })
                 .unwrap();
-            state
-                .active_turns
-                .lock()
-                .await
-                .insert(session_id, Default::default());
+            state.occupy_session(session_id, Default::default()).await;
             crate::turn_queue::queue_input(&state, session_id, thread.id, TurnInput::text("next"))
                 .await
                 .unwrap();
-            state.active_turns.lock().await.remove(&session_id);
+            state.vacate_session(session_id).await;
             crate::turn_queue::drain_queue(&state, session_id)
                 .await
                 .unwrap();

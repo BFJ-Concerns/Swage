@@ -659,7 +659,7 @@ pub(crate) fn route_approval_agent_event(
         } => {
             let _ = ws_tx.send(ServerEvent::ApprovalRequired {
                 approval_id,
-                turn_id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
                 agent_id,
                 subject,
                 offered,

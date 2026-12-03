@@ -481,10 +481,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 info!("HTTP shutdown endpoint triggered graceful shutdown");
             }
         }
+        state_for_shutdown.plugin_invocations.stop();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
     })
     .await
     .expect("server error");
+    state.plugin_invocations.drained().await;
 
     {
         state.stop_agent_message_expiry();

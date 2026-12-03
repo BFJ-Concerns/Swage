@@ -117,7 +117,7 @@ async fn list_operator_sessions(
         .map(|topic| (topic.id, topic))
         .collect();
     let active_connections = state.active_connections.lock().await.clone();
-    let active_turns = state.active_turns.lock().await.clone();
+    let active_turns = state.turn_ownership.held_sessions().await;
     let activities = state
         .storage
         .list_recent_sessions(SessionListing {
@@ -151,7 +151,7 @@ async fn list_operator_sessions(
                 })
                 .unwrap_or_else(|| session.origin.clone());
             let running_detected =
-                active_turns.contains_key(&session.id) || activity.has_processing_turn;
+                active_turns.contains(&session.id) || activity.has_processing_turn;
             if let SessionOrigin::WorkflowWorker { run_id } = origin
                 && read_runs.insert(run_id)
                 && let Some(run) = state.storage.get_workflow_run(run_id).await?
@@ -389,7 +389,7 @@ async fn list_pending_approvals(state: &AppState) -> Result<ApprovalListResponse
         .filter(|approval| approval.state == ApprovalState::Pending)
         .map(|approval| ApprovalSummary {
             id: approval.id,
-            turn_id: approval.turn_id,
+            owner: approval.owner,
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,

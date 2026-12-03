@@ -38,7 +38,7 @@ source?: string | null,
 /**
  * SHA-256 of the exact source executed by this run.
  */
-source_hash: string, state: WorkflowRunState, args: unknown, budget: WorkflowBudget, final_output: unknown, handover?: WorkflowRunHandover | null,
+source_hash: string, state: WorkflowRunState, args: unknown, budget: WorkflowBudget, final_output?: unknown, handover?: WorkflowRunHandover | null,
 /**
  * The run's terminal account: how it ended and where its workers stood.
  * Absent only while the run is still going.

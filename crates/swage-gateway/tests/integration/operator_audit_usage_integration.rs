@@ -208,7 +208,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
         .unwrap();
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),
@@ -333,7 +333,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
         .unwrap();
     let approval = storage
         .create_approval(NewApprovalRequest {
-            turn_id: turn.id,
+            owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),

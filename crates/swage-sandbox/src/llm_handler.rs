@@ -1,23 +1,24 @@
 //! Host-side LLM request handler.
 //!
 //! Receives LLM completion requests from the sandboxed agent via IPC and
-//! dispatches them through the host's provider chain. The handler converts
-//! between IPC message types and swage-core request/response types.
+//! dispatches them through the host's provider chain. The handler reads the
+//! sandbox surface's request as a swage-core `CompletionRequest` and writes
+//! what the provider answered as the surface's reply (`crate::completion`).
 
 use std::future::Future;
 use std::pin::Pin;
 
-use swage_core::{CompletionRequest, CompletionResponse, SandboxError};
+use swage_core::{CompletionRequest, SandboxError};
 
-use crate::ipc::message::{LlmRequest, LlmResponse, TokenUsage};
+use crate::completion::{HostCompletion, completion_request, response_payload};
+use crate::ipc::message::{LlmRequest, LlmResponse};
 
 // ---------------------------------------------------------------------------
 // Type aliases
 // ---------------------------------------------------------------------------
 
 /// Boxed future returned by the completion function.
-type CompleteFuture =
-    Pin<Box<dyn Future<Output = Result<CompletionResponse, SandboxError>> + Send>>;
+type CompleteFuture = Pin<Box<dyn Future<Output = Result<HostCompletion, SandboxError>> + Send>>;
 
 /// Type-erased completion function stored on the handler.
 type CompleteFn = Box<dyn Fn(CompletionRequest) -> CompleteFuture + Send + Sync>;
@@ -28,15 +29,15 @@ type CompleteFn = Box<dyn Fn(CompletionRequest) -> CompleteFuture + Send + Sync>
 
 /// Host-side dispatcher for IPC LLM requests.
 ///
-/// Accepts incoming `LlmRequest` IPC messages from sandboxed agents,
-/// converts them to swage-core `CompletionRequest` types, calls the provider
-/// function, and returns an `LlmResponse` with the preserved `request_id`,
-/// token usage, and finish reason.
+/// Reads each incoming `LlmRequest` as a `CompletionRequest`, calls the
+/// provider function, and replies with the same `request_id`. The function
+/// answers with a plain `CompletionResponse` or, where the request offered
+/// tools, a `ToolCompletionResponse`; either reply carries the serving
+/// model, usage (absent where unreported), finish and stop reasons and cost.
 ///
 /// The constructor is generic over the provider function so callers can pass
-/// closures or any `Fn(CompletionRequest) -> Future<...>` directly — the
-/// concrete `HostLlmHandler` type is not generic, making it easy to store
-/// inside sandbox implementations without propagating type parameters.
+/// closures directly — the concrete `HostLlmHandler` type is not generic,
+/// making it easy to store inside sandbox implementations.
 pub struct HostLlmHandler {
     complete_fn: CompleteFn,
 }
@@ -46,55 +47,25 @@ impl HostLlmHandler {
     ///
     /// The function is called for every incoming LLM request. Provider errors
     /// are forwarded as `SandboxError::IpcError` to the calling sandbox.
-    pub fn new<F, Fut>(complete_fn: F) -> Self
+    pub fn new<F, Fut, R>(complete_fn: F) -> Self
     where
         F: Fn(CompletionRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<CompletionResponse, SandboxError>> + Send + 'static,
+        Fut: Future<Output = Result<R, SandboxError>> + Send + 'static,
+        R: Into<HostCompletion>,
     {
-        // Box the closure and pin its future so the concrete type is erased.
         Self {
-            complete_fn: Box::new(move |req| Box::pin(complete_fn(req))),
+            complete_fn: Box::new(move |req| {
+                let response = complete_fn(req);
+                Box::pin(async move { response.await.map(Into::into) })
+            }),
         }
     }
 
-    /// Dispatch an IPC `LlmRequest` to the provider and return an `LlmResponse`.
-    ///
-    /// Converts the IPC request to a `CompletionRequest`, calls the provider,
-    /// and maps the response back — preserving the `request_id` for correlation,
-    /// token usage, and finish reason. Provider errors become `SandboxError`.
+    /// Dispatch an IPC `LlmRequest` to the provider and return its reply.
     pub async fn handle_request(&self, request: LlmRequest) -> Result<LlmResponse, SandboxError> {
-        // Convert IPC request to swage-core's CompletionRequest.
-        // This IPC request type does not currently carry tool definitions, so
-        // the basic completion path remains text-only from the sandbox side.
-        let completion_req = CompletionRequest {
-            effort: None,
-            messages: request.messages,
-            model: request.model,
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: vec![],
-        };
-
-        let response = (self.complete_fn)(completion_req).await?;
-
-        // Map CompletionResponse back to the IPC LlmResponse, preserving the
-        // original request_id so the agent can correlate the response.
-        Ok(LlmResponse {
-            request_id: request.request_id,
-            content: response.content,
-            token_usage: TokenUsage {
-                prompt_tokens: response.input_tokens,
-                completion_tokens: response.output_tokens,
-                // total = prompt + completion; providers don't always report
-                // this separately, so we compute it.
-                total_tokens: response.input_tokens + response.output_tokens,
-            },
-            finish_reason: response.finish_reason,
-            // Basic completion path produces no tool calls.
-            tool_calls: None,
-        })
+        let (request_id, completion_req) = completion_request(request)?;
+        let completion = (self.complete_fn)(completion_req).await?;
+        Ok(response_payload(request_id, completion))
     }
 }
 
@@ -104,7 +75,10 @@ impl HostLlmHandler {
 
 #[cfg(test)]
 mod tests {
-    use swage_core::{CompletionResponse, FinishReason, SandboxError};
+    use serde_json::json;
+    use swage_core::{
+        CompletionResponse, FinishReason, SandboxError, ToolCall, ToolCompletionResponse,
+    };
 
     use super::HostLlmHandler;
     use crate::ipc::message::{LlmRequest, LlmResponse};
@@ -114,9 +88,12 @@ mod tests {
             request_id: "test-req".into(),
             messages: vec![],
             model: None,
+            effort: None,
             max_tokens: Some(100),
             temperature: None,
-            tool_definitions: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
         }
     }
 
@@ -133,6 +110,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         };
 
@@ -141,9 +119,8 @@ mod tests {
 
         assert_eq!(response.request_id, "test-req");
         assert_eq!(response.content, "42");
-        assert_eq!(response.token_usage.prompt_tokens, 8);
-        assert_eq!(response.token_usage.completion_tokens, 3);
-        assert_eq!(response.token_usage.total_tokens, 11);
+        assert_eq!(response.usage.as_ref().unwrap().input_tokens, 8);
+        assert_eq!(response.usage.as_ref().unwrap().output_tokens, 3);
         assert!(matches!(response.finish_reason, FinishReason::Stop));
     }
 
@@ -160,16 +137,40 @@ mod tests {
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: Some(0.002),
+                model: None,
             })
         };
 
         let handler = HostLlmHandler::new(provider);
         let response = handler.handle_request(minimal_request()).await.unwrap();
 
-        assert_eq!(response.token_usage.prompt_tokens, 100);
-        assert_eq!(response.token_usage.completion_tokens, 50);
-        assert_eq!(response.token_usage.total_tokens, 150);
+        assert_eq!(response.usage.as_ref().unwrap().input_tokens, 100);
+        assert_eq!(response.usage.as_ref().unwrap().output_tokens, 50);
+        assert_eq!(response.cost, Some(0.002));
         assert!(matches!(response.finish_reason, FinishReason::Length));
+    }
+
+    // --- handle_request: unreported usage stays unreported ---
+
+    #[tokio::test]
+    async fn handle_request_keeps_unreported_usage_absent() {
+        let provider = |_req: swage_core::CompletionRequest| async {
+            Ok::<_, SandboxError>(CompletionResponse {
+                content: "answer".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                usage_reported: false,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+            })
+        };
+
+        let handler = HostLlmHandler::new(provider);
+        let response = handler.handle_request(minimal_request()).await.unwrap();
+
+        assert_eq!(response.usage, None);
     }
 
     // --- handle_request: request_id is echoed in the response ---
@@ -185,6 +186,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         };
 
@@ -242,19 +244,24 @@ mod tests {
                     finish_reason: FinishReason::Stop,
                     provider_stop_reason: None,
                     cost: None,
+                    model: None,
                 })
             }
         };
 
         let handler = HostLlmHandler::new(provider);
         let mut req = minimal_request();
-        req.messages = vec![ChatMessage::new_parts(
+        let message = ChatMessage::new_parts(
             Role::User,
             vec![ContentPart::Text {
                 text: "hello".into(),
             }],
-        )];
+        );
+        req.messages = vec![serde_json::to_value(&message).unwrap()];
         req.model = Some("claude-3".into());
+        req.stop_sequences = Some(vec!["END".into()]);
+        req.metadata = Some(json!({"user": "u-1"}));
+        req.tool_definitions = vec![json!({"name": "read_file"})];
 
         handler.handle_request(req).await.unwrap();
 
@@ -262,5 +269,67 @@ mod tests {
         let captured = captured.as_ref().unwrap();
         assert_eq!(captured.messages.len(), 1);
         assert_eq!(captured.model.as_deref(), Some("claude-3"));
+        assert_eq!(captured.max_tokens, Some(100));
+        assert_eq!(captured.stop_sequences, Some(vec!["END".to_owned()]));
+        assert_eq!(captured.metadata, Some(json!({"user": "u-1"})));
+        assert_eq!(
+            captured.tool_definitions,
+            vec![json!({"name": "read_file"})]
+        );
+    }
+
+    // --- handle_request: the serving model and tool calls reach the agent ---
+
+    #[tokio::test]
+    async fn handle_request_names_the_serving_model_and_carries_tool_calls() {
+        let provider = |_req: swage_core::CompletionRequest| async {
+            Ok::<_, SandboxError>(ToolCompletionResponse {
+                content: String::new(),
+                input_tokens: 5,
+                output_tokens: 2,
+                usage_reported: true,
+                finish_reason: FinishReason::ToolUse,
+                cost: None,
+                tool_calls: vec![ToolCall {
+                    call_id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "a.txt"}),
+                }],
+                model: Some("fallback-model".into()),
+            })
+        };
+
+        let handler = HostLlmHandler::new(provider);
+        let response = handler.handle_request(minimal_request()).await.unwrap();
+
+        assert_eq!(response.model.as_deref(), Some("fallback-model"));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].name, "read_file");
+        assert!(matches!(response.finish_reason, FinishReason::ToolUse));
+    }
+
+    // --- handle_request: a message that does not read is refused ---
+
+    #[tokio::test]
+    async fn handle_request_refuses_a_message_that_does_not_read() {
+        let handler = HostLlmHandler::new(|_req: swage_core::CompletionRequest| async {
+            Ok::<_, SandboxError>(CompletionResponse {
+                content: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+                usage_reported: false,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+            })
+        });
+        let mut req = minimal_request();
+        req.messages = vec![json!({"not": "a message"})];
+
+        assert!(matches!(
+            handler.handle_request(req).await,
+            Err(SandboxError::IpcError { .. })
+        ));
     }
 }

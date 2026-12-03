@@ -13,9 +13,21 @@ CREATE TABLE turn_queue (
     delivery_targets TEXT NOT NULL DEFAULT '[]',
     schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
     attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
+    unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
     client_id   TEXT,
     requested_model TEXT,
     UNIQUE (session_id, seq)
+);
+
+-- message_id remains the request's identity after a veto deletes its message.
+CREATE TABLE turn_input_accounts (
+    message_id     TEXT PRIMARY KEY NOT NULL,
+    batch_turn_id  TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,
+    source         TEXT NOT NULL,
+    turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused')),
+    UNIQUE (batch_turn_id, seq)
 );
 
 CREATE TABLE turn_queue_channel_messages (
@@ -205,6 +217,7 @@ CREATE TABLE turns (
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    client_id          TEXT,
     cost_microcents INTEGER,
     structured_output TEXT,
     parent_turn_id TEXT,
@@ -304,6 +317,7 @@ CREATE TABLE messages (
     -- than typed or addressed to it. The history rebuild frames delivered
     -- rows for the model; views show the content as stored either way.
     delivered    INTEGER NOT NULL DEFAULT 0,
+    transcript_only INTEGER NOT NULL DEFAULT 0 CHECK (transcript_only IN (0, 1)),
     content      TEXT    NOT NULL,
     -- Content parts submitted beside the text, as a JSON array of the
     -- client wire's tagged attachment values; '[]' for text-only rows.
@@ -387,7 +401,12 @@ CREATE TABLE active_skills (
 
 CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
-    turn_id         TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    -- What is waiting for the answer: a model turn, or one invocation of a
+    -- plugin's control on a stored reply (QuestionOwner, client/question.rs).
+    -- Exactly one owner is set; the question goes with it.
+    turn_id         TEXT REFERENCES turns(id) ON DELETE CASCADE,
+    reply_message_id    TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    reply_invocation_id TEXT,
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
@@ -404,10 +423,14 @@ CREATE TABLE approval_requests (
     timeout_policy  TEXT NOT NULL,
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
-    decided_at      TEXT
+    decided_at      TEXT,
+    CHECK ((turn_id IS NULL) <> (reply_message_id IS NULL)),
+    CHECK ((reply_message_id IS NULL) = (reply_invocation_id IS NULL))
 );
 
 CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
+
+CREATE INDEX idx_approval_requests_reply_message_id ON approval_requests(reply_message_id);
 
 CREATE INDEX idx_approval_requests_agent_id ON approval_requests(agent_id);
 
@@ -504,11 +527,19 @@ CREATE TRIGGER trg_approval_asked_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            (
-                SELECT th.session_id
-                FROM turns t
-                INNER JOIN threads th ON th.id = t.thread_id
-                WHERE t.id = NEW.turn_id
+            COALESCE(
+                (
+                    SELECT th.session_id
+                    FROM turns t
+                    INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE t.id = NEW.turn_id
+                ),
+                (
+                    SELECT th.session_id
+                    FROM messages m
+                    INNER JOIN threads th ON th.id = m.thread_id
+                    WHERE m.id = NEW.reply_message_id
+                )
             ),
             'approval',
             NEW.id,
@@ -516,6 +547,8 @@ CREATE TRIGGER trg_approval_asked_audit
             'question asked: ' || json_extract(NEW.subject, '$.kind'),
             json_object(
                 'turn_id', NEW.turn_id,
+                'reply_message_id', NEW.reply_message_id,
+                'reply_invocation_id', NEW.reply_invocation_id,
                 'agent_id', NEW.agent_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
@@ -539,11 +572,19 @@ CREATE TRIGGER trg_approval_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            (
-                SELECT th.session_id
-                FROM turns t
-                INNER JOIN threads th ON th.id = t.thread_id
-                WHERE t.id = NEW.turn_id
+            COALESCE(
+                (
+                    SELECT th.session_id
+                    FROM turns t
+                    INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE t.id = NEW.turn_id
+                ),
+                (
+                    SELECT th.session_id
+                    FROM messages m
+                    INNER JOIN threads th ON th.id = m.thread_id
+                    WHERE m.id = NEW.reply_message_id
+                )
             ),
             'approval',
             NEW.id,
@@ -553,6 +594,8 @@ CREATE TRIGGER trg_approval_state_audit
                 'from_state', OLD.state,
                 'to_state', NEW.state,
                 'turn_id', NEW.turn_id,
+                'reply_message_id', NEW.reply_message_id,
+                'reply_invocation_id', NEW.reply_invocation_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
@@ -575,6 +618,13 @@ CREATE TRIGGER trg_remembered_answer_audit
                     FROM approval_requests a
                     INNER JOIN turns t ON t.id = a.turn_id
                     INNER JOIN threads th ON th.id = t.thread_id
+                    WHERE a.id = NEW.approval_id
+                ),
+                (
+                    SELECT th.session_id
+                    FROM approval_requests a
+                    INNER JOIN messages m ON m.id = a.reply_message_id
+                    INNER JOIN threads th ON th.id = m.thread_id
                     WHERE a.id = NEW.approval_id
                 )
             ),
@@ -1383,6 +1433,15 @@ CREATE TABLE plugin_enablement (
     enabled     INTEGER NOT NULL CHECK (enabled IN (0, 1)),
     changed_at  TEXT    NOT NULL,
     PRIMARY KEY (plugin_name, scope)
+);
+
+CREATE TABLE plugin_settings (
+    plugin_name    TEXT    NOT NULL,
+    section        TEXT    NOT NULL,
+    revision       INTEGER NOT NULL,
+    setting_values TEXT    NOT NULL,
+    changed_at     TEXT    NOT NULL,
+    PRIMARY KEY (plugin_name, section)
 );
 
 CREATE TABLE turn_graph_revisions (

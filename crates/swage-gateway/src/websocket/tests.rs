@@ -81,7 +81,9 @@ fn server_event_error_serialises() {
 
 #[test]
 fn server_event_cancelled_serialises() {
-    let event = ServerEvent::Cancelled {};
+    let event = ServerEvent::Cancelled {
+        turn_id: Uuid::new_v4(),
+    };
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["type"], "cancelled");
 }
@@ -688,6 +690,7 @@ fn message_appended_serialises_the_recorded_view() {
     let event = ServerEvent::MessageAppended {
         session_id,
         message: swage_protocol::client::conversation::MessageView {
+            client_id: None,
             id: message_id,
             thread_id: Uuid::new_v4(),
             turn_id: None,
@@ -715,6 +718,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
     let event = ServerEvent::MessageAppended {
         session_id: mine,
         message: swage_protocol::client::conversation::MessageView {
+            client_id: None,
             id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             turn_id: None,
@@ -905,7 +909,7 @@ fn server_event_approval_required_serialises() {
     let turn_id = Uuid::new_v4();
     let event = ServerEvent::ApprovalRequired {
         approval_id,
-        turn_id,
+        owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
         agent_id: "gateway".to_string(),
         subject: swage_protocol::client::question::QuestionSubject::ToolCall {
             tool: "shell".to_string(),
@@ -943,7 +947,7 @@ fn server_event_approval_required_serialises() {
 fn server_event_approval_required_omits_optional_fields_when_none() {
     let event = ServerEvent::ApprovalRequired {
         approval_id: Uuid::new_v4(),
-        turn_id: Uuid::new_v4(),
+        owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
         agent_id: "gateway".to_string(),
         subject: swage_protocol::client::question::QuestionSubject::Unsandboxed,
         offered: vec![swage_protocol::client::question::AnswerScope::Session],
@@ -1126,7 +1130,7 @@ async fn approval_decision_already_decided_sends_error() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
@@ -1188,7 +1192,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "write_file".to_string(),
@@ -1242,7 +1246,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
     let approval = state
         .storage
         .create_approval(NewApprovalRequest {
-            turn_id: Uuid::new_v4(),
+            owner: swage_protocol::client::question::QuestionOwner::Turn(Uuid::new_v4()),
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "deploy".to_string(),
@@ -1342,10 +1346,8 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
     // Input queued behind a turn that was then stopped: the queue stands and
     // the session is idle.
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, tokio_util::sync::CancellationToken::new());
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     crate::turn_queue::queue_input(
         &state,
         session_id,
@@ -1354,7 +1356,7 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
     )
     .await
     .unwrap();
-    state.active_turns.lock().await.remove(&session_id);
+    state.vacate_session(session_id).await;
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     dispatch_client_message(
@@ -1406,10 +1408,8 @@ async fn queued_websocket_send_preserves_its_client_id() {
         .await
         .unwrap();
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, tokio_util::sync::CancellationToken::new());
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     let (listener, mut session_events) = tokio::sync::mpsc::unbounded_channel();
     state.listen_to_session(session_id, listener).await;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

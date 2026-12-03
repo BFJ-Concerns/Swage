@@ -43,7 +43,7 @@ pub struct ChannelLinkResponse {
     pub topic_id: Uuid,
     pub agent_id: String,
     pub session_id: Option<Uuid>,
-    #[ts(type = "unknown")]
+    #[ts(optional, type = "unknown")]
     pub home_target: Option<serde_json::Value>,
     pub linked_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

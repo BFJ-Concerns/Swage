@@ -3,4 +3,4 @@
 /**
  * The scope a set of security settings belongs to.
  */
-export type SettingsScope = { "kind": "install" } | { "kind": "topic", topic_id: string, } | { "kind": "agent", topic_id?: string, agent_id: string, };
+export type SettingsScope = { "kind": "install" } | { "kind": "topic", topic_id: string, } | { "kind": "agent", topic_id?: string | null, agent_id: string, };

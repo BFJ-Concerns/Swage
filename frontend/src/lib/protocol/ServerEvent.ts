@@ -4,6 +4,7 @@ import type { AssemblyReport } from "./AssemblyReport";
 import type { MessageView } from "./MessageView";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { QueuedMessageView } from "./QueuedMessageView";
+import type { ReplyActionRef } from "./ReplyActionRef";
 import type { SchemaValidationError } from "./SchemaValidationError";
 import type { ToolExecution } from "./ToolExecution";
 import type { WorkflowEntryEvent } from "./WorkflowEntryEvent";
@@ -13,7 +14,7 @@ import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
 /**
  * Events sent by the server to the client over the WebSocket connection.
  */
-export type ServerEvent = { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: Record<string, unknown>,
+export type ServerEvent = { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *
@@ -25,7 +26,7 @@ parent_call_id?: string | null,
  * One-line headline for the call, from the tool's declared display
  * hints. Omitted when the tool declares none.
  */
-summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution, call_id: string, tool: string, result: string | Record<string, unknown> | null,
+summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
 /**
  * "success" or "error".
  */
@@ -39,11 +40,11 @@ parent_call_id?: string | null, } | { "type": "lagged", dropped: number, } | { "
 /**
  * The module written; absent for surface-level changes (creation).
  */
-module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "session_updated", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, client_id?: string | null, message: MessageView, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
+module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "session_updated", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, client_id?: string | null, message: MessageView, } | { "type": "request_recorded", session_id: string, client_id?: string | null, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string, client_id: string, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
 /**
  * Output-limit cause when the reply is incomplete.
  */
-incomplete_reason?: string, input_tokens?: number | null, output_tokens?: number | null, cost_microcents?: number,
+incomplete_reason?: string | null, input_tokens?: number | null, output_tokens?: number | null, cost_microcents?: number | null,
 /**
  * Validated, parsed JSON output when an output schema was configured and
  * validation passed. Absent (serialised as omitted) when no schema is
@@ -73,7 +74,7 @@ errors: Array<SchemaValidationError>, } | { "type": "delegation_started", parent
 /**
  * Output-limit cause when the child response is incomplete.
  */
-incomplete_reason?: string, parent_turn_id: string, child_turn_id?: string | null, target_agent_id: string, success: boolean, } | { "type": "workflow_run_started", event: WorkflowRunStartedEvent, } | { "type": "workflow_entry_started", event: WorkflowEntryEvent, } | { "type": "workflow_entry_completed", event: WorkflowEntryEvent, } | { "type": "workflow_run_completed", event: WorkflowRunCompletedEvent, } | { "type": "error", code: string, message: string, } | { "type": "cancelled", } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
+incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: string | null, target_agent_id: string, success: boolean, } | { "type": "workflow_run_started", event: WorkflowRunStartedEvent, } | { "type": "workflow_entry_started", event: WorkflowEntryEvent, } | { "type": "workflow_entry_completed", event: WorkflowEntryEvent, } | { "type": "workflow_run_completed", event: WorkflowRunCompletedEvent, } | { "type": "error", code: string, message: string, } | { "type": "turn_failed", turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
 /**
  * Token budget consumed by this skill's instructions in the context window.
  */
@@ -82,10 +83,6 @@ token_count: number, } | { "type": "skill_already_active", name: string, } | { "
  * Unique identifier for this approval request.
  */
 approval_id: string,
-/**
- * Turn that triggered the approval gate.
- */
-turn_id: string,
 /**
  * Agent that raised the gate.
  */
@@ -106,7 +103,7 @@ tool_name?: string | null,
 /**
  * That call's parsed arguments, for display with the question.
  */
-tool_arguments?: Record<string, unknown>,
+tool_arguments?: unknown,
 /**
  * Human-readable description of the action to be approved.
  */
@@ -114,16 +111,16 @@ prompt: string,
 /**
  * Additional context the client may render to assist the decision.
  */
-context?: Record<string, unknown>,
+context?: unknown,
 /**
  * ISO 8601 timestamp at which the question's timer runs out; absent
  * where it has none and waits until answered.
  */
-timeout_at?: string,
+timeout_at?: string | null,
 /**
  * Policy applied on expiry: `"reject"` or `"interrupt"`.
  */
-timeout_policy: string, } | { "type": "approval_confirmed",
+timeout_policy: string, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef }) | { "type": "approval_confirmed",
 /**
  * Identifier of the resolved approval request.
  */

@@ -8,8 +8,8 @@ import type { SandboxNetwork } from "./SandboxNetwork";
  * overrides unchanged; explicit null clears an override so the scope
  * beneath decides again. A supplied approval list replaces that list.
  */
-export type SaveSecuritySettingsRequest = { sandbox_enabled?: boolean | null, sandbox_network?: SandboxNetwork | null, require_approval?: Array<RequireApprovalEntry> | null,
+export type SaveSecuritySettingsRequest = { sandbox_enabled?: boolean | null | null, sandbox_network?: SandboxNetwork | null | null, require_approval?: Array<RequireApprovalEntry> | null | null,
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode | null, };
+access_gate?: AccessGateMode | null | null, };

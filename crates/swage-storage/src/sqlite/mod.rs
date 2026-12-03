@@ -405,7 +405,7 @@ mod tests {
             .unwrap();
         storage
             .create_approval(NewApprovalRequest {
-                turn_id: turn.id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
                 agent_id: crate::fixtures::FIXTURE_AGENT_ID.into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "shell".into(),
@@ -423,6 +423,7 @@ mod tests {
             .unwrap();
         storage
             .enqueue_turn_input(NewQueuedTurnInput {
+                unattended_only: false,
                 requested_model: None,
                 delivery_targets: Vec::new(),
                 client_id: None,

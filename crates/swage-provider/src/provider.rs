@@ -70,24 +70,31 @@ impl Drop for AbortTaskOnDrop {
 /// protocol's event stream) parses to no events and never completes; a
 /// completion with no text and no tool call carries nothing the model said.
 /// Either is a provider failure unless an explicit finish cause names an
-/// output limit or content filter, which must reach the caller unchanged.
+/// output limit, a content filter or a refusal, which must reach the caller
+/// unchanged.
 #[derive(Default)]
 pub(crate) struct ModelOutputWitness {
     saw_output: bool,
-    /// The stream delivered a completion with model output or a limit/filter cause.
+    /// The stream delivered a completion with model output or a cause for
+    /// having none.
     pub(crate) completed: bool,
 }
 
 impl ModelOutputWitness {
     /// Record `chunk`, returning it to forward, or `None` when it is a
-    /// completion without model output or an output-limit/content-filter cause.
+    /// completion without model output that names no cause for having none:
+    /// an output limit, a content filter or a refusal.
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
         match &chunk {
             StreamChunk::Delta { content } if !content.is_empty() => self.saw_output = true,
             StreamChunk::ToolUse { .. } => self.saw_output = true,
             StreamChunk::Done {
                 finish_reason:
-                    Some(swage_core::FinishReason::Length | swage_core::FinishReason::ContentFilter),
+                    Some(
+                        swage_core::FinishReason::Length
+                        | swage_core::FinishReason::ContentFilter
+                        | swage_core::FinishReason::Refusal,
+                    ),
             } => self.completed = true,
             StreamChunk::Done { .. } if !self.saw_output => return None,
             StreamChunk::Done { .. } => self.completed = true,
@@ -100,21 +107,62 @@ impl ModelOutputWitness {
     pub(crate) fn anomaly(&self, protocol: &str) -> StreamChunk {
         stream_ended_early(protocol, self.saw_output)
     }
+
+    /// The failure a whole reply that never completed settles with, for a
+    /// caller that does not stream; `None` once it completed.
+    pub(crate) fn failure(&self, protocol: &str) -> Option<ProviderError> {
+        (!self.completed)
+            .then(|| ProviderError::ProviderAnomaly(ended_early_message(protocol, self.saw_output)))
+    }
+}
+
+/// Streaming providers report usage as running totals for the response,
+/// in any frame, including after the finish. A caller sums the usage it is
+/// sent, so each adapter forwards a report as it arrives, as the growth over
+/// what it has already sent: counts reach the caller before an interruption
+/// or a failure, and are never counted twice.
+#[derive(Default)]
+pub(crate) struct ReportedUsage {
+    sent: Option<swage_core::TokenUsage>,
+}
+
+impl ReportedUsage {
+    /// The part of `reported` not yet sent, or `None` when nothing grew
+    /// after the first report.
+    pub(crate) fn growth(
+        &mut self,
+        reported: swage_core::TokenUsage,
+    ) -> Option<swage_core::TokenUsage> {
+        let first = self.sent.is_none();
+        let sent = self.sent.get_or_insert_with(Default::default);
+        let growth = swage_core::TokenUsage {
+            input_tokens: reported.input_tokens.saturating_sub(sent.input_tokens),
+            output_tokens: reported.output_tokens.saturating_sub(sent.output_tokens),
+        };
+        sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
+        sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
+        (first || growth.input_tokens > 0 || growth.output_tokens > 0).then_some(growth)
+    }
 }
 
 /// The failure a stream settles with when it ends without its protocol's
 /// closing signal: a reply cut off where model output had arrived, else an
 /// endpoint that sent none.
 pub(crate) fn stream_ended_early(protocol: &str, saw_output: bool) -> StreamChunk {
-    let message = if saw_output {
+    StreamChunk::ProviderAnomaly {
+        message: ended_early_message(protocol, saw_output),
+    }
+}
+
+fn ended_early_message(protocol: &str, saw_output: bool) -> String {
+    if saw_output {
         format!("the {protocol} stream ended before the reply finished; the reply was cut off")
     } else {
         format!(
             "the endpoint returned no {protocol} model output; \
              check that its URL and protocol serve this model"
         )
-    };
-    StreamChunk::ProviderAnomaly { message }
+    }
 }
 
 /// Start a forwarding task when its returned stream is first polled.
@@ -273,6 +321,9 @@ fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
 /// The trait is object-safe: all async methods return boxed futures (via
 /// `async_trait`) and `stream` returns a boxed stream. Implementations must
 /// be `Send + Sync` so they can be shared across async tasks.
+/// Where a non-streamed call reports what it learns as it goes.
+pub type CallReport<'a> = dyn Fn(StreamChunk) + Send + Sync + 'a;
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// The model identifier this provider is configured to use.
@@ -383,6 +434,33 @@ pub trait LlmProvider: Send + Sync {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError>;
+
+    /// [`complete`](Self::complete), reporting through `report` what the
+    /// call learns as it goes — the body it sent
+    /// ([`StreamChunk::ProviderRequestSent`]) and the usage the endpoint
+    /// reported ([`StreamChunk::Usage`]) — so a caller keeps them even when
+    /// the call then fails. The default reports nothing. The
+    /// `Arc<dyn LlmProvider>` forwarder and the builder's `ArcProvider` must
+    /// delegate explicitly, as for `count_tokens`.
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let _ = report;
+        self.complete(request).await
+    }
+
+    /// [`complete_with_tools`](Self::complete_with_tools), reporting as
+    /// [`complete_reporting`](Self::complete_reporting) does.
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        let _ = report;
+        self.complete_with_tools(request).await
+    }
 
     /// Send a completion request and return a stream of chunks for progressive
     /// rendering.
@@ -531,6 +609,24 @@ impl LlmProvider for Arc<dyn LlmProvider> {
         (**self).complete_with_tools(request).await
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        (**self).complete_reporting(request, report).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        (**self)
+            .complete_with_tools_reporting(request, report)
+            .await
+    }
+
     fn stream(
         &self,
         request: CompletionRequest,
@@ -576,6 +672,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         }
 
@@ -595,6 +692,7 @@ mod tests {
                     name: "test_tool".into(),
                     arguments: serde_json::json!({}),
                 }],
+                model: None,
             })
         }
 

@@ -1,0 +1,80 @@
+//! What the turn recorded of its provider exchanges, in round order.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::provider::{ProviderResponseWitness, ResolvedEffort, ResolvedOutputLimit};
+
+/// A snapshot can be read while the turn is still gathering these records.
+/// Concrete attempts are identified by the report's provider_attempts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderVisibleSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<EffectiveModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ResolvedEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<ResolvedOutputLimit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub requests: Vec<ProviderRequestCapture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub responses: Vec<ProviderResponseCapture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub reasoning: Vec<ProviderReasoningCapture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub capture_errors: Vec<ProviderCaptureError>,
+}
+
+/// The model selected for the turn. Each attempt records the route it took.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct EffectiveModel {
+    pub catalogue_entry: String,
+    pub model_id: String,
+    pub provider_id: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderRequestCapture {
+    pub round: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// Redacted provider-native payload, or null when capture was unavailable.
+    #[ts(type = "unknown")]
+    pub request: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderResponseCapture {
+    pub round: usize,
+    pub witness: ProviderResponseWitness,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderReasoningCapture {
+    pub round: usize,
+    pub content: String,
+    /// Replay metadata in the provider's own format.
+    #[ts(optional, type = "unknown")]
+    pub details: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderCaptureError {
+    pub round: usize,
+    pub kind: ProviderCaptureErrorKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderCaptureErrorKind {
+    SecretRedactionUnavailable,
+}

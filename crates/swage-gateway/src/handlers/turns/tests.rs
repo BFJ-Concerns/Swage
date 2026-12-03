@@ -59,6 +59,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
+                model: None,
             })
         }
 
@@ -267,6 +268,11 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .expect("list queue");
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
+    assert!(!queued[0].attended, "REST attendance must survive queuing");
+    assert!(
+        queued[0].unattended_only,
+        "REST inputs cannot join an attended turn"
+    );
 }
 
 #[tokio::test]
@@ -754,11 +760,7 @@ async fn cancel_conversation_turn_stops_the_running_turn_without_a_socket() {
     );
     let session_id = Uuid::new_v4();
     let token = tokio_util::sync::CancellationToken::new();
-    state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, token.clone());
+    state.occupy_session(session_id, token.clone()).await;
 
     let resp = build_router(state)
         .oneshot(
@@ -885,9 +887,9 @@ async fn get_turn_context_returns_200_with_report() {
     let turn_id = Uuid::new_v4();
     let report = swage_protocol::client::context::AssemblyReport {
         total_tokens: 1024,
-        tool_scope: Some(serde_json::json!({
-            "effective_root": "/var/lib/swage/scratch/topics/example/sessions/example",
-        })),
+        tool_scope: Some(swage_protocol::client::context::ToolScope {
+            effective_root: "/var/lib/swage/scratch/topics/example/sessions/example".into(),
+        }),
         ..Default::default()
     };
     let report_json = serde_json::to_string(&report).unwrap();

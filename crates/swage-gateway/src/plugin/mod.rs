@@ -13,11 +13,14 @@
 //! enable the plugin — as a platform agent's held tool is withheld from
 //! other agents.
 
+mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
+pub mod reply_control;
 pub mod slot;
 pub mod tool;
 
@@ -31,8 +34,9 @@ use swage_plugin::{
     ProcessSpec, Profile, install_dir, install_package, read_package,
 };
 use swage_protocol::client::plugin::{
-    PluginListResponse, PluginProvenance, PluginProvides, PluginRevision, PluginSecret,
-    PluginServiceState, PluginSummary, ProvidedHook, ProvidedTool,
+    PluginListResponse, PluginProvenance, PluginProvides, PluginReplyControl, PluginRevision,
+    PluginSecret, PluginServiceState, PluginSettingValue, PluginSettingsSection,
+    PluginSettingsSectionValues, PluginSummary, ProvidedHook, ProvidedTool,
 };
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
@@ -58,6 +62,27 @@ pub enum PluginServiceError {
     /// The change was applied but the record of it could not be written.
     #[error("{0}")]
     Unrecorded(String),
+    /// The request was made against a revision of the plugin that no longer
+    /// serves.
+    #[error("{0}")]
+    Stale(String),
+}
+
+fn undeclared_section(name: &str, section: &str) -> PluginServiceError {
+    PluginServiceError::Refused(format!(
+        "plugin '{name}' declares no settings section '{section}'"
+    ))
+}
+
+/// A reply control resolved against the serving revision: what runs it and
+/// what it is given.
+pub struct ReplyControlTarget {
+    pub revision: u32,
+    pub declaration: PluginReplyControl,
+    pub runtime: Arc<PluginRuntime>,
+    /// Whether the plugin holds the `tools` grant, so its handler may call
+    /// the session's tools.
+    pub calls_tools: bool,
 }
 
 /// How an installed plugin runs: in the kernel's isolate, built at install
@@ -79,9 +104,56 @@ struct InstalledPlugin {
     enabled_for_install: bool,
     enabled_topics: HashSet<Uuid>,
     disabled_topics: HashSet<Uuid>,
+    /// The values the person saved, by section then field, as last
+    /// accepted; a revision that declares the section differently reads
+    /// them through [`PluginSettingsSection::resolved_values`].
+    saved_settings: swage_plugin::runtime::PluginSettings,
+}
+
+/// A settings section's state as the settings surface shows it, for the
+/// configuration record: the section's label, and each field's label and
+/// value by its stable name, read against plugin revision `revision`.
+/// `origin` says whether the values were saved or are the declared defaults.
+fn settings_state(
+    revision: u32,
+    section: &PluginSettingsSection,
+    values: &BTreeMap<String, PluginSettingValue>,
+    origin: &str,
+) -> serde_json::Value {
+    let fields: serde_json::Map<String, serde_json::Value> = section
+        .fields
+        .iter()
+        .map(|(name, field)| {
+            (
+                name.clone(),
+                serde_json::json!({ "label": field.label, "value": values.get(name) }),
+            )
+        })
+        .collect();
+    serde_json::json!({
+        "revision": revision,
+        "section": section.name,
+        "label": section.label,
+        "values": origin,
+        "fields": fields,
+    })
 }
 
 impl InstalledPlugin {
+    fn publish_settings(&self) {
+        if let Ok(Execution::Isolate(runtime)) = &self.execution {
+            runtime.set_saved_settings(&self.saved_settings);
+        }
+    }
+
+    fn settings_section(&self, section: &str) -> Option<&PluginSettingsSection> {
+        self.manifest
+            .provides
+            .settings_sections
+            .iter()
+            .find(|declared| declared.name == section)
+    }
+
     /// Whether a session in `topic_id` (none: the general scope) may use
     /// the plugin — its tools, its slots, its hooks: the topic's own answer
     /// where it gave one, the install's otherwise.
@@ -104,6 +176,8 @@ impl InstalledPlugin {
             version: self.manifest.version.clone(),
             revision: self.active.revision,
             provides: PluginProvides {
+                reply_controls: self.manifest.provides.reply_controls.clone(),
+                settings_sections: self.manifest.provides.settings_sections.clone(),
                 tools: self
                     .manifest
                     .provides
@@ -318,6 +392,7 @@ impl PluginService {
     pub async fn load(&self) -> Result<(), StorageError> {
         let revisions = self.storage.list_plugin_revisions().await?;
         let enablement = self.storage.list_plugin_enablement().await?;
+        let saved_settings = self.storage.list_plugin_settings().await?;
         let mut installed = BTreeMap::new();
         let mut by_name: BTreeMap<String, Vec<PluginRevisionRecord>> = BTreeMap::new();
         for revision in revisions {
@@ -360,7 +435,18 @@ impl PluginService {
                 enabled_for_install: false,
                 enabled_topics: HashSet::new(),
                 disabled_topics: HashSet::new(),
+                saved_settings: BTreeMap::new(),
             };
+            for row in saved_settings.iter().filter(|row| row.plugin_name == name) {
+                match serde_json::from_value(row.values.clone()) {
+                    Ok(values) => {
+                        plugin.saved_settings.insert(row.section.clone(), values);
+                    }
+                    Err(error) => {
+                        tracing::warn!(plugin = %name, section = %row.section, %error, "saved plugin settings do not read; the section takes its defaults");
+                    }
+                }
+            }
             for row in enablement.iter().filter(|row| row.plugin_name == name) {
                 match (row.topic_id, row.enabled) {
                     (None, enabled) => plugin.enabled_for_install = enabled,
@@ -372,6 +458,7 @@ impl PluginService {
                     }
                 }
             }
+            plugin.publish_settings();
             installed.insert(name, plugin);
         }
         *self.write() = installed;
@@ -626,6 +713,7 @@ impl PluginService {
                     enabled_for_install: false,
                     enabled_topics: HashSet::new(),
                     disabled_topics: HashSet::new(),
+                    saved_settings: BTreeMap::new(),
                 });
             for earlier in &mut plugin.revisions {
                 earlier.active = false;
@@ -634,6 +722,7 @@ impl PluginService {
             plugin.active = record.clone();
             plugin.manifest = installed_package.manifest.clone();
             let superseded = std::mem::replace(&mut plugin.execution, Ok(execution));
+            plugin.publish_settings();
             (plugin.summary(), superseded)
         };
         // The earlier revision's processes are told a newer one took over;
@@ -715,6 +804,164 @@ impl PluginService {
         )
         .await?;
         Ok(summary)
+    }
+
+    /// The values of `name`'s settings section `section` as its serving
+    /// revision reads them.
+    pub fn settings_section_values(
+        &self,
+        name: &str,
+        section: &str,
+    ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
+        let installed = self.read();
+        let plugin = installed
+            .get(name)
+            .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+        let declared = plugin
+            .settings_section(section)
+            .ok_or_else(|| undeclared_section(name, section))?;
+        Ok(PluginSettingsSectionValues {
+            revision: plugin.active.revision,
+            values: declared.resolved_values(plugin.saved_settings.get(section)),
+        })
+    }
+
+    /// Save the complete values of `name`'s settings section `section`, as
+    /// edited against `values.revision`: a revision other than the one
+    /// serving is refused as stale, and values that do not match the
+    /// section's declaration are refused naming the field. The accepted
+    /// values are recorded with the plugin, revision and section.
+    pub async fn save_settings_section(
+        &self,
+        name: &str,
+        section: &str,
+        values: PluginSettingsSectionValues,
+    ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
+        // One save at a time, so the revision checked is the one recorded.
+        let _saving = self.install_lock.lock().await;
+        let prior = {
+            let installed = self.read();
+            let plugin = installed
+                .get(name)
+                .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
+            if values.revision != plugin.active.revision {
+                return Err(PluginServiceError::Stale(format!(
+                    "plugin '{name}' is now at revision {}; these settings were edited for revision {}. Reload them and save again",
+                    plugin.active.revision, values.revision
+                )));
+            }
+            declared
+                .validate_values(&values.values)
+                .map_err(PluginServiceError::Refused)?;
+            let prior_values = declared.resolved_values(plugin.saved_settings.get(section));
+            (
+                declared.clone(),
+                plugin.saved_settings.contains_key(section),
+                prior_values,
+            )
+        };
+        let (declared, had_saved, prior_values) = prior;
+        let stored = serde_json::to_value(&values.values)
+            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+        self.storage
+            .save_plugin_settings(name, section, values.revision, stored)
+            .await?;
+        if let Some(plugin) = self.write().get_mut(name) {
+            plugin
+                .saved_settings
+                .insert(section.to_owned(), values.values.clone());
+            plugin.publish_settings();
+        }
+        let summary = format!("Saved {} settings of plugin {name}", declared.label);
+        crate::config_change::record_config_change_in(
+            self.storage.as_ref(),
+            crate::config_change::ConfigChange {
+                entity_kind: "plugin_settings",
+                entity_id: &format!("{name}/{section}"),
+                action: "save_plugin_settings",
+                source: "operator_http",
+                session_id: None,
+                summary: &summary,
+                prior_state: Some(settings_state(
+                    values.revision,
+                    &declared,
+                    &prior_values,
+                    if had_saved { "saved" } else { "defaults" },
+                )),
+                new_state: Some(settings_state(
+                    values.revision,
+                    &declared,
+                    &values.values,
+                    "saved",
+                )),
+            },
+        )
+        .await
+        .map_err(|error| PluginServiceError::Unrecorded(error.to_string()))?;
+        Ok(values)
+    }
+
+    /// What invoking `name`'s reply control `control` from a reply in
+    /// `topic_id` runs: refused where the plugin is not installed, not
+    /// enabled for the topic, not serving, or no longer the `revision` the
+    /// person saw, and where the revision declares no such control.
+    pub fn reply_control(
+        &self,
+        name: &str,
+        control: &str,
+        revision: u32,
+        topic_id: Option<Uuid>,
+    ) -> Result<ReplyControlTarget, PluginServiceError> {
+        let installed = self.read();
+        let plugin = installed
+            .get(name)
+            .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+        if !plugin.enabled_for(topic_id) {
+            return Err(PluginServiceError::Refused(format!(
+                "plugin '{name}' is not enabled for this conversation's topic"
+            )));
+        }
+        if revision != plugin.active.revision {
+            return Err(PluginServiceError::Stale(format!(
+                "plugin '{name}' is now at revision {}; the control shown was revision {revision}'s. Reload the conversation and try again",
+                plugin.active.revision
+            )));
+        }
+        let declaration = plugin
+            .manifest
+            .provides
+            .reply_controls
+            .iter()
+            .find(|declared| declared.name == control)
+            .cloned()
+            .ok_or_else(|| {
+                PluginServiceError::Refused(format!(
+                    "plugin '{name}' revision {revision} declares no reply control '{control}'"
+                ))
+            })?;
+        let runtime = match &plugin.execution {
+            Ok(Execution::Isolate(runtime)) => Arc::clone(runtime),
+            // The manifest refuses reply controls on a process plugin.
+            Ok(Execution::Process(_)) => {
+                return Err(PluginServiceError::Refused(format!(
+                    "plugin '{name}' runs as a process, which serves no reply control"
+                )));
+            }
+            Err(reason) => {
+                return Err(PluginServiceError::Refused(format!(
+                    "plugin '{name}' is not serving: {reason}"
+                )));
+            }
+        };
+        Ok(ReplyControlTarget {
+            revision,
+            declaration,
+            runtime,
+            calls_tools: plugin.manifest.grants(HostGrant::Tools),
+        })
     }
 
     /// Every installed plugin, by name.
@@ -983,6 +1230,141 @@ mod tests {
             root.join(PLUGINS_DIR),
         );
         (service, storage)
+    }
+
+    /// A settings section reads its defaults until saved, is saved whole
+    /// against the revision serving, and a later revision keeps the saved
+    /// answers that still fit its declaration.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_are_saved_against_the_serving_revision_and_checked_against_its_declaration() {
+        use swage_protocol::client::plugin::{
+            PluginSettingValue as Value, PluginSettingsSectionValues as Values,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (service, storage) = service(dir.path());
+        let manifest = |fields: &str| {
+            format!(
+                r#"
+                name = "tuned"
+                version = "1.0.0"
+                description = "Has settings."
+                script = "plugin.js"
+                [[provides.settings_sections]]
+                name = "main"
+                label = "Main"
+                {fields}
+                "#
+            )
+        };
+        let source = dir.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("plugin.toml"),
+            manifest(
+                r#"[provides.settings_sections.fields.path]
+                label = "Path"
+                default = "a.md"
+                [provides.settings_sections.fields.loud]
+                label = "Loud"
+                default = false"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(source.join("plugin.js"), "").unwrap();
+        service.install(&source, &[], None).await.expect("installs");
+
+        let read = service.settings_section_values("tuned", "main").unwrap();
+        assert_eq!(read.revision, 1);
+        assert_eq!(read.values["path"], Value::Text("a.md".into()));
+        assert_eq!(read.values["loud"], Value::Boolean(false));
+
+        let values = |path: Value, loud: Value| {
+            BTreeMap::from([("path".to_owned(), path), ("loud".to_owned(), loud)])
+        };
+        let refused = service
+            .save_settings_section(
+                "tuned",
+                "main",
+                Values {
+                    revision: 1,
+                    values: values(Value::Integer(3), Value::Boolean(true)),
+                },
+            )
+            .await
+            .expect_err("a value of the wrong type is refused");
+        assert!(refused.to_string().contains("main.path"), "{refused}");
+        let missing = service
+            .save_settings_section(
+                "tuned",
+                "main",
+                Values {
+                    revision: 1,
+                    values: BTreeMap::from([("loud".to_owned(), Value::Boolean(true))]),
+                },
+            )
+            .await
+            .expect_err("a section is saved whole");
+        assert!(missing.to_string().contains("missing"), "{missing}");
+        assert!(matches!(
+            service
+                .save_settings_section(
+                    "tuned",
+                    "main",
+                    Values {
+                        revision: 2,
+                        values: values(Value::Text("b.md".into()), Value::Boolean(true))
+                    },
+                )
+                .await,
+            Err(PluginServiceError::Stale(_))
+        ));
+        assert!(matches!(
+            service.settings_section_values("tuned", "other"),
+            Err(PluginServiceError::Refused(_))
+        ));
+
+        service
+            .save_settings_section(
+                "tuned",
+                "main",
+                Values {
+                    revision: 1,
+                    values: values(Value::Text("b.md".into()), Value::Boolean(true)),
+                },
+            )
+            .await
+            .expect("saves");
+
+        // Revision 2 turns `loud` into a number and adds a field: the saved
+        // path stands, the rest read their new defaults — after a reload too.
+        std::fs::write(
+            source.join("plugin.toml"),
+            manifest(
+                r#"[provides.settings_sections.fields.path]
+                label = "Path"
+                default = "a.md"
+                [provides.settings_sections.fields.loud]
+                label = "Loudness"
+                default = 2
+                [provides.settings_sections.fields.title]
+                label = "Title"
+                default = "Notes""#,
+            ),
+        )
+        .unwrap();
+        service.install(&source, &[], None).await.expect("installs");
+        let reloaded = PluginService::new(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            dir.path().join(PLUGINS_DIR),
+        );
+        reloaded.load().await.unwrap();
+        let read = reloaded.settings_section_values("tuned", "main").unwrap();
+        assert_eq!(read.revision, 2);
+        assert_eq!(read.values["path"], Value::Text("b.md".into()));
+        assert_eq!(read.values["loud"], Value::Integer(2));
+        assert_eq!(read.values["title"], Value::Text("Notes".into()));
+        let target = reloaded.reply_control("tuned", "none", 2, None);
+        assert!(target.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

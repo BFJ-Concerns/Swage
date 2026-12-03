@@ -117,6 +117,8 @@
   } from "../display-preferences";
   import type { ToolCallView } from "../types";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
+  import ReplyControls from "./ReplyControls.svelte";
+  import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
   /**
@@ -233,6 +235,33 @@
     return () => cancelAnimationFrame(frame);
   });
 
+  // ---- Plugin reply controls ------------------------------------------------
+  // The controls plugins enabled in the conversation's topic draw on its
+  // replies. They are an addition to the conversation: when they cannot be
+  // listed the replies show none, and the reason goes to the console.
+  let replyControls = $state<AvailableReplyControl[]>([]);
+  let replyControlsGeneration = 0;
+  const conversationTopic = $derived(store?.activeConversation?.topic_id ?? null);
+  const conversationInView = $derived(store?.activeConversation?.id ?? null);
+
+  $effect(() => {
+    const generation = ++replyControlsGeneration;
+    const topic = conversationTopic;
+    if (conversationInView === null) {
+      replyControls = [];
+      return;
+    }
+    void listReplyControls(topic)
+      .then((controls) => {
+        if (generation === replyControlsGeneration) replyControls = controls;
+      })
+      .catch((err: unknown) => {
+        if (generation !== replyControlsGeneration) return;
+        replyControls = [];
+        console.warn("Plugin reply controls could not be listed", err);
+      });
+  });
+
   // ---- Derived display state ------------------------------------------------
   // These will become fully reactive once the stores are converted to $state.
 
@@ -259,15 +288,11 @@
       messages.at(-1)?.origin === "platform" && messages.at(-1)?.turn_state === "refused"),
   );
   const liveInterruption = $derived(turnError?.code === "gateway_shutdown" || turnError?.code === "approval_timeout");
-  // The failure names the provider that served the turn; its settings link
-  // opens Providers with that provider in view.
-  function providerSettingsLink(detail: string): string {
-    const provider = detail.match(/(?:^|: )provider '([^']+)' at \S+: /)?.[1];
-    return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
-  }
-
-  function errorSummary(detail: string, model?: string | null, interrupted = false): string {
-    if (interrupted) return detail;
+  // A failure's diagnostic: the model that sent the request, the provider
+  // the failure names, and the cause. The provider that refused the request
+  // is named over the configured route, since routing may have tried that
+  // route first and moved on.
+  function failureDiagnostic(detail: string) {
     // The diagnostic identifies the model that sent the request. The
     // conversation's current selection can change before the notice renders.
     const recorded = detail.match(/^Model (.+?): /);
@@ -276,7 +301,19 @@
     const cause = configuredRoute ? diagnostic.slice(configuredRoute[0].length) : diagnostic;
     const rejectingProvider = cause.match(/^rate limited by provider (.+)$/)?.[1]
       ?? cause.match(/^provider (.+?) overloaded: /)?.[1];
-    const provider = rejectingProvider ?? configuredRoute?.[1];
+    return { model: recorded?.[1], provider: rejectingProvider ?? configuredRoute?.[1] };
+  }
+
+  // The settings link opens Providers with the provider the failure names
+  // in view.
+  function providerSettingsLink(detail: string): string {
+    const { provider } = failureDiagnostic(detail);
+    return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
+  }
+
+  function errorSummary(detail: string, model?: string | null, interrupted = false): string {
+    if (interrupted) return detail;
+    const { model: recordedModel, provider } = failureDiagnostic(detail);
     let reportedCause: string | undefined;
     const jsonStart = detail.indexOf("{");
     if (jsonStart >= 0) {
@@ -286,7 +323,7 @@
       } catch { /* Unstructured diagnostics remain in Technical details. */ }
     }
     const route = provider ? ` to provider ${provider}` : "";
-    const effectiveModel = recorded?.[1] ?? model;
+    const effectiveModel = recordedModel ?? model;
     const selection = effectiveModel ? ` using model ${effectiveModel}` : "";
     return `The request${route}${selection} failed. ${reportedCause ? `Reported cause: ${reportedCause}` : "See the details for the reported cause."}`;
   }
@@ -295,9 +332,10 @@
   );
   const shouldRenderMarkdown = $derived(displayPreferences.conversation_rendering === "markdown");
   // A turn blocked on the user's decision is not generating: its approval
-  // card speaks for it, so no empty generating bubble stands in.
+  // card speaks for it, so no empty generating bubble stands in. A reply
+  // action's question does not hold the turn, which keeps generating.
   const awaitingApproval = $derived(
-    streamInView && (stream?.pendingApproval ?? streamingStore?.pendingApproval ?? null) !== null,
+    streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
   const isGenerating = $derived(isStreaming && !awaitingApproval);
   // Live tool calls for the current in-progress turn.
@@ -308,6 +346,19 @@
   // exists to hold it. The last input carries the account for a batch.
   function isLastTurnMessage(message: (typeof messages)[number]): boolean {
     return !message.turn_id || messages.findLast((other) => other.turn_id === message.turn_id) === message;
+  }
+
+  const RUNNING_TURN_STATES = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
+
+  // A turn's record opens from its reply; a turn that ended without one
+  // opens from its last message, so the turns that failed before any reply
+  // can still be looked into.
+  function opensTurnRecord(message: (typeof messages)[number]): boolean {
+    if (!message.turn_id) return false;
+    if (message.role === "assistant") return true;
+    if (!message.turn_state || RUNNING_TURN_STATES.has(message.turn_state)) return false;
+    return isLastTurnMessage(message)
+      && !messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
   }
 
   function endedWithoutReply(message: (typeof messages)[number]): boolean {
@@ -522,7 +573,7 @@
         {#if shouldShowModel(message.role) && message.model}
           <div class="message-model">{message.model}</div>
         {/if}
-        {#if message.role === "assistant" && message.turn_id}
+        {#if message.turn_id && opensTurnRecord(message)}
           <!-- Inspectability affordance: every agent turn's assembled
                context is one click away, per the platform's
                reconstructable-afterwards claim. -->
@@ -530,6 +581,15 @@
             turnId={message.turn_id}
             presentation="message"
             {inspectorTarget}
+          />
+        {/if}
+        {#if isReply && (message.id !== undefined || message.turn_id) && conversationInView !== null && replyControls.length > 0}
+          <ReplyControls
+            conversationId={conversationInView}
+            messageId={message.id}
+            turnId={message.turn_id}
+            threadId={message.thread_id ?? threadInView ?? null}
+            controls={replyControls}
           />
         {/if}
         {#if message.id !== undefined && store?.branchFrom}

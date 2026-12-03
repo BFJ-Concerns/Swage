@@ -135,8 +135,10 @@ export type ToolCallView = Omit<
   WireToolCallView,
   "arguments" | "result" | "status" | "duration_ms" | "total_bytes" | "parent_call_id" | "summary"
 > & {
-  arguments: Record<string, unknown>;
-  result: string | Record<string, unknown> | null;
+  // Any JSON the tool was called with or returned; a reader that wants a
+  // particular shape checks for it first.
+  arguments: unknown;
+  result: unknown;
   status: string | null;
   duration_ms: number | null;
   total_bytes: number | null;
@@ -147,12 +149,12 @@ export type ToolCallView = Omit<
 
 export type MessageView = Omit<
   WireMessageView,
-  "id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
+  "id" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
 > & {
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
   id?: string;
-  /** Identifies an optimistic send until the gateway records it. */
+  /** Identifies a submission on its originating client. */
   client_id?: string;
   thread_id?: string;
   turn_id?: string | null;
@@ -250,6 +252,11 @@ const serverEventKinds = {
   message_queued: true,
   queue_drained: true,
   queued_message_sent: true,
+  request_recorded: true,
+  turn_failed: true,
+  turn_started: true,
+  turn_interrupted: true,
+  messages_removed: true,
   message_appended: true,
 } satisfies Record<KnownServerEventType, true>;
 

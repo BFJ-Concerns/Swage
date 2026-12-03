@@ -4,4 +4,4 @@ export type VoiceCapabilitiesResponse = { transcription: boolean, synthesis: boo
 /**
  * Why transcription or synthesis is unavailable. Absent when both are available.
  */
-unavailable_reason?: string, };
+unavailable_reason?: string | null, };

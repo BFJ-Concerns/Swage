@@ -826,8 +826,9 @@ mod tests {
             assert_eq!(
                 chunks,
                 vec![StreamChunk::Error {
-                    message: format!("authentication failed for provider {body}"),
-                }]
+                    message: format!("authentication failed for provider {adapter}-test-route"),
+                }],
+                "the error names the configured route, not the response body"
             );
         }
     }
@@ -966,6 +967,7 @@ mod tests {
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
+            model: None,
         }
     }
 
@@ -1026,6 +1028,7 @@ mod tests {
                     finish_reason: FinishReason::Stop,
                     cost: None,
                     tool_calls: vec![],
+                    model: None,
                 })
             }
         }

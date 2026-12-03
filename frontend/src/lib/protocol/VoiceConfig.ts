@@ -8,8 +8,8 @@ export type VoiceConfig = {
 /**
  * Model id sent with speech-to-text requests.
  */
-transcription_model?: string,
+transcription_model?: string | null,
 /**
  * Model id sent with text-to-speech requests.
  */
-speech_model?: string, };
+speech_model?: string | null, };

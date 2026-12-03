@@ -5,4 +5,4 @@ import type { ApprovalTimeoutPolicy } from "./ApprovalTimeoutPolicy";
  * One kind of question's timer. A field left out is taken from the timer
  * for every kind.
  */
-export type QuestionTimerConfig = { timeout?: number | null, timeout_policy?: ApprovalTimeoutPolicy, };
+export type QuestionTimerConfig = { timeout?: number | null, timeout_policy?: ApprovalTimeoutPolicy | null, };

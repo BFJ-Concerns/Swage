@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::context::AssemblyReport;
 
-use super::question::{AnswerScope, QuestionSubject};
+use super::question::{AnswerScope, QuestionOwner, QuestionSubject};
 
 // ---------------------------------------------------------------------------
 // Client → Server event types
@@ -90,7 +90,7 @@ pub enum ServerEvent {
     ToolStart {
         call_id: String,
         tool: String,
-        #[ts(type = "Record<string, unknown>")]
+        #[ts(type = "unknown")]
         arguments: serde_json::Value,
         /// call_id of the enclosing tool if this is a sub-tool invocation.
         ///
@@ -106,11 +106,11 @@ pub enum ServerEvent {
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         execution: Option<super::conversation::ToolExecution>,
         call_id: String,
         tool: String,
-        #[ts(type = "string | Record<string, unknown> | null")]
+        #[ts(type = "unknown")]
         result: serde_json::Value,
         /// "success" or "error".
         status: String,
@@ -177,6 +177,27 @@ pub enum ServerEvent {
         client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
+    /// The saved request and its turn state. The view adopts it when the
+    /// turn ends or when inbound hooks rewrite a queued request. Match by
+    /// the originating client ID if present, or by the saved message ID.
+    RequestRecorded {
+        session_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
+        message: super::conversation::MessageView,
+    },
+    /// Messages the conversation no longer holds — queued input an inbound
+    /// hook vetoed, which is not kept — so the views showing them drop them.
+    MessagesRemoved {
+        session_id: Uuid,
+        message_ids: Vec<Uuid>,
+    },
+    /// The gateway assigned a turn to this submitted request.
+    TurnStarted {
+        turn_id: Uuid,
+        thread_id: Uuid,
+        client_id: Uuid,
+    },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.
     QueueDrained {
@@ -205,14 +226,14 @@ pub enum ServerEvent {
         turn_id: Uuid,
         /// Output-limit cause when the reply is incomplete.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         incomplete_reason: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
+        #[ts(optional, type = "number | null")]
         cost_microcents: Option<i64>,
         /// Validated, parsed JSON output when an output schema was configured and
         /// validation passed. Absent (serialised as omitted) when no schema is
@@ -278,7 +299,7 @@ pub enum ServerEvent {
     DelegationCompleted {
         /// Output-limit cause when the child response is incomplete.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         incomplete_reason: Option<String>,
         parent_turn_id: Uuid,
         child_turn_id: Option<Uuid>,
@@ -300,10 +321,23 @@ pub enum ServerEvent {
     WorkflowRunCompleted {
         event: super::workflow::WorkflowRunCompletedEvent,
     },
-    /// An error occurred during or before turn processing.
+    /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
-    /// A pending turn was successfully cancelled.
-    Cancelled {},
+    /// The identified turn ended on this error. Its recorded requests name
+    /// the same turn, including requests announced after a view reconnects.
+    TurnFailed {
+        turn_id: Uuid,
+        code: String,
+        message: String,
+    },
+    /// The identified turn was interrupted.
+    TurnInterrupted {
+        turn_id: Uuid,
+        code: String,
+        message: String,
+    },
+    /// The identified turn was cancelled.
+    Cancelled { turn_id: Uuid },
     /// The server is shutting down. Clients should clean up and disconnect.
     ///
     /// Always delivered regardless of subscription state — a client that
@@ -335,8 +369,9 @@ pub enum ServerEvent {
     ApprovalRequired {
         /// Unique identifier for this approval request.
         approval_id: Uuid,
-        /// Turn that triggered the approval gate.
-        turn_id: Uuid,
+        /// The execution waiting for this answer.
+        #[serde(flatten)]
+        owner: QuestionOwner,
         /// Agent that raised the gate.
         agent_id: String,
         /// What the person is asked to allow.
@@ -349,18 +384,18 @@ pub enum ServerEvent {
         tool_name: Option<String>,
         /// That call's parsed arguments, for display with the question.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "Record<string, unknown>")]
+        #[ts(optional, type = "unknown")]
         tool_arguments: Option<serde_json::Value>,
         /// Human-readable description of the action to be approved.
         prompt: String,
         /// Additional context the client may render to assist the decision.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "Record<string, unknown>")]
+        #[ts(optional, type = "unknown")]
         context: Option<serde_json::Value>,
         /// ISO 8601 timestamp at which the question's timer runs out; absent
         /// where it has none and waits until answered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         timeout_at: Option<String>,
         /// Policy applied on expiry: `"reject"` or `"interrupt"`.
         timeout_policy: String,
