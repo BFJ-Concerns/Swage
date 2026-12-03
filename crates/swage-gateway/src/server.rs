@@ -286,9 +286,21 @@ pub fn build_router(state: AppState) -> Router {
             put(handlers::plugins::set_plugin_enablement),
         )
         .route(
+            "/api/plugins/{name}/secret-bindings",
+            put(handlers::plugins::set_plugin_secret_binding),
+        )
+        .route(
             "/api/plugins/{name}/settings/{section}",
             get(handlers::plugins::get_plugin_settings_section)
                 .put(handlers::plugins::save_plugin_settings_section),
+        )
+        .route(
+            "/api/conversations/{id}/reply-controls",
+            get(handlers::plugins::list_reply_controls),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}",
+            post(handlers::plugins::invoke_offered_reply_control),
         )
         .route(
             "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}",

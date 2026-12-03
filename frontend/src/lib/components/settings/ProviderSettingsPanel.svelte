@@ -87,10 +87,19 @@
   async function loadAdapters(): Promise<void> {
     adapterListing = "loading";
     try {
-      adapters = (await listPlugins()).flatMap((plugin) => (plugin.provides.providers ?? []).map((provider) => ({
-        value: `${plugin.name}/${provider}`,
-        label: `${provider} — ${plugin.name}`,
-      })));
+      const choices = new Map<string, ProviderAdapterChoice>();
+      for (const plugin of await listPlugins()) {
+        for (const provider of plugin.provides.providers ?? []) {
+          const location = `providers.${provider}`;
+          const shared = plugin.variant_of.includes(location);
+          const value = shared ? location : `${plugin.name}/${provider}`;
+          choices.set(value, {
+            value,
+            label: shared ? provider : `${provider} — ${plugin.name}`,
+          });
+        }
+      }
+      adapters = [...choices.values()];
       adapterListing = "loaded";
     } catch {
       adapters = [];

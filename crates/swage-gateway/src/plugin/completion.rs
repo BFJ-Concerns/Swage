@@ -33,6 +33,7 @@ pub(super) struct CompletionCaller {
     pub name: String,
     pub turn_id: Option<Uuid>,
     pub parent_call_id: Option<String>,
+    pub default_model: Option<String>,
 }
 
 pub(super) async fn complete(
@@ -77,7 +78,7 @@ impl InvocationEffect for ModelCompletion {
         .await?;
         request_completion(
             call,
-            self.caller.turn_id,
+            &self.caller,
             self.provider.as_ref(),
             &self.request,
             self.summary_capture.as_deref(),
@@ -162,7 +163,7 @@ impl ModelCompletion {
 
 async fn request_completion(
     call: &InvocationCall,
-    turn_id: Option<Uuid>,
+    caller: &CompletionCaller,
     provider: &dyn LlmProvider,
     request: &Value,
     summary_capture: Option<&SummaryCapture>,
@@ -171,6 +172,7 @@ async fn request_completion(
         name: "TypeError".into(),
         message: format!("invalid model completion request: {error}"),
     })?;
+    let model = input.model.or_else(|| caller.default_model.clone());
     let completion = CompletionRequest {
         messages: input
             .messages
@@ -184,7 +186,7 @@ async fn request_completion(
                 ChatMessage::new(role, message.content)
             })
             .collect(),
-        model: input.model.clone(),
+        model: model.clone(),
         effort: None,
         max_tokens: input.max_tokens,
         temperature: input.temperature,
@@ -207,7 +209,7 @@ async fn request_completion(
                 .scope(
                     CompletionAttribution {
                         session_id,
-                        turn_id,
+                        turn_id: caller.turn_id,
                     },
                     future,
                 )
@@ -223,7 +225,7 @@ async fn request_completion(
         content: response.content,
         model: response
             .model
-            .or(input.model)
+            .or(model)
             .unwrap_or_else(|| provider.model_id().to_owned()),
         input_tokens: response.usage_reported.then_some(response.input_tokens),
         output_tokens: response.usage_reported.then_some(response.output_tokens),

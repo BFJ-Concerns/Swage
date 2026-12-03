@@ -178,7 +178,7 @@ impl CompletionAccount {
             StreamChunk::ProviderResponseWitness(witness) => {
                 self.provider_witness = Some(witness.clone());
             }
-            StreamChunk::ProviderRequestSent { request } => {
+            StreamChunk::ProviderRequestSent { request, .. } => {
                 self.sent_request = Some(request.clone());
             }
             StreamChunk::ProviderAttempt(_)

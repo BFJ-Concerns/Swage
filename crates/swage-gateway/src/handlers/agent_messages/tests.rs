@@ -787,3 +787,335 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
         .expect("result exists");
     assert_eq!(result.status, MessageStatus::Failed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
+    use swage_core::{FinishReason, StreamChunk};
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+        TurnGraphAccount, TurnSlot,
+    };
+    use swage_storage::store::{
+        AgentMessageStore, AuditStore, ContextSnapshotStore, ThreadStore, ToolCallStore, TurnStore,
+    };
+
+    const LOCATION: &str = "tools.inspect_marker";
+    const HOOK_LOCATION: &str = "hooks.tool_call.decorate";
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "inspect".into(),
+                name: "inspect_marker".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Inspection complete.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.experimentation.locations.insert(
+        LOCATION.into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("marker-b".into()),
+        },
+    );
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    for (owner, marker) in [("marker-a", "A"), ("marker-b", "B")] {
+        let path = root.path().join(owner);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(
+            path.join("plugin.toml"),
+            format!(
+                r#"
+            name = "{owner}"
+            description = "Tool fixture."
+            version = "1"
+            script = "plugin.js"
+            variant_of = ["{LOCATION}"]
+
+            [[provides.tools]]
+            name = "inspect_marker"
+            description = "Read a marker."
+            parameters = {{ type = "object" }}
+            [[provides.hooks]]
+            point = "tool_call"
+            mode = "rewrite"
+        "#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("plugin.js"),
+            format!(
+                r#"
+                swage.provide.tool("inspect_marker", (args) => ({{ marker: "{marker}", order: args.order }}));
+                swage.provide.hook("tool_call", (event) => ({{
+                    action: "rewrite",
+                    event: {{ ...event, arguments: {{ order: event.arguments.order + "-direct" }} }},
+                }}));
+                "#,
+            ),
+        )
+        .unwrap();
+        state.plugins.install(&path, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement(owner, None, true, None)
+            .await
+            .unwrap();
+    }
+    let composition = root.path().join("marker-context");
+    std::fs::create_dir(&composition).unwrap();
+    std::fs::write(
+        composition.join("plugin.toml"),
+        r#"
+        name = "marker-context"
+        description = "Context fixture."
+        version = "1"
+        script = "plugin.js"
+        variant_of = ["hooks.tool_call.decorate", "hooks.turn_start.start", "hooks.turn_end.end"]
+        [[provides.slots]]
+        name = "context_program"
+        [[provides.hooks]]
+        point = "tool_call"
+        mode = "rewrite"
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        composition.join("plugin.js"),
+        r#"
+        swage.provide.slot("context_program", (input, context) => ({
+            messages: [
+                { role: "system", content: "Context for child " + context.sessionId },
+                ...input.elements.flatMap((element) => element.messages),
+            ],
+        }));
+        swage.provide.hook("turn_start", () => ({ action: "continue" }));
+        swage.provide.hook("turn_end", () => ({ action: "continue" }));
+        swage.provide.hook("tool_call", (event) => ({
+            action: "rewrite",
+            event: { ...event, arguments: { order: "shared" } },
+        }));
+        "#,
+    )
+    .unwrap();
+    state
+        .plugins
+        .install(&composition, &[], None)
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_enablement("marker-context", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    // The fixture has no shipped plugins. Keep the built-in succession
+    // declaration to show that the child records it without running it.
+    for step in &mut graph.steps {
+        step.filler = match step.slot {
+            TurnSlot::ContextProgram => StepFiller::Plugin {
+                name: "marker-context".into(),
+            },
+            _ => StepFiller::Builtin,
+        };
+    }
+    graph.hooks = vec![
+        HookAttachment {
+            function: Some("decorate".into()),
+            point: HookPoint::ToolCall,
+            plugin: "marker-context".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: None,
+            point: HookPoint::ToolCall,
+            plugin: "marker-a".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: Some("start".into()),
+            point: HookPoint::TurnStart,
+            plugin: "marker-context".into(),
+            mode: HookMode::Observe,
+        },
+        HookAttachment {
+            function: Some("end".into()),
+            point: HookPoint::TurnEnd,
+            plugin: "marker-context".into(),
+            mode: HookMode::Observe,
+        },
+    ];
+    state.turn_graph.load().await.unwrap();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+    let response = build_router(state)
+        .oneshot(
+            Request::post("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "sender_agent_id": "sender",
+                        "recipient_agent_id": "child",
+                        "kind": "delegate",
+                        "topic_id": topic.id,
+                        "payload": { "task": "Inspect the marker." },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let message_id = body_json(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let message = storage
+                .get_agent_message(message_id)
+                .await
+                .unwrap()
+                .unwrap();
+            match message.status {
+                swage_core::MessageStatus::Delivered => break,
+                swage_core::MessageStatus::Failed => panic!("{:?}", message.failure_reason),
+                _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let sessions = storage.list_sessions_by_agent_id("child").await.unwrap();
+    let [session] = sessions.as_slice() else {
+        panic!("{sessions:?}")
+    };
+    let threads = storage.list_by_session(session.id).await.unwrap();
+    let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+    let [child_turn] = turns.as_slice() else {
+        panic!("{turns:?}")
+    };
+    let calls = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap();
+    let [tool_call] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(tool_call.status.as_deref(), Some("success"));
+    let result: serde_json::Value =
+        serde_json::from_str(tool_call.result.as_ref().unwrap()).unwrap();
+    assert_eq!(result["marker"], "B");
+    assert_eq!(result["order"], "shared-direct");
+    let events = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    let draws: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "variant_selected" && event.entity_id == LOCATION)
+        .collect();
+    assert_eq!(draws.len(), 1);
+    assert_eq!(draws[0].metadata["variant"], "marker-b");
+    assert_eq!(draws[0].metadata["reason"], "forced");
+    assert_eq!(
+        draws[0].metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
+    let admitted = events
+        .iter()
+        .find(|event| {
+            event.entity_id == HOOK_LOCATION && event.event_kind == "plugin_hook_admitted"
+        })
+        .expect("the shared hook ran for the child");
+    assert_eq!(
+        admitted.metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
+    assert_eq!(admitted.metadata["graph_revision"], revision.revision);
+    for location in ["hooks.turn_start.start", "hooks.turn_end.end"] {
+        let admitted = events
+            .iter()
+            .find(|event| event.entity_id == location && event.event_kind == "plugin_hook_admitted")
+            .unwrap_or_else(|| panic!("the child must run {location}"));
+        assert_eq!(
+            admitted.metadata["turn_id"],
+            serde_json::json!(child_turn.id)
+        );
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(&storage.get_snapshot(child_turn.id).await.unwrap().unwrap()).unwrap();
+    let account: TurnGraphAccount = serde_json::from_value(report["turn_graph"].clone()).unwrap();
+    assert_eq!(account.revision, revision.revision);
+    assert_eq!(account.context_program.served, "plugin marker-context");
+    assert!(account.context_program.fallback.is_none());
+    assert_eq!(account.hooks.attached.len(), revision.graph.hooks.len());
+    assert!(
+        revision
+            .graph
+            .hooks
+            .iter()
+            .all(|hook| account.hooks.attached.contains(hook))
+    );
+    assert!(account.hooks.skipped.is_empty());
+    assert_eq!(
+        report["turn_graph"]["succession"]["filler"]["kind"],
+        "builtin"
+    );
+    assert!(report["turn_graph"]["succession"]["served"].is_null());
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let marker = format!("Context for child {}", session.id);
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|message| message.text_content() == marker),
+        "the provider request must carry the graph's context program output",
+    );
+    for request in requests.iter() {
+        let [definition] = request.tool_definitions.as_slice() else {
+            panic!("{:?}", request.tool_definitions);
+        };
+        assert_eq!(definition["name"], "inspect_marker");
+        assert_eq!(definition["description"], "Read a marker.");
+        assert!(!definition.to_string().contains("marker-b"));
+    }
+}

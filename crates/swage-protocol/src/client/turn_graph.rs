@@ -125,6 +125,29 @@ pub struct TurnHookAccount {
     pub skipped: Vec<HookAttachment>,
 }
 
+/// Where a step runs when the kernel reaches its slot. Steps on the same side
+/// run in declaration order. The body transforms the slot's input into its
+/// output. Steps before it transform the input and steps after it transform
+/// the output.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepPosition {
+    Before,
+    #[default]
+    Body,
+    After,
+}
+
+impl StepPosition {
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes the field by reference"
+    )]
+    fn is_body(&self) -> bool {
+        *self == Self::Body
+    }
+}
+
 /// One step of the graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -132,8 +155,23 @@ pub struct TurnStep {
     /// The step's own name in the graph, unique across the live path and
     /// its branches.
     pub id: String,
+    /// The kernel site at which this step is reached.
     pub slot: TurnSlot,
+    #[serde(default, skip_serializing_if = "StepPosition::is_body")]
+    #[ts(optional, as = "Option<_>")]
+    pub position: StepPosition,
     pub filler: StepFiller,
+}
+
+impl TurnStep {
+    /// Name registered by the plugin with `swage.provide.slot`. The body
+    /// fills the kernel's named slot. An added step provides its own name.
+    pub fn function_name(&self) -> &str {
+        match self.position {
+            StepPosition::Body => self.slot.as_str(),
+            StepPosition::Before | StepPosition::After => &self.id,
+        }
+    }
 }
 
 /// A point at which a hook sees a platform event before the kernel acts.
@@ -172,13 +210,63 @@ pub enum HookMode {
     Veto,
 }
 
-/// A plugin's hook attached at a point.
+impl HookMode {
+    /// Whether a manifest declaration covers all actions allowed by this attachment.
+    pub fn accepts_declaration(self, declared: &str) -> bool {
+        match declared {
+            "observe" => self == Self::Observe,
+            "rewrite" => matches!(self, Self::Observe | Self::Rewrite),
+            "veto" => true,
+            _ => false,
+        }
+    }
+}
+
+/// One position in the ordered hook chain at a point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct HookAttachment {
     pub point: HookPoint,
+    /// The package to run for a direct attachment, or the default for a shared function.
     pub plugin: String,
+    /// The most the selected hook may do at this position.
     pub mode: HookMode,
+    /// A function name unique at this point, matching `[a-z][a-z0-9_]*`.
+    /// Omit it to attach the named plugin directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+}
+
+impl HookAttachment {
+    /// The location both the default package and its alternatives declare in
+    /// `variant_of`. Each provides a hook at this point whose declared mode
+    /// covers the attachment's mode.
+    ///
+    /// For example, a graph can attach these two hooks in order:
+    ///
+    /// ```json
+    /// [
+    ///   {"point":"message_inbound","mode":"rewrite","function":"trim","plugin":"trim-basic"},
+    ///   {"point":"message_inbound","mode":"observe","plugin":"message-counter"}
+    /// ]
+    /// ```
+    ///
+    /// Both `trim-basic` and `trim-unicode` declare
+    /// `variant_of = ["hooks.message_inbound.trim"]` and provide a
+    /// `message_inbound` hook in rewrite or veto mode. One runs in rewrite
+    /// mode. The counter sees the message it leaves.
+    ///
+    /// A fresh draw chooses among serving packages enabled for the topic.
+    /// With experimentation off globally or at this location, it uses
+    /// `plugin` as the default. A session keeps its recorded choice across
+    /// turns. If the selected package is disabled for the topic, skip this
+    /// attachment, record the skip and pass the event to the next hook.
+    /// Enabling the package again resumes the recorded choice.
+    pub fn variant_location(&self) -> Option<String> {
+        self.function
+            .as_ref()
+            .map(|name| format!("hooks.{}.{name}", self.point.as_str()))
+    }
 }
 
 /// A sub-path that runs beside the live path from one of its steps — a
@@ -224,6 +312,7 @@ impl TurnGraph {
                 .map(|slot| TurnStep {
                     id: slot.as_str().to_owned(),
                     slot: *slot,
+                    position: StepPosition::Body,
                     filler: match slot {
                         TurnSlot::ContextProgram => StepFiller::Plugin {
                             name: SHIPPED_CONTEXT_PROGRAM.to_owned(),
@@ -242,9 +331,20 @@ impl TurnGraph {
 }
 
 impl TurnGraph {
+    /// Steps at one position of a kernel site, in declaration order.
+    pub fn steps_at(
+        &self,
+        slot: TurnSlot,
+        position: StepPosition,
+    ) -> impl Iterator<Item = &TurnStep> {
+        self.steps
+            .iter()
+            .filter(move |step| step.slot == slot && step.position == position)
+    }
+
     /// The live step carrying `slot`, when the graph has one.
     pub fn live_step(&self, slot: TurnSlot) -> Option<&TurnStep> {
-        self.steps.iter().find(|step| step.slot == slot)
+        self.steps_at(slot, StepPosition::Body).next()
     }
 
     /// What serves `slot`: the kernel's own implementation unless the graph
@@ -342,7 +442,7 @@ pub struct TurnGraphDiff {
 
 impl TurnGraphDiff {
     /// The structural difference between two revisions' graphs. A step is
-    /// the same step across revisions when its id and its slot match: a
+    /// the same step across revisions when its id, slot and position match: a
     /// step whose slot changed is one removed and one added, so no change
     /// to what a step runs can read as no change.
     pub fn between(from: u32, before: &TurnGraph, to: u32, after: &TurnGraph) -> Self {
@@ -352,7 +452,8 @@ impl TurnGraphDiff {
             steps.iter().find(|step| step.id == id).copied().cloned()
         };
         let find = |steps: &[&TurnStep], probe: &TurnStep| {
-            find(steps, &probe.id).filter(|found| found.slot == probe.slot)
+            find(steps, &probe.id)
+                .filter(|found| found.slot == probe.slot && found.position == probe.position)
         };
         let steps_added = after_steps
             .iter()

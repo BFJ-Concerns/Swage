@@ -30,15 +30,22 @@ use crate::provider::{
     spawn_stream_forwarder,
 };
 
-/// The two translations an endpoint's adapter supplies.
+/// Resolves the adapter that serves a generation round.
 #[async_trait]
 pub trait EndpointTranslator: Send + Sync {
     /// Names the adapter in the provider's records.
     fn label(&self) -> &str;
 
-    /// The completion route, relative to the configured base URL, while the
-    /// adapter is installed; `None` when it is not.
-    fn completion_path(&self) -> Option<String>;
+    /// The route when it can be stated before admitting a round.
+    fn completion_path_hint(&self) -> Option<String>;
+
+    async fn bind(self: Arc<Self>) -> Result<Arc<dyn EndpointRound>, ProviderError>;
+}
+
+/// The route and translations for one exchange.
+#[async_trait]
+pub trait EndpointRound: Send + Sync {
+    fn completion_path(&self) -> &str;
 
     /// The endpoint's body for `request`. Prepared once per attempt: the
     /// body this returns is the one sent and the one recorded. An adapter
@@ -79,20 +86,11 @@ impl TranslatedProvider {
             .unwrap_or_else(|| self.config.model.clone())
     }
 
-    fn completion_url(&self) -> Result<String, ProviderError> {
-        let path =
-            self.translator
-                .completion_path()
-                .ok_or_else(|| ProviderError::InvalidConfig {
-                    message: format!("the adapter '{}' is not installed", self.translator.label()),
-                })?;
-        Ok(join_route(&self.config.base_url, &path))
-    }
-
     /// Send `body` and read the answer through the translator.
     async fn exchange(
         config: &ProviderConfig,
-        translator: &dyn EndpointTranslator,
+        label: &str,
+        round: &dyn EndpointRound,
         url: &str,
         body: &Value,
     ) -> Result<Exchange, ProviderError> {
@@ -124,7 +122,7 @@ impl TranslatedProvider {
                 .and_then(|value| value.parse::<u64>().ok());
             let text = response.text().await.unwrap_or_default();
             return Err(map_http_error(
-                config.provider_id_or(translator.label()),
+                config.provider_id_or(label),
                 http_status,
                 text,
                 retry_after,
@@ -133,7 +131,7 @@ impl TranslatedProvider {
         let answer: Value = response.json().await.map_err(|error| {
             ProviderError::ProviderAnomaly(format!("the endpoint's answer was not JSON: {error}"))
         })?;
-        let reply = translator.read_reply(&answer).await?;
+        let reply = round.read_reply(&answer).await?;
         Ok(Exchange {
             reply,
             http_status,
@@ -149,15 +147,17 @@ impl TranslatedProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ProviderReply, ProviderError> {
-        let url = self.completion_url()?;
+        let round = Arc::clone(&self.translator).bind().await?;
+        let label = self.translator.label();
+        let url = join_route(&self.config.base_url, round.completion_path());
         let model = self.model_for(&request);
-        let body = self.translator.prepare(&model, &request).await?;
+        let body = round.prepare(&model, &request).await?;
         report(CallObservation::RequestSent {
             model: model.clone(),
-            request: request_document(self.translator.label(), &model, body.clone()),
+            request: request_document(label, &model, body.clone()),
         });
         let Exchange { reply, .. } =
-            Self::exchange(&self.config, self.translator.as_ref(), &url, &body).await?;
+            Self::exchange(&self.config, label, round.as_ref(), &url, &body).await?;
         if let Some(usage) = &reply.usage {
             report(CallObservation::Usage(usage.clone()));
         }
@@ -318,7 +318,8 @@ impl LlmProvider for TranslatedProvider {
         _request: &CompletionRequest,
         _stream: bool,
     ) -> Option<ProviderAttemptDestination> {
-        let url = self.completion_url().ok()?;
+        let path = self.translator.completion_path_hint()?;
+        let url = join_route(&self.config.base_url, &path);
         request_destination(&url, "")
     }
 
@@ -405,7 +406,6 @@ impl LlmProvider for TranslatedProvider {
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         let config = self.config.clone();
         let translator = Arc::clone(&self.translator);
-        let url = self.completion_url();
         let model = self.model_for(&request);
         let label = translator.label().to_owned();
         spawn_stream_forwarder(move |tx| async move {
@@ -419,22 +419,26 @@ impl LlmProvider for TranslatedProvider {
                     },
                 });
             };
-            let url = match url {
-                Ok(url) => url,
+            let round = match translator.bind().await {
+                Ok(round) => round,
                 Err(error) => return fail(error),
             };
-            let body = match translator.prepare(&model, &request).await {
+            let url = join_route(&config.base_url, round.completion_path());
+            let body = match round.prepare(&model, &request).await {
                 Ok(body) => body,
                 Err(error) => return fail(error),
             };
             let sent = request_document(&label, &model, body.clone());
             if tx
-                .send(StreamChunk::ProviderRequestSent { request: sent })
+                .send(StreamChunk::ProviderRequestSent {
+                    request: sent,
+                    destination: request_destination(&url, ""),
+                })
                 .is_err()
             {
                 return;
             }
-            match Self::exchange(&config, translator.as_ref(), &url, &body).await {
+            match Self::exchange(&config, &label, round.as_ref(), &url, &body).await {
                 Ok(exchange) => {
                     for chunk in reply_chunks(exchange) {
                         if tx.send(chunk).is_err() {

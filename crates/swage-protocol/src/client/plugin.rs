@@ -114,6 +114,27 @@ pub struct PluginSettingsSectionValues {
     pub values: BTreeMap<String, PluginSettingValue>,
 }
 
+/// A reply control offered to a conversation, with an opaque binding to its serving revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct OfferedReplyControl {
+    pub function: String,
+    pub binding: Uuid,
+    pub control: PluginReplyControl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ReplyControlOffers {
+    pub controls: Vec<OfferedReplyControl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct InvokeOfferedReplyControlRequest {
+    pub binding: Uuid,
+    pub text: Option<String>,
+}
+
 /// Submit the named control on the addressed conversation message. The
 /// gateway resolves the assistant reply, effective settings and host context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -164,11 +185,32 @@ pub struct ProvidedHook {
     pub mode: String,
 }
 
-/// A secret a plugin declares it holds.
+/// A declared secret as shown for the listed revision. Settings selects a
+/// held secret by its ID from the governed secret inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSecret {
     pub name: String,
     pub description: String,
+    /// The held secret granted to this declaration, if bound.
+    pub secret_id: Option<Uuid>,
+}
+
+/// Change one declaration on the revision shown in Settings. A grant can
+/// select an active global secret or one scoped to this plugin. Each change
+/// and its audit record commit together. A new revision starts unbound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SetPluginSecretBinding {
+    Grant {
+        revision: u32,
+        name: String,
+        secret_id: Uuid,
+    },
+    Revoke {
+        revision: u32,
+        name: String,
+    },
 }
 
 /// Where a plugin revision came from: compiled into the gateway and
@@ -230,9 +272,9 @@ pub struct PluginSummary {
     /// The host grants the plugin asks for.
     pub grants: Vec<String>,
     pub secrets: Vec<PluginSecret>,
-    /// The function this plugin is a variant of, when it declares one — a
-    /// slot's, as `slot.<slot>`, makes it a candidate at that step's draw.
-    pub variant_of: Option<String>,
+    /// Experimentation locations for the functions this package shares.
+    /// Each entry names one independently selected function.
+    pub variant_of: Vec<String>,
     /// The active revision's provenance.
     pub provenance: PluginProvenance,
     /// Every recorded revision, oldest first.

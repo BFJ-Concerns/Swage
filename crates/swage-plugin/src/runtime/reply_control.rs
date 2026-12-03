@@ -28,7 +28,8 @@ impl PluginRuntime {
                 InvocationKind::ReplyControl,
                 &control.name,
                 input,
-                Some((context, host)),
+                Some(context),
+                Some(host),
             )
             .await?;
         serde_json::from_value(result).map_err(|error| {

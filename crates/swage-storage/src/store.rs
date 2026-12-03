@@ -20,15 +20,16 @@ use crate::model::{
     NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission,
-    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
-    SecretRecord, Session, SessionActivity, SessionListing, SessionVariable, SourceCapture,
-    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
-    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
-    TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
+    PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session,
+    SessionActivity, SessionListing, SessionVariable, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -1059,6 +1060,32 @@ pub trait PluginStore: Send + Sync {
 
     /// Every enablement row, by plugin name.
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError>;
+
+    /// The grants on serving revisions, including bindings to secrets that
+    /// have since been revoked in the inventory.
+    async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError>;
+
+    /// Change the grant and record its old and new IDs in one transaction.
+    async fn set_plugin_secret_grant(
+        &self,
+        declaration: &PluginSecretDeclaration,
+        secret_id: Option<Uuid>,
+    ) -> Result<PluginSecretGrantChange, StorageError>;
+
+    /// Find the reference only while this revision and grant can serve it.
+    async fn plugin_secret_reference(
+        &self,
+        declaration: &PluginSecretDeclaration,
+        session_id: Option<Uuid>,
+    ) -> Result<Option<String>, StorageError>;
+
+    /// Record release only if the resolved secret and the grant are still current.
+    async fn record_plugin_secret_delivery(
+        &self,
+        declaration: &PluginSecretDeclaration,
+        secret: &SecretRecord,
+        event: NewAuditEvent,
+    ) -> Result<bool, StorageError>;
 
     /// Replace the saved values of `plugin_name`'s settings section
     /// `section`, checked against `revision`'s declaration.
@@ -3171,6 +3198,34 @@ mod tests {
         ) -> Result<Vec<PluginEnablementRecord>, StorageError> {
             unimplemented!()
         }
+        async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn set_plugin_secret_grant(
+            &self,
+            _: &PluginSecretDeclaration,
+            _: Option<Uuid>,
+        ) -> Result<PluginSecretGrantChange, StorageError> {
+            Err(StorageError::QueryFailed(
+                "plugin secret grants require SQLite".into(),
+            ))
+        }
+        async fn plugin_secret_reference(
+            &self,
+            _: &PluginSecretDeclaration,
+            _: Option<Uuid>,
+        ) -> Result<Option<String>, StorageError> {
+            Ok(None)
+        }
+        async fn record_plugin_secret_delivery(
+            &self,
+            _: &PluginSecretDeclaration,
+            _: &SecretRecord,
+            _: NewAuditEvent,
+        ) -> Result<bool, StorageError> {
+            Ok(false)
+        }
+
         async fn save_plugin_settings(
             &self,
             _: &str,

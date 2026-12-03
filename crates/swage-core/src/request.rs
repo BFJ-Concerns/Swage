@@ -148,7 +148,11 @@ pub enum StreamChunk {
     /// adapter that prepares its body as the attempt starts and so cannot
     /// state it through `provider_request_snapshot`. The attempt's record
     /// takes it as its request.
-    ProviderRequestSent { request: serde_json::Value },
+    ProviderRequestSent {
+        request: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<swage_protocol::client::context::ProviderAttemptDestination>,
+    },
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.

@@ -32,11 +32,13 @@ fn typescript_bindings_are_regenerated() {
 
     use plugin::isolate::{
         PluginCompletionReply, PluginCompletionRequest, PluginHandlerContext, ReplyControlInput,
+        SuccessionSummary,
     };
     PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
     ReplyControlInput::export_all(&cfg).expect("export reply control input");
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
+    SuccessionSummary::export_all(&cfg).expect("export succession summary");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
@@ -113,8 +115,12 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::PluginListResponse::export_all(&cfg).expect("export plugin list");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
+    client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
+    client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
+        .expect("export offered reply control request");
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
     client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");

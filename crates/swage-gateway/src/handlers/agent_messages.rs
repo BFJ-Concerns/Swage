@@ -184,6 +184,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            tool_surface: None,
             config: &effective_target_resolved,
             agent_config: &target_agent_config,
             session_metadata: None,
@@ -212,7 +213,7 @@ async fn execute_external_delegate_message(
     let executor = DelegationExecutor {
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
-        provider: state.active_provider(),
+        provider: crate::startup::selected_model_provider(&state, &target_resolved).await,
         hook_registry: state.hook_registry.clone(),
         leak_detector: None,
         approval_registrar: Some(crate::turn::build_approval_registrar(
@@ -234,29 +235,33 @@ async fn execute_external_delegate_message(
             crate::turn::effective_tool_permissions_record(&effective_target_resolved),
             composition,
             dispatcher_build.dispatcher.offered(),
+            dispatcher_build.delegated_tools,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
         )),
     };
 
-    let result = executor
-        .execute_delegation(
-            &delegate_msg,
-            sender_turn_id,
-            None,
-            topic_id,
-            target_agent_config,
-            target_context_transfer_config,
-            Some(dispatcher_build.dispatcher),
-            session_metadata,
-            tokio_util::sync::CancellationToken::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let execution = executor.execute_delegation(
+        &delegate_msg,
+        sender_turn_id,
+        None,
+        topic_id,
+        target_agent_config,
+        target_context_transfer_config,
+        None,
+        session_metadata,
+        cancel.clone(),
+        Some(started_tx),
+        None,
+        None,
+        None,
+    );
+    let result =
+        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
+            .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,
