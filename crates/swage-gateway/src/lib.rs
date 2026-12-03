@@ -72,6 +72,7 @@ pub mod memory;
 pub mod memory_curation;
 pub mod onboarding;
 pub mod operator;
+pub(crate) mod operator_policy;
 pub mod page_token;
 pub mod plugin;
 pub mod presence;
