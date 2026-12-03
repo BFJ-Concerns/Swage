@@ -185,9 +185,13 @@ fn resolve_layers(
     };
     for (level, directory) in layers {
         let path = directory.join("config.toml");
-        if let Some(partial) = try_load_file(&path, &mut problems) {
+        if let Some(mut partial) = try_load_file(&path, &mut problems) {
             if *level != HierarchyLevel::Global {
                 problems.extend(install_only_problems(&partial, &path));
+            }
+            // Only install and topic settings choose a session's default.
+            if *level == HierarchyLevel::Agent {
+                partial.permission_preset = None;
             }
             has_layer_config = true;
             config_chain.push(partial);
