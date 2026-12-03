@@ -42,6 +42,8 @@ pub struct LlmResponse {
     pub cost: Option<f64>,
 }
 
+pub mod git;
+
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 pub struct SandboxSurface {
@@ -51,4 +53,6 @@ pub struct SandboxSurface {
     worker_startup: worker::WorkerStartup,
     llm_request: LlmRequest,
     llm_response: LlmResponse,
+    git_request: git::GitRequest,
+    git_reply: git::GitReply,
 }

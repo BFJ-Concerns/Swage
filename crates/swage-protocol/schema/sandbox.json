@@ -1,5 +1,12 @@
 {
   "$defs": {
+    "CredentialProtocol": {
+      "enum": [
+        "http",
+        "https"
+      ],
+      "type": "string"
+    },
     "Effort": {
       "description": "Reasoning effort as the user means it: one provider-neutral intent,\nordered lowest to highest, resolved per model against that model's\ndeclared [`EffortCapability`] before anything reaches a provider.",
       "oneOf": [
@@ -122,6 +129,183 @@
           "type": "string"
         }
       ]
+    },
+    "GitCredentialResponse": {
+      "description": "An absent credential makes git continue without this helper's answer.",
+      "properties": {
+        "password": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GitReply": {
+      "description": "Credential material and signed content stay off the call record.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "credential": {
+              "$ref": "#/$defs/GitCredentialResponse"
+            }
+          },
+          "required": [
+            "credential"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "sign": {
+              "$ref": "#/$defs/GitSignResponse"
+            }
+          },
+          "required": [
+            "sign"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitRequest": {
+      "description": "The listener identifies the lease. The gateway selects the operator\nconfiguration from its live binding to the workspace grant.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Git credential protocol fields. A worker directory cannot select a\nconfiguration on the host.",
+          "properties": {
+            "credential": {
+              "additionalProperties": false,
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "protocol": {
+                  "$ref": "#/$defs/CredentialProtocol"
+                },
+                "username": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "protocol",
+                "host"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "credential"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "sign": {
+              "$ref": "#/$defs/GitSignRequest"
+            }
+          },
+          "required": [
+            "sign"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitSignRequest": {
+      "description": "One request to sign a git payload on the host, from the sandboxed git's\nsigning program over the turn's private IPC socket, in the operator's\nsigning format. The payload is base64-encoded.",
+      "oneOf": [
+        {
+          "description": "`ssh-keygen -Y sign`: the signing namespace git names (`git`) and the\npublic key git was configured with.",
+          "properties": {
+            "format": {
+              "const": "ssh",
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            },
+            "public_key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "namespace",
+            "public_key",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`gpg -bsau <key>`: the key git names.",
+          "properties": {
+            "format": {
+              "const": "openpgp",
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "key",
+            "payload"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitSignResponse": {
+      "description": "The armoured signature for the payload, or the refusal that explains why\nthe host did not sign. An OpenPGP signature comes with the signer's\nstatus lines, which git reads to confirm the signature was made.",
+      "properties": {
+        "refusal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signature": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "LlmRequest": {
       "description": "The IPC frame supplies the kind tag. The host echoes the request ID in its reply.",
@@ -646,6 +830,12 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "git_reply": {
+      "$ref": "#/$defs/GitReply"
+    },
+    "git_request": {
+      "$ref": "#/$defs/GitRequest"
+    },
     "llm_request": {
       "$ref": "#/$defs/LlmRequest"
     },
@@ -671,7 +861,9 @@
     "process_exit",
     "worker_startup",
     "llm_request",
-    "llm_response"
+    "llm_response",
+    "git_request",
+    "git_reply"
   ],
   "title": "SandboxSurface",
   "type": "object"
