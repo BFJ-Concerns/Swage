@@ -1007,16 +1007,15 @@ export function createStreamingStore(
 // Conversation auto-create wrapper
 // ---------------------------------------------------------------------------
 
+export type ConversationCreation =
+  | { status: "created"; id: string }
+  | { status: "failed" }
+  | { status: "superseded" };
+
 export interface ConversationAutoCreateOptions {
-  /** Whether a conversation is currently in scope to receive the turn. */
-  hasActiveConversation(): boolean;
-  /**
-   * Create (and connect to) a conversation for the turn. Resolves to the new
-   * conversation's id, or null when creation failed. The WebSocket client
-   * queues frames during the handshake, so the turn can be dispatched as soon
-   * as this resolves without racing the connection.
-   */
-  createConversation(selectedModelId?: string | null, agentId?: string | null, effort?: Effort | null): Promise<string | null>;
+  activeConversationId(): string | null;
+  /** Create and connect to a conversation while its composer is still in view. */
+  createConversation(selectedModelId?: string | null, agentId?: string | null, effort?: Effort | null): Promise<ConversationCreation>;
 }
 
 // Wraps a streaming store so the composer works in a topic with no
@@ -1032,17 +1031,16 @@ export function withConversationAutoCreate(
   const isCreatingStore = writable(false);
   const isCreatingState = fromStore(isCreatingStore);
 
-  let creating: Promise<string | null> | null = null;
-  async function ensureConversation(
+  let creating: Promise<ConversationCreation> | null = null;
+  function createConversation(
     selectedModelId?: string | null,
     agentId?: string | null,
     effort?: Effort | null,
-  ): Promise<string | null> {
-    if (options.hasActiveConversation()) return base.ensureConversation?.() ?? null;
+  ): Promise<ConversationCreation> {
     if (!creating) {
       isCreatingStore.set(true);
       creating = options.createConversation(selectedModelId, agentId, effort)
-        .catch(() => null)
+        .catch((): ConversationCreation => ({ status: "failed" }))
         .finally(() => {
           creating = null;
           isCreatingStore.set(false);
@@ -1052,7 +1050,14 @@ export function withConversationAutoCreate(
   }
 
   return {
-    ensureConversation,
+    async ensureConversation(selectedModelId, agentId, effort) {
+      const active = options.activeConversationId();
+      if (active !== null) return active;
+      const creation = await createConversation(selectedModelId, agentId, effort);
+      return creation.status === "created" && options.activeConversationId() === creation.id
+        ? creation.id
+        : null;
+    },
     get isStreaming(): boolean {
       return isCreatingState.current || base.isStreaming;
     },
@@ -1112,18 +1117,20 @@ export function withConversationAutoCreate(
     ): void | Promise<string | null> {
       // With no conversation in scope, resolves with the session created for
       // the message, or null when none could be.
-      if (options.hasActiveConversation()) {
+      if (options.activeConversationId() !== null) {
         base.startTurn(content, selectedModelId, undefined, undefined, attachments);
         return;
       }
       if (get(isCreatingStore)) return Promise.resolve(null);
 
       return (async () => {
-        const id = await ensureConversation(selectedModelId, agentId, effort);
-        if (id) {
+        const creation = await createConversation(selectedModelId, agentId, effort);
+        if (creation.status === "created") {
+          if (options.activeConversationId() !== creation.id) return null;
           base.startTurn(content, selectedModelId, undefined, undefined, attachments);
-          return id;
+          return creation.id;
         }
+        if (creation.status === "superseded" || options.activeConversationId() !== null) return null;
         const imageCount = attachments?.length ?? 0;
         const unsent = [content, imageCount ? `${imageCount} image${imageCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
         base.handleServerEvent({

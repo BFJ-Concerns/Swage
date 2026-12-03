@@ -660,6 +660,48 @@ describe("App", () => {
     ).not.toBeNull();
   });
 
+  it("keeps a superseded creation and its unsent prompt out of the destination conversation", async () => {
+    const topic = makeTopic();
+    const destination = makeConversationSummary({ id: "destination", message_preview: "Existing session" });
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([destination]);
+    vi.mocked(conversationsApi.getConversation).mockResolvedValue(
+      makeConversationDetail({ id: destination.id, topic_id: topic.id }),
+    );
+    let finishCreation!: (value: ConversationResponse) => void;
+    vi.mocked(conversationsApi.createConversation).mockReturnValueOnce(
+      new Promise((resolve) => { finishCreation = resolve; }),
+    );
+
+    component = mount(App, { target: document.body });
+    await settleUi();
+    await startSessionInTopic(topic.id);
+    sendDraft();
+    expect(conversationsApi.createConversation).toHaveBeenCalledTimes(1);
+
+    flushSync(() => document.querySelector<HTMLButtonElement>(".conversation-select-btn")!.click());
+    await settleUi();
+    expect(window.location.pathname).toBe("/conversations/destination");
+    const client = websocketHarness.clientFor(destination.id)!;
+    expect(client.connect).toHaveBeenCalledWith(destination.id);
+
+    finishCreation({
+      id: "superseded",
+      topic_id: topic.id,
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      created_at: "2026-04-07T12:03:00Z",
+      last_activity: "2026-04-07T12:03:00Z",
+    });
+    await settleUi();
+
+    expect(window.location.pathname).toBe("/conversations/destination");
+    expect(document.querySelector(".message-display")).not.toBeNull();
+    expect(document.body.textContent).not.toContain("Could not create a conversation");
+    expect(client.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" }));
+    expect(websocketHarness.clientFor("superseded")).toBeUndefined();
+  });
+
   it("opens to the recent-sessions list and resumes a session from it", async () => {
     const defaultTopic = makeTopic();
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([defaultTopic]);

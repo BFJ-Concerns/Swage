@@ -32,6 +32,7 @@
   import {
     createStreamingStore,
     withConversationAutoCreate,
+    type ConversationCreation,
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
@@ -252,24 +253,19 @@
   // scope, undefined before any load.
   let scopeLoadedFor: string | null | undefined = undefined;
 
-  // Creates a conversation in the scope in view, connects, and navigates to
-  // it. Returns the new conversation's id, or null when creation failed —
-  // the auto-create composer path uses the id to decide whether its pending
-  // turn can be dispatched. The scope is captured when creation starts and
-  // checked when it settles: a session created for one scope is never
-  // activated after the user has moved to another.
+  // Connect and navigate only if this creation still owns the view.
   async function createAndNavigate(
     selectedModelId?: string | null,
     agentId?: string | null,
     effort?: import("./lib/protocol/Effort").Effort | null,
-  ): Promise<string | null> {
+  ): Promise<ConversationCreation> {
+    const generation = ++scopeGeneration;
     try {
       actionError = null;
       keepSurfaceForConversation();
       // The scope in view, or none: a conversation started without a topic
       // runs in the general scope.
       const topicId = topicStore.currentTopic?.id ?? null;
-      const generation = ++scopeGeneration;
       await conversationStore.createConversation(
         topicId,
         selectedModelId,
@@ -277,21 +273,17 @@
         effort,
         () => generation === scopeGeneration,
       );
-      if (generation !== scopeGeneration) {
-        // The scope changed while the request was in flight. The session
-        // exists in the scope it was asked for; it is not brought into the
-        // one now in view.
-        return null;
-      }
+      if (generation !== scopeGeneration) return { status: "superseded" };
       const id = conversationStore.activeConversation?.id;
-      if (!id) return null;
+      if (!id) return { status: "failed" };
       pendingStart = null;
       connectionStore.connectTo(id);
       router.navigate(conversationPath(id));
-      return id;
+      return { status: "created", id };
     } catch (err) {
+      if (generation !== scopeGeneration) return { status: "superseded" };
       actionError = describeActionError("Could not create conversation", err);
-      return null;
+      return { status: "failed" };
     }
   }
 
@@ -372,7 +364,7 @@
   // the frame during the handshake). The composer that renders in an empty
   // topic therefore just works instead of dropping the message.
   const composerStreamingStore = withConversationAutoCreate(streamingStore, {
-    hasActiveConversation: () => conversationStore.activeConversation !== null,
+    activeConversationId: () => conversationStore.activeConversation?.id ?? null,
     createConversation: createAndNavigate,
   });
 
