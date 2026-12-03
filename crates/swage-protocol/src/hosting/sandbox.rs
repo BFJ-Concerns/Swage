@@ -78,7 +78,7 @@ pub struct SandboxPolicy {
     pub tool_call_timeout: Duration,
     /// Session tool settings carried to the child, which builds its tools
     /// from them.
-    pub tool_runtime: Option<crate::client::settings::ToolRuntimeSettings>,
+    pub tool_runtime: Option<crate::client::settings::ToolConfig>,
     /// Per-LLM-request IPC timeout.
     #[ts(type = "{ secs: number, nanos: number }")]
     pub llm_request_timeout: Duration,
@@ -127,7 +127,7 @@ pub struct SandboxPolicyBuilder {
     shutdown_grace_period: Duration,
     // 30 second default — tools that run external commands need headroom.
     tool_call_timeout: Duration,
-    tool_runtime: Option<crate::client::settings::ToolRuntimeSettings>,
+    tool_runtime: Option<crate::client::settings::ToolConfig>,
     // 60 second default — LLM requests can take a while for large completions.
     llm_request_timeout: Duration,
 }
@@ -208,7 +208,7 @@ impl SandboxPolicyBuilder {
     }
 
     /// Passes the session's tool settings to the child process.
-    pub fn tool_runtime(mut self, settings: crate::client::settings::ToolRuntimeSettings) -> Self {
+    pub fn tool_runtime(mut self, settings: crate::client::settings::ToolConfig) -> Self {
         self.tool_runtime = Some(settings);
         self
     }

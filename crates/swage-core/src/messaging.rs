@@ -123,49 +123,10 @@ impl FromStr for MessageStatus {
 // ContextTransferMode
 // ---------------------------------------------------------------------------
 
-/// Controls how much of the delegating agent's context is forwarded to a
-/// sub-agent when a `Delegate` message is sent.
-///
-/// The mode lives in `CommunicationConfig` / `ContextTransferConfig` (with
-/// optional per-target overrides) and is resolved at send time by
-/// `context_transfer::resolve_policy`. The Delegate message payload carries
-/// the *result* of that policy (the transferred context messages), not the
-/// mode itself.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferMode {
-    /// No context forwarded — the sub-agent starts with only the task prompt.
-    #[default]
-    None,
-    /// The delegating agent explicitly selects the context elements to forward.
-    Explicit,
-    /// A concise summary of the parent context is generated and forwarded.
-    Summary,
-}
-
-impl std::fmt::Display for ContextTransferMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            ContextTransferMode::None => "none",
-            ContextTransferMode::Explicit => "explicit",
-            ContextTransferMode::Summary => "summary",
-        };
-        write!(f, "{s}")
-    }
-}
-
-impl FromStr for ContextTransferMode {
-    type Err = MessagingParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "none" => Ok(ContextTransferMode::None),
-            "explicit" => Ok(ContextTransferMode::Explicit),
-            "summary" => Ok(ContextTransferMode::Summary),
-            other => Err(MessagingParseError::new("context transfer mode", other)),
-        }
-    }
-}
+/// How much of the delegating agent's context is forwarded to a sub-agent
+/// when a `Delegate` message is sent. It is a communication setting; the
+/// Delegate payload carries the result of the policy, not the mode itself.
+pub use swage_protocol::client::settings::ContextTransferMode;
 
 #[cfg(test)]
 mod tests {

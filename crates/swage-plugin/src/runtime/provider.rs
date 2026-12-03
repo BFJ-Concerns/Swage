@@ -34,9 +34,8 @@ impl PluginRuntime {
             messages: request
                 .messages
                 .iter()
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()
-                .map_err(|error| PluginError::Engine(error.to_string()))?,
+                .map(|message| message.as_ref().clone())
+                .collect(),
             tool_definitions: request.tool_definitions.clone(),
             max_tokens: request.max_tokens,
             temperature: request.temperature,

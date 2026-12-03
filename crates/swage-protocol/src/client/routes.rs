@@ -31,6 +31,7 @@ use super::{
         CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsResponse,
     },
     docs::{DocumentListResponse, DocumentResponse},
+    host::HostSandboxResponse,
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageResponse,
@@ -60,6 +61,7 @@ use super::{
         CreateTopicRequest, RelinkWorkspaceAttachmentRequest, TopicListResponse, TopicResponse,
         UpdateTopicRequest, WorkspaceAttachmentResponse,
     },
+    turn::TurnListResponse,
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
@@ -68,6 +70,7 @@ use super::{
 };
 
 /// Where the gateway's page reads its page token ([`super::page_token`]).
+pub const CONVERSATION_TURNS_PATH: &str = "/api/conversations/{id}/turns";
 pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
@@ -506,6 +509,39 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ConversationDetail>(),
+            },
+        },
+        Route {
+            operation_id: "list_conversation_turns",
+            method: Method::Get,
+            path: CONVERSATION_TURNS_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![
+                QueryParameter {
+                    name: "thread_id".into(),
+                    kind: ParameterType::Uuid,
+                    required: false,
+                },
+                QueryParameter {
+                    name: "state".into(),
+                    kind: ParameterType::String,
+                    required: false,
+                },
+                QueryParameter {
+                    name: "agent_id".into(),
+                    kind: ParameterType::String,
+                    required: false,
+                },
+            ],
+            summary: "List turns in a conversation thread, optionally filtered by state or agent.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<TurnListResponse>(),
             },
         },
         Route {
@@ -1514,6 +1550,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<AccessStatusResponse>(),
+            },
+        },
+        Route {
+            operation_id: "host_sandbox",
+            method: Method::Get,
+            path: "/api/host/sandbox",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<HostSandboxResponse>(),
             },
         },
         Route {

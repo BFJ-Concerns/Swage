@@ -1,5 +1,44 @@
 {
   "$defs": {
+    "ContentPart": {
+      "description": "A single piece of content within a message — text or image reference.",
+      "oneOf": [
+        {
+          "description": "Plain text content.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reference to an image by URL.\n\nAn empty URL is representable but semantically invalid — providers\nwill reject it. Callers should validate before sending.",
+          "properties": {
+            "type": {
+              "const": "image_url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "DiscoveredModel": {
       "properties": {
         "context_window": {
@@ -168,7 +207,9 @@
           ]
         },
         "messages": {
-          "items": true,
+          "items": {
+            "$ref": "#/$defs/ProviderMessage"
+          },
           "type": "array"
         },
         "metadata": {
@@ -203,6 +244,73 @@
         "model",
         "messages",
         "tool_definitions"
+      ],
+      "type": "object"
+    },
+    "ProviderMessage": {
+      "description": "A single message in a conversation, potentially containing multimodal content.\n\nThe `content` field holds structured `ContentPart`s for text and image input.\nTool replay is carried in a provider-neutral shape so adapters do not need\nto reverse-engineer another provider's wire blocks.",
+      "properties": {
+        "content": {
+          "description": "Content parts — may be empty for messages that only carry tool calls.",
+          "items": {
+            "$ref": "#/$defs/ContentPart"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "description": "When the message was created (UTC).",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "Provider-independent message identifier.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "description": "Optional display name for the participant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "description": "Who sent the message."
+        },
+        "tool_call_id": {
+          "description": "Identifies which tool call this message responds to (Role::Tool messages).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "description": "Tool calls requested by the assistant.",
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tool_replay": {
+          "description": "Provider-neutral replay of a tool-use round.",
+          "items": {
+            "$ref": "#/$defs/ToolReplayPart"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "content",
+        "created_at"
       ],
       "type": "object"
     },
@@ -292,6 +400,24 @@
       ],
       "type": "object"
     },
+    "Role": {
+      "description": "Role of a participant in a conversation.",
+      "oneOf": [
+        {
+          "enum": [
+            "system",
+            "user",
+            "assistant"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "Tool result messages — produced by the execution layer after a tool invocation.",
+          "type": "string"
+        }
+      ]
+    },
     "TokenUsage": {
       "description": "Token usage statistics.",
       "properties": {
@@ -332,6 +458,88 @@
         "arguments"
       ],
       "type": "object"
+    },
+    "ToolReplayPart": {
+      "oneOf": [
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "details": true,
+            "type": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "arguments": true,
+            "call_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "name",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "is_error": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "content"
+          ],
+          "type": "object"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

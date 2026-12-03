@@ -103,17 +103,11 @@ semicolon_if_nothing_returned = "allow"
 format_collect = "allow"
 format_push_string = "allow"
 
-# --- Async tripwires silenced (allow: false-positive prone) ---
-# These are on by default (clippy's `suspicious`/`complexity` groups warn out of
-# the box), and they fire on provably-correct code: a guard deliberately held
-# across an await, a future intentionally returned rather than awaited. Left at
-# their default warn level they force a per-site `#[allow]` at every legitimate
-# occurrence. They are allowed workspace-wide instead; the abandoned-future
-# hazard they guard against is covered by tests rather than these lints.
-await_holding_lock = "allow"        # lock guard held across .await - often intentional
-await_holding_refcell_ref = "allow" # same hazard via a RefCell borrow across .await
-async_yields_async = "allow"        # returning a future from an async block can be deliberate
-let_underscore_future = "allow"     # `let _ = fut;` is sometimes a deliberate drop
+# --- Async safety ---
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+async_yields_async = "warn"
+let_underscore_future = "warn"
 
 # --- Hygiene (deny: leftovers that should never be committed) ---
 # NB: `unimplemented` is intentionally NOT denied - it's the correct macro for

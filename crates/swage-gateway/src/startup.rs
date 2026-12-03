@@ -175,6 +175,34 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 std::process::exit(1);
             }),
     );
+    // Whether this machine can run the sandbox, found once, before any turn
+    // reads it; the trail gains a record when the finding differs from the
+    // last one recorded.
+    let host_sandbox = state.host_sandbox().clone();
+    if let (Some(detail), Some(ways_out)) =
+        (host_sandbox.unavailable_detail(), host_sandbox.ways_out())
+    {
+        if config.sandbox.enabled {
+            let until_then =
+                crate::host_sandbox::until_then(config.sandbox.allow_degraded_execution);
+            warn!("This machine cannot run the sandbox: {detail}. {ways_out} {until_then}");
+        } else {
+            info!(
+                "This machine cannot run the sandbox ({detail}); the install runs turns without it"
+            );
+        }
+    }
+    if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox).await {
+        eprintln!("Failed to record whether this machine can run the sandbox: {error}");
+        std::process::exit(1);
+    }
+    // The install's security settings take effect now, for requests outside
+    // any turn as much as for turns: a relaxation a hand edit made — the
+    // access gate off, the sandbox off — is recorded before anything uses it.
+    if let Err(error) = crate::security_settings::record_install_settings_in_force(&state).await {
+        eprintln!("Failed to record the install's security settings: {error}");
+        std::process::exit(1);
+    }
     // Installed plugins come up from their records; their tools join the
     // dispatcher once their isolates are serving.
     if let Err(error) = state.plugins.load().await {
@@ -293,7 +321,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 
     // Step 8c: Settle every question left open when the gateway stopped:
     // no gate that could take its answer survived the restart.
-    let message_ttl = std::time::Duration::from_secs(config.communication.message_ttl_secs);
+    let message_ttl = std::time::Duration::from_secs(config.runtime.communication.message_ttl_secs);
     match crate::shutdown::recover_expired_approvals(&*raw_storage, message_ttl).await {
         Ok(counts) => {
             if counts.rejected_by_timeout > 0 {
@@ -582,8 +610,8 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::OpenRouter => Arc::new(swage_provider::OpenAiVoiceProvider::new(
             provider_config,
             swage_provider::VoiceModelRoutes {
-                transcription_model: config.voice.transcription_model.clone(),
-                speech_model: config.voice.speech_model.clone(),
+                transcription_model: config.runtime.voice.transcription_model.clone(),
+                speech_model: config.runtime.voice.speech_model.clone(),
             },
         )),
         swage_config::Protocol::Anthropic
@@ -828,7 +856,7 @@ fn open_storage(path: &std::path::Path) -> Arc<swage_storage::SqliteStorage> {
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
     if matches!(error, swage_core::StorageError::UnknownSchema { .. }) {
         return format!(
-            "The database at {} was not produced by this build. Rebuild this data root or run the build that owns it. Data migration is unavailable during the private alpha.",
+            "The database at {} has a schema that differs from this build's. Rebuild this data root, or point SWAGE_HOME at another one. Data migration is unavailable during the private alpha.",
             path.display()
         );
     }
@@ -850,10 +878,10 @@ pub fn workspace_tools(
     };
     use std::time::Duration;
 
-    let max_output = config.tools.max_output_bytes;
+    let max_output = config.runtime.tools.max_output_bytes;
     vec![
         Arc::new(ShellTool {
-            timeout: Duration::from_secs(config.tools.shell_timeout_secs),
+            timeout: Duration::from_secs(config.runtime.tools.shell_timeout_secs),
             max_output_bytes: max_output,
             environment: shell_environment,
         }),
@@ -882,7 +910,7 @@ pub(crate) fn build_tool_dispatcher(
 ) -> crate::tool::ToolDispatcher {
     let browser_host = browser_host.get_or_init(|| {
         crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
-            &config.tools.browser,
+            &config.runtime.tools.browser,
             config_root,
         ))
     });
@@ -906,20 +934,20 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
         knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
         knowledge::KnowledgeSearchTool, material::MaterialReadTool, memory::MemoryReadTool,
-        memory::MemoryWriteTool, python_execute::PythonExecuteTool, run_event::RunEventPostTool,
-        schedule::ScheduleTool, schedule::WakeMeLaterTool, session_variable::SessionVariableTool,
+        memory::MemoryWriteTool, run_event::RunEventPostTool, schedule::ScheduleTool,
+        schedule::WakeMeLaterTool, session_variable::SessionVariableTool,
         surface::SurfaceLibraryTool, surface::SurfaceReadTool, surface::SurfaceWriteTool,
         task_definition::TaskDefinitionTool, tool_result_read::ToolResultReadTool,
         url_fetch::UrlFetchTool, web_search::WebSearchTool,
     };
 
-    let max_output = config.tools.max_output_bytes;
+    let max_output = config.runtime.tools.max_output_bytes;
 
     let mut base_tools: Vec<Arc<dyn Tool>> =
         workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool {
-            provider_config: config.tools.search.clone(),
+            provider_config: config.runtime.tools.search.clone(),
         }),
         Arc::new(UrlFetchTool::default()),
         Arc::new(ToolResultReadTool {
@@ -998,37 +1026,15 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 
     let mut all_tools = non_python_tools;
 
-    if !config.tools.python_execute.enabled {
-        warn!(
-            "tools.python_execute.enabled is false; python_execute was not registered; enable it unless this was intentional"
-        );
+    // Python is offered on every host where it is enabled: where it cannot
+    // run, the tool refuses each call with the reason rather than vanishing
+    // from the agent's tools.
+    // Python switched off in the configuration is the operator's choice,
+    // and nothing to warn about.
+    if config.runtime.tools.python_execute.enabled {
+        all_tools.push(Arc::new(python_execute_tool(config, storage)));
     } else {
-        match swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()) {
-            Ok(runtime) if runtime.python_execute_available() => {
-                let runtime = Arc::new(runtime);
-                match swage_python::WorkerPool::new(Arc::clone(&runtime)) {
-                    Ok(pool) => {
-                        all_tools.push(Arc::new(PythonExecuteTool::new(runtime, pool, storage)));
-                        info!("Python worker runtime available — python_execute tool registered");
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Python worker pool could not be initialised unexpectedly ({error}); python_execute was not registered; report this internal startup error"
-                        );
-                    }
-                }
-            }
-            Ok(_) => {
-                warn!(
-                    "bubblewrap is unavailable; python_execute was not registered; install it or set tools.python_execute.require_sandbox = false to run Python unsandboxed"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    "Python runtime could not be resolved ({e}); python_execute was not registered; install Python 3 or correct tools.python_execute.runtime_path"
-                );
-            }
-        }
+        info!("tools.python_execute.enabled is false; python_execute is not offered");
     }
 
     info!(
@@ -1037,6 +1043,41 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     );
 
     crate::tool::ToolDispatcher::allow_all(all_tools)
+}
+
+/// The `python_execute` tool for this host. Host workers are kept warm
+/// where turns will run Python on the host with no boundary: the install's
+/// sandbox off. A turn in the permitted fallback starts its own worker under
+/// its policy, as a sandboxed turn does.
+fn python_execute_tool(
+    config: &swage_config::ResolvedConfig,
+    storage: Arc<dyn swage_storage::store::Storage>,
+) -> crate::tool::python_execute::PythonExecuteTool {
+    use crate::tool::python_execute::PythonExecuteTool;
+    let runtime = match swage_python::PythonWorkerRuntime::new(
+        config.runtime.tools.python_execute.clone(),
+    ) {
+        Ok(runtime) => Arc::new(runtime),
+        Err(error) => {
+            let reason = format!(
+                "no Python runtime was found ({error}); install Python 3 or correct tools.python_execute.runtime_path"
+            );
+            warn!("python_execute will refuse its calls: {reason}");
+            return PythonExecuteTool::unavailable(reason, storage);
+        }
+    };
+    let warm_host_workers = !config.sandbox.enabled;
+    match swage_python::WorkerPool::new(Arc::clone(&runtime), warm_host_workers) {
+        Ok(pool) => {
+            info!("Python worker runtime available — python_execute tool registered");
+            PythonExecuteTool::new(runtime, pool, storage)
+        }
+        Err(error) => {
+            let reason = format!("the Python worker pool could not be started ({error})");
+            warn!("python_execute will refuse its calls: {reason}");
+            PythonExecuteTool::unavailable(reason, storage)
+        }
+    }
 }
 
 fn ensure_managed_secret_key(root: &std::path::Path) -> Result<PathBuf, String> {
@@ -1528,9 +1569,8 @@ mod tests {
         store::{AuditStore, Storage, TopicStore, WorkflowStore},
     };
     use tokio::net::TcpListener;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
 
-    use swage_agent::fixtures::MessageRecorder;
+    use swage_agent::fixtures::TraceRecorder;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_retains_replayable_and_finalised_changed_worktrees() {
@@ -1799,7 +1839,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn store_another_build_made_reports_rebuild_instruction() {
+    async fn store_with_another_schema_reports_rebuild_instruction() {
         let directory = tempfile::tempdir().expect("obsolete data root");
         let path = directory.path().join("swage.db");
         let storage = swage_storage::SqliteStorage::open(&path).expect("seed current database");
@@ -1820,7 +1860,7 @@ mod tests {
         let message = storage_open_error(&path, &error);
 
         assert!(message.contains(&path.display().to_string()));
-        assert!(message.contains("not produced by this build"));
+        assert!(message.contains("schema that differs from this build's"));
         assert_eq!(message.matches("Rebuild this data root").count(), 1);
         assert!(message.contains("Data migration is unavailable"));
     }
@@ -2085,11 +2125,12 @@ mod tests {
 
         assert_eq!(provider.model_id(), "primary-wire");
         assert_eq!(response.content, "secondary response");
+        assert_eq!(response.model.as_deref(), Some("mock-model"));
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
         assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
 
-        // Each attempt is recorded under the model that made it: the answer
-        // under the secondary's, the refused attempt under the primary's.
+        // The secondary reports its serving model. The failed primary
+        // supplied no model identity, so its record names the requested model.
         let mut recorded = Vec::new();
         for _ in 0..200 {
             recorded = storage
@@ -2122,14 +2163,14 @@ mod tests {
         assert_eq!(
             recorded,
             vec![
+                ("mock-model".to_owned(), "finished".to_owned()),
                 ("primary-wire".to_owned(), "failed".to_owned()),
-                ("secondary-wire".to_owned(), "finished".to_owned()),
             ]
         );
     }
 
-    #[test]
-    fn codex_only_configuration_does_not_emit_no_provider_warning() {
+    #[tokio::test]
+    async fn codex_only_configuration_does_not_emit_no_provider_warning() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let secret_manager = crate::secret::SecretManager::new(
@@ -2164,47 +2205,39 @@ mod tests {
             },
             ..Default::default()
         };
-        let events = MessageRecorder::default();
-        let captured = Arc::clone(&events.0);
-        let subscriber = Registry::default().with(events);
-
-        let (provider_model, completion_error) =
-            tracing::subscriber::with_default(subscriber, || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let provider = create_provider(
-                            &config,
-                            &secret_manager,
-                            &(std::sync::Arc::clone(&storage)
-                                as std::sync::Arc<dyn swage_storage::store::Storage>),
-                        )
-                        .await;
-                        let provider_model = provider.model_id().to_string();
-                        let completion_error = provider
-                            .complete(swage_core::CompletionRequest {
-                                effort: None,
-                                messages: vec![],
-                                model: None,
-                                max_tokens: None,
-                                temperature: None,
-                                stop_sequences: None,
-                                metadata: None,
-                                tool_definitions: vec![],
-                            })
-                            .await
-                            .expect_err("Codex-only configuration must fail closed on completion");
-                        (provider_model, completion_error)
+        let recorder = TraceRecorder::default();
+        let (provider_model, completion_error) = recorder
+            .capture(async {
+                let provider = create_provider(
+                    &config,
+                    &secret_manager,
+                    &(std::sync::Arc::clone(&storage)
+                        as std::sync::Arc<dyn swage_storage::store::Storage>),
+                )
+                .await;
+                let provider_model = provider.model_id().to_string();
+                let completion_error = provider
+                    .complete(swage_core::CompletionRequest {
+                        effort: None,
+                        messages: vec![],
+                        model: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
                     })
-            });
+                    .await
+                    .expect_err("Codex-only configuration must fail closed on completion");
+                (provider_model, completion_error)
+            })
+            .await;
 
-        let events = captured.lock().unwrap();
+        let events = recorder.messages();
         assert!(
-            !events.iter().any(|event| event
-                .message
-                .contains("No usable provider/model pairs are configured")),
+            !events.iter().any(|event| event.message().is_some_and(
+                |message| message.contains("No usable provider/model pairs are configured")
+            )),
             "Codex-only configuration emitted a false no-provider warning: {events:?}"
         );
         assert_eq!(provider_model, "unavailable");
@@ -2215,36 +2248,28 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn unusable_configuration_retains_provider_configuration_warning() {
+    #[tokio::test]
+    async fn unusable_configuration_retains_provider_configuration_warning() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let secret_manager = crate::secret::SecretManager::new(
             Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
         );
         let config = swage_config::ResolvedConfig::default();
-        let events = MessageRecorder::default();
-        let captured = Arc::clone(&events.0);
-        let subscriber = Registry::default().with(events);
+        let recorder = TraceRecorder::default();
+        recorder
+            .capture(create_provider(
+                &config,
+                &secret_manager,
+                &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            ))
+            .await;
 
-        tracing::subscriber::with_default(subscriber, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(create_provider(
-                    &config,
-                    &secret_manager,
-                    &(std::sync::Arc::clone(&storage)
-                        as std::sync::Arc<dyn swage_storage::store::Storage>),
-                ));
-        });
-
-        let events = captured.lock().unwrap();
+        let events = recorder.messages();
         assert!(
-            events.iter().any(|event| event
-                .message
-                .contains("No default provider/model pair is configured")),
+            events.iter().any(|event| event.message().is_some_and(
+                |message| message.contains("No default provider/model pair is configured")
+            )),
             "genuinely unusable configuration omitted the warning: {events:?}"
         );
     }
@@ -2260,8 +2285,6 @@ mod tests {
             std::env::set_var("SWAGE_LEGACY_PROVIDER_KEY_TEST", "provider-key");
             std::env::set_var("SWAGE_LEGACY_TELEGRAM_TOKEN_TEST", "telegram-token");
         }
-        let events = MessageRecorder::default();
-        let captured = Arc::clone(&events.0);
         let provider = ProviderEndpointConfig {
             adapter: None,
             display_name: None,
@@ -2294,41 +2317,45 @@ mod tests {
             },
             ..Default::default()
         };
-        let _subscriber = tracing::subscriber::set_default(Registry::default().with(events));
-        create_provider(
-            &config,
-            &secret_manager,
-            &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-        )
-        .await;
-        create_voice_provider(&config, &secret_manager, storage.as_ref()).await;
-        let telegram_token = resolve_telegram_token(&telegram, &secret_manager)
-            .await
-            .expect("legacy Telegram environment credential should still resolve");
+        let recorder = TraceRecorder::default();
+        let telegram_token = recorder
+            .capture(async {
+                create_provider(
+                    &config,
+                    &secret_manager,
+                    &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                )
+                .await;
+                create_voice_provider(&config, &secret_manager, storage.as_ref()).await;
+                resolve_telegram_token(&telegram, &secret_manager)
+                    .await
+                    .expect("legacy Telegram environment credential should still resolve")
+            })
+            .await;
 
         assert_eq!(provider_config.api_key.as_deref(), Some("provider-key"));
         assert_eq!(telegram_token, "telegram-token");
-        let events = captured.lock().unwrap();
+        let events = recorder.messages();
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event
-                    .message
-                    .contains("legacy api_key_env credential resolution"))
+                .filter(|event| event.message().is_some_and(
+                    |message| message.contains("legacy api_key_env credential resolution")
+                ))
                 .count(),
             1,
             "LLM and voice startup must share one provider credential warning: {events:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|event| event.message.contains("Settings > Providers")),
+            events.iter().any(|event| event
+                .message()
+                .is_some_and(|message| message.contains("Settings > Providers"))),
             "provider legacy credential warning must direct operators to Settings: {events:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|event| event.message.contains("POST /api/secrets")),
+            events.iter().any(|event| event
+                .message()
+                .is_some_and(|message| message.contains("POST /api/secrets"))),
             "Telegram legacy credential warning must direct operators to its governed route: {events:?}"
         );
     }
@@ -3243,8 +3270,9 @@ mod tests {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.python_execute.enabled = false;
-        config.tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
+        config.runtime.tools.python_execute.enabled = false;
+        config.runtime.tools.python_execute.runtime_path =
+            Some("/definitely/missing/python".to_string());
 
         let dispatcher = build_tool_dispatcher(
             &config,
@@ -3255,6 +3283,42 @@ mod tests {
         );
 
         assert!(dispatcher.registry().get("python_execute").is_none());
+    }
+
+    /// Where Python cannot run, `python_execute` is still offered and
+    /// refuses a call with the reason, rather than leaving the agent's
+    /// tools without it.
+    #[tokio::test]
+    async fn python_that_cannot_run_is_offered_and_refuses_with_the_reason() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.python_execute.runtime_path =
+            Some("/definitely/missing/python".to_string());
+
+        let dispatcher = build_tool_dispatcher(
+            &config,
+            storage as Arc<dyn swage_storage::store::Storage>,
+            std::path::Path::new(".swage"),
+            &std::sync::OnceLock::new(),
+            Vec::new(),
+        );
+
+        let tool = dispatcher
+            .registry()
+            .get("python_execute")
+            .expect("python_execute is offered where Python cannot run");
+        let ctx = swage_tool::context::MockToolContext::new("gateway", "session");
+        let error = tool
+            .execute(serde_json::json!({"code": "print(1)"}), &ctx)
+            .await
+            .expect_err("a Python that cannot run refuses the call");
+        let message = error.to_string();
+        assert!(
+            message.contains("Python cannot run on this host"),
+            "{message}"
+        );
+        assert!(message.contains("/definitely/missing/python"), "{message}");
     }
 
     #[tokio::test]

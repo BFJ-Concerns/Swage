@@ -374,8 +374,8 @@ mod tests {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Probe {
-        #[allow(dead_code)]
-        name: String,
+        #[serde(rename = "name")]
+        _name: String,
     }
 
     fn probe_router() -> Router {

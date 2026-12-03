@@ -35,23 +35,30 @@ its hello frame) are ungated; assets outside `/api/` are never gated.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes the sandbox toggle, the approval list and, for the install
-only, the access gate; each save writes one `configuration_change` audit
-event naming the checks left relaxed. Every writer of a configuration file
-— general settings, security settings, permanent approvals — holds
-`AppState::config_updates` for its read-modify-write.
+and writes `sandbox_enabled`, `sandbox_network`, `require_approval` and,
+for the install only, `access_gate` (a topic request carrying it is
+refused). A response carries `effective`, the scope's own `overrides`, and
+`relaxed`: each check below the shipped default with the scope that
+relaxed it. A save that changes the scope's overrides writes one
+`configuration_change` audit event (`entity_kind` `security_settings`,
+`action` `save_security_settings`) whose `prior_state` and `new_state` are
+the readings before and after, and whose summary names how each check
+moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
+restored`, `restored`, or, for the approval list, `tightened`. A save that
+changes nothing records nothing. An edit made by hand is recorded by the
+first turn that runs under it, as described under *Sandbox configuration*
+in [agents-and-permissions](agents-and-permissions.md). The general
+settings save, the security save and that per-turn comparison hold
+`AppState::config_updates` for their read-modify-write.
 
 ## Requests from another site's page
 
-`crates/swage-gateway/src/same_origin.rs` refuses, with 403 and whatever the
-binding, a WebSocket upgrade or any request but `GET`, `HEAD` and `OPTIONS`
-that another site's page made. A request with no `Origin` (the CLI, devices,
-channels, scripts) is never refused. The browser's `Sec-Fetch-Site` decides
-where present (`same-origin` and `none` served). Browsers send it only to an
-`https` or loopback address, so a page loaded over plain HTTP by another
-machine's name or address has none, and a WebSocket handshake never has it.
-Without it, `Origin` must match `Host` or `X-Forwarded-Host`, unless the
-gateway's page marks the request as its own:
+`crates/swage-gateway/src/same_origin.rs` checks a request with `Origin` if
+it upgrades to WebSocket or uses a method other than `GET`, `HEAD` or
+`OPTIONS`. It first accepts the gateway page's markers below. Otherwise it
+accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`. If
+`Sec-Fetch-Site` is absent, the authority of `Origin` must match `Host` (or
+the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 
 - A socket presents this run's page token as `page_token` in its query. The
   token is made at each gateway start, kept in memory (`page_token.rs`), and
@@ -62,12 +69,14 @@ gateway's page marks the request as its own:
 - Any other changing request carries the `x-swage-page-request` header
   (`PAGE_REQUEST_HEADER` in `swage-protocol`'s `page_token.rs`). Another
   site's page cannot send it without a CORS preflight, and the gateway
-  answers none. Every web UI request is built by `gatewayRequestInit` in
-  the generated `frontend/src/lib/protocol/client.ts`, which sets the header
-  on every method but `GET`.
+  answers none. The generated client's `gatewayRequestInit` adds the header
+  on methods other than `GET`. Some reads call `fetch` directly.
 
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
-`page_token` query and the header on unchanged.
+`page_token` query and the header through unchanged. Pairing admission uses
+the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
+from loopback or the gateway's bound address is exempt from pairing on every
+forwarded request. Enforce downstream access at that proxy.
 
 ## Settings memory view
 
@@ -113,7 +122,8 @@ The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.
 
 Two event families record what the gateway paid for and ran. A `tool_call`
-event is written by storage triggers (migration `067_tool_call_audit`) when a
+event is written by storage triggers (`trg_tool_calls_*_audit` in
+`swage-storage/src/sqlite/schema.sql`) when a
 `tool_calls` row's status is set, carrying the tool, status, arguments, result
 and duration, attributed to the turn's session. A `completion` event is
 written by `RecordingProvider` (`crates/swage-gateway/src/completion_record.rs`),
@@ -125,30 +135,41 @@ limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
 tokens, cost and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
-`Agent::process_turn_streaming` sets around each turn; a completion made off
-a turn's task has none. The pane shows a `result`, `content`, `tool_calls` or
-`error` field under "What it returned".
+`Agent::process_turn_streaming` sets around each turn. An off-turn plugin
+completion can carry a session ID with no turn ID. **What it returned**
+shows tool results and completion content or tool calls, when present.
+A completion error appears in a separate **Error** paragraph.
 
 ## Turn context inspector
 
-Each assistant message with a `turn_id` shows a "context" button
-(`MessageDisplay.svelte:273`). Clicking it sets the reactive `inspectedTurnId`
-and opens `TurnContextInspector.svelte`, which fetches
+Each assistant message with a `turn_id` shows a "context" button, rendered
+by `MessageDisplay.svelte` as `TurnContextInspectorTrigger.svelte`. Clicking
+it sets the trigger's `inspectedTurn` state (`{ triggerId, turnId }`) and
+opens `TurnContextInspector.svelte`, which fetches
 `GET /api/turns/{id}/context`, served by `handlers::turns::get_turn_context`.
 
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
 `report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
-`{ "turn_id": ..., "report": ... }`. 404 means no snapshot exists for that
-turn.
+`{ "turn_id": ..., "report": ..., "running": ... }`. A 404 means no snapshot
+exists for that turn. The handler reads turn state before the snapshot.
+When `running` is true, the inspector refetches after two seconds. It fetches
+once more after a turn first seen running reports `running: false`, to pick
+up final record writes.
 
 The inspector panel displays:
 
 | Section | Shown when | Content |
 |---|---|---|
-| Summary | Always | Assembly name, total tokens, element count, duration |
-| Elements | Always | Table: element name, source (with optional preview), token count |
-| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed |
+| Summary | Always | Assembly name, request total tokens, element count, duration |
+| Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
+| Provider requests | Full requests are recorded | Each round's request, destination and divergences |
+| Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
+| Tool settings | Tool permissions or workspace root recorded | Permissions and workspace root |
+| Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
+| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
+| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
+| Declared omissions | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -156,7 +177,9 @@ A `succession-degradation` compaction record's diagnosis details — the walls
 answered, each model call (stage, model, usage, report), the synthesis text,
 and the turn a reused diagnosis was originally written for — are held in the
 turn's recorded context report, returned by `GET /api/turns/{id}/context`,
-but are not rendered by the inspector panel. The report retains compaction
+and the panel's Compaction section shows each recorded model call; the
+walls answered and the reused-diagnosis turn are not rendered. The
+report retains compaction
 decisions from the first assembly and the successor in pass order, even when
 their names match.
 
@@ -168,22 +191,21 @@ imports the generated `AssemblyReport.ts` projection.
 The report's `provider_visible` object also records the resolved effort
 for the turn (see [Agents and permissions — Effort](agents-and-permissions.md#effort)):
 what was requested, what the adapter sent, and any clamp or substitution.
-This data is stored in the report JSON but is not yet rendered by the
-web UI's inspector panel; it is available through the
-`GET /api/turns/{id}/context` endpoint.
+The inspector panel shows it — requested effort, the level sent, any clamp
+and note — and `GET /api/turns/{id}/context` returns it.
 
 ## Turn identity in streamed messages
 
 The `turn_complete` WebSocket event carries the turn's `turn_id`
-(`client/websocket.rs:134`). The streaming store passes it to
-`conversationStore.appendAssistantMessage` at turn-complete
-(`streaming.ts:256`), which merges it into the persisted message object
-(`conversations.ts:90`). This lets the context-inspector button appear on a
-just-completed message without a surface reload — the `turn_id` guard at
-`MessageDisplay.svelte:273` matches live messages and API-loaded messages
+(`swage-protocol::client::websocket`). The streaming store
+(`streaming.ts`) passes it to `conversationStore.appendAssistantMessage` at
+turn-complete, and the conversation store (`conversations.ts`) merges it into
+the persisted message object. This lets the context-inspector button appear
+on a just-completed message without a surface reload — the `turn_id` guard
+in `MessageDisplay.svelte` matches live messages and API-loaded messages
 alike.
 
-The `RouterOptions.conversationStore` interface (`router.ts:47`) is a
+The `RouterOptions.conversationStore` interface (`router.ts`) is a
 four-member contract — `activeConversationId`, `checkConversationExists`,
 `clearActiveConversation`, `selectConversation` — decoupled from Svelte store
 internals.
@@ -240,23 +262,32 @@ carrying a URL (https or `data:` inline).
 
 ### Intake check
 
-`check_attachment_support` (`turn.rs:158`) runs before anything is persisted.
-For each attachment:
+`check_attachment_support` (`turn/turn_input.rs`) runs before anything is
+persisted, against capabilities derived from the turn's selected model: the
+request's model, else the session's, applied through
+`effective_session_config`, then `WorkflowCapabilities::for_protocol` on that
+configuration's provider protocol. It makes two passes:
 
-1. An `image_url` with an empty URL is rejected as a `ValidationError`.
-2. An `image_url` when the configured provider's `WorkflowCapabilities.vision()`
-   is `false` is rejected as a `ValidationError`.
-3. An `image_url` whose URL the provider cannot resolve — checked by
-   `WorkflowCapabilities::accepts_image_reference` — is rejected as a
-   `ValidationError` with a message advising a base64 `data:` URL instead.
+1. **Scheme policy.** Every `image_url` must use a scheme listed in the
+   `[attachments]` setting `accepted_schemes` (default `["https", "data"]`,
+   compared case-insensitively). A URL with no scheme or an unlisted one is
+   refused — `image reference scheme `<scheme>` is not accepted` — and the
+   refusal is recorded as an `image_reference_refused` audit event with the
+   scheme. This pass runs over all references before the provider is
+   consulted, so a refused scheme is the refusal given.
+2. **Provider capability.** An `image_url` when `vision()` is `false` is
+   refused; one whose URL form the provider cannot resolve
+   (`WorkflowCapabilities::accepts_image_reference`) is refused with a
+   message advising a base64 `data:` URL instead.
 
-Step 3 is the per-reference gate: vision support alone does not admit every
+Each refusal is a `ValidationError` (422). The provider pass is the
+per-reference gate: vision support alone does not admit every
 URL form. The check runs before the turn is persisted, so an unusable
 reference never reaches the database or the provider.
 
 ### Which protocols claim vision
 
-`WorkflowCapabilities::for_protocol` (`capabilities.rs:51`) sets the
+`WorkflowCapabilities::for_protocol` (`swage-gateway/src/capabilities.rs`) sets the
 `images` field per protocol. `vision()` returns `true` when `images` is
 `Some`. The `images` value also determines which URL forms the intake gate
 accepts:
@@ -269,19 +300,24 @@ accepts:
 | `Anthropic` | Yes | `AnyUrl` | `{"type":"image","source":{"type":"url","url":"…"}}` for URLs; `{"type":"image","source":{"type":"base64","media_type":"…","data":"…"}}` for `data:` URLs |
 | `Google` | Yes | `InlineOrHostedFile` — `data:` URLs (carried as `inlineData`) and Google File API URIs (`https://generativelanguage.googleapis.com/…`, carried as `fileData.fileUri`); arbitrary web URLs are refused at intake | `inlineData` blob or `fileData` reference |
 | `Codex` | No | — | App Server integration; assembled text only |
+| `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
-`ContentPart::ImageUrl` to the wire body. The capability is resolved once at
-startup from the default provider's protocol and stored in
-`AppState.workflow_capabilities`.
+`ContentPart::ImageUrl` to the wire body. Turn admission resolves the
+capability per turn from the selected model's provider (see *Intake check*).
+The copy resolved at startup from the default provider's protocol and held
+in `AppState.workflow_capabilities` serves the capabilities route and
+material-attachment classification (`attachment.rs`), not image admission.
 
 ### Storage
 
 Stored messages carry attachments as opaque JSON in the `attachments`
 column of the `messages` table (`TEXT NOT NULL DEFAULT '[]'`). The
 `MessageView` returned by the API includes the `attachments` array.
-Text-only messages keep the plain string form on the wire; messages with
-image parts use the provider-specific typed content array.
+Provider formats vary. OpenAI Responses uses a `content` array with
+`input_text` or `output_text` parts even for text-only messages. Google
+uses a `parts` array containing text objects. Image messages use the
+provider-specific parts described above.
 
 ## Reference material
 
@@ -290,17 +326,19 @@ material to work from. A PNG or JPEG image (chosen, or pasted into the message
 field) goes with the next message as an [image attachment](#image-attachments).
 A text file, and each text file of a chosen folder, is registered at once as
 the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. A folder brings in at
-most 500 files; files in hidden directories, empty files, files over 1 MB and
-files that are not text are skipped, and the composer says how many. The list
-under the message field shows the session's active material, and **Remove**
-archives one.
+name or, for a folder, by its path within the folder. When attaching a folder,
+the composer skips files with any path segment starting with a dot. It rejects the whole folder
+if more than 500 files remain, before checking their size or content. For
+an accepted folder it skips empty files, files over 1 MiB and decoded files
+containing a NUL character. The list under the message field shows the
+session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
-id. A short material (up to 4 KiB, and 16 KiB across all of them) is quoted
-whole beneath its entry. The agent reads any material with `material_read`
-by that id, a part at a time when it is longer than the tool output limit
+id. The context quotes materials with a `text/` MIME type whole when
+they fit the 4 KiB per-material limit and the space left in the turn's
+16 KiB quote budget. Other materials remain listed by ID. The agent reads
+material by ID with `material_read`, in parts when it exceeds the tool output limit
 (`[tools] max_output_bytes`). Archived material, and material of another
 session or topic, is neither listed nor readable.
 
@@ -529,10 +567,31 @@ governed system.
 
 Surfaces are a session's work surfaces, assembled from ordered module
 instances. Each surface belongs to one session (`session_id` on
-`SurfaceResponse`; `sessions.session_id` in storage, cascading with the
-session) and carries its own module list, annotations, and provenance.
+`SurfaceResponse`; `surfaces.session_id` in storage, referencing
+`sessions(id)` and cascading with the session) and carries its own module list, annotations, and provenance.
 `GET/POST /api/sessions/{session_id}/surfaces` list and create a session's
 surfaces.
+
+### Module maintenance
+
+Read the module and its `revision` from `GET /api/surfaces/{surface_id}`.
+Write through `POST /api/surfaces/{surface_id}/modules` with
+`WriteSurfaceModuleRequest`.
+
+- To append, send `{source}`. The default `kind` is `document`.
+- To replace, send `{module_id, source, expected_revision}`. Set
+  `expected_revision` to the revision you read. The server requires it
+  when replacing an existing module.
+- A successful write returns `{outcome: "written", module}`. If the
+  revision changed, the server returns `{outcome: "stale", current}`
+  without applying the edit. Review `current` before deciding whether to
+  write again using `current.revision`.
+
+Move a module with `POST /api/surfaces/{surface_id}/modules/{module_id}/position`
+and `{position}`. Position 0 is first and a position past the end moves
+it to the end. The response is the reordered surface. Use
+`DELETE /api/surfaces/{surface_id}/modules/{module_id}` to remove a module
+and its notes. The response gives `deleted` and `annotations_removed`.
 
 ### The shared library
 
@@ -548,9 +607,10 @@ names, descriptions, tags, origin; no module content);
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on
 `SurfaceResponse`). Seeding carries the saved content only when the
-session's topic is the entry's origin (`LibrarySeeding::WithContent`); any
-other topic or the general scope receives the shape with empty modules
-(`ShapeOnly`). The audit event `surface_created` records which under
+session's scope is the entry's origin (`seeding_for`: `origin_topic_id ==
+session.topic_id`, `LibrarySeeding::WithContent`) — a topic's entry into
+that topic, or a general-scope entry into another general session; every
+other combination receives the shape with empty modules (`ShapeOnly`). The audit event `surface_created` records which under
 `seeded_from.seeding`. The `seeded_from_name` persists even after the
 library entry it was seeded from is deleted.
 
@@ -577,20 +637,27 @@ answers it by refetching the catalogue, so the library page
 (`/library`, `SurfaceLibrary.svelte`) and the surfaces pane's picker show a
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
-door (no session) it is read-only.
+door, removal is available and adding a surface requires an open session.
 
 ### Annotations
 
 Annotations are notes hung on individual modules of a surface, anchored at
 module grain — there is no per-surface or intra-module positioning.
 `CreateSurfaceAnnotationRequest` takes `module_id`, `body`, and optional
-`tags`. `UpdateSurfaceAnnotationRequest` replaces body and tags together; the
-displaced text survives in the surface's provenance trail.
+`tags` for `POST /api/surfaces/{surface_id}/annotations`. To update,
+send `{body, tags?}` to `POST /api/surface-annotations/{annotation_id}`.
+The update replaces both fields, with omitted `tags` defaulting to an
+empty list. The displaced text survives in the surface's provenance trail.
 
-Deleting an annotation returns `DeleteSurfaceAnnotationResponse { deleted:
-true }`. The delete is permanent — there is no soft-delete or archive. The
-surfaces pane (`SurfacesPane.svelte`) exposes create, update
-(`store.updateAnnotation` → `PUT /api/surface-annotations/{id}`) and delete.
+To close a note and keep it in the record, send
+`POST /api/surfaces/{surface_id}/annotations/{annotation_id}/resolve`
+without a body. It returns `SurfaceAnnotationView` with `resolved_at` set.
+The working view hides resolved notes.
+
+`DELETE /api/surface-annotations/{annotation_id}` removes the live
+annotation and returns `{deleted: true}`. The
+`surface_annotation_deleted` audit event retains `prior_body` and
+`prior_tags`.
 
 ### Surface addresses
 
@@ -624,33 +691,38 @@ target kinds:
 
 | Kind | Fields | Destination |
 |---|---|---|
-| `channel` | `integration`, `account`, `conversation` | An external channel (Telegram, dev DM/thread) |
+| `channel` | `integration`, `account`, `conversation` | An external channel (Telegram). The development `dev_dm`/`dev_thread` integrations send nothing and record `not_sent` |
 | `local_storage` | — | The gateway's local store, as a log record |
-| `surface` | `surface_id` | A surface owned by the continuing session (schedules) or by a session in the run's topic (workflows) |
+| `surface` | `surface_id` | For a workflow, a surface owned by a session in the run's topic. For a schedule, a surface owned by the session it continues. A fresh-session schedule cannot target an existing surface. |
 | `webhook` | `url` | An HTTP endpoint |
 
 `store_local_output` on the routing request adds a `local_storage` target
 alongside any explicit targets, so the output is always retained locally
 when set.
 
+For a schedule's HTTP request, set `routing.deliver_to_origin: false`
+when supplying a routing object. `DeliveryRoutingRequest` defaults it to
+`true`; schedules have no origin, so target resolution otherwise fails
+even with explicit targets. The `schedule` tool supplies `false` when
+the field is omitted.
+
 ### No-delivery records
 
 When a schedule run produces no output delivery, the channel gateway
-records a no-delivery entry (`record_no_delivery`,
-`channel_gateway.rs:777`) with target `{"kind": "no_delivery"}`, status
+records a no-delivery entry (`channel_gateway::record_no_delivery`) with target `{"kind": "no_delivery"}`, status
 `"not_delivered"`, and the reason as the error field. Three outcomes
 produce this record:
 
 | Outcome | Run state | Reason recorded |
 |---|---|---|
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
-| Overlap skip | `skipped` (`skip_reason: overlap`) | "schedule run overlapped an in-flight run" |
+| Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
 first two. A run that fails after delivery has already been attempted does
 not receive a no-delivery record — `delivery_attempted` on the failure
-controls this (`schedule.rs:1267`).
+controls this (`schedule.rs`).
 
 ## Devices
 
@@ -669,7 +741,9 @@ identity, the gateway secret its credential resolves against, and the
 workspace it operates in.
 
 **Pairing** is a seven-step alternative. Steps 1 and 2 happen on the
-gateway host; steps 3 and 5 are API calls from wherever is convenient;
+gateway host; steps 3 and 5 are API calls made from the gateway host, or,
+when the gateway is bound beyond loopback, from a client holding its access
+token (see [Access gate beyond loopback](#access-gate-beyond-loopback));
 steps 4, 6 and 7 happen on the device machine.
 
 1. **Create the token file on the gateway host.** Write a plain-text file
@@ -793,7 +867,7 @@ The device dials `GET /api/devices/connect` (WebSocket). The handshake:
 2. The gateway validates the credential and answers `Welcome` (with
    `heartbeat_interval_secs`) or `Rejected` (with a message) and closes.
 
-After the welcome the connection carries two frame types in each direction:
+After the welcome the connection carries these frames:
 
 | Direction | Frame | Purpose |
 |---|---|---|
@@ -827,16 +901,17 @@ The operator can close a device's connection from the gateway side with
 `DELETE /api/presence/devices/{id}`, which disconnects the device and marks
 it disconnected.
 
-Every connect, disconnect, invocation, and settlement lands in the audit
-trail under the device's id.
+The gateway records device connections, disconnections, invocations and
+settlements under the device's ID on a best-effort basis. A failed audit
+write can leave a gap.
 
 ## Gateway lifecycle
 
 ### Status
 
-`swage gateway status` reports the running gateway's state: PID, bound
+`swage gateway status` reports the running gateway's state: PID, discovery
 address, uptime, and health. When no runtime metadata file exists and no
-running gateway can be recovered at the configured address, it prints
+running gateway can be recovered at the recovery address, it prints
 "Gateway is not running" and exits successfully (exit 0). When stale
 metadata points to a dead PID, it removes the stale file and exits with
 an error (non-zero).
@@ -847,24 +922,29 @@ an error (non-zero).
 runtime metadata names a PID that has terminated (even if the parent
 process has not yet reaped it), it cleans up the stale metadata file and
 proceeds with a fresh start. If no metadata file exists, it probes the
-configured address for a running gateway whose metadata was lost, and if
-found, writes recovery metadata and reports it as already running.
+address from explicit `--host` and `--port`, then lifecycle defaults from
+`service.json`, then `127.0.0.1:3000`. Status uses the saved lifecycle
+defaults or the built-in address. Recovery does not read `config.toml` for
+the probe. A successful probe writes recovery metadata and reports the
+existing gateway.
 
 ## Wire error contract
 
-Every failed HTTP response from a client-surface route carries
-`{"code":"<snake_case>","message":"…"}` — the `ApiErrorBody` type
-(`swage-protocol::client::error`). An `/api/` path that matches no route
-returns a bare `404` with no body (the frontend fallback in
-`swage-gateway/src/assets.rs`).
+A gateway `ApiError` returns `{"code":"<snake_case>","message":"…"}`
+(`ApiErrorBody` in `swage-protocol::client::error`). Handle non-JSON and
+empty error bodies as well. The frontend fallback returns an empty 404 for
+an unmatched `/api/` path. Axum's `Query` extractor can return a plain-text
+400 for an invalid query such as `GET /api/sessions?archived=maybe`. Response
+masking returns an empty 500 if it cannot read the body.
 
 ### ErrorCode enum
 
-`ErrorCode` (`error.rs:21`) names one HTTP status each:
+`ErrorCode` (`swage-protocol::client::error`) names one HTTP status each:
 
 | Code | Status | Meaning |
 |---|---|---|
 | `malformed_body` | 400 | Body was not valid JSON or could not be read |
+| `unauthorised` | 401 | Request reached a gateway bound beyond loopback without its token |
 | `forbidden` | 403 | Caller may not perform this operation |
 | `not_found` | 404 | Addressed entity does not exist |
 | `conflict` | 409 | Collides with existing state |
@@ -874,8 +954,10 @@ returns a bare `404` with no body (the frontend fallback in
 | `validation_error` | 422 | Body parsed but failed validation |
 | `sign_in_unsupported` | 422 | Provider offers no sign-in flow of the requested kind |
 | `internal_error` | 500 | Unexpected gateway failure |
+| `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
+| `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |
 
 The HTTP status is a projection of the code (`ErrorCode::status`), never an
@@ -901,65 +983,18 @@ Handlers construct refusals through `ApiError` rather than hand-built bodies.
 
 The published client OpenAPI reference is
 [`client-openapi.json`](../crates/swage-protocol/schema/client-openapi.json).
-It covers a subset of client routes; secret operations are not included.
-See [Provider credentials](#provider-credentials) for those requests.
+It covers a subset of client routes, including `GET /api/secrets`.
+See [Provider credentials](#provider-credentials) for registration requests.
 JSON Schema contracts for the client, hosting, device and channel surfaces
 are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
 HTTP failures use the [wire error contract](#wire-error-contract).
 
-## Verification gate
+## Build and test commands
 
-`xtask` (`xtask/src/main.rs`) orchestrates the verification gate; the
-`Justfile` is a thin dispatch into `cargo run -p xtask -- <subcommand>`.
-Most logic is Rust, but `xtask` shells out for some checks (e.g.
-`scripts/check-tracked-local-state.sh`).
-
-### Recipes
-
-| Recipe | What it runs |
-|---|---|
-| `just check-gate` | The six static stages below; no tests |
-| `just check` | `cargo check --workspace` + frontend type check (`npm run check`) |
-| `just test` | Full test suite with failure aggregation (see below) |
-| `just verify` (alias: `just ci`) | `check-gate`, then the test and projection stages below; the gate CI runs |
-
-### Verify stages
-
-`check-gate` runs stages 1–6 and aborts on the first failure (`?` operator).
-Stages 7–8 run regardless; their results are combined.
-
-| # | Stage | Short-circuits? |
-|---|---|---|
-| 1 | Tracked-local-state check (`scripts/check-tracked-local-state.sh`) | Yes |
-| 2 | Format check (`cargo fmt --all -- --check` + `just --fmt --check`) | Yes |
-| 3 | Type check (`cargo check --workspace` + frontend) | Yes |
-| 4 | Frontend design-token check | Yes |
-| 5 | Shipped-workflow parse check (`check_shipped_workflows_parse`) | Yes |
-| 6 | Clippy (`-D warnings`) | Yes |
-| 7 | Test suite (Rust, frontend, desktop smoke) | No |
-| 8 | Projection freshness (documentation index check and protocol regeneration check) | No |
-
-The Rust test runner is selected by the `SWAGE_TEST_RUNNER` environment
-variable. The Justfile defaults it to `nextest`, so `just verify` runs
-nextest unless overridden. When set to `nextest` (the default), Rust tests
-run under `cargo nextest run` with a `ci` profile (which retries flaky
-tests), followed by a separate `cargo test --workspace --doc` stage for
-doctests (nextest cannot run doctests). When set to `cargo`, Rust tests run
-under `cargo test --workspace --no-fail-fast`.
-
-`just verify` clears any inherited `SWAGE_HOME`. Gateway test state owns a
-temporary data root, and tests of discovery set their own roots explicitly.
-Gateway integration tests, browser E2E runs and desktop smoke tests create
-disposable browser state under `SWAGE_TEST_SCRATCH_DIR` when it is set.
-Otherwise they use the system temporary directory.
-
-When both tests and projections fail, both errors surface in one message.
-The test suite aggregates Rust, frontend, and desktop-smoke failures rather
-than aborting on the first.
-
-The verify body runs inside `run_with_final_sweep`, which runs
-`cargo sweep` after the gate (even on failure) and reports the artefact
-budget.
+See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
+for test prerequisites, runner selection and scratch scope. `just verify`
+adds repository checks to the test suite. Its cleanup runs `cargo sweep`
+when `cargo-sweep` is installed.
 
 ## Client-side route preservation
 
@@ -967,13 +1002,19 @@ Conversation links use `/conversations/{id}` and
 `/conversations/{id}/surfaces/{surface_id}`. Browser back/forward navigation
 to a conversation behaves as follows:
 
-- **Already active:** calls `checkConversationExists` — a lightweight `GET`
-  that confirms the conversation exists without re-fetching it. On 404,
+- **Already active:** calls `checkConversationExists`, which `App.svelte`
+  implements as a full `getConversation` fetch whose result is discarded:
+  it confirms the conversation still exists without replacing the loaded
+  state. On 404,
   clears the active conversation and falls back to root with a not-found
   notice. On transient failure (non-404), the conversation is kept and the
   error is swallowed.
 - **Different conversation:** calls `selectConversation`, which fully loads
-  it. On 404, falls back to root. On other errors, the error propagates.
+  it. A stale link that returns 404 falls back to root with a not-found
+  notice. A 404 from in-page selection while a conversation is open, or
+  another load error, calls `onNavigationError`. In the web app this
+  displays the error and restores the open conversation's URL, or root
+  if none is open.
 
 Route changes propagate `notFound` state to the UI, so the "conversation not
 found" notice appears for `popstate`-triggered navigations and initial surface
@@ -1006,8 +1047,17 @@ successfully:
 - A call that ran but whose result could not be recorded: `"tool call ran,
   but its result could not be recorded"` with status `"result_unavailable"`.
 
+Long completed results replay as a preview with `bytes`, `sha256` and an
+optional `full_result_ref`. When the reference is present and the current
+turn offers `tool_result_read`, the replay note gives the retrieval call.
+Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
+note says the preview is the extent available in the turn. The replay note
+depends on the reading turn's tool set and is generated when history is
+assembled.
+
 When a tool-call result cannot be recorded (the settlement write fails),
-the turn ends as `Failed` — the result is not silently dropped.
+the gateway reports the record loss and attempts to mark the turn
+`Failed`. A turn already in `Cancelled` keeps that state.
 
 Stopping a turn ends a shell command running inside the sandbox — in both
 bubblewrap and fallback modes — and its tool-call record settles as
@@ -1023,9 +1073,11 @@ turn passes through:
 | `Pending` | Queued but not yet started |
 | `Processing` | In flight |
 | `Completed` | Finished successfully |
-| `Incomplete` | The reply was cut short by the output token limit |
+| `Refused` | The provider refused the request |
+| `Incomplete` | The reply was cut short by the output token limit or a provider content filter |
 | `Failed` | An error ended the turn |
-| `Interrupted` | Cancelled by the user or a restart |
+| `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy |
+| `Cancelled` | Stopped by the user |
 | `AwaitingApproval` | Paused for a human approval decision |
 | `Delegating` | Dispatching a child turn |
 
@@ -1039,12 +1091,59 @@ is what the conversation shows after a reload. `MessageView` has no
 The partial text the model produced is retained on the assistant message.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
-tool calls in the conversation after a reload. The tool calls are attached
-to the request the turn answered, so the work the agent performed is
-visible. A failed turn offers **Retry** in the web UI.
+tool calls in the conversation after a reload. In `MessageView`,
+`tool_calls` appear on assistant messages, including a partial reply.
+If the turn has no assistant message, the last message carries the
+calls. The last message carries `failure_message` when present.
+A failed turn offers **Retry** in the web UI.
 
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
+
+## Turn graph
+
+In the context report, `TurnGraphAccount` records filler and fallback detail
+for `context_program` and `succession`. The `hooks.attached` and
+`hooks.skipped` lists describe resolution at turn setup. An attached hook
+can have no matching event to handle during that turn.
+
+The active revision specifies the fillers for fixed kernel slots. Declaration
+order leaves slot execution order unchanged. The `succession` slot can use a
+saved workflow from the general scope. Hook attachments have their own order.
+
+Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
+`steps` is required. `hooks` and `branches` default to empty arrays.
+A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
+`{"kind":"plugin","name":"…"}` or `{"kind":"workflow","name":"…"}`.
+
+- The live path requires `context_program`, `tool_dispatch`, `curator` and
+  `judge` once each. It may include `succession` once. All slots take built-in
+  fillers. Only `context_program` and `succession` take plugins, and only
+  `succession` takes a saved general-scope workflow. A plugin must serve
+  the named slot.
+- A hook is `{point, plugin, mode}`. Points are `message_inbound`,
+  `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
+  plugin's declared hook at that point, at most once per plugin and point.
+  Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
+  mode must be at or below the declared mode.
+- A branch is `{id, from, steps}`. `from` is the live succession step's ID.
+  A branch has exactly one step, also in `succession`. Branch IDs must be
+  unique, and step IDs must be unique across live and branch steps.
+
+See the [client schema](../crates/swage-protocol/schema/client.json)
+(`$defs.ProposeTurnGraphRequest`).
+
+| Request | Response and behaviour |
+|---|---|
+| `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number and all recorded revisions. |
+| `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph}`). The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
+| `GET /api/turn-graph/revisions/{revision}` | Read one `TurnGraphRevision`. |
+| `POST /api/turn-graph/revisions/{revision}/activate` | Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
+| `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments and branches. |
+
+Revision numbers are unsigned 32-bit integers. A malformed revision number
+returns 422 and an unknown revision returns 404. Wire types are defined in
+`swage_protocol::client::turn_graph`.
 
 ## Hosted documentation
 
@@ -1063,8 +1162,9 @@ Both routes are in the client route manifest (`swage-protocol::client::docs`).
 The `docs_read` tool (`tool/docs_read.rs`) exposes this to agents: call with
 no arguments to list the documents with descriptions; call with a `name` to
 read one. A document longer than the tool's output limit pages by byte offset
-(`offset_bytes`), the same continuation shape `url_fetch` uses. The tool
-executes in the gateway process (`requires_device_execution: true`).
+(`offset_bytes`), the same continuation shape `url_fetch` uses. On the
+local device, the tool executes in the gateway process
+(`requires_device_execution: true`).
 
 The `catalogue_embeds_every_document_byte_for_byte` test
 (`swage-gateway::shipped_docs`) proves each compiled document is
@@ -1083,97 +1183,102 @@ metadata the listing returns.
 | `synthesis` | bool | Whether text-to-speech is available |
 | `default_voice` | string or null | The default synthesis voice (e.g. `"alloy"`) |
 | `supported_voices` | string[] | Available synthesis voices |
-| `unavailable_reason` | string or null | What to configure to enable a missing capability; absent when both are available |
+| `unavailable_reason` | optional string | A configuration gap or recorded failure; omitted when no reason is available |
 
-The `unavailable_reason` names what to address. Three cases:
-
-- No OpenAI-protocol default provider is configured.
-- The default provider's credentials are unavailable.
-- The default provider uses a non-OpenAI protocol (Anthropic, Google, Codex)
-  that serves no audio API.
-
-When the provider is available but a `[voice]` model id is unset, the reason
-names the missing key — e.g. "set `transcription_model` in the [voice]
-settings to a model the default provider serves". See
+`unavailable_reason` can identify missing default provider configuration,
+unavailable credentials, an incompatible provider protocol, or an unset
+`[voice]` model id. For a configured speech model, an unchecked status gives
+a reason directing the operator to check the model in Voice settings. A
+recorded speech failure returns its reason. Synthesis is advertised once
+the configured speech model's status is `Available`. See
 [Agents and permissions — Voice configuration](agents-and-permissions.md#voice-configuration)
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
 use the configured model ids against the default provider's OpenAI-protocol
-audio endpoints. A request to an unavailable capability returns a 422
-validation error.
+audio endpoints. The transcription route checks the advertised capability
+first and returns 422 `validation_error` when transcription is unavailable.
+The speech route does not: it refuses only empty `text` (422) and otherwise
+sends the request, so a caller can check an unproven speech model or retry
+after a failure; a provider failure maps to 502 `provider_error`
+(`GatewayError::Provider`), and a success makes synthesis available.
 
 ## Gateway tools
 
-The gateway ships these built-in tools
-(`crates/swage-gateway/src/tool/`). A tool's `requires_device_execution`
-flag (`swage-tool::Tool` trait) determines whether it executes in the
-gateway process or can run through the bubblewrap sandbox: `true` means
-the tool must execute in the gateway process (bypassing the sandbox);
-`false` (the trait default) means it is eligible for sandboxed execution.
-All built-in tools set `true` except `shell` and `memory`, which are the
-two sandbox-eligible tools.
+Built-in tools are in `crates/swage-gateway/src/tool/`. The executor
+dispatches to a non-local device before consulting
+`Tool::requires_device_execution`. In the local path, `true` executes
+the tool in the gateway process. The default `false` permits the sandbox
+execution strategy. A tool with secret parameters also stays in the
+gateway locally. `shell` is the sandbox-eligible built-in tool.
+`python_execute` runs in the gateway and starts its program under the
+turn's sandbox.
+
+Use the tool definition supplied with the current turn for its exact
+argument schema and required fields. Tool availability depends on the
+turn's grants and installed capabilities.
 
 ### Filesystem
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `file_read` | `file_read.rs` |
-| `file_write` | `file_write.rs` |
-| `file_edit` | `file_edit.rs` |
-| `file_list` | `file_list.rs` |
-| `file_search` | `file_search.rs` |
-| `shell` | `shell.rs` — sandbox-eligible |
-| `python_execute` | `python_execute.rs` |
+| `file_read` | Read a file by `path`. |
+| `file_write` | Write `content` at `path`. |
+| `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
+| `file_list` | List directory entries by `path`. |
+| `file_search` | Search files by `pattern`. |
+| `shell` | Run `command` under the turn’s execution policy. |
+| `python_execute` | Run `code` under the turn’s execution policy. |
 
 ### Browser
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `browser_navigate` | `browser.rs` |
-| `browser_snapshot` | `browser.rs` |
-| `browser_click` | `browser.rs` |
-| `browser_type` | `browser.rs` |
-| `browser_select` | `browser.rs` |
-| `browser_scroll` | `browser.rs` |
+| `browser_navigate` | Open a URL. |
+| `browser_snapshot` | Inspect the current page. |
+| `browser_click` | Click a page element. |
+| `browser_type` | Enter text into a page element. |
+| `browser_select` | Choose an option in a page control. |
+| `browser_scroll` | Scroll the current page. |
 
 ### Knowledge base
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `knowledge_search` | `knowledge.rs` |
-| `knowledge_record` | `knowledge.rs` |
-| `knowledge_curate` | `knowledge.rs` |
-| `knowledge_cite` | `knowledge.rs` |
-| `knowledge_orient` | `knowledge.rs` |
-| `knowledge_curate_orientation` | `knowledge.rs` |
+| `knowledge_search` | Search the knowledge base visible to the session. |
+| `knowledge_record` | Record a source-backed observation. |
+| `knowledge_curate` | Mark a captured observation as duplicate, superseded or stale. |
+| `knowledge_cite` | Record a verified citation using the observation, version and exact quote. |
+| `knowledge_orient` | Read orientation before searching or interpreting evidence. |
+| `knowledge_curate_orientation` | Author, supersede or retire orientation cards. |
 
 ### Workflow
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `workflow_run` | `workflow_run.rs` |
-| `workflow_list` | `workflow_list.rs` |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves unclamped (`served_effort_capability`). |
-| `workflow_save` | `workflow_save.rs` |
+| `workflow_run` | Start a workflow by name. |
+| `workflow_list` | List workflows available to the session. |
+| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
+| `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
+| `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
 | `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
 | `surface_read` | `surface.rs` — the calling session's surfaces |
 | `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
 | `surface_library` | `surface.rs` — the catalogue narrowed by the session's topic tags, widened on request; add an entry to the session |
-| `run_event_post` | `run_event.rs` |
+| `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `schedule` | `schedule.rs` |
-| `wake_me_later` | `schedule.rs` |
+| `schedule` | Manage scheduled work. |
+| `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
 
@@ -1184,30 +1289,30 @@ two sandbox-eligible tools.
 
 ### Session and memory
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `session_values` | `session_variable.rs` |
-| `agent_memory` | `agent_memory.rs` |
-| `memory` | `memory.rs` — sandbox-eligible; reads and writes the shared memory files of the session's scope — the topic's memory when a topic is selected, the general memory otherwise |
-| `tool_result_read` | `tool_result_read.rs` |
+| `session_values` | Set or remove a named session value. |
+| `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
+| `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
+| `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
 | `material_read` | `material.rs` — reads an active reference material of the session or its topic by id, in parts past the output limit; see [Reference material](#reference-material) |
 
 ### Delegation
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent definition. |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent: one with a stored definition, or one configured only by files, whose file configuration it runs under (`turn/delegation.rs`). |
 
 ### External
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
-| `url_fetch` | `url_fetch.rs` |
-| `web_search` | `web_search.rs` |
+| `url_fetch` | Fetch content from a URL. |
+| `web_search` | Search through the configured web search provider. |
 
 ### Documentation
 
-| Tool | Source |
+| Tool | Use |
 |---|---|
 | `docs_read` | `docs_read.rs` — list or read the gateway's hosted documentation; see [Hosted documentation](#hosted-documentation) |
 
@@ -1226,9 +1331,9 @@ a non-truncated stream is reported inline and the artefact file is removed.
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
 never captures. `browser_snapshot` writes a full accessibility snapshot as
 text only when the rendered snapshot is truncated; otherwise the result is
-inline with no artefact. `url_fetch` writes `raw-body.html` only when the
-HTML body exceeds its capture limit; a body that fits is reported inline and
-the artefact file is removed.
+inline with no artefact. `url_fetch` keeps every successfully fetched body
+whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
+other text — and reports the artefact even when the body fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open text
 artefacts directly; it refuses binary content, so screenshots are not
@@ -1245,15 +1350,110 @@ Paired-device execution still stores artefacts in its working directory at
 Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `crates/swage-gateway/src/plugin/`, the install records, enablement and the
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
-manifest and a script; the manifest declares the tools it provides, the host
+manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
 Installing (`POST /api/plugins`, Settings → Plugins) copies the package under
-`<data root>/plugins/<name>/<revision>/`, records the revision, loads the
-script in a V8 isolate of its own and rebuilds the tool dispatcher. A
-plugin's tools register beside the built-ins; a scope that does not enable
+`<data root>/plugins/<name>/<revision>/`, records the revision and
+registers the tools beside the built-ins. A script plugin loads in a V8
+isolate during installation. A process plugin initialises a broker and
+starts its process on each session's first call. A scope that does not enable
 the plugin (`PUT /api/plugins/{name}/enablement`, per install or topic) has
 them withheld at the turn. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher
 registers as built in) is refused at install, the refusal naming the tool.
+
+### Plugin manifest and host API
+
+`plugin.toml` (`swage_plugin::PluginManifest`, unknown fields refused):
+`name` (`[a-z0-9-]+`), `version`, `description`, exactly one of `script` or
+`[process]`, `grants`, `secrets`, `variant_of`, `[limits]` and
+`[provides]`. `[limits]`: `heap_mib` (default 64, at least 4) and
+`continuous_execution_secs` (default 5); an isolate crossing one is
+terminated, recorded as `plugin_terminated`, and restarts on its next call.
+`[process]`: `command` (relative to the package), `args`, `idle_secs`
+(default 300); a process plugin provides tools only.
+
+Host grants (`HostGrant`) and the functions they add to `swage`; a function
+whose grant is absent is not defined:
+
+| Grant | Function |
+|---|---|
+| `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
+| `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
+| `context` | `swage.context(request)` |
+
+Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
+when the plugin has the `tools` grant.
+
+Always present: `swage.log(message)` and the registration functions. Every
+declared item needs its handler, or loading fails naming it:
+
+| Manifest `[[provides.*]]` | Script registration |
+|---|---|
+| `tools` (`name`, `description`, `parameters`) | `swage.provide.tool(name, handler)` |
+| `providers` (`name`, `models_path`, `completion_path`) | `swage.provide.provider(name, { models, request, reply })` |
+| `slots` (`name`) | `swage.provide.slot(name, handler)` |
+| `hooks` (`point`, `mode`: `observe`, `rewrite` or `veto`) | `swage.provide.hook(point, handler)` |
+| `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
+| `settings_sections` (`name`, `label`, `fields.<key>` with `label` and `default`) | none |
+
+`variant_of = "slot.<slot>"` requires the plugin to provide that slot, and
+makes it a candidate drawn at experimentation location `slot.<slot>`.
+
+### Plugin model provider adapters
+
+A provider entry with `protocol = "plugin"` names its adapter as
+`adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
+either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+offers the `Plugin adapter` kind only while an installed plugin declares a
+provider. `swage_provider::TranslatedProvider` owns transport: it posts the
+body `request` returns to `<base_url>/<completion_path>` with
+`Authorization: Bearer <key>` when the entry has a key, reads one JSON
+answer, and passes it to `reply`; model discovery GETs
+`<base_url>/<models_path>` and passes the document to `models`
+(`plugin::provider::discover_models`). Shapes: the `plugin-provider` schema
+(`swage_protocol::plugin::provider`: `ProviderInput`, `ProviderReply`,
+`ProviderOutput` `text`/`reasoning`/`tool_call`); `models` returns
+`DiscoveredModel` (`id`, `name`, `context_window`). Example:
+`crates/swage-plugin/examples/catalogue-provider/`.
+
+`PluginEndpointTranslator` resolves the adapter at every round, for the
+topic of the session the round serves (`provider_adapter`); a plugin not
+installed, serving and enabled there fails the round with `InvalidConfig`
+and sends nothing. A translation that throws is a `ProviderAnomaly`. A
+completion a plugin requests through `swage.complete` cannot be served by
+that plugin's own adapter and is refused.
+
+### Reply controls and plugin settings
+
+| Route | Body | Errors |
+|---|---|---|
+| `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
+| `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlResult` (`message`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+
+A setting's type follows its `default` (`PluginSettingValue`: text,
+boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
+`{name}/{section}`. Every isolate handler receives the resolved values as
+`context.settings[section][field]`.
+
+`plugin::reply_control::invoke` runs the handler on a spawned task, so a
+dropped request does not end it. The handler receives `{ content, text }`
+and the context. `swage.callTool` runs on the reply's session with its
+registry, grants, deny list, sandbox and location checks; a call needing
+approval or reaching an ungranted location asks in the conversation as the
+action's question (`approval_required` names `reply_action` with
+`invocation_id` and `message_id`), answered through the ordinary decision
+routes and remembered scopes. Audit events, all with the session:
+
+| Event | When | Write failure |
+|---|---|---|
+| `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
+| `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
+| `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted` and every call | the action's effects stand unrecorded; the request returns 500 |
+
+A question timer running out under `interrupt`, or the gateway stopping,
+ends the action as `interrupted`.

@@ -27,7 +27,7 @@ export type Topic = TopicResponse & {
 };
 export type WorkspaceAttachment = WorkspaceAttachmentResponse;
 export type { ProviderProtocol } from "./protocol/ProviderProtocol";
-export type { ToolRuntimeSettings } from "./protocol/ToolRuntimeSettings";
+export type { ToolConfig } from "./protocol/ToolConfig";
 export type { PythonExecuteToolConfig } from "./protocol/PythonExecuteToolConfig";
 export type { SearchProviderConfig } from "./protocol/SearchProviderConfig";
 export type { PricingConfig } from "./protocol/PricingConfig";
@@ -38,7 +38,6 @@ export type { ContextTransferConfig } from "./protocol/ContextTransferConfig";
 export type { ContextTransferTargetConfig } from "./protocol/ContextTransferTargetConfig";
 export type { ContextTransferMode } from "./protocol/ContextTransferMode";
 export type { ContextTransferField } from "./protocol/ContextTransferField";
-export type { ToolPermissionConfig } from "./protocol/ToolPermissionConfig";
 export type { ApprovalTimeoutPolicy } from "./protocol/ApprovalTimeoutPolicy";
 export type { RequireApprovalEntry } from "./protocol/RequireApprovalEntry";
 export type { HitlConfig } from "./protocol/HitlConfig";
@@ -149,12 +148,12 @@ export type ToolCallView = Omit<
 
 export type MessageView = Omit<
   WireMessageView,
-  "id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
+  "id" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
 > & {
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
   id?: string;
-  /** Identifies an optimistic send until the gateway records it. */
+  /** Identifies a submission on its originating client. */
   client_id?: string;
   thread_id?: string;
   turn_id?: string | null;
@@ -252,6 +251,11 @@ const serverEventKinds = {
   message_queued: true,
   queue_drained: true,
   queued_message_sent: true,
+  request_recorded: true,
+  turn_failed: true,
+  turn_started: true,
+  turn_interrupted: true,
+  messages_removed: true,
   message_appended: true,
 } satisfies Record<KnownServerEventType, true>;
 

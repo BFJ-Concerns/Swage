@@ -19,7 +19,10 @@ use swage_core::{
 };
 
 use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
-use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder, stream_ended_early};
+use crate::provider::{
+    CallObservation, CallReport, LlmProvider, ProviderConfig, spawn_stream_forwarder,
+    stream_ended_early,
+};
 
 // ---------------------------------------------------------------------------
 // Google Gemini wire types
@@ -195,6 +198,7 @@ struct GeminiFunctionDeclaration {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct GenerateContentResponse {
+    model_version: Option<String>,
     #[serde(default)]
     candidates: Vec<Candidate>,
     #[serde(default)]
@@ -320,6 +324,59 @@ fn generate_content_path(model: &str, stream: bool) -> String {
 }
 
 impl GoogleProvider {
+    fn request_document(body: &GenerateContentRequest, stream: bool) -> serde_json::Value {
+        serde_json::json!({
+            "provider": "google",
+            "protocol": "generate_content",
+            "stream": stream,
+            "body": body,
+        })
+    }
+
+    async fn complete_once(
+        &self,
+        model: &str,
+        body: &GenerateContentRequest,
+        report: &CallReport<'_>,
+    ) -> Result<GenerateContentResponse, ProviderError> {
+        let request = self.http_request(model, false, body)?;
+        report(CallObservation::RequestSent {
+            model: model.to_owned(),
+            request: Self::request_document(body, false),
+        });
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ProviderError::StreamError(self.redact_api_key_in_text(e.to_string())))?;
+
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let body_text = self.redact_api_key_in_text(response.text().await.unwrap_or_default());
+            return Err(crate::http::map_http_error(
+                self.config.provider_id_or("google"),
+                status,
+                body_text,
+                None,
+            ));
+        }
+
+        let gemini_response: GenerateContentResponse = response
+            .json()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+
+        if let Some(model) = &gemini_response.model_version {
+            report(CallObservation::ResponseModel(model.clone()));
+        }
+        if let Some(usage) = &gemini_response.usage_metadata {
+            report(CallObservation::Usage(TokenUsage {
+                input_tokens: usage.prompt_token_count,
+                output_tokens: usage.candidates_token_count,
+            }));
+        }
+        Ok(gemini_response)
+    }
+
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
         Self { config }
@@ -825,12 +882,7 @@ impl LlmProvider for GoogleProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> serde_json::Value {
-        serde_json::json!({
-            "provider": "google",
-            "protocol": "generate_content",
-            "stream": stream,
-            "body": self.build_request(request),
-        })
+        Self::request_document(&self.build_request(request), stream)
     }
 
     fn provider_request_destination(
@@ -846,29 +898,17 @@ impl LlmProvider for GoogleProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
         let model = request.model.as_deref().unwrap_or(&self.config.model);
         let body = self.build_request(&request);
-        let response = self
-            .http_request(model, false, &body)?
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(self.redact_api_key_in_text(e.to_string())))?;
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(response.text().await.unwrap_or_default());
-            return Err(crate::http::map_http_error(
-                self.config.provider_id_or("google"),
-                status,
-                body_text,
-                None,
-            ));
-        }
-
-        let gemini_response: GenerateContentResponse = response
-            .json()
-            .await
-            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+        let gemini_response = self.complete_once(model, &body, report).await?;
 
         let (content, _tool_calls, finish_reason) = Self::parse_response(&gemini_response)?;
 
@@ -881,7 +921,7 @@ impl LlmProvider for GoogleProvider {
             finish_reason,
             provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
-            model: None,
+            model: gemini_response.model_version.clone(),
         })
     }
 
@@ -889,29 +929,17 @@ impl LlmProvider for GoogleProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
         let model = request.model.as_deref().unwrap_or(&self.config.model);
         let body = self.build_tool_request(&request);
-        let response = self
-            .http_request(model, false, &body)?
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(self.redact_api_key_in_text(e.to_string())))?;
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(response.text().await.unwrap_or_default());
-            return Err(crate::http::map_http_error(
-                self.config.provider_id_or("google"),
-                status,
-                body_text,
-                None,
-            ));
-        }
-
-        let gemini_response: GenerateContentResponse = response
-            .json()
-            .await
-            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+        let gemini_response = self.complete_once(model, &body, report).await?;
 
         let (content, tool_calls, finish_reason) = Self::parse_response(&gemini_response)?;
 
@@ -924,7 +952,7 @@ impl LlmProvider for GoogleProvider {
             finish_reason,
             cost: None,
             tool_calls,
-            model: None,
+            model: gemini_response.model_version.clone(),
         })
     }
 
@@ -1708,6 +1736,7 @@ mod tests {
     #[test]
     fn parse_response_extracts_text() {
         let response = GenerateContentResponse {
+            model_version: None,
             candidates: vec![Candidate {
                 content: Some(GeminiContent {
                     role: Some("model".into()),
@@ -1738,6 +1767,7 @@ mod tests {
     #[test]
     fn parse_response_extracts_function_calls() {
         let response = GenerateContentResponse {
+            model_version: None,
             candidates: vec![Candidate {
                 content: Some(GeminiContent {
                     role: Some("model".into()),
@@ -1771,6 +1801,7 @@ mod tests {
     #[test]
     fn parse_response_errors_on_empty_candidates() {
         let response = GenerateContentResponse {
+            model_version: None,
             candidates: vec![],
             usage_metadata: None,
             prompt_feedback: None,

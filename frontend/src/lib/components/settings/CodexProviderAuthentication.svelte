@@ -48,12 +48,7 @@
 </div>
 
 <style>
-  .credential-status { font-family: var(--font-mono); font-weight: 500; font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; padding: 3px 8px; border: 1px solid var(--ink-soft); color: var(--ink-soft); }
-  .credential-status.set { border-color: var(--ink); color: var(--ink); background: color-mix(in srgb, var(--success) 14%, transparent); }
-  .sign-in-guidance { margin: 0; color: var(--ink-soft); }
-  .sign-in-guidance.warning { color: var(--ink-orange); }
   .device-code-instruction { display: grid; gap: 8px; }
-  .opt-row { display: flex; gap: 8px; flex-wrap: wrap; }
   .device-code { width: 14ch; font-family: var(--font-mono); letter-spacing: 0.08em; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 </style>
