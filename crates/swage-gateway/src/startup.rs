@@ -321,8 +321,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 
     // Step 8c: Settle every question left open when the gateway stopped:
     // no gate that could take its answer survived the restart.
-    let message_ttl = std::time::Duration::from_secs(config.runtime.communication.message_ttl_secs);
-    match crate::shutdown::recover_expired_approvals(&*raw_storage, message_ttl).await {
+    match crate::shutdown::recover_expired_approvals(&*raw_storage).await {
         Ok(counts) => {
             if counts.rejected_by_timeout > 0 {
                 info!(

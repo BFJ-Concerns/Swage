@@ -1248,12 +1248,10 @@ pub trait AgentMessageStore: Send + Sync {
         correlation_id: Uuid,
     ) -> Result<Vec<AgentMessage>, StorageError>;
 
-    /// Expire pending messages older than `max_age`, transitioning them to
-    /// Failed with reason "delivery timeout". Returns the count of expired messages.
-    async fn expire_stale_messages(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Result<u64, StorageError>;
+    /// Fail each pending message whose recorded deadline has arrived with
+    /// reason "delivery timeout". Sweeps and restart recovery use this same
+    /// transition. Returns the number of rows that changed state.
+    async fn expire_due_messages(&self) -> Result<u64, StorageError>;
 }
 
 /// Durable schedule and run storage.

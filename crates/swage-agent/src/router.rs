@@ -63,6 +63,8 @@ impl MessageRouter {
             let now = chrono::Utc::now();
             return Ok(AgentMessage {
                 id: Uuid::new_v4(),
+                topic_id: msg.topic_id,
+                expires_at_ms: None,
                 sender_agent_id: msg.sender_agent_id,
                 recipient_agent_id: msg.recipient_agent_id,
                 kind: msg.kind,

@@ -623,12 +623,10 @@ impl AppState {
     }
 
     fn replace_agent_message_expiry(&self, communication: CommunicationConfig) {
-        let ttl = std::time::Duration::from_secs(communication.message_ttl_secs);
         let interval = std::time::Duration::from_secs(communication.expiry_interval_secs);
         let shutdown = CancellationToken::new();
         let handle = swage_agent::expiry::spawn_expiry_task_until_cancelled(
             self.storage.clone(),
-            ttl,
             interval,
             shutdown.clone(),
         );
