@@ -1071,6 +1071,34 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".notice.error")).toBeNull();
   });
 
+  it("clears a refused save when the user has restored the saved value and closed Settings", async () => {
+    const firstSave = Promise.withResolvers<SettingsResponse>();
+    vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(firstSave.promise);
+    const active = writable(true);
+    const route = fromStore(active);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "automation", get active() { return route.current; } },
+    });
+    await flushUi();
+    vi.useFakeTimers();
+
+    const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
+    expect(delay.value).toBe("7");
+    flushSync(() => type(delay, "8"));
+    await vi.advanceTimersByTimeAsync(650);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].sessions?.archive_after_days).toBe(8);
+
+    flushSync(() => type(delay, "7"));
+    flushSync(() => active.set(false));
+    firstSave.reject(new Error("The save was refused"));
+    await vi.advanceTimersByTimeAsync(700);
+
+    expect(document.querySelector(".notice.error")).toBeNull();
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
   it("offers Retry after a failed save and sends the same edits again", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Network unreachable"));
