@@ -821,10 +821,11 @@ fn check_projections_are_current() -> Result<()> {
             ],
         ),
     )?;
-    run_command(
-        "Checking protocol projections are current",
-        command("git", ["diff", "--exit-code"]),
-    )?;
+    run_command("Checking protocol projections are current", {
+        let mut diff = command("git", ["diff", "--exit-code", "--"]);
+        diff.args(PROJECTION_DIRECTORIES);
+        diff
+    })?;
     let untracked = Command::new("git")
         .args(["ls-files", "--others", "--exclude-standard", "--"])
         .args(PROJECTION_DIRECTORIES)
