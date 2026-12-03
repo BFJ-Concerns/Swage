@@ -168,7 +168,6 @@ fn create_skill(base: &std::path::Path, name: &str, description: &str, instructi
 }
 
 /// Create a skill with a display name and tool requirements.
-#[allow(dead_code)]
 fn create_skill_with_tools(
     base: &std::path::Path,
     name: &str,

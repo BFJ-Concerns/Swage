@@ -56,6 +56,56 @@ impl PluginTool {
     }
 }
 
+/// The offered declaration and the revision admitted for this turn.
+pub(super) struct BoundTool {
+    declaration: ToolDeclaration,
+    binding: super::function::FunctionBinding,
+}
+
+impl PluginTool {
+    pub(super) fn bound(self, binding: super::function::FunctionBinding) -> BoundTool {
+        BoundTool {
+            declaration: self.declaration,
+            binding,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for BoundTool {
+    fn name(&self) -> &str {
+        &self.declaration.name
+    }
+
+    fn description(&self) -> &str {
+        &self.declaration.description
+    }
+
+    fn parameters(&self) -> Value {
+        self.declaration.parameters.clone()
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let gateway = super::super::tool::require_gateway_context(
+            ctx,
+            self.name(),
+            "a plugin tool runs inside a gateway turn",
+        )?;
+        let tool = gateway
+            .app_state()
+            .and_then(|state| self.binding.tool(&state.plugins))
+            .ok_or_else(|| ToolError::ExecutionFailed {
+                name: self.name().to_owned(),
+                message: "The offered tool is unavailable. Try again on the next turn.".to_owned(),
+            })?;
+        tool.execute(params, ctx).await
+    }
+}
+
 #[async_trait]
 impl Tool for PluginTool {
     fn name(&self) -> &str {

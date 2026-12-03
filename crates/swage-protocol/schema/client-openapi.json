@@ -1675,6 +1675,52 @@
         ],
         "type": "object"
       },
+      "CreateSecretRequest": {
+        "properties": {
+          "backend_kind": {
+            "type": "string"
+          },
+          "external_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "material_kind": {
+            "type": "string"
+          },
+          "metadata": true,
+          "name": {
+            "type": "string"
+          },
+          "owner_kind": {
+            "type": "string"
+          },
+          "scope_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope_kind": {
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "material_kind",
+          "owner_kind",
+          "backend_kind",
+          "scope_kind"
+        ],
+        "type": "object"
+      },
       "CreateSurfaceAnnotationRequest": {
         "description": "Leave a note on one of a surface's modules. `module_id` names the module the\nnote is about — the only anchor there is. Annotation addresses stop at\nmodule grain in both directions: the surface as a whole is not an anchor, and\nthere is no way to name a position inside a module's content.",
         "properties": {
@@ -2640,6 +2686,44 @@
           }
         ]
       },
+      "GenerateSecretRequest": {
+        "properties": {
+          "length": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "material_kind": {
+            "type": "string"
+          },
+          "metadata": true,
+          "name": {
+            "type": "string"
+          },
+          "owner_kind": {
+            "type": "string"
+          },
+          "scope_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope_kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "material_kind",
+          "owner_kind",
+          "scope_kind"
+        ],
+        "type": "object"
+      },
       "GenerationPresetConfig": {
         "additionalProperties": false,
         "properties": {
@@ -2744,12 +2828,21 @@
         "x-settings-save-route": "general"
       },
       "HookAttachment": {
-        "description": "A plugin's hook attached at a point.",
+        "description": "One position in the ordered hook chain at a point.",
         "properties": {
+          "function": {
+            "description": "A function name unique at this point, matching `[a-z][a-z0-9_]*`.\nOmit it to attach the named plugin directly.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
-            "$ref": "#/components/schemas/HookMode"
+            "$ref": "#/components/schemas/HookMode",
+            "description": "The most the selected hook may do at this position."
           },
           "plugin": {
+            "description": "The package to run for a direct attachment, or the default for a shared function.",
             "type": "string"
           },
           "point": {
@@ -2866,6 +2959,25 @@
         },
         "required": [
           "source_path"
+        ],
+        "type": "object"
+      },
+      "InvokeOfferedReplyControlRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "binding"
         ],
         "type": "object"
       },
@@ -3328,6 +3440,25 @@
         ],
         "type": "object"
       },
+      "MemoryPageQuery": {
+        "description": "Read the given reference from general memory or a topic.",
+        "properties": {
+          "reference": {
+            "type": "string"
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reference"
+        ],
+        "type": "object"
+      },
       "MemoryPageResponse": {
         "description": "One page, whole.",
         "properties": {
@@ -3368,6 +3499,19 @@
         "required": [
           "reference"
         ],
+        "type": "object"
+      },
+      "MemoryScopeQuery": {
+        "description": "List general memory unless a topic is supplied.",
+        "properties": {
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "MemoryScopeSelector": {
@@ -3836,6 +3980,27 @@
         "type": "object",
         "x-settings-panel": "none",
         "x-settings-save-route": "general"
+      },
+      "OfferedReplyControl": {
+        "description": "A reply control offered to a conversation, with an opaque binding to its serving revision.",
+        "properties": {
+          "binding": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "control": {
+            "$ref": "#/components/schemas/PluginReplyControl"
+          },
+          "function": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "function",
+          "binding",
+          "control"
+        ],
+        "type": "object"
       },
       "OrientationCardResult": {
         "properties": {
@@ -4362,7 +4527,7 @@
             "type": "array"
           },
           "variant_of": {
-            "description": "The function this plugin is a variant of, when it declares one — a\nslot's, as `slot.<slot>`, makes it a candidate at that step's draw.",
+            "description": "The function this plugin is a variant of, when it declares one — a\nslot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as\n`providers.<name>`, or a reply control's as `reply_controls.<name>`.",
             "type": [
               "string",
               "null"
@@ -4838,7 +5003,7 @@
         "properties": {
           "adapter": {
             "default": null,
-            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "description": "A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.",
             "type": [
               "string",
               "null"
@@ -5691,6 +5856,20 @@
         ],
         "type": "object"
       },
+      "ReplyControlOffers": {
+        "properties": {
+          "controls": {
+            "items": {
+              "$ref": "#/components/schemas/OfferedReplyControl"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "controls"
+        ],
+        "type": "object"
+      },
       "ReplyControlResult": {
         "additionalProperties": false,
         "description": "Plain-text feedback from the control's handler after its action finishes.",
@@ -5826,6 +6005,24 @@
         ],
         "type": "string"
       },
+      "RotateSecretRequest": {
+        "properties": {
+          "external_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": true,
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SandboxConfig": {
         "additionalProperties": false,
         "properties": {
@@ -5887,7 +6084,7 @@
         "properties": {
           "adapter": {
             "default": null,
-            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "description": "A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.",
             "type": [
               "string",
               "null"
@@ -6716,6 +6913,26 @@
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SecretValidationResponse": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "valid",
+          "detail"
         ],
         "type": "object"
       },
@@ -12502,6 +12719,18 @@
         ],
         "type": "object"
       },
+      "WorkflowRunListQuery": {
+        "properties": {
+          "task": {
+            "description": "List only runs carrying this task identifier.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WorkflowRunListResponse": {
         "properties": {
           "runs": {
@@ -13594,6 +13823,65 @@
         "summary": "Stop the conversation's running turn, whichever client holds its connection."
       }
     },
+    "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}": {
+      "post": {
+        "operationId": "invoke_offered_reply_control",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "control_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvokeOfferedReplyControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyControlResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Run an offered control on an assistant reply of the conversation."
+      }
+    },
     "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}": {
       "post": {
         "operationId": "invoke_reply_control",
@@ -13659,6 +13947,38 @@
           }
         },
         "summary": "Run a plugin's control on an assistant reply of the conversation."
+      }
+    },
+    "/api/conversations/{id}/reply-controls": {
+      "get": {
+        "operationId": "list_reply_controls",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyControlOffers"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the reply controls offered to this conversation."
       }
     },
     "/api/conversations/{id}/turns": {
@@ -14293,6 +14613,238 @@
           }
         },
         "summary": "List governed secrets without revealing values."
+      },
+      "post": {
+        "operationId": "create_secret",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create a governed secret."
+      }
+    },
+    "/api/secrets/generate": {
+      "post": {
+        "operationId": "generate_secret",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Generate a managed secret and reveal its value once."
+      }
+    },
+    "/api/secrets/{id}": {
+      "get": {
+        "operationId": "get_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read a governed secret without revealing its value."
+      }
+    },
+    "/api/secrets/{id}/restore": {
+      "post": {
+        "operationId": "restore_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Restore a revoked secret."
+      }
+    },
+    "/api/secrets/{id}/revoke": {
+      "post": {
+        "operationId": "revoke_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Revoke a governed secret."
+      }
+    },
+    "/api/secrets/{id}/rotate": {
+      "post": {
+        "operationId": "rotate_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Rotate a governed secret."
+      }
+    },
+    "/api/secrets/{id}/validate": {
+      "post": {
+        "operationId": "validate_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretValidationResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Resolve and validate a governed secret."
       }
     },
     "/api/sessions": {
@@ -15542,6 +16094,46 @@
           }
         },
         "summary": "Replace a topic's security overrides."
+      }
+    },
+    "/api/topics/{id}/workflow-runs": {
+      "get": {
+        "operationId": "list_workflow_runs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "task",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List workflow runs for a topic, optionally filtered by task."
       }
     },
     "/api/topics/{topic_id}/default-surfaces": {

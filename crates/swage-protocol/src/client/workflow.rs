@@ -1008,6 +1008,13 @@ pub struct WorkflowWakeMetrics {
     pub events_pending: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WorkflowRunListQuery {
+    /// List only runs carrying this task identifier.
+    pub task: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunListResponse {

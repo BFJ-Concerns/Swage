@@ -2,26 +2,13 @@
 //! instruction route that changes memory through its curator.
 
 use axum::extract::{Query, State};
-use serde::Deserialize;
+use swage_protocol::client::memory::{MemoryPageQuery, MemoryScopeQuery};
 use uuid::Uuid;
 
 use crate::{
     error::{ApiError, Json},
     state::AppState,
 };
-
-/// Which memory scope a request addresses: the general scope unless a topic
-/// is named.
-#[derive(Debug, Clone, Deserialize)]
-pub struct MemoryScopeQuery {
-    pub topic_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MemoryPageQuery {
-    pub topic_id: Option<Uuid>,
-    pub reference: String,
-}
 
 fn memory_scope_selector(
     topic_id: Option<Uuid>,

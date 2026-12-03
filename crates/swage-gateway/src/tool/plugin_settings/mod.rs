@@ -1,0 +1,139 @@
+mod definition;
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use swage_core::ToolError;
+use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
+use swage_tool::{context::ToolContext, registry::PLUGIN_SETTINGS};
+
+use crate::config_change::ConfigChangeCaller;
+use crate::plugin::{PluginService, PluginServiceError};
+
+pub struct PluginSettingsTool;
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    List,
+    Read {
+        plugin: String,
+        section: String,
+    },
+    Save {
+        plugin: String,
+        section: String,
+        revision: u32,
+        values: BTreeMap<String, PluginSettingValue>,
+    },
+}
+
+#[async_trait]
+impl super::Tool for PluginSettingsTool {
+    fn name(&self) -> &str {
+        PLUGIN_SETTINGS
+    }
+
+    fn description(&self) -> &str {
+        definition::DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        definition::parameters()
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
+        let request = serde_json::from_value(params).map_err(|error| invalid(error.to_string()))?;
+        let state = super::require_gateway_state(
+            context,
+            PLUGIN_SETTINGS,
+            "Plugin settings require a gateway session.",
+        )?;
+        let settings = match request {
+            Request::List => return Ok(list_sections(&state.plugins)),
+            Request::Read { plugin, section } => {
+                state
+                    .plugins
+                    .settings_section_values(&plugin, &section)
+                    .await
+            }
+            Request::Save {
+                plugin,
+                section,
+                revision,
+                values,
+            } => {
+                let caller = ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, context)?;
+                state
+                    .plugins
+                    .save_settings_section(
+                        &plugin,
+                        &section,
+                        PluginSettingsSectionValues { revision, values },
+                        caller,
+                    )
+                    .await
+            }
+        }
+        .map_err(map_service_error)?;
+        Ok(json!(settings))
+    }
+}
+
+fn list_sections(service: &PluginService) -> Value {
+    let plugins: Vec<_> = service
+        .list()
+        .plugins
+        .into_iter()
+        .map(|plugin| {
+            let sections: Vec<_> = plugin
+                .provides
+                .settings_sections
+                .into_iter()
+                .map(|section| {
+                    let fields: BTreeMap<_, _> = section
+                        .fields
+                        .into_iter()
+                        .map(|(name, field)| (name, field.label))
+                        .collect();
+                    json!({ "name": section.name, "label": section.label, "fields": fields })
+                })
+                .collect();
+            json!({ "name": plugin.name, "sections": sections })
+        })
+        .collect();
+    json!({ "plugins": plugins })
+}
+
+fn invalid(message: String) -> ToolError {
+    ToolError::InvalidParameters {
+        name: PLUGIN_SETTINGS.into(),
+        message,
+    }
+    .before_execution()
+}
+
+fn map_service_error(error: PluginServiceError) -> ToolError {
+    match error {
+        PluginServiceError::Refused(_)
+        | PluginServiceError::NotFound(_)
+        | PluginServiceError::Stale(_) => invalid(error.to_string()),
+        PluginServiceError::Unrecorded(_) => ToolError::ExecutionFailed {
+            name: PLUGIN_SETTINGS.into(),
+            message: error.to_string(),
+        }
+        .after_execution(),
+        PluginServiceError::Storage(_) => ToolError::ExecutionFailed {
+            name: PLUGIN_SETTINGS.into(),
+            message:
+                "Plugin settings could not be accessed. Read the section before retrying a save."
+                    .into(),
+        },
+    }
+}

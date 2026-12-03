@@ -1,0 +1,530 @@
+//! Selection of installed tools, model providers and reply controls.
+//!
+//! A package joins a shared function by declaring its location in `variant_of`
+//! and providing the named declaration. Its other declarations belong to the
+//! package alone. For example, two packages declaring `tools.echo` both
+//! provide a tool named `echo`. Install validation owns tool-name collisions
+//! outside the group and incompatible public declarations within it
+//! (tool schemas and descriptions, reply-control labels and input). Built-in
+//! tool names remain reserved.
+//!
+//! A session offers each eligible function once. Offer and dispatch keep the
+//! same binding, reopening it at admission. Public names, schemas and errors
+//! describe the function. Package identity belongs to install management,
+//! the experiment record and invocation attribution.
+
+use std::collections::BTreeMap;
+
+use swage_config::model::ExperimentationConfig;
+use swage_plugin::{HostGrant, PluginManifest, PluginRuntime};
+use swage_protocol::client::turn_graph::{HookAttachment, HookPoint};
+use uuid::Uuid;
+
+use super::{Execution, PluginService, PluginServiceError, tool::PluginTool};
+use crate::experimentation::{SelectionReason, select_stored_session_variant};
+use swage_storage::store::Storage;
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum FunctionKind {
+    Tool,
+    Provider,
+    ReplyControl,
+}
+
+impl FunctionKind {
+    pub(super) fn location(self, name: &str) -> String {
+        let namespace = match self {
+            Self::Tool => "tools",
+            Self::Provider => "providers",
+            Self::ReplyControl => "reply_controls",
+        };
+        format!("{namespace}.{name}")
+    }
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Function {
+    pub(crate) kind: FunctionKind,
+    pub(crate) name: String,
+    /// A declaration outside a shared location belongs to its package.
+    pub(super) private_to: Option<String>,
+}
+
+impl Function {
+    pub(super) fn shared(kind: FunctionKind, name: &str) -> Self {
+        Self {
+            kind,
+            name: name.to_owned(),
+            private_to: None,
+        }
+    }
+
+    pub(super) fn private(kind: FunctionKind, name: &str, owner: &str) -> Self {
+        Self {
+            kind,
+            name: name.to_owned(),
+            private_to: Some(owner.to_owned()),
+        }
+    }
+
+    pub(super) fn provided_by(manifest: &PluginManifest) -> impl Iterator<Item = Self> {
+        let provides = &manifest.provides;
+        let tools = provides
+            .tools
+            .iter()
+            .map(|tool| (FunctionKind::Tool, &tool.name));
+        let providers = provides
+            .providers
+            .iter()
+            .map(|provider| (FunctionKind::Provider, &provider.name));
+        let controls = provides
+            .reply_controls
+            .iter()
+            .map(|control| (FunctionKind::ReplyControl, &control.name));
+        tools
+            .chain(providers)
+            .chain(controls)
+            .map(move |(kind, name)| {
+                let location = kind.location(name);
+                let shared = manifest.variant_of.as_deref() == Some(location.as_str());
+                Self {
+                    kind,
+                    name: name.clone(),
+                    private_to: (!shared).then(|| manifest.name.clone()),
+                }
+            })
+    }
+}
+
+/// Package names are ordered so experimentation off has a reproducible
+/// default among the eligible members of a shared function.
+pub(crate) struct ScopedFunctions {
+    topic_id: Option<Uuid>,
+    by_function: BTreeMap<Function, BTreeMap<String, u32>>,
+}
+
+impl PluginService {
+    pub(crate) fn scoped_functions(&self, topic_id: Option<Uuid>) -> ScopedFunctions {
+        let mut by_function = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (owner, plugin) in self.read().iter() {
+            if plugin.eligible_execution(topic_id).is_some() {
+                for function in Function::provided_by(&plugin.manifest) {
+                    by_function
+                        .entry(function)
+                        .or_default()
+                        .insert(owner.clone(), plugin.active.revision);
+                }
+            }
+        }
+        ScopedFunctions {
+            topic_id,
+            by_function,
+        }
+    }
+}
+
+impl ScopedFunctions {
+    pub(crate) fn functions(&self) -> impl Iterator<Item = &Function> {
+        self.by_function.keys()
+    }
+
+    /// Use the session's effective configuration on first touch. A recorded
+    /// owner that left this scope makes the function unavailable.
+    pub(crate) async fn select(
+        &self,
+        plugins: &PluginService,
+        storage: &dyn Storage,
+        config: &ExperimentationConfig,
+        function: &Function,
+        session_id: Option<Uuid>,
+        turn_id: Option<Uuid>,
+    ) -> Result<Option<FunctionBinding>, PluginServiceError> {
+        let Some(candidates) = self.by_function.get(function) else {
+            return Ok(None);
+        };
+        let owner = match &function.private_to {
+            Some(owner) => owner.clone(),
+            None => {
+                let names: Vec<_> = candidates.keys().map(String::as_str).collect();
+                let Some(&default) = names.first() else {
+                    return Ok(None);
+                };
+                let location = function.kind.location(&function.name);
+                let unavailable = || {
+                    PluginServiceError::Refused(format!(
+                        "The configured selection for '{}' is unavailable",
+                        function.name
+                    ))
+                };
+                if let Some(session_id) = session_id {
+                    let _drawing = plugins.function_selection.lock().await;
+                    select_stored_session_variant(
+                        storage, config, &location, &names, default, session_id, turn_id,
+                    )
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "plugin function selection refused");
+                        unavailable()
+                    })?
+                    .variant
+                } else {
+                    // Install-wide use has no session to draw for. The
+                    // configured pin can still choose which adapter lists models.
+                    let chosen = config
+                        .is_enabled_for(&location)
+                        .then(|| config.forced_variant_for(&location))
+                        .flatten()
+                        .unwrap_or(default);
+                    if !candidates.contains_key(chosen) {
+                        return Err(unavailable());
+                    }
+                    chosen.to_owned()
+                }
+            }
+        };
+        Ok(candidates.get(&owner).map(|&revision| FunctionBinding {
+            function: function.clone(),
+            owner,
+            revision,
+            topic_id: self.topic_id,
+        }))
+    }
+}
+
+/// Internal handle retained between offering a declaration and admitting a
+/// call. Each operation obtains its declaration, execution and grants together.
+#[derive(Clone)]
+pub(crate) struct FunctionBinding {
+    function: Function,
+    pub(super) owner: String,
+    pub(super) revision: u32,
+    topic_id: Option<Uuid>,
+}
+
+impl FunctionBinding {
+    pub(super) fn resolve<T>(
+        &self,
+        plugins: &PluginService,
+        project: impl FnOnce(&Function, &PluginManifest, &Execution) -> Option<T>,
+    ) -> Option<T> {
+        let installed = plugins.read();
+        let plugin = installed.get(&self.owner)?;
+        let execution = plugin.eligible_execution(self.topic_id)?;
+        if plugin.active.revision != self.revision
+            || !Function::provided_by(&plugin.manifest).any(|function| function == self.function)
+        {
+            return None;
+        }
+        project(&self.function, &plugin.manifest, execution)
+    }
+
+    /// Materialise the tool for one use. A provider round likewise holds one
+    /// resolution across path, request and reply translation.
+    pub(crate) fn tool(&self, plugins: &PluginService) -> Option<PluginTool> {
+        self.resolve(plugins, |function, manifest, execution| {
+            if function.kind != FunctionKind::Tool {
+                return None;
+            }
+            let tool = manifest
+                .provides
+                .tools
+                .iter()
+                .find(|tool| tool.name == function.name)?;
+            Some(PluginTool::new(
+                manifest.name.clone(),
+                tool.clone(),
+                manifest.grants(HostGrant::Tools),
+                execution.clone(),
+            ))
+        })
+    }
+}
+
+impl PluginService {
+    /// Stable names available to the operator's approval picker, including
+    /// tools enabled only for a topic.
+    pub(crate) fn serving_tool_names(&self) -> Vec<String> {
+        self.read()
+            .values()
+            .filter(|plugin| plugin.execution.is_ok())
+            .flat_map(|plugin| {
+                plugin
+                    .manifest
+                    .provides
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) async fn register_scoped_tools(
+        &self,
+        registry: &mut swage_tool::registry::ToolRegistry,
+        storage: &dyn Storage,
+        config: &ExperimentationConfig,
+        topic_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+        turn_id: Option<Uuid>,
+    ) {
+        let scoped = self.scoped_functions(topic_id);
+        for function in scoped.functions().filter(|f| {
+            f.kind == FunctionKind::Tool && (session_id.is_some() || f.private_to.is_some())
+        }) {
+            if let Ok(Some(binding)) = scoped
+                .select(self, storage, config, function, session_id, turn_id)
+                .await
+                && let Some(tool) = binding.tool(self)
+                && let Err(error) = registry.register(std::sync::Arc::new(tool.bound(binding)))
+            {
+                tracing::error!(%error, "plugin tool could not be registered");
+            }
+        }
+    }
+}
+
+/// A hook's location names the point and the function it implements there.
+fn hook_variant(manifest: &PluginManifest) -> Option<(&str, &str)> {
+    manifest
+        .variant_of
+        .as_deref()?
+        .strip_prefix("hooks.")?
+        .split_once('.')
+}
+
+pub(crate) fn valid_hook_function(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn hook_declaration<'a>(
+    manifest: &'a PluginManifest,
+    point: HookPoint,
+    location: Option<&str>,
+) -> Option<&'a str> {
+    let matches_attachment = match location {
+        Some(location) => manifest.variant_of.as_deref() == Some(location),
+        None => hook_variant(manifest).is_none_or(|(declared, _)| declared != point.as_str()),
+    };
+    matches_attachment.then_some(())?;
+    manifest
+        .provides
+        .hooks
+        .iter()
+        .find(|hook| hook.point == point.as_str())
+        .map(|hook| hook.mode.as_str())
+}
+
+pub(super) struct HookBinding {
+    pub(super) owner: String,
+    pub(super) revision: u32,
+    pub(super) runtime: std::sync::Arc<PluginRuntime>,
+}
+
+impl PluginService {
+    pub(crate) fn attached_hook_mode(&self, attachment: &HookAttachment) -> Option<String> {
+        let installed = self.read();
+        let plugin = installed.get(&attachment.plugin)?;
+        let Ok(Execution::Isolate(_)) = &plugin.execution else {
+            return None;
+        };
+        hook_declaration(
+            &plugin.manifest,
+            attachment.point,
+            attachment.variant_location().as_deref(),
+        )
+        .map(str::to_owned)
+    }
+
+    pub(super) fn resolve_hook(
+        &self,
+        attachment: &HookAttachment,
+        topic_id: Option<Uuid>,
+        owner: &str,
+        revision: Option<u32>,
+    ) -> Option<HookBinding> {
+        let installed = self.read();
+        let plugin = installed.get(owner)?;
+        let Execution::Isolate(runtime) = plugin.eligible_execution(topic_id)? else {
+            return None;
+        };
+        let declared = hook_declaration(
+            &plugin.manifest,
+            attachment.point,
+            attachment.variant_location().as_deref(),
+        )?;
+        if !attachment.mode.accepts_declaration(declared)
+            || revision.is_some_and(|revision| revision != plugin.active.revision)
+        {
+            return None;
+        }
+        Some(HookBinding {
+            owner: owner.to_owned(),
+            revision: plugin.active.revision,
+            runtime: std::sync::Arc::clone(runtime),
+        })
+    }
+
+    pub(super) async fn select_hook(
+        &self,
+        storage: &dyn Storage,
+        config: &ExperimentationConfig,
+        attachment: &HookAttachment,
+        location: &str,
+        topic_id: Option<Uuid>,
+        attribution: Option<swage_provider::attribution::CompletionAttribution>,
+    ) -> Option<HookBinding> {
+        let Some(attribution) = attribution else {
+            return self.resolve_hook(attachment, topic_id, &attachment.plugin, None);
+        };
+        let candidates: BTreeMap<_, _> = self
+            .read()
+            .iter()
+            .filter_map(|(owner, plugin)| {
+                let Execution::Isolate(_) = plugin.eligible_execution(topic_id)? else {
+                    return None;
+                };
+                let declared =
+                    hook_declaration(&plugin.manifest, attachment.point, Some(location))?;
+                attachment
+                    .mode
+                    .accepts_declaration(declared)
+                    .then(|| (owner.clone(), plugin.active.revision))
+            })
+            .collect();
+        let names: Vec<_> = candidates.keys().map(String::as_str).collect();
+        // The graph's default is authoritative with experimentation off.
+        // A live draw may only include eligible implementations.
+        let default =
+            if config.is_enabled_for(location) && !candidates.contains_key(&attachment.plugin) {
+                *names.first()?
+            } else {
+                &attachment.plugin
+            };
+        let _drawing = self.function_selection.lock().await;
+        let chosen = select_stored_session_variant(
+            storage,
+            config,
+            location,
+            &names,
+            default,
+            attribution.session_id,
+            attribution.turn_id,
+        )
+        .await
+        .map_err(|error| tracing::warn!(%error, "hook function selection refused"))
+        .ok()?;
+        let owner = if chosen.reason == SelectionReason::RecordUnavailable {
+            &attachment.plugin
+        } else {
+            &chosen.variant
+        };
+        let revision = *candidates.get(owner)?;
+        self.resolve_hook(attachment, topic_id, owner, Some(revision))
+    }
+}
+
+pub(super) fn validate_functions(
+    manifest: &PluginManifest,
+    installed: &BTreeMap<String, super::InstalledPlugin>,
+    reserved_tool_names: &[String],
+) -> Result<(), PluginServiceError> {
+    if let Some(location) = manifest
+        .variant_of
+        .as_deref()
+        .filter(|value| value.starts_with("hooks."))
+        && !hook_variant(manifest).is_some_and(|(point, function)| {
+            valid_hook_function(function)
+                && manifest
+                    .provides
+                    .hooks
+                    .iter()
+                    .any(|hook| hook.point == point)
+        })
+    {
+        return Err(PluginServiceError::Refused(format!(
+            "variant location '{location}' must name a hook as 'hooks.<point>.<function>' at a point the plugin provides"
+        )));
+    }
+    let functions: Vec<_> = Function::provided_by(manifest).collect();
+    if let Some(location) = manifest.variant_of.as_deref()
+        && [
+            FunctionKind::Tool,
+            FunctionKind::Provider,
+            FunctionKind::ReplyControl,
+        ]
+        .iter()
+        .any(|kind| location.starts_with(&kind.location("")))
+        && !functions
+            .iter()
+            .any(|function| function.private_to.is_none())
+    {
+        return Err(PluginServiceError::Refused(format!(
+            "variant location '{location}' must name a function the plugin provides"
+        )));
+    }
+    for tool in &manifest.provides.tools {
+        if reserved_tool_names.contains(&tool.name)
+            || swage_tool::registry::is_built_in_name(&tool.name)
+        {
+            return Err(PluginServiceError::Refused(format!(
+                "tool '{}' is the name of a built-in tool; a plugin cannot provide it",
+                tool.name
+            )));
+        }
+    }
+    for (owner, plugin) in installed {
+        if *owner == manifest.name {
+            continue;
+        }
+        let other = &plugin.manifest;
+        for existing in Function::provided_by(other) {
+            for function in functions
+                .iter()
+                .filter(|f| f.kind == existing.kind && f.name == existing.name)
+            {
+                let name = &function.name;
+                match function.kind {
+                    FunctionKind::Tool => {
+                        if *function != existing {
+                            return Err(PluginServiceError::Refused(format!(
+                                "tool '{name}' is already provided by plugin '{owner}'"
+                            )));
+                        }
+                        let public = manifest
+                            .provides
+                            .tools
+                            .iter()
+                            .find(|tool| tool.name == *name);
+                        let current = other.provides.tools.iter().find(|tool| tool.name == *name);
+                        if public != current {
+                            return Err(PluginServiceError::Refused(format!(
+                                "variants of tool '{name}' must declare the same description and parameters"
+                            )));
+                        }
+                    }
+                    FunctionKind::ReplyControl if *function == existing => {
+                        let public = manifest
+                            .provides
+                            .reply_controls
+                            .iter()
+                            .find(|control| control.name == *name);
+                        let current = other
+                            .provides
+                            .reply_controls
+                            .iter()
+                            .find(|control| control.name == *name);
+                        if public != current {
+                            return Err(PluginServiceError::Refused(format!(
+                                "variants of reply control '{name}' must declare the same label and text input"
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -175,6 +175,9 @@ pub struct DelegatedChildContinuation {
 }
 
 pub struct DelegatedAssembly {
+    /// The dispatcher whose tools were offered during this assembly, when
+    /// the embedder binds it to the recorded child session.
+    pub tool_dispatcher: Option<ToolDispatcher>,
     pub messages: Vec<ChatMessage>,
     pub report: serde_json::Value,
 }
@@ -187,7 +190,8 @@ impl DelegationExecutor {
     /// from a turn; a fresh child records it as its origin. `topic_id` is the
     /// topic the child session should belong to (inherited from the parent
     /// session). `target_config` and `target_tool_dispatcher`
-    /// are resolved by the caller (gateway) from the config cascade.
+    /// are resolved by the caller from the config cascade. The assembled
+    /// child context can supply the dispatcher it bound to the child.
     /// `cancel_token` is a child token for this delegation: cancelling the
     /// parent turn cascades into the delegate, while delegate-specific cancel
     /// signals do not interrupt the parent turn directly.
@@ -411,7 +415,7 @@ impl DelegationExecutor {
                 .storage(self.storage.clone())
                 .records_failure_explanation();
 
-            if let Some(dispatcher) = target_tool_dispatcher {
+            if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
                 builder = builder.tool_dispatcher(dispatcher);
             }
             if let Some(ref registry) = self.hook_registry {
@@ -851,6 +855,7 @@ mod tests {
             delegated_history: Vec<ChatMessage>,
         ) -> Result<DelegatedAssembly, AgentError> {
             Ok(DelegatedAssembly {
+                tool_dispatcher: None,
                 messages: delegated_history,
                 report: serde_json::json!({}),
             })

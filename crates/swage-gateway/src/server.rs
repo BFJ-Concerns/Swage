@@ -189,7 +189,7 @@ pub fn build_router(state: AppState) -> Router {
             post(workflow::start_saved_run),
         )
         .route(
-            "/api/topics/{id}/workflow-runs",
+            swage_protocol::client::routes::WORKFLOW_RUN_LIST_PATH,
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
@@ -289,6 +289,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/plugins/{name}/settings/{section}",
             get(handlers::plugins::get_plugin_settings_section)
                 .put(handlers::plugins::save_plugin_settings_section),
+        )
+        .route(
+            "/api/conversations/{id}/reply-controls",
+            get(handlers::plugins::list_reply_controls),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}",
+            post(handlers::plugins::invoke_offered_reply_control),
         )
         .route(
             "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}",

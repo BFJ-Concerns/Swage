@@ -697,12 +697,21 @@
       "type": "object"
     },
     "HookAttachment": {
-      "description": "A plugin's hook attached at a point.",
+      "description": "One position in the ordered hook chain at a point.",
       "properties": {
+        "function": {
+          "description": "A function name unique at this point, matching `[a-z][a-z0-9_]*`.\nOmit it to attach the named plugin directly.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "mode": {
-          "$ref": "#/$defs/HookMode"
+          "$ref": "#/$defs/HookMode",
+          "description": "The most the selected hook may do at this position."
         },
         "plugin": {
+          "description": "The package to run for a direct attachment, or the default for a shared function.",
           "type": "string"
         },
         "point": {
