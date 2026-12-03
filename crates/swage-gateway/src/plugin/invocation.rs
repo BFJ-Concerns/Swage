@@ -23,6 +23,16 @@ impl PluginInvocations {
         revision: u32,
         session_id: Option<Uuid>,
     ) -> Result<InvocationLifetime, HostCallFailure> {
+        self.begin_with_stop(plugin, revision, session_id, None)
+    }
+
+    pub fn begin_with_stop(
+        &self,
+        plugin: &str,
+        revision: u32,
+        session_id: Option<Uuid>,
+        owner_stop: Option<CancellationToken>,
+    ) -> Result<InvocationLifetime, HostCallFailure> {
         // Register before checking admission. A concurrent drain either sees
         // this ticket or has already closed admission.
         let admission = self.active.token();
@@ -31,6 +41,7 @@ impl PluginInvocations {
         }
         Ok(InvocationLifetime {
             id: Uuid::new_v4(),
+            owner_stop,
             plugin: plugin.to_owned(),
             revision,
             session_id,
@@ -58,6 +69,7 @@ pub(crate) struct InvocationLifetime {
     pub revision: u32,
     pub session_id: Option<Uuid>,
     stop: CancellationToken,
+    owner_stop: Option<CancellationToken>,
     shutdown: CancellationToken,
     reason: OnceLock<String>,
     effects: TaskTracker,
@@ -100,6 +112,7 @@ impl InvocationLifetime {
         }
         let stop = self.execution_token();
         let _on_drop = stop.clone().drop_guard();
+        let owner_stop = self.owner_stop.clone();
         let call = InvocationCall {
             invocation_id: self.id,
             call_id: Uuid::new_v4(),
@@ -115,6 +128,7 @@ impl InvocationLifetime {
             let result = tokio::select! {
                 biased;
                 () = stop.cancelled() => Err(EffectError::Interrupted),
+                () = cancelled(owner_stop.as_ref()) => Err(EffectError::Interrupted),
                 result = effect.run(&call) => result.map_err(EffectError::Failed),
             };
             effect.settle(&call, &result).await?;
@@ -228,5 +242,12 @@ pub(crate) fn interrupted(message: &str) -> HostCallFailure {
     HostCallFailure {
         name: "InterruptedError".into(),
         message: message.into(),
+    }
+}
+
+pub(super) async fn cancelled(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }

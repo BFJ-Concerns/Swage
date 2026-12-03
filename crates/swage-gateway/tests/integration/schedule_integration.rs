@@ -2018,7 +2018,7 @@ async fn assert_shutdown_accounts_for_in_flight_schedule(
     let run_id = runs[0].id;
     let turn_id = runs[0].turn_id.unwrap();
     assert_eq!(runs[0].state, ScheduleRunState::Running);
-    assert!(state.active_turns.lock().await.contains_key(&session_id));
+    assert!(state.session_is_occupied(session_id).await);
 
     if via_http {
         // The CLI stop signals this endpoint; startup then cancels active turns.
@@ -2703,10 +2703,8 @@ async fn an_agent_self_wake_queues_once_without_rearming_the_schedule() {
     // The placeholder stands for a running turn, which holds the session's
     // guard: queued input waits for that turn's end instead of draining.
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, tokio_util::sync::CancellationToken::new());
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     let created = schedule::create_schedule(
         &state,
         create_request(
@@ -2746,7 +2744,7 @@ async fn an_agent_self_wake_queues_once_without_rearming_the_schedule() {
         .update_turn_state(active, TurnState::Completed)
         .await
         .unwrap();
-    state.active_turns.lock().await.remove(&session_id);
+    state.vacate_session(session_id).await;
     swage_gateway::turn_queue::drain_queue(&state, session_id)
         .await
         .unwrap()
@@ -3046,10 +3044,8 @@ async fn queued_schedule_failures_settle_the_run_and_preserve_completed_output()
         // Model a live turn's in-memory guard as well as its storage claim,
         // so enqueue leaves draining to the fixture's awaited call.
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session_id, tokio_util::sync::CancellationToken::new());
+            .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+            .await;
         let mut request = create_request(
             "queued work",
             ScheduleSpec::Interval {
@@ -3084,7 +3080,7 @@ async fn queued_schedule_failures_settle_the_run_and_preserve_completed_output()
             .update_turn_state(active, TurnState::Interrupted)
             .await
             .unwrap();
-        state.active_turns.lock().await.remove(&session_id);
+        state.vacate_session(session_id).await;
         let _ = swage_gateway::turn_queue::drain_queue(&state, session_id).await;
         let settled = state
             .storage

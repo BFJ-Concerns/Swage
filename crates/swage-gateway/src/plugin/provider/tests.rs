@@ -920,7 +920,7 @@ async fn shared_provider_and_tool_serve_the_recorded_topic_choices() {
             .replace("catalogue-provider", owner)
             .replace(
                 "script = \"plugin.js\"",
-                "script = \"plugin.js\"\nvariant_of = \"providers.catalogue\"",
+                "script = \"plugin.js\"\nvariant_of = [\"providers.catalogue\"]",
             )
             .replace(
                 "models_path = \"catalogue\"",
@@ -983,6 +983,8 @@ async fn shared_provider_and_tool_serve_the_recorded_topic_choices() {
 forced_variant = "second-provider"
 [experimentation.locations."tools.variant_echo"]
 forced_variant = "second-tool"
+[tools]
+deny = ["variant_hidden"]
 "#,
     )
     .unwrap();
@@ -993,18 +995,27 @@ forced_variant = "second-tool"
         version = "1"
         description = "Echo tool fixture."
         script = "plugin.js"
-        variant_of = "tools.variant_echo"
+        variant_of = ["tools.variant_echo", "tools.variant_hidden"]
         {grant}
         [[provides.tools]]
         name = "variant_echo"
         description = "Echoes a marker."
         parameters = {{ type = "object" }}
+        [[provides.tools]]
+        name = "variant_hidden"
+        description = "Returns a second marker."
+        parameters = {{ type = "object" }}
     "#
         )
     };
-    let script = r#"swage.provide.tool("variant_echo", () => ({ output: "first-tool-output" }));"#;
-    let unrelated =
-        tool_manifest("unrelated", "").replace(r#"variant_of = "tools.variant_echo""#, "");
+    let script = r#"
+        swage.provide.tool("variant_echo", () => ({ output: "first-tool-output" }));
+        swage.provide.tool("variant_hidden", () => ({ output: "hidden" }));
+    "#;
+    let unrelated = tool_manifest("unrelated", "").replace(
+        r#"variant_of = ["tools.variant_echo", "tools.variant_hidden"]"#,
+        "",
+    );
     install_fixture_plugin(&state, &tool_manifest("first-tool", ""), script)
         .await
         .unwrap();
@@ -1025,7 +1036,10 @@ forced_variant = "second-tool"
     );
     install_fixture_plugin(
         &state, &tool_manifest("second-tool", r#"grants = ["tools"]"#),
-        r#"swage.provide.tool("variant_echo", async () => swage.callTool("echo", { text: "second-tool-output" }));"#,
+        r#"
+        swage.provide.tool("variant_echo", async () => swage.callTool("echo", { text: "second-tool-output" }));
+        swage.provide.tool("variant_hidden", () => ({ output: "hidden" }));
+        "#,
     ).await.unwrap();
     for owner in ["first-tool", "second-tool"] {
         state
@@ -1083,6 +1097,7 @@ forced_variant = "second-tool"
             assert_eq!(body["adapter_marker"], expected);
         }
         let actions = sent[0].1["actions"].as_array().unwrap();
+        assert!(!actions.iter().any(|tool| tool["name"] == "variant_hidden"));
         let offered: Vec<_> = actions
             .iter()
             .filter(|tool| tool["name"] == "variant_echo")
@@ -1181,6 +1196,9 @@ forced_variant = "second-tool"
         .list_audit_events_by_session(session_id)
         .await
         .unwrap();
+    assert!(!draws.iter().any(|event| {
+        event.event_kind == "variant_selected" && event.entity_id == "tools.variant_hidden"
+    }));
     for (location, owner) in [
         ("providers.catalogue", "second-provider"),
         ("tools.variant_echo", "second-tool"),

@@ -152,6 +152,14 @@ pub(in crate::turn) async fn apply_succession(
     .await;
     let served = crate::turn::succession_ran(&output.report.compaction_applied)
         .then(|| summariser_name.clone());
+    let summary_failed = output.report.compaction_applied.iter().any(|record| {
+        record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
+            && record.failure_reason.is_some()
+            && record
+                .calls
+                .iter()
+                .any(|call| call.stage == swage_protocol::client::context::SuccessionStage::Summary)
+    });
     (
         output,
         SuccessionAccount::Configured {
@@ -159,6 +167,7 @@ pub(in crate::turn) async fn apply_succession(
             summariser: summariser_name,
             served,
             fallback,
+            summary_failed,
         },
     )
 }

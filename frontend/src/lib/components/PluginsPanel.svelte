@@ -318,7 +318,7 @@
                 {/if}
               </dd>
             </div>
-            <div><dt>Variant of</dt><dd>{selected.variant_of ?? "Not a variant"}</dd></div>
+            <div><dt>Variant of</dt><dd>{selected.variant_of.join(", ") || "None"}</dd></div>
             <div>
               <dt>Revisions</dt>
               <dd>

@@ -203,7 +203,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     });
     let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
-    config.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
     let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),

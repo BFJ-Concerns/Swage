@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-use super::completion::{self, CompletionCaller};
+use super::completion::{self, CompletionCaller, SUMMARY_CAPTURE};
 use super::invocation::InvocationLifetime;
 
 /// A slot's host that keeps each completion it answers, for the step to
@@ -66,8 +66,8 @@ impl PluginHost for CompletionRecorder {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| self.model.clone());
-        let recorded_request = request.clone();
-        let completion = self.inner.complete(request);
+        let capture = Arc::new(succession::SummaryCapture::default());
+        let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
         let reply = match self.attribution {
             Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, completion).await,
             None => completion.await,
@@ -78,8 +78,8 @@ impl PluginHost for CompletionRecorder {
                 call: SuccessionCall {
                     stage: SuccessionStage::Summary,
                     model: model.unwrap_or_default(),
-                    input_tokens: 0,
-                    output_tokens: 0,
+                    input_tokens: None,
+                    output_tokens: None,
                     cost: None,
                     report: None,
                     failure_reason: Some(error.message.clone()),
@@ -90,7 +90,7 @@ impl PluginHost for CompletionRecorder {
                 fails_pass: None,
             },
         };
-        recorded.call.request = Some(recorded_request);
+        capture.apply(&mut recorded.call);
         self.completions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -149,7 +149,6 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
             .get(key)
             .and_then(Value::as_u64)
             .and_then(|count| u32::try_from(count).ok())
-            .unwrap_or(0)
     };
     let content = reply.get("content").and_then(Value::as_str);
     let finish_reason = reply
@@ -236,15 +235,15 @@ pub struct PluginSlot {
     /// Who records a termination of the isolate while it serves: given
     /// what it was serving and the reason.
     terminations: Option<TerminationRecorder>,
-    shared_hook: Option<Arc<SharedHook>>,
+    hook_scope: Option<Arc<HookScope>>,
 }
 
-struct SharedHook {
-    attachment: HookAttachment,
-    location: String,
+struct HookScope {
+    location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
     graph_revision: u32,
+    stop: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Clone)]
@@ -284,7 +283,7 @@ impl PluginSlot {
             host: SlotHostSource::Test(host),
             context,
             terminations: None,
-            shared_hook: None,
+            hook_scope: None,
         }
     }
 
@@ -303,28 +302,49 @@ impl PluginSlot {
     ) -> Result<Arc<dyn PluginHost>, PluginError> {
         match &self.host {
             SlotHostSource::Gateway { state, provider } => {
-                let session_id = self.context.session_id.parse().ok();
-                let lifetime = state
-                    .plugin_invocations
-                    .begin(&self.plugin, self.revision, session_id)
-                    .map_err(|error| PluginError::Script(error.message))?;
-                Ok(Arc::new(SlotHost {
-                    state: state.clone(),
-                    lifetime,
-                    provider: provider.clone(),
-                    caller: CompletionCaller {
-                        kind,
-                        name: name.to_owned(),
-                        turn_id: current_attribution()
-                            .filter(|attribution| Some(attribution.session_id) == session_id)
-                            .and_then(|attribution| attribution.turn_id),
-                        parent_call_id: None,
-                    },
-                }))
+                Ok(self.gateway_host(state, provider, kind, name)?)
             }
             #[cfg(test)]
             SlotHostSource::Test(host) => Ok(Arc::clone(host)),
         }
+    }
+
+    fn gateway_host(
+        &self,
+        state: &Arc<AppState>,
+        provider: &Option<Arc<dyn LlmProvider>>,
+        kind: &'static str,
+        name: &str,
+    ) -> Result<Arc<SlotHost>, PluginError> {
+        let session_id = self.context.session_id.parse().ok();
+        let turn_id = self
+            .hook_scope
+            .as_ref()
+            .and_then(|scope| scope.turn_id)
+            .or_else(|| {
+                current_attribution()
+                    .filter(|attribution| Some(attribution.session_id) == session_id)
+                    .and_then(|attribution| attribution.turn_id)
+            });
+        let stop = self
+            .hook_scope
+            .as_ref()
+            .and_then(|scope| scope.stop.clone());
+        let lifetime = state
+            .plugin_invocations
+            .begin_with_stop(&self.plugin, self.revision, session_id, stop)
+            .map_err(|error| PluginError::Script(error.message))?;
+        Ok(Arc::new(SlotHost {
+            state: state.clone(),
+            lifetime,
+            provider: provider.clone(),
+            caller: CompletionCaller {
+                kind,
+                name: name.to_owned(),
+                turn_id,
+                parent_call_id: None,
+            },
+        }))
     }
 
     /// This slot, with each termination of its isolate recorded by
@@ -642,46 +662,70 @@ impl PluginSlot {
         AssemblyOutput::new(messages, report)
     }
 
-    fn hook_label(&self) -> &str {
-        self.shared_hook
+    fn hook_label<'a>(&'a self, point: &'a str) -> &'a str {
+        self.hook_scope
             .as_ref()
-            .map_or(&self.plugin, |hook| &hook.location)
+            .and_then(|hook| hook.location.as_deref())
+            .unwrap_or(point)
     }
 
     /// A hook over `event` at `point`, read against the attachment's `mode`:
     /// an action the mode does not allow is a warning and a `Continue`.
     pub async fn hook(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
-        if let (Some(hook), SlotHostSource::Gateway { state, .. }) = (&self.shared_hook, &self.host)
-        {
-            let serving = state
-                .plugins
-                .resolve_hook(
-                    &hook.attachment,
-                    hook.topic_id,
-                    &self.plugin,
-                    Some(self.revision),
-                )
-                .is_some();
-            record_hook_admission(
-                state,
-                &hook.location,
-                self.context.session_id.parse().ok(),
-                hook.turn_id,
-                hook.graph_revision,
-                serving.then_some((&self.plugin, self.revision)),
-            )
-            .await;
-            if !serving {
-                return HookAction::Continue;
+        let result = match &self.host {
+            SlotHostSource::Gateway { state, provider } => {
+                if let Some(hook) = &self.hook_scope {
+                    // Admission checks live enablement. The graph's captured
+                    // runtime and revision still govern the admitted call.
+                    let serving = state
+                        .plugins
+                        .read()
+                        .get(&self.plugin)
+                        .is_some_and(|plugin| plugin.enabled_for(hook.topic_id));
+                    if let Some(location) = &hook.location {
+                        record_hook_admission(
+                            state,
+                            location,
+                            self.context.session_id.parse().ok(),
+                            hook.turn_id,
+                            hook.graph_revision,
+                            serving.then_some((&self.plugin, self.revision)),
+                        )
+                        .await;
+                    }
+                    if !serving {
+                        return HookAction::Continue;
+                    }
+                }
+                match self.gateway_host(state, provider, "hook", self.hook_label(point)) {
+                    Ok(host) => {
+                        let stop = self
+                            .hook_scope
+                            .as_ref()
+                            .and_then(|scope| scope.stop.as_ref());
+                        let result = tokio::select! {
+                            biased;
+                            () = super::invocation::cancelled(stop) => {
+                                host.lifetime.interrupt("the turn was stopped".into());
+                                None
+                            }
+                            answer = self.runtime.invoke_hook(point, &event, &self.context, host.clone()) => Some(answer),
+                        };
+                        host.lifetime.finish().await;
+                        match result {
+                            Some(answer) => answer,
+                            None => return HookAction::Continue,
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
             }
-        }
-        let result = match self.invocation_host("hook", point) {
-            Ok(host) => {
+            #[cfg(test)]
+            SlotHostSource::Test(host) => {
                 self.runtime
-                    .invoke_hook(point, &event, &self.context, host)
+                    .invoke_hook(point, &event, &self.context, host.clone())
                     .await
             }
-            Err(error) => Err(error),
         };
         let answer = match result {
             Ok(answer) => answer,
@@ -825,7 +869,10 @@ impl ToolCallHook for PluginCallHook {
                     params = to_arguments;
                 }
                 HookAction::Veto(reason) => {
-                    return CallHookDecision::Veto(format!("{}: {reason}", slot.hook_label()));
+                    return CallHookDecision::Veto(format!(
+                        "{}: {reason}",
+                        slot.hook_label("tool_call")
+                    ));
                 }
             }
         }
@@ -899,7 +946,9 @@ pub async fn inbound_hooks(
                     rewritten_by.push(slot.plugin.clone());
                 }
             }
-            HookAction::Veto(reason) => return Err(format!("{}: {reason}", slot.hook_label())),
+            HookAction::Veto(reason) => {
+                return Err(format!("{}: {reason}", slot.hook_label("message_inbound")));
+            }
         }
     }
     Ok(InboundOutcome {
@@ -929,12 +978,12 @@ pub struct TurnHooks {
     pub skipped: Vec<HookAttachment>,
 }
 
-/// What a turn reports of its hooks: every attachment that served and every
-/// one skipped, across the points it resolved.
-#[derive(Default, Debug, Clone)]
-pub struct TurnHookAccount {
-    pub attached: Vec<HookAttachment>,
-    pub skipped: Vec<HookAttachment>,
+pub(crate) struct HookTurn<'a> {
+    pub topic_id: Option<Uuid>,
+    pub experimentation: &'a swage_config::model::ExperimentationConfig,
+    pub turn_id: Option<Uuid>,
+    pub provider: &'a Arc<dyn LlmProvider>,
+    pub stop: Option<&'a tokio_util::sync::CancellationToken>,
 }
 
 /// The graph's hooks at this point, in attachment order.
@@ -943,10 +992,15 @@ pub(crate) async fn hooks_for_turn(
     graph: &crate::turn_graph::ActiveGraph,
     point: HookPoint,
     context: &InvocationContext,
-    topic_id: Option<Uuid>,
-    config: &swage_config::model::ExperimentationConfig,
-    turn_id: Option<Uuid>,
+    turn: &HookTurn<'_>,
 ) -> TurnHooks {
+    let HookTurn {
+        topic_id,
+        experimentation,
+        turn_id,
+        provider,
+        stop,
+    } = *turn;
     let mut hooks = TurnHooks::default();
     let session_id = context.session_id.parse().ok();
     let attribution = session_id.map(|session_id| CompletionAttribution {
@@ -961,7 +1015,7 @@ pub(crate) async fn hooks_for_turn(
                     .plugins
                     .select_hook(
                         state.storage.as_ref(),
-                        config,
+                        experimentation,
                         &attachment,
                         location,
                         topic_id,
@@ -971,7 +1025,7 @@ pub(crate) async fn hooks_for_turn(
             }
             None => state
                 .plugins
-                .resolve_hook(&attachment, topic_id, &attachment.plugin, None),
+                .resolve_hook(&attachment, topic_id, &attachment.plugin),
         };
         if let Some(binding) = binding {
             let mut slot = isolate_slot(
@@ -981,15 +1035,14 @@ pub(crate) async fn hooks_for_turn(
                 context,
                 binding.runtime,
             );
-            if let Some(location) = location {
-                slot.shared_hook = Some(Arc::new(SharedHook {
-                    attachment: attachment.clone(),
-                    location,
-                    topic_id,
-                    turn_id,
-                    graph_revision: graph.revision,
-                }));
-            }
+            slot.use_provider(state, provider);
+            slot.hook_scope = Some(Arc::new(HookScope {
+                location,
+                topic_id,
+                turn_id,
+                graph_revision: graph.revision,
+                stop: stop.cloned(),
+            }));
             hooks.attached.push((attachment.mode, slot));
             hooks.serving.push(HookAttachment {
                 plugin: binding.owner,
@@ -1057,7 +1110,7 @@ pub struct SlotDraw {
 
 /// The plugin that fills `function` this turn: the revision's named filler, or
 /// an installed variant of the slot's function drawn in its place. A plugin
-/// declaring `variant_of = "slot.<function>"` is a candidate wherever it is
+/// declaring `variant_of = ["slot.<function>"]` is a candidate wherever it is
 /// enabled; the draw runs through the experimentation seam at location
 /// `slot.<function>` with the named filler as the default, so a topic's
 /// configuration pins a variant over the shipped part, experimentation off
@@ -1186,7 +1239,7 @@ fn isolate_slot(
         },
         context: context.clone(),
         terminations: Some(recorder),
-        shared_hook: None,
+        hook_scope: None,
     }
 }
 
@@ -1427,18 +1480,12 @@ mod tests {
             vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
-                input_tokens: 3,
-                output_tokens: 2,
+                input_tokens: Some(3),
+                output_tokens: Some(2),
                 cost: Some(0.5),
                 report: None,
                 failure_reason: None,
-                request: Some(json!({
-                    "messages": [
-                        { "role": "system", "content": "Summarise." },
-                        { "role": "user", "content": "one" },
-                    ],
-                    "model": "m",
-                })),
+                request: None,
                 response: Some("the gist".into()),
                 provider_stop_reason: None,
             }],
@@ -1511,7 +1558,7 @@ mod tests {
             assert_eq!(calls[0].failure_reason.as_deref(), Some(recorded.as_str()));
             assert_eq!(calls[0].provider_stop_reason.as_deref(), stop_reason);
             assert_eq!(calls[0].response.as_deref(), Some("the gist"));
-            assert_eq!(calls[0].request.as_ref().unwrap()["model"], "m");
+            assert!(calls[0].request.is_none());
         }
     }
 
@@ -1993,7 +2040,7 @@ mod tests {
         let kernel = || {
             swage_context::assembly::default_assembly_with_variables(
                 &elements,
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 &tokeniser,
                 &variables,
             )
@@ -2004,7 +2051,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect("composes");
@@ -2042,7 +2089,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect_err("refused");
@@ -2068,7 +2115,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect_err("refused");
@@ -2096,7 +2143,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 || unreachable!(),
             )
             .expect_err("declines");
@@ -2242,3 +2289,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod hook_tests;

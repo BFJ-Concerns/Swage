@@ -9,6 +9,7 @@ pub mod conversation;
 pub mod delivery;
 pub mod docs;
 pub mod error;
+pub mod host;
 pub mod knowledge;
 pub mod material;
 pub mod memory;
@@ -20,6 +21,7 @@ pub mod provider_signin;
 pub mod question;
 pub mod recovery;
 pub mod routes;
+pub mod runtime_settings;
 pub mod schedule;
 pub mod security_settings;
 pub mod settings;
@@ -92,6 +94,7 @@ pub struct ClientSurface {
     recent_sessions_query: conversation::RecentSessionsQuery,
     turn_list_query: turn::TurnListQuery,
     turn_list: turn::TurnListResponse,
+    translated_request: provider_account::TranslatedRequestEnvelope,
     conversation_list: conversation::ConversationListResponse,
     recent_sessions: conversation::RecentSessionsResponse,
     conversation_detail: conversation::ConversationDetail,
@@ -126,6 +129,7 @@ pub struct ClientSurface {
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
     access_status: access::AccessStatusResponse,
+    host_sandbox: host::HostSandboxResponse,
     pairing_code: access::PairingCodeResponse,
     pair_client_request: access::PairClientRequest,
     pair_client_response: access::PairClientResponse,

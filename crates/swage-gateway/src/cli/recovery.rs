@@ -239,6 +239,52 @@ fn pid_owning_any_socket_inode(inodes: &HashSet<String>) -> Option<u32> {
     None
 }
 
+/// The bind a running gateway was started with on its own command line —
+/// `--host` and `--port` as given to `gateway start`. Each is absent where
+/// the gateway took it from configuration, or where its command line cannot
+/// be read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExplicitBind {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[cfg(target_os = "linux")]
+pub fn recover_explicit_bind(pid: u32) -> ExplicitBind {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmdline| explicit_bind_from_cmdline(&cmdline))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn recover_explicit_bind(_pid: u32) -> ExplicitBind {
+    ExplicitBind::default()
+}
+
+#[cfg(target_os = "linux")]
+fn explicit_bind_from_cmdline(cmdline: &[u8]) -> ExplicitBind {
+    let mut arguments = cmdline
+        .split(|byte| *byte == 0)
+        .map(|argument| String::from_utf8_lossy(argument).into_owned());
+    let mut bind = ExplicitBind::default();
+    while let Some(argument) = arguments.next() {
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+            None => (argument, None),
+        };
+        match flag.as_str() {
+            "--host" => bind.host = inline.or_else(|| arguments.next()),
+            "--port" => {
+                bind.port = inline
+                    .or_else(|| arguments.next())
+                    .and_then(|port| port.parse().ok());
+            }
+            _ => {}
+        }
+    }
+    bind
+}
+
 #[cfg(target_os = "linux")]
 fn process_metadata_path(pid: u32) -> Option<PathBuf> {
     let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
@@ -298,6 +344,47 @@ fn lifecycle_environment_from_bytes(environ: &[u8]) -> Option<GatewayLifecycleEn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_bind_is_read_from_the_gateway_command_line() {
+        // /proc/<pid>/cmdline: each argument followed by a NUL.
+        let cmdline = |arguments: &[&str]| -> Vec<u8> {
+            arguments
+                .iter()
+                .flat_map(|argument| argument.bytes().chain(std::iter::once(0)))
+                .collect()
+        };
+        let spawned = cmdline(&[
+            "/usr/bin/swage",
+            "--server-mode",
+            "gateway",
+            "start",
+            "--port",
+            "18731",
+            "--host",
+            "0.0.0.0",
+        ]);
+        assert_eq!(
+            explicit_bind_from_cmdline(&spawned),
+            ExplicitBind {
+                host: Some("0.0.0.0".into()),
+                port: Some(18731),
+            }
+        );
+        let foreground = cmdline(&["swage", "gateway", "start", "--foreground", "--port=4100"]);
+        assert_eq!(
+            explicit_bind_from_cmdline(&foreground),
+            ExplicitBind {
+                host: None,
+                port: Some(4100),
+            }
+        );
+        assert_eq!(
+            explicit_bind_from_cmdline(&cmdline(&["swage", "--server-mode", "gateway", "start"])),
+            ExplicitBind::default()
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

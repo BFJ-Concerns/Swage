@@ -312,7 +312,7 @@ async fn config_deny_list_blocks_tool_through_unified_turn_loop() {
     journey(async {
         // Configure: deny the echo tool via config
         let mut config = ResolvedConfig::default();
-        config.tools.permissions.deny = vec!["echo".into()];
+        config.runtime.tools.permissions.deny = vec!["echo".into()];
 
         // Provider returns a tool call for "echo", then a final text response.
         let provider = MockProvider::new(vec![

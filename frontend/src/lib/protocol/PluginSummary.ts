@@ -18,11 +18,10 @@ version: string, revision: number, provides: PluginProvides,
  */
 grants: Array<string>, secrets: Array<PluginSecret>,
 /**
- * The function this plugin is a variant of, when it declares one — a
- * slot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as
- * `providers.<name>`, or a reply control's as `reply_controls.<name>`.
+ * Experimentation locations for the functions this package shares.
+ * Each entry names one independently selected function.
  */
-variant_of?: string | null,
+variant_of: Array<string>,
 /**
  * The active revision's provenance.
  */

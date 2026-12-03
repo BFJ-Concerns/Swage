@@ -1,6 +1,6 @@
 //! Selection of installed tools, model providers and reply controls.
 //!
-//! A package joins a shared function by declaring its location in `variant_of`
+//! A package joins a shared function by listing its location in `variant_of`
 //! and providing the named declaration. Its other declarations belong to the
 //! package alone. For example, two packages declaring `tools.echo` both
 //! provide a tool named `echo`. Install validation owns tool-name collisions
@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use swage_config::model::ExperimentationConfig;
 use swage_plugin::{HostGrant, PluginManifest, PluginRuntime};
 use swage_protocol::client::turn_graph::{HookAttachment, HookPoint};
+use swage_provider::attribution::CompletionAttribution;
 use uuid::Uuid;
 
 use super::{Execution, PluginService, PluginServiceError, tool::PluginTool};
@@ -86,7 +87,7 @@ impl Function {
             .chain(controls)
             .map(move |(kind, name)| {
                 let location = kind.location(name);
-                let shared = manifest.variant_of.as_deref() == Some(location.as_str());
+                let shared = manifest.shares_location(&location);
                 Self {
                     kind,
                     name: name.clone(),
@@ -265,15 +266,26 @@ impl PluginService {
         storage: &dyn Storage,
         config: &ExperimentationConfig,
         topic_id: Option<Uuid>,
-        session_id: Option<Uuid>,
-        turn_id: Option<Uuid>,
+        attribution: Option<CompletionAttribution>,
+        offered: impl Fn(&str) -> bool,
     ) {
         let scoped = self.scoped_functions(topic_id);
         for function in scoped.functions().filter(|f| {
-            f.kind == FunctionKind::Tool && (session_id.is_some() || f.private_to.is_some())
+            f.kind == FunctionKind::Tool
+                && (f.private_to.is_some() || (attribution.is_some() && offered(&f.name)))
         }) {
+            if registry.get(&function.name).is_some() {
+                continue;
+            }
             if let Ok(Some(binding)) = scoped
-                .select(self, storage, config, function, session_id, turn_id)
+                .select(
+                    self,
+                    storage,
+                    config,
+                    function,
+                    attribution.map(|owner| owner.session_id),
+                    attribution.and_then(|owner| owner.turn_id),
+                )
                 .await
                 && let Some(tool) = binding.tool(self)
                 && let Err(error) = registry.register(std::sync::Arc::new(tool.bound(binding)))
@@ -285,12 +297,8 @@ impl PluginService {
 }
 
 /// A hook's location names the point and the function it implements there.
-fn hook_variant(manifest: &PluginManifest) -> Option<(&str, &str)> {
-    manifest
-        .variant_of
-        .as_deref()?
-        .strip_prefix("hooks.")?
-        .split_once('.')
+fn hook_variant(location: &str) -> Option<(&str, &str)> {
+    location.strip_prefix("hooks.")?.split_once('.')
 }
 
 pub(crate) fn valid_hook_function(name: &str) -> bool {
@@ -305,8 +313,10 @@ fn hook_declaration<'a>(
     location: Option<&str>,
 ) -> Option<&'a str> {
     let matches_attachment = match location {
-        Some(location) => manifest.variant_of.as_deref() == Some(location),
-        None => hook_variant(manifest).is_none_or(|(declared, _)| declared != point.as_str()),
+        Some(location) => manifest.shares_location(location),
+        None => !manifest.variant_of.iter().any(|location| {
+            hook_variant(location).is_some_and(|(declared, _)| declared == point.as_str())
+        }),
     };
     matches_attachment.then_some(())?;
     manifest
@@ -343,7 +353,6 @@ impl PluginService {
         attachment: &HookAttachment,
         topic_id: Option<Uuid>,
         owner: &str,
-        revision: Option<u32>,
     ) -> Option<HookBinding> {
         let installed = self.read();
         let plugin = installed.get(owner)?;
@@ -355,9 +364,7 @@ impl PluginService {
             attachment.point,
             attachment.variant_location().as_deref(),
         )?;
-        if !attachment.mode.accepts_declaration(declared)
-            || revision.is_some_and(|revision| revision != plugin.active.revision)
-        {
+        if !attachment.mode.accepts_declaration(declared) {
             return None;
         }
         Some(HookBinding {
@@ -374,24 +381,30 @@ impl PluginService {
         attachment: &HookAttachment,
         location: &str,
         topic_id: Option<Uuid>,
-        attribution: Option<swage_provider::attribution::CompletionAttribution>,
+        attribution: Option<CompletionAttribution>,
     ) -> Option<HookBinding> {
         let Some(attribution) = attribution else {
-            return self.resolve_hook(attachment, topic_id, &attachment.plugin, None);
+            return self.resolve_hook(attachment, topic_id, &attachment.plugin);
         };
-        let candidates: BTreeMap<_, _> = self
+        let mut candidates: BTreeMap<_, _> = self
             .read()
             .iter()
             .filter_map(|(owner, plugin)| {
-                let Execution::Isolate(_) = plugin.eligible_execution(topic_id)? else {
+                let Execution::Isolate(runtime) = plugin.eligible_execution(topic_id)? else {
                     return None;
                 };
                 let declared =
                     hook_declaration(&plugin.manifest, attachment.point, Some(location))?;
-                attachment
-                    .mode
-                    .accepts_declaration(declared)
-                    .then(|| (owner.clone(), plugin.active.revision))
+                attachment.mode.accepts_declaration(declared).then(|| {
+                    (
+                        owner.clone(),
+                        HookBinding {
+                            owner: owner.clone(),
+                            revision: plugin.active.revision,
+                            runtime: runtime.clone(),
+                        },
+                    )
+                })
             })
             .collect();
         let names: Vec<_> = candidates.keys().map(String::as_str).collect();
@@ -421,8 +434,7 @@ impl PluginService {
         } else {
             &chosen.variant
         };
-        let revision = *candidates.get(owner)?;
-        self.resolve_hook(attachment, topic_id, owner, Some(revision))
+        candidates.remove(owner)
     }
 }
 
@@ -431,39 +443,32 @@ pub(super) fn validate_functions(
     installed: &BTreeMap<String, super::InstalledPlugin>,
     reserved_tool_names: &[String],
 ) -> Result<(), PluginServiceError> {
-    if let Some(location) = manifest
-        .variant_of
-        .as_deref()
-        .filter(|value| value.starts_with("hooks."))
-        && !hook_variant(manifest).is_some_and(|(point, function)| {
+    let functions: Vec<_> = Function::provided_by(manifest).collect();
+    let mut declared_locations = std::collections::HashSet::new();
+    for location in &manifest.variant_of {
+        let provides_location = if let Some(slot) = location.strip_prefix("slot.") {
+            manifest
+                .provides
+                .slots
+                .iter()
+                .any(|declared| declared.name == slot)
+        } else if let Some((point, function)) = hook_variant(location) {
             valid_hook_function(function)
                 && manifest
                     .provides
                     .hooks
                     .iter()
                     .any(|hook| hook.point == point)
-        })
-    {
-        return Err(PluginServiceError::Refused(format!(
-            "variant location '{location}' must name a hook as 'hooks.<point>.<function>' at a point the plugin provides"
-        )));
-    }
-    let functions: Vec<_> = Function::provided_by(manifest).collect();
-    if let Some(location) = manifest.variant_of.as_deref()
-        && [
-            FunctionKind::Tool,
-            FunctionKind::Provider,
-            FunctionKind::ReplyControl,
-        ]
-        .iter()
-        .any(|kind| location.starts_with(&kind.location("")))
-        && !functions
-            .iter()
-            .any(|function| function.private_to.is_none())
-    {
-        return Err(PluginServiceError::Refused(format!(
-            "variant location '{location}' must name a function the plugin provides"
-        )));
+        } else {
+            functions
+                .iter()
+                .any(|function| function.kind.location(&function.name) == *location)
+        };
+        if !provides_location || !declared_locations.insert(location) {
+            return Err(PluginServiceError::Refused(format!(
+                "variant location '{location}' must name a function the plugin provides and be declared once"
+            )));
+        }
     }
     for tool in &manifest.provides.tools {
         if reserved_tool_names.contains(&tool.name)

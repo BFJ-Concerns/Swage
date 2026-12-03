@@ -93,6 +93,10 @@ pub enum SuccessionAccount {
         summariser: String,
         served: Option<String>,
         fallback: Option<String>,
+        /// Whether an attempted summary failed before it could serve the turn.
+        #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
+        summary_failed: bool,
     },
 }
 
@@ -248,7 +252,7 @@ impl HookAttachment {
     /// ```
     ///
     /// Both `trim-basic` and `trim-unicode` declare
-    /// `variant_of = "hooks.message_inbound.trim"` and provide a
+    /// `variant_of = ["hooks.message_inbound.trim"]` and provide a
     /// `message_inbound` hook in rewrite or veto mode. One runs in rewrite
     /// mode. The counter sees the message it leaves.
     ///

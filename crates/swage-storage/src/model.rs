@@ -1533,6 +1533,45 @@ pub enum LibrarySeeding {
     ShapeOnly,
 }
 
+/// Whether a recorded message participates in the model's rebuilt history.
+/// Both kinds appear in the conversation with their recorded author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageHistory {
+    Replay,
+    TranscriptOnly,
+}
+
+/// What a turn's admission made of the input a drained queue recorded for it.
+/// The drain records each queued input as transcript-only, because it has not
+/// yet passed the checks a direct message passes before it is recorded; the
+/// turn settles those rows once it has decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedInputAdmission {
+    /// Every row passed: each, by id, takes the content the inbound hooks
+    /// left and joins the model's history.
+    Admitted(Vec<(Uuid, String)>),
+    /// The input was refused before it reached the agent: the rows stay in
+    /// the transcript only, and lose the attachments admission may have
+    /// refused.
+    Refused,
+    /// An inbound hook vetoed the input: the rows are removed, as a vetoed
+    /// direct message is never recorded.
+    Discarded,
+}
+
+/// What becomes of one queued message refused at admission while others
+/// queued beside it go on to their turn (`refuse_queued_message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedMessageRefusal {
+    /// The message stays in the transcript only, without the attachments
+    /// admission may have refused, as a refused direct message is kept.
+    Kept,
+    /// An inbound hook vetoed the message: its row is removed, as a vetoed
+    /// direct message is never recorded.
+    Discarded,
+}
+
 /// A message within a thread.
 ///
 /// Messages are scoped to a thread and may optionally reference the turn that
@@ -1559,6 +1598,7 @@ pub struct Message {
     /// that writes the row, so the history rebuild frames every delivered row
     /// for the model without guessing from role or origin.
     pub delivered: bool,
+    pub history: MessageHistory,
     pub content: String,
     /// Content parts submitted beside the text, one generic JSON value per
     /// part exactly as the client wire carried it. Storage keeps them
@@ -2239,6 +2279,10 @@ pub struct NewThread {
 /// Attendance, delivery and ownership recorded when a turn starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnAttribution {
+    /// The originating client submission for a direct turn. Queued turns
+    /// keep each submission's identity on its own input account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<Uuid>,
     /// A batch is attended if any of its inputs was attended at its source.
     pub attended: bool,
     /// The automation that started this turn owns its recovery.
@@ -2251,6 +2295,7 @@ pub struct TurnAttribution {
 impl TurnAttribution {
     pub fn from_queue(queued: &[QueuedTurnInput]) -> Self {
         Self {
+            client_id: None,
             attended: queued.iter().any(|input| input.attended),
             automation_owned: queued.iter().all(|input| {
                 matches!(
@@ -2418,6 +2463,8 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
+    /// This input requires a turn that will run unattended.
+    pub unattended_only: bool,
     pub id: Uuid,
     pub session_id: Uuid,
     pub thread_id: Uuid,
@@ -2436,12 +2483,21 @@ pub struct QueuedTurnInput {
     pub channel_message_ids: Vec<Uuid>,
 }
 
+impl QueuedTurnInput {
+    pub fn shares_turn_with(&self, other: &Self) -> bool {
+        self.thread_id == other.thread_id
+            && self.requested_model == other.requested_model
+            && self.unattended_only == other.unattended_only
+    }
+}
+
 /// Input for queueing a message behind a running turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewQueuedTurnInput {
     pub delivery_targets: Vec<serde_json::Value>,
     pub client_id: Option<Uuid>,
     pub attended: bool,
+    pub unattended_only: bool,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
@@ -3222,6 +3278,7 @@ mod tests {
             role: Role::User,
             origin: MessageOrigin::User,
             delivered: false,
+            history: MessageHistory::Replay,
             content: "hello".to_string(),
             position: 0,
             agent_id: "agent-1".to_string(),
@@ -3256,6 +3313,7 @@ mod tests {
             role: Role::Assistant,
             origin: MessageOrigin::User,
             delivered: false,
+            history: MessageHistory::Replay,
             content: "sure".to_string(),
             position: 1,
             agent_id: "agent-1".to_string(),

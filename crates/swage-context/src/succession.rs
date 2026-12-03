@@ -251,16 +251,21 @@ pub async fn complete_summary(
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<String, SuccessionError> {
     let model = request.model.clone();
-    let recorded_request = summary_request_record(&request);
-    let response = provider.complete(request).await;
+    let capture = SummaryCapture::default();
+    let response = provider
+        .complete_reporting(request, &|observation| capture.observe(observation))
+        .await;
     let mut call = recorded_call(
         provider,
         SuccessionStage::Summary,
         model.as_deref(),
         &response,
     );
-    call.request = Some(recorded_request);
+    capture.apply(&mut call);
     let unusable = response.as_ref().ok().and_then(|response| {
+        if let Some(model) = &response.model {
+            call.model.clone_from(model);
+        }
         call.response = Some(response.content.clone());
         call.provider_stop_reason = response.provider_stop_reason.clone();
         UnusableSummary::of(&response.finish_reason, &response.content)
@@ -276,7 +281,7 @@ pub async fn complete_summary(
     }
 }
 
-/// A summary request as a summariser sends it and the record keeps it:
+/// The summary input handed to a succession slot:
 /// `{ messages: [{ role, content }], model, max_tokens, temperature }`.
 pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value {
     serde_json::json!({
@@ -299,6 +304,51 @@ pub fn summary_request_record(request: &CompletionRequest) -> serde_json::Value 
     })
 }
 
+/// The request and response facts observed while a summary call is in flight.
+#[derive(Default)]
+pub struct SummaryCapture(std::sync::Mutex<SummaryExchange>);
+
+#[derive(Default)]
+struct SummaryExchange {
+    model: Option<String>,
+    request: Option<serde_json::Value>,
+    usage: Option<swage_core::TokenUsage>,
+}
+
+impl SummaryCapture {
+    pub fn observe(&self, observation: swage_provider::CallObservation) {
+        use swage_provider::CallObservation;
+
+        let mut exchange = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        match observation {
+            CallObservation::RequestSent { model, request } => {
+                // Retries and failover report each send in order. Keep the
+                // latest request together with its own response facts.
+                *exchange = SummaryExchange {
+                    model: Some(model),
+                    request: Some(request),
+                    usage: None,
+                };
+            }
+            CallObservation::ResponseModel(model) => exchange.model = Some(model),
+            CallObservation::Usage(usage) => exchange.usage = Some(usage),
+        }
+    }
+
+    pub fn apply(&self, call: &mut SuccessionCall) {
+        let exchange =
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()));
+        if let Some(model) = exchange.model {
+            call.model = model;
+        }
+        call.request = exchange.request;
+        if let Some(usage) = exchange.usage {
+            call.input_tokens = Some(usage.input_tokens);
+            call.output_tokens = Some(usage.output_tokens);
+        }
+    }
+}
+
 /// Record a completion's destination, usage and provider failure. The caller
 /// records any stage-specific failure and any reader report afterwards.
 pub fn recorded_call(
@@ -311,9 +361,9 @@ pub fn recorded_call(
     match outcome {
         Ok(response) => SuccessionCall {
             stage,
-            model,
-            input_tokens: response.input_tokens,
-            output_tokens: response.output_tokens,
+            model: response.model.clone().unwrap_or(model),
+            input_tokens: response.usage_reported.then_some(response.input_tokens),
+            output_tokens: response.usage_reported.then_some(response.output_tokens),
             cost: response.cost,
             report: None,
             failure_reason: None,
@@ -324,8 +374,8 @@ pub fn recorded_call(
         Err(error) => SuccessionCall {
             stage,
             model,
-            input_tokens: 0,
-            output_tokens: 0,
+            input_tokens: None,
+            output_tokens: None,
             cost: None,
             report: None,
             failure_reason: Some(error.to_string()),
@@ -621,6 +671,18 @@ mod tests {
                 cost: None,
                 model: None,
             })
+        }
+
+        async fn complete_reporting(
+            &self,
+            request: CompletionRequest,
+            report: &swage_provider::CallReport<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            report(swage_provider::CallObservation::RequestSent {
+                model: self.model_id().to_owned(),
+                request: summary_request_record(&request),
+            });
+            self.complete(request).await
         }
 
         async fn complete_with_tools(

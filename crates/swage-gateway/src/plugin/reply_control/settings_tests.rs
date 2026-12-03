@@ -23,7 +23,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     let scope = SessionScope::resolve(state, &session).await.unwrap();
     let build = |allow| {
         let mut config = scope.config.clone();
-        config.tools.permissions.allow = allow;
+        config.runtime.tools.permissions.allow = allow;
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let agent_config = scope.agent_config.clone();
         let session = session.clone();

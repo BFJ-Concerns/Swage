@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use swage_context::succession::SummaryCapture;
 use swage_core::{ChatMessage, CompletionRequest, Role};
 use swage_plugin::HostCallFailure;
 use swage_protocol::plugin::isolate::{
@@ -18,6 +19,11 @@ use uuid::Uuid;
 
 use super::invocation::{EffectError, InvocationCall, InvocationEffect, InvocationLifetime};
 use crate::state::AppState;
+
+tokio::task_local! {
+    /// The succession slot records the provider exchange for each host call.
+    pub(super) static SUMMARY_CAPTURE: Arc<SummaryCapture>;
+}
 
 /// The function served by the host, with a backlink to the turn's tool call
 /// when it has one. The provider and audit record use the same turn.
@@ -42,6 +48,7 @@ pub(super) async fn complete(
             caller: caller.clone(),
             provider,
             request,
+            summary_capture: SUMMARY_CAPTURE.try_with(Arc::clone).ok(),
         })
         .await?;
     Ok(serde_json::to_value(reply).expect("typed completion reply serialises"))
@@ -52,6 +59,7 @@ struct ModelCompletion {
     caller: CompletionCaller,
     provider: Arc<dyn LlmProvider>,
     request: Value,
+    summary_capture: Option<Arc<SummaryCapture>>,
 }
 
 #[async_trait::async_trait]
@@ -72,6 +80,7 @@ impl InvocationEffect for ModelCompletion {
             self.caller.turn_id,
             self.provider.as_ref(),
             &self.request,
+            self.summary_capture.as_deref(),
         )
         .await
     }
@@ -156,6 +165,7 @@ async fn request_completion(
     turn_id: Option<Uuid>,
     provider: &dyn LlmProvider,
     request: &Value,
+    summary_capture: Option<&SummaryCapture>,
 ) -> Result<PluginCompletionReply, HostCallFailure> {
     let input = PluginCompletionRequest::deserialize(request).map_err(|error| HostCallFailure {
         name: "TypeError".into(),
@@ -182,8 +192,15 @@ async fn request_completion(
         metadata: None,
         tool_definitions: Vec::new(),
     };
-    let future =
-        super::provider::completion_for_plugin(&call.plugin, provider.complete(completion));
+    let future = super::provider::completion_for_plugin(&call.plugin, async {
+        if let Some(capture) = summary_capture {
+            provider
+                .complete_reporting(completion, &|observation| capture.observe(observation))
+                .await
+        } else {
+            provider.complete(completion).await
+        }
+    });
     let response = match call.session_id {
         Some(session_id) => {
             COMPLETION_ATTRIBUTION

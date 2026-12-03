@@ -300,7 +300,7 @@ impl PluginService {
             .filter(|plugin| {
                 plugin.execution.is_ok()
                     && plugin.enabled_for(topic_id)
-                    && plugin.manifest.variant_of.as_deref() == Some(function)
+                    && plugin.manifest.shares_location(function)
             })
             .map(|plugin| plugin.manifest.name.clone())
             .collect()
@@ -927,7 +927,7 @@ impl PluginService {
             .get(name)
             .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
         let shared_location = function::FunctionKind::ReplyControl.location(control);
-        if plugin.manifest.variant_of.as_deref() == Some(shared_location.as_str()) {
+        if plugin.manifest.shares_location(&shared_location) {
             return Err(PluginServiceError::Refused(format!(
                 "Use the offered control '{control}' in this conversation"
             )));

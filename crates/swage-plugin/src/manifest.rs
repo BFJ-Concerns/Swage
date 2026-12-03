@@ -2,7 +2,7 @@
 //!
 //! `plugin.toml` at a package's root is the one declaration the kernel reads.
 //! Everything the settings surface lists — provided tools, grants, secrets,
-//! the function the plugin is a variant of — comes from here, and a manifest
+//! the functions the plugin shares — comes from here, and a manifest
 //! that asks for something the kernel does not offer (an unknown grant, a
 //! kind of provision the kernel cannot load) is refused at parse, never
 //! accepted and ignored.
@@ -239,11 +239,10 @@ pub struct PluginManifest {
     pub grants: Vec<HostGrant>,
     #[serde(default)]
     pub secrets: Vec<SecretDeclaration>,
-    /// The function this plugin is a variant of — a location in the
-    /// experimentation registry's terms — when two plugins provide one
-    /// function and are drawn against each other.
+    /// Experimentation locations for the functions this package shares.
+    /// Each entry names one independently selected function.
     #[serde(default)]
-    pub variant_of: Option<String>,
+    pub variant_of: Vec<String>,
     #[serde(default)]
     pub limits: IsolateLimitsDeclaration,
     #[serde(default)]
@@ -257,6 +256,11 @@ impl PluginManifest {
             .map_err(|error| ManifestError::Parse(error.message().to_owned()))?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Whether this package declares itself a variant at this exact location.
+    pub fn shares_location(&self, location: &str) -> bool {
+        self.variant_of.iter().any(|declared| declared == location)
     }
 
     /// Whether the manifest asks for `grant`.
@@ -446,30 +450,23 @@ impl PluginManifest {
                 )));
             }
         }
-        if self
-            .variant_of
-            .as_deref()
-            .is_some_and(|location| location.trim().is_empty())
-        {
-            return Err(ManifestError::Invalid(
-                "variant_of must name a function, or be omitted".into(),
-            ));
-        }
-        // A variant of a slot's function stands where the slot's filler
-        // stands, so it provides that slot.
-        if let Some(slot) = self
-            .variant_of
-            .as_deref()
-            .and_then(|function| function.strip_prefix("slot."))
-            && !self
-                .provides
-                .slots
-                .iter()
-                .any(|declared| declared.name == slot)
-        {
-            return Err(ManifestError::Invalid(format!(
-                "variant_of = \"slot.{slot}\" requires the plugin to provide the slot '{slot}'"
-            )));
+        for location in &self.variant_of {
+            if location.trim().is_empty() {
+                return Err(ManifestError::Invalid(
+                    "variant_of entries must name a function".into(),
+                ));
+            }
+            if let Some(slot) = location.strip_prefix("slot.")
+                && !self
+                    .provides
+                    .slots
+                    .iter()
+                    .any(|declared| declared.name == slot)
+            {
+                return Err(ManifestError::Invalid(format!(
+                    "variant_of entry '{location}' requires the plugin to provide the slot '{slot}'"
+                )));
+            }
         }
         if self.limits.heap_mib == 0 || self.limits.continuous_execution_secs == 0 {
             return Err(ManifestError::Invalid(
@@ -598,7 +595,7 @@ mod tests {
         script = "plugin.js"
         grants = ["tools"]
         secrets = [{ name = "api_key", description = "The upstream key." }]
-        variant_of = "tools.echo"
+        variant_of = ["tools.echo"]
 
         [limits]
         heap_mib = 8
@@ -613,8 +610,8 @@ mod tests {
     #[test]
     fn a_slot_variant_provides_the_slot_it_stands_in_for() {
         let as_variant = ECHO.replace(
-            "variant_of = \"tools.echo\"",
-            "variant_of = \"slot.succession\"",
+            r#"variant_of = ["tools.echo"]"#,
+            r#"variant_of = ["tools.echo", "slot.succession"]"#,
         );
         let without = PluginManifest::parse(&as_variant);
         assert!(
@@ -625,7 +622,7 @@ mod tests {
             "{as_variant}\n[[provides.slots]]\nname = \"succession\"\n"
         ))
         .expect("a variant providing its slot parses");
-        assert_eq!(with.variant_of.as_deref(), Some("slot.succession"));
+        assert!(with.shares_location("slot.succession"));
     }
 
     #[test]
@@ -634,7 +631,7 @@ mod tests {
         assert_eq!(manifest.name, "echo");
         assert!(manifest.grants(HostGrant::Tools));
         assert_eq!(manifest.secrets[0].name, "api_key");
-        assert_eq!(manifest.variant_of.as_deref(), Some("tools.echo"));
+        assert!(manifest.shares_location("tools.echo"));
         assert_eq!(manifest.limits.limits().heap_bytes, 8 * 1024 * 1024);
         assert_eq!(
             manifest.limits.limits().continuous_execution,
@@ -662,7 +659,7 @@ mod tests {
         .expect("parses");
         assert!(manifest.grants.is_empty());
         assert!(manifest.secrets.is_empty());
-        assert_eq!(manifest.variant_of, None);
+        assert!(manifest.variant_of.is_empty());
         assert_eq!(manifest.limits, IsolateLimitsDeclaration::default());
     }
 

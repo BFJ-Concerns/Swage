@@ -272,10 +272,9 @@ pub struct PluginSummary {
     /// The host grants the plugin asks for.
     pub grants: Vec<String>,
     pub secrets: Vec<PluginSecret>,
-    /// The function this plugin is a variant of, when it declares one — a
-    /// slot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as
-    /// `providers.<name>`, or a reply control's as `reply_controls.<name>`.
-    pub variant_of: Option<String>,
+    /// Experimentation locations for the functions this package shares.
+    /// Each entry names one independently selected function.
+    pub variant_of: Vec<String>,
     /// The active revision's provenance.
     pub provenance: PluginProvenance,
     /// Every recorded revision, oldest first.
