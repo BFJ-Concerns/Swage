@@ -18,9 +18,42 @@
 
 use uuid::Uuid;
 
-use swage_core::GatewayError;
+use swage_core::{GatewayError, ToolError};
+use swage_tool::context::ToolContext;
 
 use crate::state::AppState;
+
+/// Audit attribution supplied by the surface calling a configuration service.
+pub struct ConfigChangeCaller<'a> {
+    source: &'a str,
+    session_id: Option<Uuid>,
+}
+
+impl<'a> ConfigChangeCaller<'a> {
+    pub const OPERATOR_HTTP: Self = Self {
+        source: "operator_http",
+        session_id: None,
+    };
+
+    /// Use the dispatched tool's name and the session from its execution context.
+    pub fn from_tool(name: &'a str, context: &dyn ToolContext) -> Result<Self, ToolError> {
+        let session_id = context.session_id().parse().map_err(|_| {
+            ToolError::ExecutionFailed {
+                name: name.to_owned(),
+                message: "The calling session has no valid ID.".into(),
+            }
+            .before_execution()
+        })?;
+        Ok(Self {
+            source: name,
+            session_id: Some(session_id),
+        })
+    }
+
+    pub(crate) fn audit_fields(self) -> (&'a str, Option<Uuid>) {
+        (self.source, self.session_id)
+    }
+}
 
 /// One configuration change, ready to record.
 ///

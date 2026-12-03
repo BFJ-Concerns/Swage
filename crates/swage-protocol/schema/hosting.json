@@ -633,6 +633,52 @@
       ],
       "type": "object"
     },
+    "CreateSecretRequest": {
+      "properties": {
+        "backend_kind": {
+          "type": "string"
+        },
+        "external_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "metadata": true,
+        "name": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_kind": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "material_kind",
+        "owner_kind",
+        "backend_kind",
+        "scope_kind"
+      ],
+      "type": "object"
+    },
     "DeliveryRoutingRequest": {
       "description": "Where output should be routed once a run completes.\n\n`deliver_to_origin` defaults to true for channel-initiated turns, where\nan origin always exists. Callers without an origin (schedules, manual\nAPI calls) must set it false or target resolution errors.",
       "properties": {
@@ -1023,6 +1069,44 @@
           "type": "object"
         }
       ]
+    },
+    "GenerateSecretRequest": {
+      "properties": {
+        "length": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "metadata": true,
+        "name": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "material_kind",
+        "owner_kind",
+        "scope_kind"
+      ],
+      "type": "object"
     },
     "GitCredentialRequest": {
       "description": "One HTTPS git credential lookup on the turn's private IPC socket.",
@@ -1789,6 +1873,24 @@
       ],
       "type": "object"
     },
+    "RotateSecretRequest": {
+      "properties": {
+        "external_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": true,
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "SandboxPolicy": {
       "description": "Per-turn sandbox policy and timeouts.\n\nSerialised to the sandboxed child, which applies the write set and the\nbroad read through Landlock; the host applies the same policy through\nbubblewrap's mounts, where the masks and the read-only paths are enforced.",
       "properties": {
@@ -2203,6 +2305,26 @@
       ],
       "type": "object"
     },
+    "SecretValidationResponse": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "valid",
+        "detail"
+      ],
+      "type": "object"
+    },
     "SessionPolicy": {
       "description": "Which session each run executes in.\n\n- `fresh` — every run creates a new session in the selected topic, or\n  the general scope when `topic_id` is absent, for\n  `agent_id`, with a deliberately assembled opening context (the\n  schedule's message plus the previous run's outcome).\n- `continuation` — every run continues the named session, executing as\n  whatever agent that session has at run time.",
       "oneOf": [
@@ -2473,11 +2595,17 @@
     "audit_events": {
       "$ref": "#/$defs/AuditEventListResponse"
     },
+    "create_secret_request": {
+      "$ref": "#/$defs/CreateSecretRequest"
+    },
     "devices": {
       "$ref": "#/$defs/DeviceListResponse"
     },
     "effective_agent_definition_list": {
       "$ref": "#/$defs/EffectiveAgentDefinitionListResponse"
+    },
+    "generate_secret_request": {
+      "$ref": "#/$defs/GenerateSecretRequest"
     },
     "git_credential_request": {
       "$ref": "#/$defs/GitCredentialRequest"
@@ -2503,8 +2631,14 @@
     "presence": {
       "$ref": "#/$defs/PresenceSnapshotResponse"
     },
+    "rotate_secret_request": {
+      "$ref": "#/$defs/RotateSecretRequest"
+    },
     "sandbox": {
       "$ref": "#/$defs/SandboxPolicy"
+    },
+    "secret_validation": {
+      "$ref": "#/$defs/SecretValidationResponse"
     },
     "secrets": {
       "$ref": "#/$defs/SecretListResponse"
@@ -2517,6 +2651,10 @@
     "git_sign_request",
     "git_sign_response",
     "secrets",
+    "create_secret_request",
+    "rotate_secret_request",
+    "generate_secret_request",
+    "secret_validation",
     "presence",
     "approvals",
     "approval_decision",

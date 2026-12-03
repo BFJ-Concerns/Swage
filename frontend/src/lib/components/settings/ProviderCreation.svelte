@@ -4,7 +4,7 @@
 
   export type ProviderKind = "OpenAi" | "OpenAiResponses" | "Anthropic" | "Google" | "OpenRouter" | "OpenAiCompatible" | "Plugin" | "Codex";
   export type ProviderKindDefinition = { id: ProviderKind; label: string; description: string; protocol: ProviderProtocol };
-  /** An installed plugin's model provider adapter, as `<plugin>/<provider>`. */
+  /** An installed plugin's model provider adapter, by function or package. */
   export type ProviderAdapterChoice = { value: string; label: string };
   /** What an endpoint kind's form collects before the provider is added. */
   export type EndpointDraft = { name: string; baseUrl: string; adapter: string };

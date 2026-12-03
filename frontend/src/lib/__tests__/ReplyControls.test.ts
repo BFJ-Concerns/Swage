@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import ReplyControls from "../components/ReplyControls.svelte";
 import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
-import type { PluginSummary } from "../protocol/PluginSummary";
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -12,13 +11,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 const saveNote: AvailableReplyControl = {
-  plugin: "reply-notes",
-  revision: 1,
+  function: "reply_controls.save_note",
+  binding: "note-binding",
   control: { name: "save_note", label: "Save to notes", text_label: "Note (optional)" },
 };
 const count: AvailableReplyControl = {
-  plugin: "reply-notes",
-  revision: 1,
+  function: "reply-notes/count",
+  binding: "count-binding",
   control: { name: "count", label: "Count characters", text_label: null },
 };
 
@@ -51,8 +50,8 @@ describe("ReplyControls", () => {
 
     await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toBe("Appended to kept.md"));
     expect(fetchSpy).toHaveBeenCalledWith(
-      "/api/conversations/c1/messages/m1/reply-controls/reply-notes/save_note",
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ revision: 1, text: "worth keeping" }) }),
+      "/api/conversations/c1/messages/m1/reply-controls/reply_controls.save_note",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ binding: "note-binding", text: "worth keeping" }) }),
     );
     expect(document.querySelector('form[aria-label="Save to notes"]')).toBeNull();
   });
@@ -67,7 +66,7 @@ describe("ReplyControls", () => {
     });
     Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Count characters")!.click();
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("the plugin threw"));
-    expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ revision: 1, text: null });
+    expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({ binding: "count-binding", text: null });
   });
 });
 
@@ -103,7 +102,7 @@ describe("ReplyControls on a reply that streamed in", () => {
     await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toBe("12"));
     expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual([
       "/api/threads/th1",
-      "/api/conversations/c1/messages/m-live/reply-controls/reply-notes/count",
+      "/api/conversations/c1/messages/m-live/reply-controls/reply-notes%2Fcount",
     ]);
   });
 });
@@ -133,7 +132,7 @@ describe("ReplyControls on a new conversation's first reply", () => {
     await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toBe("6"));
     expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual([
       "/api/conversations/c1",
-      "/api/conversations/c1/messages/m-live/reply-controls/reply-notes/count",
+      "/api/conversations/c1/messages/m-live/reply-controls/reply-notes%2Fcount",
     ]);
     unmount(component);
   });
@@ -142,43 +141,9 @@ describe("ReplyControls on a new conversation's first reply", () => {
 describe("listReplyControls", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  function summary(name: string, overrides: Partial<PluginSummary>): PluginSummary {
-    return {
-      name,
-      description: "",
-      version: "1.0.0",
-      revision: 4,
-      provides: { tools: [], reply_controls: [{ name: "act", label: `Act with ${name}`, text_label: null }] },
-      grants: [],
-      secrets: [],
-      variant_of: null,
-      provenance: "installed",
-      revisions: [],
-      enabled_for_install: true,
-      enabled_topics: [],
-      disabled_topics: [],
-      service: { state: "serving" },
-      profile: "isolate",
-      sessions: [],
-      ...overrides,
-    };
-  }
-
-  it("offers the controls of plugins that can serve and are enabled in the conversation's topic", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({
-      plugins: [
-        summary("everywhere", {}),
-        summary("off-here", { disabled_topics: ["t1"] }),
-        summary("only-here", { enabled_for_install: false, enabled_topics: ["t1"] }),
-        summary("broken", { service: { state: "failed", reason: "bad script" } }),
-        summary("restarts", { service: { state: "terminated", reason: "time_limit" } }),
-      ],
-    }));
-    const controls = await listReplyControls("t1");
-    expect(controls.map((available) => [available.plugin, available.revision, available.control.name])).toEqual([
-      ["everywhere", 4, "act"],
-      ["only-here", 4, "act"],
-      ["restarts", 4, "act"],
-    ]);
+  it("loads the offers for the conversation", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ controls: [saveNote, count] }));
+    expect(await listReplyControls("c1")).toEqual([saveNote, count]);
+    expect(fetchSpy).toHaveBeenCalledWith("/api/conversations/c1/reply-controls", expect.anything());
   });
 });

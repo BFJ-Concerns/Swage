@@ -75,6 +75,7 @@ pub(crate) struct GatewayDispatcherBuild {
     pub(crate) dispatcher: ToolDispatcher,
     pub(crate) sandbox_guard: Option<SandboxGuard>,
     pub(crate) isolation: ExecutionIsolation,
+    pub(crate) delegated_tools: Option<DelegatedTools>,
 }
 
 /// Whether a turn's tools run sandboxed, unsandboxed because the
@@ -112,7 +113,56 @@ pub(crate) async fn record_turn_isolation(
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionToolSurface {
+    pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
+    pub(super) device: Option<crate::device::RegisteredDevice>,
+    base_registry: Arc<swage_tool::registry::ToolRegistry>,
+}
+
+pub(super) async fn session_tool_surface(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    agent_id: &str,
+    session_metadata: Option<&serde_json::Value>,
+    topic_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+    browser: Option<Arc<crate::browser::BrowserTurn>>,
+) -> SessionToolSurface {
+    let device = crate::device::resolve_device(state, session_metadata).await;
+    let base_registry = Arc::new(scoped_builtin_registry(
+        state.active_tool_dispatcher().registry(),
+        config,
+        browser,
+    ));
+    let mut registry = base_registry.for_agent(agent_id);
+    // A gateway isolate cannot implement a tool forwarded to a paired device.
+    if device
+        .as_ref()
+        .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
+    {
+        state
+            .plugins
+            .register_scoped_tools(
+                &mut registry,
+                state.storage.as_ref(),
+                &config.experimentation,
+                topic_id,
+                session_id,
+                turn_id,
+            )
+            .await;
+    }
+    SessionToolSurface {
+        registry: Arc::new(registry),
+        device,
+        base_registry,
+    }
+}
+
 pub(crate) struct GatewayDispatcherRequest<'a> {
+    pub(crate) tool_surface: Option<SessionToolSurface>,
     pub(crate) browser: Option<Arc<crate::browser::BrowserTurn>>,
     pub(crate) config: &'a swage_config::ResolvedConfig,
     pub(crate) agent_config: &'a AgentConfig,
@@ -1389,34 +1439,36 @@ fn degraded_reason(reason: String, masked_paths: &[PathBuf]) -> String {
     format!("{reason}; unmasked: {unmasked}")
 }
 
-/// Use the same registry when assembling the turn's context and when
-/// dispatching its own and nested calls.
-fn scoped_tool_registry(
-    state: &AppState,
+/// Apply the turn's scoped settings to the installed built-ins before
+/// selecting plugin tools for the recorded session.
+fn scoped_builtin_registry(
+    base: &swage_tool::registry::ToolRegistry,
     config: &swage_config::ResolvedConfig,
-    agent_id: &str,
-    topic_id: Option<Uuid>,
+    browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> swage_tool::registry::ToolRegistry {
     use crate::tool::web_search::WebSearchTool;
 
-    let mut withheld = state.plugins.withheld_tool_names(topic_id);
+    let mut replacements: Vec<Arc<dyn swage_tool::tool::Tool>> = browser
+        .map(|browser| crate::tool::browser::browser_tools(Some(browser)))
+        .unwrap_or_default();
+    if base.get("web_search").is_some() {
+        replacements.push(Arc::new(WebSearchTool {
+            provider_config: config.runtime.tools.search.clone(),
+        }));
+    }
+    replacements.retain(|tool| base.get(tool.name()).is_some());
+    let mut withheld: Vec<_> = replacements
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
     if !config.runtime.tools.python_execute.enabled {
         withheld.push("python_execute".into());
     }
-    let base = state.active_tool_dispatcher();
-    let registry = base.registry().for_agent(agent_id);
-    let search_registered = registry.get("web_search").is_some();
-    if search_registered {
-        withheld.push("web_search".into());
-    }
-    let mut registry = registry.withholding(&withheld);
-    if search_registered {
-        // The name was removed above and is reserved for this built-in.
+    let mut registry = base.withholding(&withheld);
+    for tool in replacements {
         registry
-            .register_builtin(Arc::new(WebSearchTool {
-                provider_config: config.runtime.tools.search.clone(),
-            }))
-            .expect("web search was removed from this registry");
+            .register_builtin(tool)
+            .expect("built-in tool was removed");
     }
     registry
 }
@@ -1426,6 +1478,7 @@ pub(crate) async fn build_gateway_dispatcher(
     request: GatewayDispatcherRequest<'_>,
 ) -> Result<GatewayDispatcherBuild, swage_core::SandboxError> {
     let GatewayDispatcherRequest {
+        tool_surface,
         browser,
         config,
         agent_config,
@@ -1446,38 +1499,29 @@ pub(crate) async fn build_gateway_dispatcher(
 
     let remembered_answers =
         crate::question::SessionAnswers::load(state, session_id, topic_id).await;
-    let permissions = build_permission_config(config, &state.active_config(), &remembered_answers);
-    let mut registry = scoped_tool_registry(state, config, &agent_config.agent_id, topic_id);
-    if let Some(browser) = browser {
-        let tools: Vec<_> = crate::tool::browser::browser_tools(Some(browser))
-            .into_iter()
-            .filter(|tool| registry.get(tool.name()).is_some())
-            .collect();
-        let names: Vec<_> = tools.iter().map(|tool| tool.name().to_owned()).collect();
-        registry = registry.withholding(&names);
-        for tool in tools {
-            registry
-                .register_builtin(tool)
-                .expect("browser tool was removed");
-        }
-    }
-    let registry = Arc::new(registry);
-    let dispatcher = ToolDispatcher::new(
-        Arc::clone(&registry),
-        permissions.clone(),
-        Arc::new(RateLimiter::new()),
-        RateLimitConfig::default(),
-        Arc::new(LeakDetector::default()),
-        false,
-    );
-    // The plugin hooks the turn's revision attaches at `tool_call` see
-    // every call the model raises before the gates — a rewrite is what the
-    // gates then check, as if the model had raised it.
-    let dispatcher = match call_hook {
-        Some(hook) => dispatcher.with_call_hook(hook),
-        None => dispatcher,
-    };
+    let install_config = state.active_config();
+    let permissions = build_permission_config(config, &install_config, &remembered_answers);
 
+    let SessionToolSurface {
+        registry,
+        device,
+        base_registry,
+    } = match tool_surface {
+        Some(surface) => surface,
+        None => {
+            session_tool_surface(
+                state,
+                config,
+                &agent_config.agent_id,
+                session_metadata,
+                topic_id,
+                session_id,
+                turn_id,
+                browser,
+            )
+            .await
+        }
+    };
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and
@@ -1568,16 +1612,8 @@ pub(crate) async fn build_gateway_dispatcher(
                 as Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>
         });
 
-    let device = crate::device::resolve_device(state, session_metadata).await;
-    let advertisement_filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);
-    let dispatcher = match advertisement_filter {
-        Some(filter) => dispatcher.with_advertisement_filter(filter),
-        None => dispatcher,
-    };
-    // Every call of the turn, and every call made on its behalf, is decided
-    // under the session's preset within the same grants.
     let call_policy = swage_tool::session_policy::TurnCallPolicy {
-        session: super::workspace::session_policy(config, &state.active_config()),
+        session: super::workspace::session_policy(config, &install_config),
         attendance: if agent_config.approval_prompts_enabled {
             super::TurnAttendance::Attended
         } else {
@@ -1585,74 +1621,165 @@ pub(crate) async fn build_gateway_dispatcher(
         },
         sandboxed: calls_sandboxed(&isolation, device.as_ref()),
     };
-    let dispatcher = dispatcher.with_call_policy(call_policy);
-
-    // Calls a host-side tool makes on the session's behalf — a plugin's
-    // `callTool` — run through a dispatcher of the same registry and
-    // permissions over a strategy of the same shape, so they meet the gates
-    // the model's own calls meet. It carries no session dispatcher of its
-    // own: a nested call does not nest further. Nor does it carry the
-    // `tool_call` hook: that point sees the model's calls, and a plugin's
-    // own call waiting on a hook served by the same isolate — which runs
-    // one invocation at a time — would wait on itself.
-    let session_dispatcher_base = ToolDispatcher::new(
-        registry,
-        permissions.clone(),
-        Arc::new(RateLimiter::new()),
-        RateLimitConfig::default(),
-        Arc::new(LeakDetector::default()),
-        false,
-    )
-    .with_call_policy(call_policy);
-    let mut nested_registry = swage_tool::registry::ToolRegistry::new();
-    for name in dispatcher
-        .registry()
-        .list()
-        .into_iter()
-        .filter(|name| *name != "python_execute")
-    {
-        nested_registry
-            .register_builtin(dispatcher.registry().get(name).expect("registered tool"))
-            .map_err(|error| swage_core::SandboxError::SpawnFailed {
-                message: error.to_string(),
-            })?;
-    }
-    // A Python program's calls meet the gates the model's own calls meet:
-    // the turn's grants, denials, approval list and preset. A call that
-    // needs a question raises its own, through the program's call
-    // (`NestedToolRuntime`).
-    let nested_dispatcher = ToolDispatcher::new(
-        Arc::new(nested_registry),
+    let environment = Arc::new(DispatcherEnvironment {
+        call_policy,
+        state: state.clone(),
         permissions,
-        Arc::new(RateLimiter::new()),
-        RateLimitConfig::default(),
-        Arc::new(LeakDetector::default()),
-        false,
-    )
-    .with_call_policy(call_policy)
-    .with_execution_strategy(Arc::new(
-        GatewayExecutionStrategy::new(
-            inner_strategy.clone(),
-            ws_tx.clone(),
-            device.clone(),
-            state.secret_manager.clone(),
-            state.storage.clone(),
-            Some(state.clone()),
-        )
-        .with_call_policy(call_policy),
-    ));
-    // A turn the person runs without the sandbox confines nothing, its
-    // Python's network included.
-    let python_egress = egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled);
-    let python_execution = crate::tool_executor::PythonExecution {
-        boundary: python_boundary,
-        egress: python_egress,
-        dispatcher: Arc::new(nested_dispatcher),
+        ws_tx,
+        call_hook,
+        advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
+        device,
+        process_placement,
+        inner_strategy,
+        python_boundary,
         credentials,
-    };
+        python_egress: egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled),
+    });
+    let dispatcher = environment.dispatcher(registry)?;
+    let delegated_tools = session_id.is_none().then(|| DelegatedTools {
+        environment,
+        base_registry,
+        experimentation: config.experimentation.clone(),
+    });
+    Ok(GatewayDispatcherBuild {
+        dispatcher,
+        sandbox_guard,
+        isolation,
+        delegated_tools,
+    })
+}
 
-    let session_dispatcher = Arc::new(
-        session_dispatcher_base.with_execution_strategy(Arc::new(
+/// Sandboxes and their cleanup are provisioned by the caller. A delegated
+/// child binds its tool registry once its recorded session and turn exist.
+pub(crate) struct DelegatedTools {
+    environment: Arc<DispatcherEnvironment>,
+    base_registry: Arc<swage_tool::registry::ToolRegistry>,
+    experimentation: swage_config::model::ExperimentationConfig,
+}
+
+impl DelegatedTools {
+    pub(super) async fn bind(
+        &self,
+        session: &swage_storage::Session,
+        turn_id: Uuid,
+    ) -> Result<ToolDispatcher, swage_core::SandboxError> {
+        let mut registry = self.base_registry.for_agent(&session.agent_id);
+        if self
+            .environment
+            .device
+            .as_ref()
+            .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
+        {
+            let state = &self.environment.state;
+            state
+                .plugins
+                .register_scoped_tools(
+                    &mut registry,
+                    state.storage.as_ref(),
+                    &self.experimentation,
+                    Some(session.topic_id),
+                    Some(session.id),
+                    Some(turn_id),
+                )
+                .await;
+        }
+        self.environment.dispatcher(Arc::new(registry))
+    }
+}
+
+struct DispatcherEnvironment {
+    call_policy: swage_tool::session_policy::TurnCallPolicy,
+    state: AppState,
+    permissions: swage_tool::permission::PermissionConfig,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    device: Option<crate::device::RegisteredDevice>,
+    call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+    advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
+    process_placement: Arc<crate::plugin::process::ProcessPlacement>,
+    inner_strategy: Option<Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>>,
+    python_boundary: crate::tool_executor::PythonBoundary,
+    credentials: Arc<crate::git_credential::CredentialServer>,
+    python_egress: Option<swage_sandbox::EgressSetup>,
+}
+
+impl DispatcherEnvironment {
+    fn dispatcher(
+        &self,
+        registry: Arc<swage_tool::registry::ToolRegistry>,
+    ) -> Result<ToolDispatcher, swage_core::SandboxError> {
+        let state = &self.state;
+        let call_policy = self.call_policy;
+        let permissions = self.permissions.clone();
+        let ws_tx = self.ws_tx.clone();
+        let device = self.device.clone();
+        let inner_strategy = self.inner_strategy.clone();
+        let process_placement = Arc::clone(&self.process_placement);
+        let call_hook = self.call_hook.clone();
+        let dispatcher = ToolDispatcher::new(
+            Arc::clone(&registry),
+            permissions.clone(),
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_policy(call_policy);
+        // The plugin hooks the turn's revision attaches at `tool_call` see
+        // every call the model raises before the gates — a rewrite is what the
+        // gates then check, as if the model had raised it.
+        let dispatcher = match call_hook {
+            Some(hook) => dispatcher.with_call_hook(hook),
+            None => dispatcher,
+        };
+
+        let advertisement_filter = self.advertisement_filter.clone();
+        let dispatcher = match advertisement_filter {
+            Some(filter) => dispatcher.with_advertisement_filter(filter),
+            None => dispatcher,
+        };
+
+        // Calls a host-side tool makes on the session's behalf — a plugin's
+        // `callTool` — run through a dispatcher of the same registry and
+        // permissions over a strategy of the same shape, so they meet the gates
+        // the model's own calls meet. It carries no session dispatcher of its
+        // own: a nested call does not nest further. Nor does it carry the
+        // `tool_call` hook: that point sees the model's calls, and a plugin's
+        // own call waiting on a hook served by the same isolate — which runs
+        // one invocation at a time — would wait on itself.
+        let session_dispatcher_base = ToolDispatcher::new(
+            registry,
+            permissions.clone(),
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_policy(call_policy);
+        let mut nested_registry = swage_tool::registry::ToolRegistry::new();
+        for name in dispatcher
+            .registry()
+            .list()
+            .into_iter()
+            .filter(|name| *name != "python_execute")
+        {
+            nested_registry
+                .register_builtin(dispatcher.registry().get(name).expect("registered tool"))
+                .map_err(|error| swage_core::SandboxError::SpawnFailed {
+                    message: error.to_string(),
+                })?;
+        }
+        // Calls from Python inherit the same permissions and question
+        // policy as calls that come directly from the model.
+        let nested_dispatcher = ToolDispatcher::new(
+            Arc::new(nested_registry),
+            permissions,
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_policy(call_policy)
+        .with_execution_strategy(Arc::new(
             GatewayExecutionStrategy::new(
                 inner_strategy.clone(),
                 ws_tx.clone(),
@@ -1661,12 +1788,30 @@ pub(crate) async fn build_gateway_dispatcher(
                 state.storage.clone(),
                 Some(state.clone()),
             )
-            .with_process_placement(Arc::clone(&process_placement))
             .with_call_policy(call_policy),
-        )),
-    );
-    Ok(GatewayDispatcherBuild {
-        dispatcher: dispatcher.with_execution_strategy(Arc::new(
+        ));
+        let python_execution = crate::tool_executor::PythonExecution {
+            boundary: self.python_boundary.clone(),
+            egress: self.python_egress.clone(),
+            dispatcher: Arc::new(nested_dispatcher),
+            credentials: Arc::clone(&self.credentials),
+        };
+
+        let session_dispatcher = Arc::new(
+            session_dispatcher_base.with_execution_strategy(Arc::new(
+                GatewayExecutionStrategy::new(
+                    inner_strategy.clone(),
+                    ws_tx.clone(),
+                    device.clone(),
+                    state.secret_manager.clone(),
+                    state.storage.clone(),
+                    Some(state.clone()),
+                )
+                .with_process_placement(Arc::clone(&process_placement))
+                .with_call_policy(call_policy),
+            )),
+        );
+        Ok(dispatcher.with_execution_strategy(Arc::new(
             GatewayExecutionStrategy::new(
                 inner_strategy,
                 ws_tx,
@@ -1679,10 +1824,8 @@ pub(crate) async fn build_gateway_dispatcher(
             .with_session_dispatcher(session_dispatcher)
             .with_process_placement(process_placement)
             .with_call_policy(call_policy),
-        )),
-        sandbox_guard,
-        isolation,
-    })
+        )))
+    }
 }
 
 /// The scopes a build runs under: its topic and its agent, whose own
@@ -1865,21 +2008,19 @@ pub(crate) fn call_hook_for(
 /// Codex protocol only an outright `Allowed` answer offers it. Where the
 /// dispatcher already exists and the agent runtime will run it, ask it
 /// (`ToolDispatcher::offered_tools`) instead.
-pub(crate) async fn turn_offered_tools(
+pub(crate) fn turn_offered_tools(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     agent_config: &AgentConfig,
-    session_metadata: Option<&serde_json::Value>,
-    topic_id: Option<Uuid>,
+    registry: &swage_tool::registry::ToolRegistry,
+    device: Option<&crate::device::RegisteredDevice>,
     remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
 
-    let registry = scoped_tool_registry(state, config, &agent_config.agent_id, topic_id);
     let permissions = build_permission_config(config, &state.active_config(), remembered_answers);
     let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
-    let device = crate::device::resolve_device(state, session_metadata).await;
-    let filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);
+    let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry
         .list()
         .into_iter()
@@ -1896,6 +2037,42 @@ pub(crate) async fn turn_offered_tools(
         .map(str::to_string)
         .collect();
     registry.offered(names)
+}
+
+/// Delegated dispatchers can be built before the child session exists.
+struct DelegatedCallHooks {
+    state: AppState,
+    graph: Arc<crate::turn_graph::ActiveGraph>,
+    experimentation: swage_config::model::ExperimentationConfig,
+    topic_id: Option<Uuid>,
+}
+
+#[async_trait::async_trait]
+impl swage_tool::dispatch::ToolCallHook for DelegatedCallHooks {
+    async fn before_dispatch(
+        &self,
+        tool_name: &str,
+        params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> swage_tool::dispatch::CallHookDecision {
+        let session_id = ctx.session_id().parse().ok();
+        let context =
+            crate::plugin::slot::slot_context(session_id, ctx.agent_id(), ctx.working_directory());
+        let hooks = crate::plugin::slot::hooks_for_turn(
+            &self.state,
+            &self.graph,
+            swage_protocol::client::turn_graph::HookPoint::ToolCall,
+            &context,
+            self.topic_id,
+            &self.experimentation,
+            ctx.turn_id(),
+        )
+        .await;
+        match call_hook_for(&self.state, hooks.attached, session_id) {
+            Some(hook) => hook.before_dispatch(tool_name, params, ctx).await,
+            None => swage_tool::dispatch::CallHookDecision::Continue(params),
+        }
+    }
 }
 
 /// Build a dispatcher for a turn nobody attends — a delegated child — whose
@@ -1921,6 +2098,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     audit_owner: BuildAuditOwner,
 ) -> Result<GatewayDispatcherBuild, swage_core::GatewayError> {
     let session_id = request.session_id;
+    let turn_id = request.turn_id;
     let topic_id = request.topic_id;
     let agent_id = request.agent_config.agent_id.clone();
     // A build made on a turn's behalf takes the revision serving now: it
@@ -1928,20 +2106,41 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     let request = match request.call_hook {
         Some(_) => request,
         None => {
-            let hooks = crate::plugin::slot::hooks_for_turn(
-                state,
-                &state.turn_graph.active().graph,
-                swage_protocol::client::turn_graph::HookPoint::ToolCall,
-                &crate::plugin::slot::slot_context(
-                    session_id,
-                    &request.agent_config.agent_id,
-                    &request.agent_config.working_directory,
-                ),
-                request.topic_id,
-            );
-            GatewayDispatcherRequest {
-                call_hook: call_hook_for(state, hooks.attached, session_id),
-                ..request
+            let graph = state.turn_graph.active();
+            if session_id.is_none()
+                && graph.graph.hooks.iter().any(|hook| {
+                    hook.point == swage_protocol::client::turn_graph::HookPoint::ToolCall
+                        && hook.function.is_some()
+                })
+            {
+                GatewayDispatcherRequest {
+                    call_hook: Some(Arc::new(DelegatedCallHooks {
+                        state: state.clone(),
+                        graph,
+                        experimentation: request.config.experimentation.clone(),
+                        topic_id,
+                    })),
+                    ..request
+                }
+            } else {
+                let hooks = crate::plugin::slot::hooks_for_turn(
+                    state,
+                    &graph,
+                    swage_protocol::client::turn_graph::HookPoint::ToolCall,
+                    &crate::plugin::slot::slot_context(
+                        session_id,
+                        &request.agent_config.agent_id,
+                        &request.agent_config.working_directory,
+                    ),
+                    request.topic_id,
+                    &request.config.experimentation,
+                    turn_id,
+                )
+                .await;
+                GatewayDispatcherRequest {
+                    call_hook: call_hook_for(state, hooks.attached, session_id),
+                    ..request
+                }
             }
         }
     };
@@ -2043,7 +2242,7 @@ mod tests {
             base_url: format!("{endpoint}/install"),
         });
         let dispatcher =
-            crate::startup::build_tool_dispatcher_with_browser(&running, storage, false, vec![]);
+            crate::startup::build_tool_dispatcher_with_browser(&running, storage, false);
         state.replace_runtime(running, state.active_provider(), dispatcher);
         assert!(
             state
@@ -2068,6 +2267,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 browser: None,
                 config: &effective,
                 agent_config: &agent_config,
@@ -2262,6 +2462,7 @@ mod tests {
         let build = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 browser: None,
                 config: &config,
                 agent_config: &agent_config,
@@ -2346,6 +2547,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 browser: None,
                 config: &config,
                 agent_config: &agent_config,
@@ -2545,6 +2747,7 @@ mod tests {
             let build = build_gateway_dispatcher(
                 &state,
                 GatewayDispatcherRequest {
+                    tool_surface: None,
                     browser: None,
                     config: &config,
                     agent_config: &agent_config,
@@ -2858,6 +3061,7 @@ mod tests {
         build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 browser: None,
                 config: &config,
                 agent_config: &agent_config,
@@ -2907,6 +3111,7 @@ mod tests {
         let result = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 browser: None,
                 config: &config,
                 agent_config: &agent_config,

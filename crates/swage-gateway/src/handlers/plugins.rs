@@ -7,12 +7,14 @@ use axum::extract::State;
 use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
-    InstallPluginRequest, InvokeReplyControlRequest, PluginEnablementRequest, PluginListResponse,
-    PluginSettingsSectionValues, PluginSummary, ReplyControlResult,
+    InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
+    PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
+    ReplyControlOffers, ReplyControlResult,
 };
 use uuid::Uuid;
 
 use crate::{
+    config_change::ConfigChangeCaller,
     error::{ApiError, Json, Path},
     state::AppState,
 };
@@ -24,8 +26,7 @@ pub async fn list_plugins(State(state): State<AppState>) -> Json<PluginListRespo
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as
-/// a new revision of its plugin, serving at once; the dispatcher is rebuilt
-/// so new sessions see the plugin's tools where it is enabled.
+/// a new revision of its plugin, serving where the plugin is enabled.
 pub async fn install_plugin(
     State(state): State<AppState>,
     Json(request): Json<InstallPluginRequest>,
@@ -38,14 +39,6 @@ pub async fn install_plugin(
     }
     let reserved = crate::plugin::built_in_tool_names(&state);
     let outcome = state.plugins.install(&source, &reserved, None).await;
-    // An install that was applied but could not be recorded has changed the
-    // live set as much as a recorded one; the dispatcher follows it either way.
-    if matches!(
-        outcome,
-        Ok(_) | Err(crate::plugin::PluginServiceError::Unrecorded(_))
-    ) {
-        crate::plugin::refresh_tool_dispatcher(&state);
-    }
     Ok(Json(outcome.map_err(plugin_service_error)?))
 }
 
@@ -82,6 +75,7 @@ pub async fn get_plugin_settings_section(
     state
         .plugins
         .settings_section_values(&name, &section)
+        .await
         .map(Json)
         .map_err(plugin_service_error)
 }
@@ -95,10 +89,31 @@ pub async fn save_plugin_settings_section(
 ) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
     state
         .plugins
-        .save_settings_section(&name, &section, values)
+        .save_settings_section(&name, &section, values, ConfigChangeCaller::OPERATOR_HTTP)
         .await
         .map(Json)
         .map_err(plugin_service_error)
+}
+
+pub async fn list_reply_controls(
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<ReplyControlOffers>, ApiError> {
+    crate::plugin::reply_control::list_offered(&state, session_id)
+        .await
+        .map(Json)
+        .map_err(reply_control_error)
+}
+
+pub async fn invoke_offered_reply_control(
+    State(state): State<AppState>,
+    Path((session_id, message_id, function)): Path<(Uuid, Uuid, String)>,
+    Json(request): Json<InvokeOfferedReplyControlRequest>,
+) -> Result<Json<ReplyControlResult>, ApiError> {
+    crate::plugin::reply_control::invoke_offered(&state, session_id, message_id, &function, request)
+        .await
+        .map(Json)
+        .map_err(reply_control_error)
 }
 
 /// `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}`
@@ -108,7 +123,7 @@ pub async fn invoke_reply_control(
     Path((session_id, message_id, plugin, control)): Path<(Uuid, Uuid, String, String)>,
     Json(request): Json<InvokeReplyControlRequest>,
 ) -> Result<Json<ReplyControlResult>, ApiError> {
-    use crate::plugin::reply_control::{ReplyControlCall, ReplyControlError, invoke};
+    use crate::plugin::reply_control::{ReplyControlCall, invoke};
     invoke(
         &state,
         ReplyControlCall {
@@ -121,13 +136,18 @@ pub async fn invoke_reply_control(
     )
     .await
     .map(Json)
-    .map_err(|error| match error {
+    .map_err(reply_control_error)
+}
+
+fn reply_control_error(error: crate::plugin::reply_control::ReplyControlError) -> ApiError {
+    use crate::plugin::reply_control::ReplyControlError;
+    match error {
         ReplyControlError::NotFound(entity, id) => ApiError::not_found_str(entity, &id),
         ReplyControlError::Refused(message) => ApiError::validation(message),
         ReplyControlError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
         ReplyControlError::Failed(message) => ApiError::new(ErrorCode::RuntimeError, message),
         ReplyControlError::Internal(message) => ApiError::internal(message),
-    })
+    }
 }
 
 fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {

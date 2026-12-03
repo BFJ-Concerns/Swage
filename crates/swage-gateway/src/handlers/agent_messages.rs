@@ -261,6 +261,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            tool_surface: None,
             browser: Some(Arc::new(browser)),
             config: &effective_target_resolved,
             agent_config: &target_agent_config,
@@ -316,6 +317,7 @@ async fn execute_external_delegate_message(
             ),
             composition,
             dispatcher_build.dispatcher.offered(),
+            dispatcher_build.delegated_tools,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
@@ -330,7 +332,7 @@ async fn execute_external_delegate_message(
             topic_id,
             target_agent_config,
             target_context_transfer_config,
-            Some(dispatcher_build.dispatcher),
+            None,
             session_metadata,
             tokio_util::sync::CancellationToken::new(),
             None,

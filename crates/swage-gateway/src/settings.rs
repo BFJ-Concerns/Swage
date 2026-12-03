@@ -354,11 +354,8 @@ pub async fn save_settings(
         }
     }
     let provider = crate::startup::create_state_provider(state, &runtime_config).await;
-    let tool_dispatcher = crate::startup::build_tool_dispatcher(
-        &runtime_config,
-        state.storage.clone(),
-        state.plugins.tools(),
-    );
+    let tool_dispatcher =
+        crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
     let voice_provider = if runtime_config.runtime.voice == previous_config.runtime.voice
@@ -473,7 +470,7 @@ pub async fn discover_models(
                 .and_then(crate::plugin::provider::AdapterRef::parse)
                 .ok_or_else(|| {
                     ApiError::validation(
-                        "a plugin provider names its adapter as '<plugin>/<provider>'".to_owned(),
+                        "a plugin provider names its adapter as 'providers.<function>' or '<plugin>/<provider>'".to_owned(),
                     )
                 })?;
             let base_url = provider
@@ -503,8 +500,9 @@ pub async fn discover_models(
             .map_err(ApiError::validation)?;
             crate::plugin::provider::discover_models(
                 &state.plugins,
-                state.storage.as_ref(),
+                state.storage.clone(),
                 &adapter,
+                &state.active_config().experimentation,
                 base_url,
                 api_key.as_deref(),
             )

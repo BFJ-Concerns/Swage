@@ -570,6 +570,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 browser: None,
                 config: &config,
                 agent_config: &agent_config,

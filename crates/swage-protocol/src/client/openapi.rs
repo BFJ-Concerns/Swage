@@ -53,7 +53,7 @@ fn operation(route: &Route) -> Value {
         .iter()
         .map(|parameter| parameter_value(parameter.name, "path", true, parameter.kind))
         .chain(route.query_parameters.iter().map(|parameter| {
-            parameter_value(parameter.name, "query", parameter.required, parameter.kind)
+            parameter_value(&parameter.name, "query", parameter.required, parameter.kind)
         }))
         .collect();
     let mut responses = Map::new();
@@ -192,6 +192,20 @@ mod tests {
         assert_eq!(discover["parameters"][1]["name"], "q");
         assert_eq!(discover["parameters"][1]["in"], "query");
         assert_eq!(discover["parameters"][1]["required"], false);
+    }
+
+    #[test]
+    fn workflow_run_listing_projects_its_task_filter() {
+        let document = document();
+        let operation = &document["paths"][super::super::routes::WORKFLOW_RUN_LIST_PATH]["get"];
+        assert_eq!(
+            operation["parameters"][1],
+            json!({"name": "task", "in": "query", "required": false, "schema": {"type": "string"}})
+        );
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"],
+            component_ref("WorkflowRunListResponse")
+        );
     }
 
     #[test]

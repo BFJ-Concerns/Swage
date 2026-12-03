@@ -141,7 +141,6 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     let tool_dispatcher = build_tool_dispatcher(
         &config,
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
-        Vec::new(),
     );
 
     // Step 7: Assemble application state, including the message router
@@ -198,8 +197,8 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         eprintln!("Failed to record the install's security settings: {error}");
         std::process::exit(1);
     }
-    // Installed plugins come up from their records; their tools join the
-    // dispatcher once their isolates are serving.
+    // Installed plugins come up from their records. Each session selects
+    // from their tools when its dispatcher is built.
     if let Err(error) = state.plugins.load().await {
         eprintln!("Failed to load installed plugins: {error}");
         std::process::exit(1);
@@ -228,7 +227,6 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             );
         }
     }
-    crate::plugin::refresh_tool_dispatcher(&state);
     // A provider entry an installed plugin serves was built before the
     // plugins loaded; build the chain again now that its adapter can serve.
     if config
@@ -886,23 +884,18 @@ pub fn workspace_tools(
     ]
 }
 
-/// Build the tool dispatch pipeline with all built-in tools from configuration.
-/// Build the tool dispatch pipeline: every built-in tool from configuration,
-/// plus the tools the installed plugins provide (`plugin_tools`, from
-/// `PluginService::tools`).
+/// Build the tool dispatch pipeline with the configured built-in tools.
 pub(crate) fn build_tool_dispatcher(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
-    plugin_tools: Vec<Arc<dyn crate::tool::Tool>>,
 ) -> crate::tool::ToolDispatcher {
-    build_tool_dispatcher_with_browser(config, storage, true, plugin_tools)
+    build_tool_dispatcher_with_browser(config, storage, true)
 }
 
 pub(crate) fn build_tool_dispatcher_with_browser(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
     include_browser: bool,
-    plugin_tools: Vec<Arc<dyn crate::tool::Tool>>,
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
         Tool, agent_definition::AgentDefinitionTool, browser::browser_tools,
@@ -956,6 +949,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         // person picks for a session, and the contracts a delegated child
         // runs under. Both host-only, both audited through their service.
         Arc::new(AgentDefinitionTool),
+        Arc::new(crate::tool::plugin_settings::PluginSettingsTool),
         Arc::new(TaskDefinitionTool),
         Arc::new(WakeMeLaterTool),
         Arc::new(RunEventPostTool),
@@ -983,24 +977,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         base_tools
     };
 
-    // A plugin's tools join the registry beside the built-ins; which scopes
-    // see them is decided at each turn (`PluginService::withheld_tool_names`).
-    // A plugin's tool is not built in, so it enters through
-    // `ToolRegistry::register`, which refuses a built-in's name, whether or
-    // not this host registered that built-in, and a name already taken.
-    let mut names = swage_tool::registry::ToolRegistry::default();
-    for tool in &base_tools {
-        let _ = names.register_builtin(Arc::clone(tool));
-    }
-    let mut non_python_tools = base_tools;
-    for tool in plugin_tools {
-        match names.register(Arc::clone(&tool)) {
-            Ok(()) => non_python_tools.push(tool),
-            Err(error) => warn!("plugin tool was not registered: {error}"),
-        }
-    }
-
-    let mut all_tools = non_python_tools;
+    let mut all_tools = base_tools;
 
     // Python is offered on every host where it is enabled: where it cannot
     // run, the tool refuses each call with the reason rather than vanishing
@@ -1159,11 +1136,19 @@ pub(crate) async fn selected_model_provider(
 ) -> Arc<dyn swage_provider::LlmProvider> {
     let runtime = state.active_provider();
     if !config.models.entries.contains_key(&config.models.default)
-        || runtime_serves_selected_route(&state.active_config(), config)
+        || (state.active_config().experimentation == config.experimentation
+            && runtime_serves_selected_route(&state.active_config(), config))
     {
         return runtime;
     }
-    create_state_provider(state, config).await
+    create_provider_with_retry(
+        config,
+        &state.secret_manager,
+        &state.storage,
+        Some((state, false)),
+        swage_provider::retry::RetryConfig::default(),
+    )
+    .await
 }
 
 /// The completion provider for a conversation. Codex uses the app server
@@ -1288,7 +1273,7 @@ pub(crate) async fn create_state_provider(
         config,
         &state.secret_manager,
         &state.storage,
-        Some(&state.plugins),
+        Some((state, true)),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
@@ -1298,7 +1283,7 @@ async fn create_provider_with_retry(
     config: &swage_config::ResolvedConfig,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
-    plugins: Option<&Arc<crate::plugin::PluginService>>,
+    plugin_host: Option<(&crate::state::AppState, bool)>,
     retry: swage_provider::retry::RetryConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     use swage_provider::ProviderConfig;
@@ -1383,7 +1368,8 @@ async fn create_provider_with_retry(
                 Ok(()) => concrete_provider(
                     provider_endpoint,
                     provider_config.with_provider_id(&model_endpoint.provider_id),
-                    plugins.map(|plugins| (plugins, storage)),
+                    plugin_host,
+                    config,
                 ),
                 Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
                     reason,
@@ -1432,16 +1418,13 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
     ordered
 }
 
-/// The adapter for `endpoint`'s protocol. A `plugin` entry is served by
-/// the installed plugin its adapter names, which `plugins` holds once
-/// they are loaded.
+/// The adapter for `endpoint`'s protocol. A `plugin` entry resolves its
+/// adapter from the gateway's installed functions when a round starts.
 fn concrete_provider(
     endpoint: &swage_config::ProviderEndpointConfig,
     provider_config: swage_provider::ProviderConfig,
-    plugins: Option<(
-        &Arc<crate::plugin::PluginService>,
-        &Arc<dyn swage_storage::store::Storage>,
-    )>,
+    plugin_host: Option<(&crate::state::AppState, bool)>,
+    config: &swage_config::ResolvedConfig,
 ) -> Box<dyn swage_provider::LlmProvider> {
     match endpoint.protocol {
         swage_config::Protocol::Anthropic => Box::new(
@@ -1467,15 +1450,15 @@ fn concrete_provider(
                 .and_then(crate::plugin::provider::AdapterRef::parse)
             else {
                 return Box::new(swage_provider::UnsupportedLlmProvider::for_model(
-                    "this provider is served by a plugin but names no adapter as '<plugin>/<provider>'",
+                    "this provider is served by a plugin but names no adapter as 'providers.<function>' or '<plugin>/<provider>'",
                     model,
                 ));
             };
-            let Some((plugins, storage)) = plugins else {
+            let Some((state, resolve_topic)) = plugin_host else {
                 return Box::new(swage_provider::UnsupportedLlmProvider::for_model(
                     format!(
                         "the plugin '{}' that serves this provider is not loaded yet",
-                        adapter.plugin
+                        adapter.label()
                     ),
                     model,
                 ));
@@ -1483,9 +1466,10 @@ fn concrete_provider(
             Box::new(swage_provider::TranslatedProvider::new(
                 provider_config,
                 Arc::new(crate::plugin::provider::PluginEndpointTranslator::new(
-                    Arc::clone(plugins),
-                    Arc::clone(storage),
+                    state,
                     adapter,
+                    config,
+                    resolve_topic,
                 )),
             ))
         }
@@ -3106,7 +3090,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
         );
 
         assert!(
@@ -3129,7 +3112,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
         );
         let registry = dispatcher.registry();
 
@@ -3153,7 +3135,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
         );
         let registry = dispatcher.registry();
         let offered = registry.offered(registry.list().into_iter().map(str::to_string).collect());
@@ -3222,7 +3203,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
         );
 
         assert!(
@@ -3242,11 +3222,8 @@ mod tests {
         config.runtime.tools.python_execute.runtime_path =
             Some("/definitely/missing/python".to_string());
 
-        let dispatcher = build_tool_dispatcher(
-            &config,
-            storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
-        );
+        let dispatcher =
+            build_tool_dispatcher(&config, storage as Arc<dyn swage_storage::store::Storage>);
 
         assert!(dispatcher.registry().get("python_execute").is_none());
     }
@@ -3262,11 +3239,8 @@ mod tests {
         config.runtime.tools.python_execute.runtime_path =
             Some("/definitely/missing/python".to_string());
 
-        let dispatcher = build_tool_dispatcher(
-            &config,
-            storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
-        );
+        let dispatcher =
+            build_tool_dispatcher(&config, storage as Arc<dyn swage_storage::store::Storage>);
 
         let tool = dispatcher
             .registry()
@@ -3292,7 +3266,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
         );
 
         assert!(
@@ -3308,7 +3281,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            Vec::new(),
         );
 
         assert!(
@@ -3355,15 +3327,15 @@ mod tests {
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
             false,
-            vec![
-                Arc::new(PluginTool("shell")) as Arc<dyn crate::tool::Tool>,
-                Arc::new(PluginTool("browser_click")),
-            ],
         );
 
-        let shell = dispatcher.registry().get("shell").expect("built-in shell");
+        let mut registry = dispatcher.registry().for_agent("gateway");
+        for name in ["shell", "browser_click"] {
+            assert!(registry.register(Arc::new(PluginTool(name))).is_err());
+        }
+        let shell = registry.get("shell").expect("built-in shell");
         assert_ne!(shell.description(), "A plugin's tool");
-        assert!(dispatcher.registry().get("browser_click").is_none());
+        assert!(registry.get("browser_click").is_none());
     }
 
     #[tokio::test]

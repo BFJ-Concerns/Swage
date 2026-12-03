@@ -17,6 +17,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod function;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
@@ -41,9 +42,12 @@ use swage_protocol::client::plugin::{
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
 use swage_storage::store::Storage;
+use swage_tool::registry::PLUGIN_SETTINGS;
 use uuid::Uuid;
 
+use crate::config_change::ConfigChangeCaller;
 use crate::state::AppState;
+#[cfg(test)]
 use crate::tool::Tool;
 
 /// The directory under the data root that holds installed packages, one
@@ -162,6 +166,14 @@ impl InstalledPlugin {
             Some(topic) if self.enabled_topics.contains(&topic) => true,
             Some(topic) if self.disabled_topics.contains(&topic) => false,
             _ => self.enabled_for_install,
+        }
+    }
+
+    fn eligible_execution(&self, topic_id: Option<Uuid>) -> Option<&Execution> {
+        if self.enabled_for(topic_id) {
+            self.execution.as_ref().ok()
+        } else {
+            None
         }
     }
 
@@ -302,6 +314,8 @@ pub struct PluginService {
     /// the copy, the load and the record are one decision, and two installs
     /// deciding together would each claim the other's revision.
     install_lock: tokio::sync::Mutex<()>,
+    function_selection: tokio::sync::Mutex<()>,
+    reply_binding_key: [u8; 32],
     /// Records every process start, stop and exit; flushed at shutdown.
     observer: Arc<process::AuditingObserver>,
 }
@@ -316,6 +330,8 @@ impl PluginService {
             storage,
             installed: RwLock::new(BTreeMap::new()),
             install_lock: tokio::sync::Mutex::new(()),
+            function_selection: tokio::sync::Mutex::new(()),
+            reply_binding_key: rand::random(),
             observer,
         }
     }
@@ -618,30 +634,7 @@ impl PluginService {
         }
         let next_revision = {
             let installed = self.read();
-            for tool in &package.manifest.provides.tools {
-                if reserved_tool_names.contains(&tool.name)
-                    || swage_tool::registry::is_built_in_name(&tool.name)
-                {
-                    return Err(PluginServiceError::Refused(format!(
-                        "tool '{}' is the name of a built-in tool; a plugin cannot provide it",
-                        tool.name
-                    )));
-                }
-                if let Some((other, _)) = installed.iter().find(|(other, plugin)| {
-                    **other != name
-                        && plugin
-                            .manifest
-                            .provides
-                            .tools
-                            .iter()
-                            .any(|provided| provided.name == tool.name)
-                }) {
-                    return Err(PluginServiceError::Refused(format!(
-                        "tool '{}' is already provided by plugin '{other}'",
-                        tool.name
-                    )));
-                }
-            }
+            function::validate_functions(&package.manifest, &installed, reserved_tool_names)?;
             installed
                 .get(&name)
                 .and_then(|plugin| {
@@ -808,22 +801,46 @@ impl PluginService {
 
     /// The values of `name`'s settings section `section` as its serving
     /// revision reads them.
-    pub fn settings_section_values(
+    pub async fn settings_section_values(
         &self,
         name: &str,
         section: &str,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
-        let installed = self.read();
-        let plugin = installed
-            .get(name)
-            .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-        let declared = plugin
-            .settings_section(section)
-            .ok_or_else(|| undeclared_section(name, section))?;
-        Ok(PluginSettingsSectionValues {
-            revision: plugin.active.revision,
-            values: declared.resolved_values(plugin.saved_settings.get(section)),
-        })
+        let values = {
+            let installed = self.read();
+            let plugin = installed
+                .get(name)
+                .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
+            PluginSettingsSectionValues {
+                revision: plugin.active.revision,
+                values: declared.resolved_values(plugin.saved_settings.get(section)),
+            }
+        };
+        self.settings_without_secrets(&values.values).await?;
+        Ok(values)
+    }
+
+    /// Refuse registered secret material before returning or storing ordinary
+    /// settings. Never echo the rejected material or substitute a value the
+    /// plugin would then read as its setting.
+    async fn settings_without_secrets(
+        &self,
+        values: &BTreeMap<String, PluginSettingValue>,
+    ) -> Result<serde_json::Value, PluginServiceError> {
+        let manager = crate::secret::SecretManager::new(Arc::clone(&self.storage));
+        let secrets = crate::turn::registered_secret_values(&manager).await?;
+        let document = serde_json::json!(values);
+        if !secrets.is_empty()
+            && swage_core::secret_masking::mask_record_text(&mut document.to_string(), &secrets)
+        {
+            return Err(PluginServiceError::Refused(
+                "Plugin settings contain registered secret material. Keep credentials in the secret store.".into(),
+            ));
+        }
+        Ok(document)
     }
 
     /// Save the complete values of `name`'s settings section `section`, as
@@ -836,23 +853,25 @@ impl PluginService {
         name: &str,
         section: &str,
         values: PluginSettingsSectionValues,
+        caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         // One save at a time, so the revision checked is the one recorded.
         let _saving = self.install_lock.lock().await;
+        let stored = self.settings_without_secrets(&values.values).await?;
         let prior = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            let declared = plugin
-                .settings_section(section)
-                .ok_or_else(|| undeclared_section(name, section))?;
             if values.revision != plugin.active.revision {
                 return Err(PluginServiceError::Stale(format!(
                     "plugin '{name}' is now at revision {}; these settings were edited for revision {}. Reload them and save again",
                     plugin.active.revision, values.revision
                 )));
             }
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
             declared
                 .validate_values(&values.values)
                 .map_err(PluginServiceError::Refused)?;
@@ -864,8 +883,6 @@ impl PluginService {
             )
         };
         let (declared, had_saved, prior_values) = prior;
-        let stored = serde_json::to_value(&values.values)
-            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         self.storage
             .save_plugin_settings(name, section, values.revision, stored)
             .await?;
@@ -875,15 +892,16 @@ impl PluginService {
                 .insert(section.to_owned(), values.values.clone());
             plugin.publish_settings();
         }
+        let (source, session_id) = caller.audit_fields();
         let summary = format!("Saved {} settings of plugin {name}", declared.label);
         crate::config_change::record_config_change_in(
             self.storage.as_ref(),
             crate::config_change::ConfigChange {
-                entity_kind: "plugin_settings",
+                entity_kind: PLUGIN_SETTINGS,
                 entity_id: &format!("{name}/{section}"),
                 action: "save_plugin_settings",
-                source: "operator_http",
-                session_id: None,
+                source,
+                session_id,
                 summary: &summary,
                 prior_state: Some(settings_state(
                     values.revision,
@@ -919,6 +937,12 @@ impl PluginService {
         let plugin = installed
             .get(name)
             .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+        let shared_location = function::FunctionKind::ReplyControl.location(control);
+        if plugin.manifest.variant_of.as_deref() == Some(shared_location.as_str()) {
+            return Err(PluginServiceError::Refused(format!(
+                "Use the offered control '{control}' in this conversation"
+            )));
+        }
         if !plugin.enabled_for(topic_id) {
             return Err(PluginServiceError::Refused(format!(
                 "plugin '{name}' is not enabled for this conversation's topic"
@@ -975,10 +999,8 @@ impl PluginService {
         self.read().get(name).map(InstalledPlugin::summary)
     }
 
-    /// The tools every serving plugin provides, for the dispatcher's
-    /// registry. Enablement does not apply here: a scope that does not
-    /// enable a plugin withholds its tools at the turn
-    /// ([`Self::withheld_tool_names`]).
+    /// Direct tool instances for isolated plugin host tests.
+    #[cfg(test)]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.read()
             .values()
@@ -1007,23 +1029,6 @@ impl PluginService {
             .collect()
     }
 
-    /// The plugin tools a session in `topic_id` (none: the general scope)
-    /// must not see: every tool of a plugin the scope does not enable.
-    pub fn withheld_tool_names(&self, topic_id: Option<Uuid>) -> Vec<String> {
-        self.read()
-            .values()
-            .filter(|plugin| !plugin.enabled_for(topic_id))
-            .flat_map(|plugin| {
-                plugin
-                    .manifest
-                    .provides
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.clone())
-            })
-            .collect()
-    }
-
     /// Whether `plugin` is installed, serving, and provides the slot `slot`.
     pub fn provides_slot(&self, plugin: &str, slot: &str) -> bool {
         self.read().get(plugin).is_some_and(|installed| {
@@ -1037,34 +1042,15 @@ impl PluginService {
         })
     }
 
-    /// The mode `plugin` declares for its hook at `point`, when it is
-    /// installed, serving, and attaches one there.
-    pub fn hook_mode(&self, plugin: &str, point: &str) -> Option<String> {
-        self.read().get(plugin).and_then(|installed| {
-            if installed.execution.is_err() {
-                return None;
-            }
-            installed
-                .manifest
-                .provides
-                .hooks
-                .iter()
-                .find(|declared| declared.point == point)
-                .map(|declared| declared.mode.clone())
-        })
-    }
-
     /// How `plugin` runs for a session in `topic_id` (none: the general
     /// scope), when it is installed, serving, and enabled for that scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
     pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<Execution> {
-        self.read().get(plugin).and_then(|installed| {
-            if !installed.enabled_for(topic_id) {
-                return None;
-            }
-            installed.execution.as_ref().ok().cloned()
-        })
+        self.read()
+            .get(plugin)?
+            .eligible_execution(topic_id)
+            .cloned()
     }
 
     /// Whether `tool_name` is provided by an installed plugin.
@@ -1160,22 +1146,8 @@ pub(crate) fn built_in_tool_names(state: &AppState) -> Vec<String> {
         .registry()
         .list()
         .into_iter()
-        .filter(|name| !state.plugins.provides_tool(name))
         .map(str::to_owned)
         .collect()
-}
-
-/// Rebuild the live tool dispatcher so the plugins' current tools are in
-/// it: after an install, and after any change that adds or removes a
-/// plugin tool. Enablement needs no rebuild — it is read at each turn.
-pub(crate) fn refresh_tool_dispatcher(state: &AppState) {
-    let config = state.active_config();
-    let dispatcher = crate::startup::build_tool_dispatcher(
-        &config,
-        state.storage.clone(),
-        state.plugins.tools(),
-    );
-    state.replace_tool_dispatcher(dispatcher);
 }
 
 #[cfg(test)]
@@ -1271,7 +1243,10 @@ mod tests {
         std::fs::write(source.join("plugin.js"), "").unwrap();
         service.install(&source, &[], None).await.expect("installs");
 
-        let read = service.settings_section_values("tuned", "main").unwrap();
+        let read = service
+            .settings_section_values("tuned", "main")
+            .await
+            .unwrap();
         assert_eq!(read.revision, 1);
         assert_eq!(read.values["path"], Value::Text("a.md".into()));
         assert_eq!(read.values["loud"], Value::Boolean(false));
@@ -1287,6 +1262,7 @@ mod tests {
                     revision: 1,
                     values: values(Value::Integer(3), Value::Boolean(true)),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect_err("a value of the wrong type is refused");
@@ -1299,6 +1275,7 @@ mod tests {
                     revision: 1,
                     values: BTreeMap::from([("loud".to_owned(), Value::Boolean(true))]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect_err("a section is saved whole");
@@ -1312,15 +1289,18 @@ mod tests {
                         revision: 2,
                         values: values(Value::Text("b.md".into()), Value::Boolean(true))
                     },
+                    ConfigChangeCaller::OPERATOR_HTTP,
                 )
                 .await,
             Err(PluginServiceError::Stale(_))
         ));
         assert!(matches!(
-            service.settings_section_values("tuned", "other"),
+            service.settings_section_values("tuned", "other").await,
             Err(PluginServiceError::Refused(_))
         ));
 
+        let session = session_in_a_topic(&storage).await;
+        let context = swage_tool::context::MockToolContext::new("gateway", session.to_string());
         service
             .save_settings_section(
                 "tuned",
@@ -1329,9 +1309,18 @@ mod tests {
                     revision: 1,
                     values: values(Value::Text("b.md".into()), Value::Boolean(true)),
                 },
+                ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, &context).unwrap(),
             )
             .await
             .expect("saves");
+        let events = storage.list_audit_events_by_session(session).await.unwrap();
+        let [change] = events.as_slice() else {
+            panic!("expected one settings change in the calling session");
+        };
+        assert_eq!(change.event_kind, "configuration_change");
+        assert_eq!(change.entity_kind, PLUGIN_SETTINGS);
+        assert_eq!(change.entity_id, "tuned/main");
+        assert_eq!(change.metadata["source"], PLUGIN_SETTINGS);
 
         // Revision 2 turns `loud` into a number and adds a field: the saved
         // path stands, the rest read their new defaults — after a reload too.
@@ -1356,7 +1345,10 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         reloaded.load().await.unwrap();
-        let read = reloaded.settings_section_values("tuned", "main").unwrap();
+        let read = reloaded
+            .settings_section_values("tuned", "main")
+            .await
+            .unwrap();
         assert_eq!(read.revision, 2);
         assert_eq!(read.values["path"], Value::Text("b.md".into()));
         assert_eq!(read.values["loud"], Value::Integer(2));
@@ -1548,7 +1540,7 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "echo");
         assert!(service.provides_tool("echo"));
-        assert_eq!(service.withheld_tool_names(None), vec!["echo"]);
+        assert!(service.scoped_functions(None).functions().next().is_none());
 
         let events = storage.list_audit_events_by_session(session).await.unwrap();
         assert_eq!(events.len(), 1);
@@ -1647,23 +1639,56 @@ mod tests {
             .await
             .expect("enables for the topic");
         assert_eq!(summary.enabled_topics, vec![topic]);
-        assert!(service.withheld_tool_names(Some(topic)).is_empty());
-        assert_eq!(service.withheld_tool_names(Some(other)), vec!["echo"]);
-        assert_eq!(service.withheld_tool_names(None), vec!["echo"]);
+        assert_eq!(
+            service
+                .scoped_functions(Some(topic))
+                .functions()
+                .next()
+                .map(|f| f.name.as_str()),
+            Some("echo")
+        );
+        assert!(
+            service
+                .scoped_functions(Some(other))
+                .functions()
+                .next()
+                .is_none()
+        );
+        assert!(service.scoped_functions(None).functions().next().is_none());
 
         service
             .set_enablement("echo", None, true, None)
             .await
             .unwrap();
-        assert!(service.withheld_tool_names(Some(other)).is_empty());
-        assert!(service.withheld_tool_names(None).is_empty());
+        assert_eq!(
+            service
+                .scoped_functions(Some(other))
+                .functions()
+                .next()
+                .map(|f| f.name.as_str()),
+            Some("echo")
+        );
+        assert_eq!(
+            service
+                .scoped_functions(None)
+                .functions()
+                .next()
+                .map(|f| f.name.as_str()),
+            Some("echo")
+        );
 
         let summary = service
             .set_enablement("echo", Some(other), false, None)
             .await
             .expect("a topic opts out over the install");
         assert_eq!(summary.disabled_topics, vec![other]);
-        assert_eq!(service.withheld_tool_names(Some(other)), vec!["echo"]);
+        assert!(
+            service
+                .scoped_functions(Some(other))
+                .functions()
+                .next()
+                .is_none()
+        );
 
         let kinds: Vec<String> = storage
             .list_audit_events()

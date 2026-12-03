@@ -2766,7 +2766,7 @@ impl Agent {
                         }
                         // A retry layer folds this into its attempt; reached
                         // here, it belongs to the attempt still open.
-                        Some(StreamChunk::ProviderRequestSent { request }) => {
+                        Some(StreamChunk::ProviderRequestSent { request, .. }) => {
                             if let Some(record) = active_attempt.as_mut() {
                                 record.request = Some(request);
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });

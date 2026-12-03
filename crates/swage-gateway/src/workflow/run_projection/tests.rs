@@ -1,20 +1,26 @@
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::{
+    body::{Body, to_bytes},
+    extract::State,
+    http::{Request, StatusCode},
+};
 use serde_json::Value;
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget,
-    WorkflowJournalEntryKind, WorkflowJournalResult,
+    WorkflowJournalEntryKind, WorkflowJournalResult, WorkflowRunListResponse,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SqliteStorage, Storage,
     TopicStore, WorkflowStore,
 };
 use swage_workflow::journal_args_hash;
+use tower::ServiceExt;
 
-use super::{WorkflowRunListQuery, get_run, list_runs};
+use super::get_run;
 
 use crate::error::{Json, Path};
+use crate::server::build_router;
 use crate::state::AppState;
 use crate::workflow::start::{source_hash, start_inline_run, start_saved_run};
 use crate::workflow::test_support::{scripted_state, wait_for_terminal, workflow_test_state};
@@ -78,15 +84,22 @@ async fn workflow_run_task_identity_is_persisted_and_filters_the_listing() {
     assert_eq!(stored.task.as_deref(), Some("run-task-identity"));
     assert_eq!(without_task.task, None);
 
-    let Json(list) = list_runs(
-        State(state),
-        Path(topic.id),
-        Query(WorkflowRunListQuery {
-            task: Some("run-task-identity".into()),
-        }),
-    )
-    .await
-    .expect("list task runs");
+    let router = build_router(state);
+    let list_path = format!("/api/topics/{}/workflow-runs", topic.id);
+    let read_runs = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("list workflow runs");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<WorkflowRunListResponse>(&body).expect("decode workflow runs")
+        }
+    };
+    let list = read_runs(format!("{list_path}?task=run-task-identity")).await;
+    assert_eq!(read_runs(list_path).await.runs.len(), 3);
     assert_eq!(list.runs.len(), 2);
     assert!(list.runs.iter().any(|run| run.id == saved.id));
     assert!(list.runs.iter().any(|run| run.id == inline.id));
