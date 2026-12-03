@@ -194,24 +194,20 @@ impl<Network> RegisteredView<Network> {
         }
         let plan = plan_direct(&direct, &exports.registered)?;
         let runtime_paths = runtime_entries(runtime)?;
-        let direct_paths = plan.iter().map(|(_, path, _)| Ok((path.as_path(), false)));
+        let direct_paths = plan.iter().map(|(_, path, _)| Ok(path.as_path()));
         let managed_paths = mediated.keys().map(|index| {
-            worker_relative(&exports.managed[*index].visible).map(|path| (path, true))
+            let path = worker_relative(&exports.managed[*index].visible)?;
+            validate_managed_mount_destination(path)?;
+            if plan
+                .iter()
+                .any(|(_, other, _)| path.starts_with(other) || other.starts_with(path))
+            {
+                return Err(refused("a direct grant overlaps a managed export"));
+            }
+            Ok(path)
         });
         for path in direct_paths.chain(managed_paths) {
-            let (path, managed) = path?;
-            if managed && (path.starts_with("tmp") || path.starts_with("run")) {
-                // A managed mount can occupy a protected child of the
-                // runtime directory. It cannot replace worker control paths.
-                if matches!(path.to_str(), Some("tmp" | "run"))
-                    || path.starts_with("run/swage")
-                    || path.starts_with("run/swage-launch")
-                {
-                    return Err(refused("a managed export overlaps worker control paths"));
-                }
-            } else {
-                validate_mount_destination(path)?;
-            }
+            let path = path?;
             if runtime_paths.iter().any(|entry| {
                 path.components()
                     .next()
@@ -222,16 +218,6 @@ impl<Network> RegisteredView<Network> {
                 ));
             }
         }
-        for index in mediated.keys() {
-            let path = worker_relative(&exports.managed[*index].visible)?;
-            if plan
-                .iter()
-                .any(|(_, other, _)| path.starts_with(other) || other.starts_with(path))
-            {
-                return Err(refused("a direct grant overlaps a managed export"));
-            }
-        }
-
         let parent = directory.parent().expect("placement parent");
         let parent_metadata = fs::symlink_metadata(parent)?;
         if !parent_metadata.is_dir()
@@ -498,6 +484,7 @@ fn plan_direct(
     let mut grants = BTreeMap::<PathBuf, (File, LocationAccess, u64)>::new();
     for grant in requested {
         let path = worker_relative(&grant.path)?;
+        validate_mount_destination(path)?;
         let export = exports
             .iter()
             .filter(|export| grant.path.starts_with(&export.visible))
@@ -563,7 +550,6 @@ fn validate_grants(request: &PlacementRequest) -> io::Result<()> {
     let mut grants = BTreeMap::new();
     for grant in &request.grants {
         let path = worker_relative(&grant.path)?;
-        validate_mount_destination(path)?;
         if grants.insert(path, grant.access).is_some() {
             return Err(refused("the placement repeats a location grant"));
         }
@@ -585,6 +571,22 @@ fn validate_grants(request: &PlacementRequest) -> io::Result<()> {
                 "the tool output directory requires a writable grant",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_managed_mount_destination(path: &Path) -> io::Result<()> {
+    if !path.starts_with("tmp") && !path.starts_with("run") {
+        return validate_mount_destination(path);
+    }
+    // The managed filesystem may occupy a child of these directories.
+    // The worker's runtime directories and control mounts stay reserved.
+    if path == Path::new("tmp")
+        || path == Path::new("run")
+        || path.starts_with("run/swage")
+        || path.starts_with("run/swage-launch")
+    {
+        return Err(refused("a managed export overlaps worker control paths"));
     }
     Ok(())
 }
@@ -865,6 +867,33 @@ mod tests {
             scratch.metadata().unwrap().ino()
         );
         assert_eq!(plan[0].1, scratch.strip_prefix("/").unwrap());
+    }
+
+    #[test]
+    fn managed_runtime_grants_preserve_worker_control_mounts() {
+        for path in ["/run/user/1000/sw.fixture/data", "/tmp/sw.fixture/data"] {
+            let root = Path::new(path);
+            let work = root.join("scratch/session");
+            let mut request = request(&work, vec![grant(&work, LocationAccess::Write)]);
+            request.settings.tool_output_directory = Some(work.join("output"));
+            validate_grants(&request).unwrap();
+            validate_managed_mount_destination(worker_relative(root).unwrap()).unwrap();
+            let error = plan_direct(&request.grants, &[]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "a requested grant overlaps a reserved worker location"
+            );
+        }
+
+        for reserved in [
+            "run",
+            "tmp",
+            "run/swage",
+            "run/swage-launch/task",
+            "proc/task",
+        ] {
+            assert!(validate_managed_mount_destination(Path::new(reserved)).is_err());
+        }
     }
 
     #[test]

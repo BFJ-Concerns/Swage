@@ -260,6 +260,10 @@ pub async fn supervisor(arguments: &[String]) -> io::Result<()> {
     if current_uid() != 0 || uid == 0 || uid == TOOL_ID || gid == 0 || gid == TOOL_ID {
         return Err(io::Error::other("isolated worker identities are invalid"));
     }
+    // SAFETY: this dedicated supervisor sets the mask before creating any
+    // cross-identity mount paths. Private directories and sockets set their
+    // own restricted modes.
+    unsafe { libc::umask(0o022) };
     // SAFETY: this dedicated process drops supplementary groups before
     // starting the gateway or any tool placement.
     if unsafe { libc::setgroups(0, std::ptr::null()) } == -1 {
@@ -645,7 +649,7 @@ fn stage_runtime(runtime: &Path) -> io::Result<()> {
         }
     }
     let mut script = include_str!("../../../swage-sandbox/systemd/provision.py").to_owned();
-    script.push_str("\nimport sys\nbinary, runtime = map(Path, sys.argv[1:])\nprovision_runtime(binary, None, lambda path: None, runtime, 'nameserver 10.0.2.3\\n')\nshutil.copyfile(binary, runtime / 'usr/bin/swage')\n(runtime / 'usr/bin/swage').chmod(0o555)\n");
+    script.push_str("\nimport sys\nos.umask(0o022)\nbinary, runtime = map(Path, sys.argv[1:])\nprovision_runtime(binary, None, lambda path: None, runtime, 'nameserver 10.0.2.3\\n')\nshutil.copyfile(binary, runtime / 'usr/bin/swage')\n(runtime / 'usr/bin/swage').chmod(0o555)\n");
     checked(
         HostCommand::new("/usr/bin/python3")
             .args(["-I", "-c", &script])
