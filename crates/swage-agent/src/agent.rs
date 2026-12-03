@@ -1651,10 +1651,10 @@ impl TurnApprovalScope {
 
     /// A review gate on a call the session is already granted (an approval
     /// requirement, a hook's request) is passed without a prompt where the
-    /// call is already allowed, and in an unattended turn: nobody is
-    /// watching one, and a granted call runs unreviewed there.
+    /// call is already allowed, when nobody is attending, or when the
+    /// preset permits observations without questions.
     fn passes_review(&self, asked: &QuestionSubject) -> bool {
-        self.unattended || self.allows(asked)
+        self.refuses_reach || self.unattended || self.allows(asked)
     }
 
     /// A request beyond the session's grants in an unattended turn has no
