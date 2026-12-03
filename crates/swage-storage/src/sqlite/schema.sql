@@ -438,6 +438,8 @@ CREATE INDEX idx_approval_requests_state    ON approval_requests(state);
 
 CREATE TABLE agent_messages (
     id                  TEXT PRIMARY KEY,
+    topic_id            TEXT,
+    expires_at_ms       INTEGER NOT NULL,
     sender_agent_id     TEXT NOT NULL,
     recipient_agent_id  TEXT NOT NULL,
     kind                TEXT NOT NULL,
@@ -448,6 +450,9 @@ CREATE TABLE agent_messages (
     created_at          TEXT NOT NULL,
     delivered_at        TEXT
 );
+
+CREATE INDEX idx_agent_messages_pending_deadline
+        ON agent_messages(expires_at_ms) WHERE status = 'pending';
 
 CREATE INDEX idx_agent_messages_recipient_status
         ON agent_messages(recipient_agent_id, status);

@@ -431,7 +431,6 @@ pub struct ApprovalRecoveryCounts {
 /// `list_all_pending` or `cleanup_orphaned_approvals` query fails.
 pub async fn recover_expired_approvals(
     storage: &dyn Storage,
-    message_ttl: std::time::Duration,
 ) -> Result<ApprovalRecoveryCounts, StorageError> {
     let mut counts = ApprovalRecoveryCounts::default();
 
@@ -501,7 +500,7 @@ pub async fn recover_expired_approvals(
     counts.orphaned_cleaned = storage.cleanup_orphaned_approvals().await?;
 
     // Expire stale agent messages that outlived their TTL during downtime.
-    match storage.expire_stale_messages(message_ttl).await {
+    match storage.expire_due_messages().await {
         Ok(0) => {}
         Ok(n) => {
             info!(
@@ -2458,7 +2457,7 @@ mod tests {
         )
         .await;
 
-        let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+        let counts = recover_expired_approvals(&*storage)
             .await
             .expect("recovery should not fail");
 
@@ -2494,7 +2493,7 @@ mod tests {
         )
         .await;
 
-        let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+        let counts = recover_expired_approvals(&*storage)
             .await
             .expect("recovery should not fail");
 
@@ -2529,7 +2528,7 @@ mod tests {
             )
             .await;
 
-            let counts = recover_expired_approvals(&*storage, swage_agent::DEFAULT_MESSAGE_TTL)
+            let counts = recover_expired_approvals(&*storage)
                 .await
                 .expect("recovery should not fail");
 
@@ -2551,7 +2550,7 @@ mod tests {
     async fn no_pending_approvals_returns_zero_counts() {
         let storage = swage_storage::SqliteStorage::in_memory().unwrap();
 
-        let counts = recover_expired_approvals(&storage, swage_agent::DEFAULT_MESSAGE_TTL)
+        let counts = recover_expired_approvals(&storage)
             .await
             .expect("recovery on empty storage should not fail");
 
