@@ -1422,6 +1422,38 @@ fn degraded_reason(reason: String, masked_paths: &[PathBuf]) -> String {
     format!("{reason}; unmasked: {unmasked}")
 }
 
+/// Use the same registry when assembling the turn's context and when
+/// dispatching its own and nested calls.
+fn scoped_tool_registry(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    agent_id: &str,
+    topic_id: Option<Uuid>,
+) -> swage_tool::registry::ToolRegistry {
+    use crate::tool::web_search::WebSearchTool;
+
+    let mut withheld = state.plugins.withheld_tool_names(topic_id);
+    if !config.runtime.tools.python_execute.enabled {
+        withheld.push("python_execute".into());
+    }
+    let base = state.active_tool_dispatcher();
+    let registry = base.registry().for_agent(agent_id);
+    let search_registered = registry.get("web_search").is_some();
+    if search_registered {
+        withheld.push("web_search".into());
+    }
+    let mut registry = registry.withholding(&withheld);
+    if search_registered {
+        // The name was removed above and is reserved for this built-in.
+        registry
+            .register_builtin(Arc::new(WebSearchTool {
+                provider_config: config.runtime.tools.search.clone(),
+            }))
+            .expect("web search was removed from this registry");
+    }
+    registry
+}
+
 pub(crate) async fn build_gateway_dispatcher(
     state: &AppState,
     request: GatewayDispatcherRequest<'_>,
@@ -1446,20 +1478,13 @@ pub(crate) async fn build_gateway_dispatcher(
 
     let remembered_answers =
         crate::question::SessionAnswers::load(state, session_id, topic_id).await;
-    let startup_config = &state.config;
-    let permissions = build_permission_config(config, startup_config, &remembered_answers);
-
-    // A tool a platform agent holds is withheld from every other agent here,
-    // before permissions are consulted: no grant, not even `*`, offers it.
-    // A plugin's tools are withheld the same way from a scope that does not
-    // enable the plugin.
-    let base_dispatcher = state.active_tool_dispatcher();
-    let registry = Arc::new(
-        base_dispatcher
-            .registry()
-            .for_agent(&agent_config.agent_id)
-            .withholding(&state.plugins.withheld_tool_names(topic_id)),
-    );
+    let permissions = build_permission_config(config, &state.active_config(), &remembered_answers);
+    let registry = Arc::new(scoped_tool_registry(
+        state,
+        config,
+        &agent_config.agent_id,
+        topic_id,
+    ));
     let dispatcher = ToolDispatcher::new(
         Arc::clone(&registry),
         permissions.clone(),
@@ -1775,15 +1800,13 @@ pub(crate) async fn turn_offered_tools(
     config: &swage_config::ResolvedConfig,
     agent_config: &AgentConfig,
     session_metadata: Option<&serde_json::Value>,
+    topic_id: Option<Uuid>,
     remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
 
-    let registry = state
-        .active_tool_dispatcher()
-        .registry()
-        .for_agent(&agent_config.agent_id);
-    let permissions = build_permission_config(config, &state.config, remembered_answers);
+    let registry = scoped_tool_registry(state, config, &agent_config.agent_id, topic_id);
+    let permissions = build_permission_config(config, &state.active_config(), remembered_answers);
     let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
     let device = crate::device::resolve_device(state, session_metadata).await;
     let filter = build_gateway_advertisement_filter(device.as_ref(), agent_config);
@@ -1889,6 +1912,117 @@ async fn complete_for_sandbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topics_tool_settings_reach_the_dispatcher() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use swage_config::SearchProviderConfig;
+        use swage_core::ScopeLocation;
+        use swage_protocol::client::settings::SearchBackend;
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let (mut state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+            Vec::new(),
+            storage.clone(),
+            Some(root.path().to_owned()),
+        )
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let search_result = |title: &'static str| async move {
+            Json(json!({"results": [{"title": title, "url": "https://result.invalid"}]}))
+        };
+        let app = Router::new()
+            .route(
+                "/install/search",
+                get(move || search_result("install backend")),
+            )
+            .route("/topic/search", get(move || search_result("topic backend")));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        state.config.runtime.tools.permissions.deny = vec!["file_read".into()];
+        let mut running = state.active_config();
+        running.sandbox.enabled = false;
+        running.runtime.tools.permissions.allow = vec!["*".into()];
+        running.runtime.tools.permissions.require_approval.clear();
+        running.runtime.tools.permissions.deny = vec!["file_write".into()];
+        running.runtime.tools.python_execute.require_sandbox = false;
+        running.runtime.tools.search = Some(SearchProviderConfig {
+            provider_type: SearchBackend::SearxNg,
+            base_url: format!("{endpoint}/install"),
+        });
+        let dispatcher =
+            crate::startup::build_tool_dispatcher_with_browser(&running, storage, None, vec![]);
+        state.replace_runtime(running, state.active_provider(), dispatcher);
+        assert!(
+            state
+                .active_tool_dispatcher()
+                .registry()
+                .get("python_execute")
+                .is_some()
+        );
+
+        let scope = ScopeLocation::topic("tools");
+        let topic_path = scope.data_dir(root.path());
+        std::fs::create_dir_all(&topic_path).unwrap();
+        std::fs::write(
+            topic_path.join("config.toml"),
+            format!("[tools]\ndeny = []\n[tools.search]\nbase_url = \"{endpoint}/topic\"\n[tools.python_execute]\nenabled = false\n"),
+        )
+        .unwrap();
+        let effective = super::super::load_session_config(&state, &scope, "gateway").unwrap();
+        let agent_config =
+            AgentConfig::new("gateway").with_workspace(root.path(), vec![root.path().to_owned()]);
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let build = build_gateway_dispatcher(
+            &state,
+            GatewayDispatcherRequest {
+                config: &effective,
+                agent_config: &agent_config,
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                ws_tx,
+                session_id: Some(session_id),
+                turn_id: Some(Uuid::new_v4()),
+                call_hook: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ctx = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let result = build
+            .dispatcher
+            .dispatch("web_search", json!({"query": "scope"}), &ctx, "gateway")
+            .await
+            .unwrap();
+        server.abort();
+        let reached_topic = result.result["output"]
+            .as_str()
+            .unwrap()
+            .contains("topic backend");
+        let offered = build.dispatcher.offered_tools();
+        let execution = build
+            .dispatcher
+            .dispatch(
+                "python_execute",
+                json!({"code": "print(1)"}),
+                &ctx,
+                "gateway",
+            )
+            .await;
+        let python_withheld = matches!(execution, Err(swage_core::ToolError::NotFound { .. }));
+        assert!(
+            reached_topic
+                && !offered.contains("python_execute")
+                && python_withheld
+                && offered.contains("file_read")
+                && !offered.contains("file_write"),
+            "topic search: {reached_topic}, offered: {offered:?}, Python withheld: {python_withheld}"
+        );
+    }
 
     /// Answers a plain completion with text and a tool completion with a
     /// call, each naming a different serving model.

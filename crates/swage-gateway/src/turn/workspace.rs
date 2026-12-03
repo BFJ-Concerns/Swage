@@ -347,13 +347,13 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
 /// its calls run without a question.
 pub(super) fn build_permission_config(
     config: &swage_config::ResolvedConfig,
-    startup_config: &swage_config::ResolvedConfig,
+    install_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
 ) -> PermissionConfig {
     // Top-level escape hatch: when permissions are disabled at the gateway,
     // hand the dispatcher a fully open config. The framework remains intact
     // so flipping the flag back restores normal enforcement.
-    if config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions {
+    if config.dangerously_skip_permissions || install_config.dangerously_skip_permissions {
         return PermissionConfig {
             allow: vec!["*".into()],
             deny: Vec::new(),
@@ -363,7 +363,7 @@ pub(super) fn build_permission_config(
     }
 
     let mut deny = config.runtime.tools.permissions.deny.clone();
-    for entry in &startup_config.runtime.tools.permissions.deny {
+    for entry in &install_config.runtime.tools.permissions.deny {
         if !deny.contains(entry) {
             deny.push(entry.clone());
         }

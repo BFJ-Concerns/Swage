@@ -10102,7 +10102,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         )];
     let no_answers = crate::question::SessionAnswers::default();
     assert!(
-        turn_offered_tools(&state, &gated, &agent_config, None, &no_answers)
+        turn_offered_tools(&state, &gated, &agent_config, None, None, &no_answers)
             .await
             .is_offered(MEMORY_READ_TOOL),
         "the agent runtime offers a gated tool and pauses for the approval"
@@ -10111,7 +10111,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     let mut codex = codex_turn_config();
     codex.runtime.tools.permissions = gated.runtime.tools.permissions.clone();
     assert!(
-        !turn_offered_tools(&state, &codex, &agent_config, None, &no_answers)
+        !turn_offered_tools(&state, &codex, &agent_config, None, None, &no_answers)
             .await
             .is_offered(MEMORY_READ_TOOL),
         "the Codex runtime withholds a gated tool"
@@ -10129,7 +10129,7 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         },
     );
     assert!(
-        turn_offered_tools(&state, &codex, &agent_config, None, &allowed)
+        turn_offered_tools(&state, &codex, &agent_config, None, None, &allowed)
             .await
             .is_offered(MEMORY_READ_TOOL),
         "a remembered answer lifts the gate and the Codex runtime offers the tool"

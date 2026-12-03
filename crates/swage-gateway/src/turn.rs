@@ -660,6 +660,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         &config,
         &agent_config,
         session.metadata.as_ref(),
+        Some(topic_id),
         &remembered_answers,
     )
     .await;
