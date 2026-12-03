@@ -1382,7 +1382,20 @@ timeout_policy = "reject"
     fn a_kind_s_timer_takes_what_it_leaves_out_from_every_kind_s() {
         use swage_core::ApprovalTimeoutPolicy;
         let cfg: HitlConfig = toml::from_str(
-            "timeout = 60\ntimeout_policy = \"interrupt\"\n[location]\ntimeout = 600\n[unsandboxed]\ntimeout_policy = \"reject\"\n[site]\ntimeout = 1\ntimeout_policy = \"reject\"\n",
+            r#"
+timeout = 60
+timeout_policy = "interrupt"
+
+[location]
+timeout = 600
+
+[unsandboxed]
+timeout_policy = "reject"
+
+["site"]
+timeout = 1
+timeout_policy = "reject"
+"#,
         )
         .unwrap();
         let timer = |kind| cfg.timer_for(kind).map(|t| (t.after.as_secs(), t.policy));
