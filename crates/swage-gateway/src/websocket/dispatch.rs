@@ -75,7 +75,6 @@ fn spawn_person_turn(
     thread_id: Option<Uuid>,
     input: turn::TurnInput,
     tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
 ) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -91,7 +90,14 @@ fn spawn_person_turn(
         let result = match must_queue {
             Ok(true) => Err(GatewayError::TurnInProgress { session_id }),
             Ok(false) => {
-                turn::process_person_turn(&state, session_id, thread_id, input, subscription).await
+                turn::process_person_turn(
+                    &state,
+                    session_id,
+                    thread_id,
+                    input,
+                    Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+                )
+                .await
             }
             Err(error) => {
                 crate::turn_queue::announce_turn_error(&state, session_id, None, &error).await;
@@ -264,7 +270,6 @@ pub(crate) async fn dispatch_client_message(
                             turn::TurnInput::with_attachments(turn_content, attachments)
                                 .with_client_id(client_id),
                             tx.clone(),
-                            Arc::clone(&subscription),
                         );
                     } else {
                         // Unknown skill — pass the original message through unchanged.
@@ -275,7 +280,6 @@ pub(crate) async fn dispatch_client_message(
                             turn::TurnInput::with_attachments(content, attachments)
                                 .with_client_id(client_id),
                             tx.clone(),
-                            Arc::clone(&subscription),
                         );
                     }
                 }
@@ -288,7 +292,6 @@ pub(crate) async fn dispatch_client_message(
                         turn::TurnInput::with_attachments(content, attachments)
                             .with_client_id(client_id),
                         tx.clone(),
-                        Arc::clone(&subscription),
                     );
                 }
             }

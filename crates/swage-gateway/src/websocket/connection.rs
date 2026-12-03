@@ -155,6 +155,7 @@ async fn handle_connection(
         session_id,
         rx,
         bcast_rx,
+        Arc::clone(&subscription),
         Arc::clone(&state.storage) as Arc<dyn SecretStore>,
     ));
 
@@ -261,6 +262,7 @@ async fn forward_events<S>(
     session_id: Uuid,
     mut rx: mpsc::UnboundedReceiver<ServerEvent>,
     mut bcast_rx: broadcast::Receiver<ServerEvent>,
+    subscription: Arc<Mutex<SubscriptionState>>,
     store: Arc<dyn SecretStore>,
 ) where
     S: futures::Sink<Message> + Unpin,
@@ -272,7 +274,10 @@ async fn forward_events<S>(
             event = rx.recv() => {
                 match event {
                     None => break, // All senders dropped — turn and connection done.
-                    Some(event) => {
+                    Some(mut event) => {
+                        if !subscription.lock().await.prepare_for_delivery(&mut event) {
+                            continue;
+                        }
                         let is_shutdown = matches!(event, ServerEvent::Shutdown { .. });
                         let mut disconnected = false;
                         for event in held_back_stream(&mut streamed, event, &store.registered_secret_values()) {
@@ -429,6 +434,7 @@ mod tests {
             Uuid::new_v4(),
             receiver,
             broadcast,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
             store_masking(&[secret]),
         ));
         sender
@@ -475,6 +481,7 @@ mod tests {
             Uuid::new_v4(),
             receiver,
             broadcast,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
             store_masking(&["verifier-canary-7F29"]),
         ));
         for content in ["the key is verifier-canary-", "7F29 and verif"] {
@@ -561,6 +568,7 @@ mod tests {
                 session_id,
                 receiver,
                 broadcast,
+                Arc::new(Mutex::new(SubscriptionState::new(false))),
                 Arc::clone(&state.storage) as Arc<dyn SecretStore>,
             ));
             let mut events = Vec::new();
