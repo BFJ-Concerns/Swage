@@ -157,19 +157,20 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    let requests = provider
-        .compaction_requests
-        .lock()
-        .expect("compaction request lock");
-    assert_eq!(requests.len(), 1, "history should trigger one compaction");
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(|message| message.text_content().contains(focus)),
-        "the focus reaches the summarising request"
-    );
-    drop(requests);
+    {
+        let requests = provider
+            .compaction_requests
+            .lock()
+            .expect("compaction request lock");
+        assert_eq!(requests.len(), 1, "history should trigger one compaction");
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.text_content().contains(focus)),
+            "the focus reaches the summarising request"
+        );
+    }
 
     let context = reqwest::get(format!("{base_url}/api/turns/{turn_id}/context"))
         .await
@@ -920,5 +921,133 @@ async fn get_turn_context_returns_200_with_report() {
     assert_eq!(
         body["report"]["tool_scope"]["effective_root"],
         "/var/lib/swage/scratch/topics/example/sessions/example"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() {
+    use swage_core::{Effort, EffortControl, ResolvedEffort};
+    use swage_protocol::client::{
+        context::{AssemblyReport, TurnContextResponse},
+        provider_account::ProviderVisibleSummary,
+    };
+    use swage_storage::{
+        SqliteStorage,
+        model::{NewThread, NewTurn, TurnState},
+        store::{ContextSnapshotStore, SecretStore, ThreadStore},
+    };
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: "operator".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "operator".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    // The same text is public as a typed effort and private in prompt content.
+    storage
+        .registered_secret_values()
+        .replace(vec!["medium".to_owned()]);
+    let mut report = serde_json::to_value(AssemblyReport {
+        provider_visible: Some(ProviderVisibleSummary {
+            effort: Some(ResolvedEffort {
+                requested: Effort::Medium,
+                control: EffortControl::Level {
+                    level: Effort::Medium,
+                },
+                clamped_to: None,
+                note: Some("selected medium".into()),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    crate::turn::append_provider_visible_request(
+        &mut report,
+        1,
+        serde_json::json!({"prompt": "medium"}),
+    );
+    let event = swage_protocol::client::websocket::ServerEvent::ContextAssembled {
+        turn_id: turn.id,
+        report: serde_json::from_value(report.clone()).unwrap(),
+    };
+    let frame = crate::answer_masking::server_event_text(storage.as_ref(), event)
+        .await
+        .unwrap();
+    let frame: swage_protocol::client::websocket::ServerEvent =
+        serde_json::from_str(&frame).unwrap();
+    let swage_protocol::client::websocket::ServerEvent::ContextAssembled { report: live, .. } =
+        frame
+    else {
+        panic!("context event expected");
+    };
+    let visible = live.provider_visible.unwrap();
+    assert_eq!(visible.effort.unwrap().requested, Effort::Medium);
+    assert_eq!(visible.requests[0].request["prompt"], "[REDACTED_SECRET]");
+
+    storage
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+    let mut report =
+        serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+    crate::turn::append_provider_visible_reasoning(
+        &mut report,
+        1,
+        "thought about medium".into(),
+        None,
+    );
+    storage
+        .store_snapshot(turn.id, &report.to_string())
+        .await
+        .unwrap();
+
+    let router = build_router(AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    ));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/turns/{}/context", turn.id))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let context: TurnContextResponse = serde_json::from_value(body_json(response).await).unwrap();
+    let provider = context.report.provider_visible.unwrap();
+    let effort = provider.effort.unwrap();
+    assert_eq!(effort.requested, Effort::Medium);
+    assert_eq!(effort.note.as_deref(), Some("selected [REDACTED_SECRET]"));
+    assert_eq!(provider.requests[0].request["prompt"], "[REDACTED_SECRET]");
+    assert_eq!(
+        provider.reasoning[0].content,
+        "thought about [REDACTED_SECRET]"
     );
 }

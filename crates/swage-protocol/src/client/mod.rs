@@ -21,6 +21,7 @@ pub mod provider_signin;
 pub mod question;
 pub mod recovery;
 pub mod routes;
+pub mod runtime_settings;
 pub mod schedule;
 pub mod security_settings;
 pub mod settings;
@@ -93,6 +94,7 @@ pub struct ClientSurface {
     recent_sessions_query: conversation::RecentSessionsQuery,
     turn_list_query: turn::TurnListQuery,
     turn_list: turn::TurnListResponse,
+    translated_request: provider_account::TranslatedRequestEnvelope,
     conversation_list: conversation::ConversationListResponse,
     recent_sessions: conversation::RecentSessionsResponse,
     conversation_detail: conversation::ConversationDetail,

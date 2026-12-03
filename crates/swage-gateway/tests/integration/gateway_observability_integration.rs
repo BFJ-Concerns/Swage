@@ -266,23 +266,6 @@ async fn ws_send(sink: &mut WsSink, payload: Value) {
         .expect("ws send should succeed");
 }
 
-/// Read the next JSON text frame. Panics on close or error — use ws_recv_lenient
-/// when close frames are expected.
-#[allow(dead_code)]
-async fn ws_recv(stream: &mut WsStream) -> Value {
-    loop {
-        match stream.next().await {
-            Some(Ok(tungstenite::Message::Text(text))) => {
-                return serde_json::from_str(&text).expect("ws text should be valid JSON");
-            }
-            Some(Ok(tungstenite::Message::Close(_))) => panic!("WebSocket closed unexpectedly"),
-            Some(Err(e)) => panic!("WebSocket error: {e}"),
-            None => panic!("WebSocket stream ended unexpectedly"),
-            _ => continue,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Integration tests
 // ---------------------------------------------------------------------------

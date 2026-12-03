@@ -339,17 +339,33 @@
       "description": "Admission policy for image references submitted with a turn.",
       "properties": {
         "accepted_schemes": {
-          "description": "URI schemes accepted before checking the selected provider's capabilities.",
+          "default": [
+            "https",
+            "data"
+          ],
+          "description": "Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
           "items": {
+            "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$",
             "type": "string"
           },
-          "type": "array"
+          "minItems": 1,
+          "title": "Image reference schemes",
+          "type": "array",
+          "x-input-label": "Accepted image reference schemes",
+          "x-item-rule": "a letter followed by letters, digits, +, - or . (without a colon)",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
         "accepted_schemes"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "BackgroundJobResponse": {
       "properties": {
@@ -411,6 +427,65 @@
         "attempt_count",
         "created_at",
         "updated_at"
+      ],
+      "type": "object"
+    },
+    "BrowserScreenshotPolicy": {
+      "description": "Which browser actions keep a screenshot.",
+      "enum": [
+        "off",
+        "actions",
+        "all"
+      ],
+      "type": "string"
+    },
+    "BrowserToolConfig": {
+      "additionalProperties": false,
+      "description": "The gateway-hosted browser.",
+      "properties": {
+        "allow_hosts": {
+          "description": "Hosts the browser may reach beyond the defaults.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "binary_path": {
+          "description": "The browser executable. Unset, the gateway looks for one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_snapshot_bytes": {
+          "description": "Most bytes of a page snapshot returned to the model.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page_idle_secs": {
+          "description": "Seconds an idle page is kept open.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "process_idle_secs": {
+          "description": "Seconds an idle browser process is kept running.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "screenshots": {
+          "$ref": "#/$defs/BrowserScreenshotPolicy",
+          "description": "Which actions keep a screenshot."
+        }
+      },
+      "required": [
+        "page_idle_secs",
+        "process_idle_secs",
+        "max_snapshot_bytes",
+        "screenshots",
+        "allow_hosts"
       ],
       "type": "object"
     },
@@ -713,19 +788,47 @@
     },
     "CommunicationConfig": {
       "additionalProperties": false,
+      "description": "Messaging between agents: what a delegation carries and how long a\nmessage waits. It has no Settings control; the file sets it and a\ngeneral save carries it unchanged.",
       "properties": {
         "context_transfer": {
-          "$ref": "#/$defs/ContextTransferConfig"
+          "$ref": "#/$defs/ContextTransferConfig",
+          "default": {
+            "allowed_fields": [],
+            "mode": "none",
+            "summary_budget": null,
+            "targets": {}
+          },
+          "description": "Context transfer policy, with overrides for particular targets.",
+          "title": "Context transfer",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         },
         "expiry_interval_secs": {
+          "default": 60,
+          "description": "Seconds between checks for expired messages.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Message expiry check interval",
+          "type": "integer",
+          "x-settings-levels": [
+            "Global"
+          ]
         },
         "message_ttl_secs": {
+          "default": 86400,
+          "description": "Seconds a pending message survives before it expires.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Message lifetime",
+          "type": "integer",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
@@ -733,7 +836,9 @@
         "message_ttl_secs",
         "expiry_interval_secs"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "none",
+      "x-settings-save-route": "general"
     },
     "CompactionRecord": {
       "properties": {
@@ -866,8 +971,10 @@
     },
     "ContextConfig": {
       "additionalProperties": false,
+      "description": "How a turn's context is assembled and when it is compacted. A field\nwithout a label has no Settings control: the file sets it and a\ngeneral save carries it unchanged.",
       "properties": {
         "alternatives": {
+          "default": [],
           "description": "Named context assemblies registered as hidden alternatives to the\nconfigured default. Selection records the chosen name locally.",
           "items": {
             "type": "string"
@@ -875,14 +982,33 @@
           "type": "array"
         },
         "assembly": {
-          "type": "string"
+          "default": "default",
+          "description": "Name of the assembly that builds each turn's context; default is the built-in one.",
+          "minLength": 1,
+          "title": "Context assembly",
+          "type": "string",
+          "x-input-label": "Context assembly",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         },
         "budget": {
+          "default": null,
+          "description": "Most tokens a turn's context may hold. Leave empty to use the model's limit.",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
+          "title": "Context token budget",
           "type": [
             "integer",
             "null"
+          ],
+          "x-input-label": "Context token budget",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
           ]
         },
         "compaction_threshold": {
@@ -911,16 +1037,27 @@
           ]
         },
         "timeout": {
+          "default": 5,
+          "description": "Seconds context assembly may take before the turn stops waiting.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Context assembly timeout",
+          "type": "integer",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ],
+          "x-unit": "seconds"
         }
       },
       "required": [
         "assembly",
         "timeout"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "ContextProgramAccount": {
       "properties": {
@@ -945,17 +1082,21 @@
     },
     "ContextTransferConfig": {
       "additionalProperties": false,
+      "description": "How much of a delegating agent's context reaches the agent it\ndelegates to, with overrides for particular targets.",
       "properties": {
         "allowed_fields": {
+          "description": "For explicit transfer: which kinds of message are forwarded.",
           "items": {
             "$ref": "#/$defs/ContextTransferField"
           },
           "type": "array"
         },
         "mode": {
-          "$ref": "#/$defs/ContextTransferMode"
+          "$ref": "#/$defs/ContextTransferMode",
+          "description": "How much of the sender's context is forwarded: none, the message kinds in `allowed_fields`, or a summary."
         },
         "summary_budget": {
+          "description": "For summary transfer: the length the summary is asked to keep to,\nin tokens. The summariser is told it as a word count; nothing cuts\na summary that runs over.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -967,6 +1108,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/ContextTransferTargetConfig"
           },
+          "description": "Policies for particular target agents, by agent id.",
           "type": "object"
         }
       },
@@ -995,17 +1137,31 @@
     },
     "ContextTransferTargetConfig": {
       "additionalProperties": false,
+      "description": "The context transfer policy for one target agent. A field left out\nis taken from the policy for every target.",
       "properties": {
         "allowed_fields": {
+          "description": "For explicit transfer: which kinds of message reach this target.",
           "items": {
             "$ref": "#/$defs/ContextTransferField"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "mode": {
-          "$ref": "#/$defs/ContextTransferMode"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextTransferMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How much of the sender's context reaches this target."
         },
         "summary_budget": {
+          "description": "For summary transfer: the length the summary is asked to keep to, in tokens.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -1014,10 +1170,6 @@
           ]
         }
       },
-      "required": [
-        "mode",
-        "allowed_fields"
-      ],
       "type": "object"
     },
     "ConversationBranchListResponse": {
@@ -2506,6 +2658,7 @@
     },
     "HitlConfig": {
       "additionalProperties": false,
+      "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
       "properties": {
         "location": {
           "anyOf": [
@@ -2515,29 +2668,37 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "site": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/QuestionTimerConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          ],
+          "description": "The timer for a question about a location outside the granted ones."
         },
         "timeout": {
-          "description": "Seconds a question waits before `timeout_policy` is applied; absent,\nit waits until answered.",
+          "default": null,
+          "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
+          "title": "Approval timeout",
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ],
+          "x-unit": "seconds"
         },
         "timeout_policy": {
-          "$ref": "#/$defs/ApprovalTimeoutPolicy"
+          "$ref": "#/$defs/ApprovalTimeoutPolicy",
+          "default": "reject",
+          "description": "What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.",
+          "title": "Timeout policy",
+          "x-input-label": "Approval timeout policy",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         },
         "tool_call": {
           "anyOf": [
@@ -2548,7 +2709,7 @@
               "type": "null"
             }
           ],
-          "description": "One kind of question's timer, in place of the one above."
+          "description": "The timer for a question about a tool's call."
         },
         "unsandboxed": {
           "anyOf": [
@@ -2558,13 +2719,16 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "The timer for the question whether to run without the sandbox."
         }
       },
       "required": [
         "timeout_policy"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "HookAttachment": {
       "description": "A plugin's hook attached at a point.",
@@ -2718,14 +2882,22 @@
       "description": "The judging model: who answers for a request a session's grants do\nnot cover — alone in an unattended turn, and first in an attended one,\nwhere the person takes the cases it is not sure of.",
       "properties": {
         "model": {
-          "description": "The model catalogue key, or an alias, of the model that judges\nsuch requests. Empty means no judge, and an unattended request\nbeyond the session's grants then fails closed.",
-          "type": "string"
+          "default": "",
+          "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
+          "title": "Judge model",
+          "type": "string",
+          "x-input-label": "Judge model",
+          "x-settings-levels": [
+            "Global"
+          ]
         }
       },
       "required": [
         "model"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "KnowledgeSearchResponse": {
       "properties": {
@@ -3053,19 +3225,29 @@
     },
     "MemoryConfig": {
       "additionalProperties": false,
-      "description": "Memory curation: when the platform's curator reads an attended\nconversation into the operator's memory.",
+      "description": "Memory curation for attended conversations.",
       "properties": {
         "curator_idle_minutes": {
-          "description": "Minutes a conversation the operator is in must have been idle before\nthe curator passes over what was said since its last pass.",
+          "default": 10,
+          "description": "Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "maximum": 10080,
+          "minimum": 1,
+          "title": "Memory curation",
+          "type": "integer",
+          "x-input-label": "Curate memory after idle minutes",
+          "x-quantity": "Memory curation idle minutes",
+          "x-settings-levels": [
+            "Global"
+          ]
         }
       },
       "required": [
         "curator_idle_minutes"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "MemoryInstructionRequest": {
       "additionalProperties": false,
@@ -3418,14 +3600,30 @@
       "type": "object"
     },
     "ModelPricing": {
+      "additionalProperties": false,
+      "description": "What one model's tokens cost.",
       "properties": {
         "input_price_per_mtok": {
+          "default": 0,
+          "description": "Price of a million input tokens, in microcents.",
           "format": "int64",
-          "type": "integer"
+          "minimum": 0,
+          "title": "Input price per million tokens",
+          "type": "integer",
+          "x-settings-levels": [
+            "Global"
+          ]
         },
         "output_price_per_mtok": {
+          "default": 0,
+          "description": "Price of a million output tokens, in microcents.",
           "format": "int64",
-          "type": "integer"
+          "minimum": 0,
+          "title": "Output price per million tokens",
+          "type": "integer",
+          "x-settings-levels": [
+            "Global"
+          ]
         }
       },
       "required": [
@@ -3607,15 +3805,24 @@
     },
     "ObservabilityConfig": {
       "additionalProperties": false,
+      "description": "Live observability delivery. It has no Settings control; the file\nsets it and a general save carries it unchanged.",
       "properties": {
         "force_on": {
-          "type": "boolean"
+          "default": false,
+          "description": "Every connection receives every observability channel without subscribing.",
+          "title": "Observability for every connection",
+          "type": "boolean",
+          "x-settings-levels": [
+            "Global"
+          ]
         }
       },
       "required": [
         "force_on"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "none",
+      "x-settings-save-route": "general"
     },
     "OrientationCardResult": {
       "properties": {
@@ -4202,18 +4409,27 @@
     },
     "PricingConfig": {
       "additionalProperties": false,
+      "description": "Model prices, by model name, for the cost recorded with each call.\nIt has no Settings control; the file sets it and a general save\ncarries it unchanged.",
       "properties": {
         "models": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelPricing"
           },
-          "type": "object"
+          "default": {},
+          "description": "Prices by model name.",
+          "title": "Model prices",
+          "type": "object",
+          "x-settings-levels": [
+            "Global"
+          ]
         }
       },
       "required": [
         "models"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "none",
+      "x-settings-save-route": "general"
     },
     "PromoteMaterialRequest": {
       "properties": {
@@ -4399,6 +4615,17 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Counts reported for this attempt, including an attempt that failed\nbefore releasing output into the turn."
         }
       },
       "required": [
@@ -4767,40 +4994,49 @@
     },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
+      "description": "Child-process Python execution, shared by python-backed features.",
       "properties": {
         "enabled": {
+          "description": "Whether Python execution is offered at all.",
           "type": "boolean"
         },
         "idle_ttl_secs": {
+          "description": "Seconds an idle worker is kept.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "max_workers": {
+          "description": "Most workers at once. Unset, the machine's parallelism up to eight.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "runtime_path": {
+          "description": "An interpreter to use in place of the one the policy finds.",
           "type": [
             "string",
             "null"
           ]
         },
         "runtime_policy": {
-          "$ref": "#/$defs/PythonRuntimePolicy"
+          "$ref": "#/$defs/PythonRuntimePolicy",
+          "description": "Where the interpreter is found."
         },
         "startup_timeout_secs": {
+          "description": "Seconds a worker may take to start.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "timeout_secs": {
+          "description": "Seconds one execution may run.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "warm_target": {
+          "description": "Workers kept started and waiting.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -4818,6 +5054,7 @@
       "type": "object"
     },
     "PythonRuntimePolicy": {
+      "description": "Where Python-backed features find their interpreter.",
       "enum": [
         "bundled_then_system"
       ],
@@ -4898,15 +5135,24 @@
     },
     "QuestionTimerConfig": {
       "additionalProperties": false,
-      "description": "One kind of question's timer. A field left out is taken from the timer\nfor every kind.",
+      "description": "One kind of question's timer. A field left out is taken from the\ntimer for every kind.",
       "properties": {
         "timeout": {
+          "default": null,
+          "description": "Seconds this kind of question waits before its policy applies.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
+          "title": "Timeout",
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ],
+          "x-unit": "seconds"
         },
         "timeout_policy": {
           "anyOf": [
@@ -4916,6 +5162,14 @@
             {
               "type": "null"
             }
+          ],
+          "default": null,
+          "description": "What a timer that runs out does to the turn, for this kind.",
+          "title": "Timeout policy",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
           ]
         }
       },
@@ -5873,21 +6127,10 @@
           ],
           "default": null
         },
-        "tool_permissions": {
+        "tools": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ToolGrantSettings"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "tool_runtime": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ToolRuntimeSettings"
+              "$ref": "#/$defs/ToolConfigUpdate"
             },
             {
               "type": "null"
@@ -6340,12 +6583,25 @@
     },
     "SearchProviderConfig": {
       "additionalProperties": false,
+      "description": "The web search backend. Unset, web search is off.",
       "properties": {
         "base_url": {
+          "description": "The backend's endpoint, such as http://localhost:8080.",
           "type": "string"
         },
         "provider_type": {
-          "type": "string"
+          "default": "searxng",
+          "description": "Which search backend answers.",
+          "enum": [
+            "searxng"
+          ],
+          "title": "Search provider",
+          "type": "string",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
@@ -7882,26 +8138,45 @@
     },
     "SessionsConfig": {
       "additionalProperties": false,
-      "description": "Session list housekeeping.",
+      "description": "Session list housekeeping and delegation bounds.",
       "properties": {
         "archive_after_days": {
-          "description": "Days without a user or assistant message after which a session leaves\nthe recent list. Only a session with a turn executing is exempt, and\na new turn on an archived session brings it back. Archiving is\nvisibility only — nothing is cancelled and nothing queued is blocked.",
+          "default": 7,
+          "description": "Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "maximum": 3650,
+          "minimum": 1,
+          "title": "Session archiving",
+          "type": "integer",
+          "x-input-label": "Archive sessions after days",
+          "x-quantity": "Archive delay",
+          "x-settings-levels": [
+            "Global"
+          ],
+          "x-unit": "days"
         },
         "max_delegation_depth": {
-          "description": "Maximum number of child levels in a delegation chain.",
+          "default": 4,
+          "description": "Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.",
           "format": "uint64",
           "minimum": 1,
-          "type": "integer"
+          "title": "Delegation depth",
+          "type": "integer",
+          "x-input-label": "Maximum delegation depth",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
-        "archive_after_days",
-        "max_delegation_depth"
+        "max_delegation_depth",
+        "archive_after_days"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "SettingsResponse": {
       "properties": {
@@ -7965,11 +8240,8 @@
         "sessions": {
           "$ref": "#/$defs/SessionsConfig"
         },
-        "tool_permissions": {
-          "$ref": "#/$defs/ToolPermissionConfig"
-        },
-        "tool_runtime": {
-          "$ref": "#/$defs/ToolRuntimeSettings"
+        "tools": {
+          "$ref": "#/$defs/ToolConfig"
         },
         "voice": {
           "$ref": "#/$defs/VoiceConfig"
@@ -7981,19 +8253,18 @@
         "models",
         "default_model",
         "generation_presets",
-        "tool_runtime",
-        "tool_permissions",
-        "hitl",
         "sandbox",
-        "context",
-        "pricing",
-        "observability",
-        "communication",
-        "sessions",
-        "memory",
         "judge",
+        "memory",
         "attachments",
         "voice",
+        "observability",
+        "context",
+        "pricing",
+        "hitl",
+        "communication",
+        "tools",
+        "sessions",
         "restart_required",
         "can_restart"
       ],
@@ -8426,6 +8697,11 @@
             },
             "summariser": {
               "type": "string"
+            },
+            "summary_failed": {
+              "default": false,
+              "description": "Whether an attempted summary failed before it could serve the turn.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -8456,16 +8732,22 @@
         "input_tokens": {
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "model": {
-          "description": "The provider-facing model id the call was sent to.",
+          "description": "The serving model reported by the provider, or the model addressed\nwhen the provider gave no model identity.",
           "type": "string"
         },
         "output_tokens": {
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "provider_stop_reason": {
           "description": "The provider's own words on why a summary call's reply stopped, when\nit gave any (a filter's explanation, a blocked prompt's reason),\nmasked of every registered secret value.",
@@ -8482,7 +8764,7 @@
           ]
         },
         "request": {
-          "description": "A summary call's request as the summariser sent it:\n`{ messages: [{ role, content }], model, max_tokens, temperature }`,\nmasked of every registered secret value."
+          "description": "The provider request the adapter reported sending for this summary,\nmasked of every registered secret value."
         },
         "response": {
           "description": "The text a summary call's reply carried, as it came back — a refusal's\nwords or a cut reply included — masked of every registered secret\nvalue.",
@@ -8497,9 +8779,7 @@
       },
       "required": [
         "stage",
-        "model",
-        "input_tokens",
-        "output_tokens"
+        "model"
       ],
       "type": "object"
     },
@@ -8887,6 +9167,173 @@
       ],
       "type": "string"
     },
+    "ToolConfig": {
+      "additionalProperties": false,
+      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+      "properties": {
+        "allow": {
+          "description": "Tool names, bundle names, or `*` for every tool.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "browser": {
+          "$ref": "#/$defs/BrowserToolConfig",
+          "description": "The gateway-hosted browser."
+        },
+        "bundles": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Bundle name to the tool names it stands for.",
+          "type": "object"
+        },
+        "deny": {
+          "description": "Tool names or patterns withheld even when allowed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_identical_failures": {
+          "description": "Identical failing calls permitted within one unattended turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "description": "Bytes of a tool's result kept before the rest is cut.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "python_execute": {
+          "$ref": "#/$defs/PythonExecuteToolConfig",
+          "description": "Python execution, shared by python-backed features."
+        },
+        "require_approval": {
+          "default": [],
+          "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array",
+          "x-settings-save-route": "scoped_security"
+        },
+        "search": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SearchProviderConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The web search backend. Unset, web search is off."
+        },
+        "shell_timeout_secs": {
+          "description": "Seconds a shell command may run before it is stopped.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_identical_failures",
+        "shell_timeout_secs",
+        "python_execute",
+        "max_output_bytes",
+        "browser",
+        "allow",
+        "deny",
+        "bundles"
+      ],
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
+    },
+    "ToolConfigUpdate": {
+      "additionalProperties": false,
+      "description": "Fields of `tools` accepted by general Settings.",
+      "properties": {
+        "allow": {
+          "description": "Tool names, bundle names, or `*` for every tool.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "browser": {
+          "$ref": "#/$defs/BrowserToolConfig",
+          "description": "The gateway-hosted browser."
+        },
+        "bundles": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Bundle name to the tool names it stands for.",
+          "type": "object"
+        },
+        "deny": {
+          "description": "Tool names or patterns withheld even when allowed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_identical_failures": {
+          "description": "Identical failing calls permitted within one unattended turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "description": "Bytes of a tool's result kept before the rest is cut.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "python_execute": {
+          "$ref": "#/$defs/PythonExecuteToolConfig",
+          "description": "Python execution, shared by python-backed features."
+        },
+        "search": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SearchProviderConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The web search backend. Unset, web search is off."
+        },
+        "shell_timeout_secs": {
+          "description": "Seconds a shell command may run before it is stopped.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_identical_failures",
+        "shell_timeout_secs",
+        "python_execute",
+        "max_output_bytes",
+        "browser",
+        "allow",
+        "deny",
+        "bundles"
+      ],
+      "type": "object"
+    },
     "ToolExecution": {
       "properties": {
         "completion": {
@@ -8915,39 +9362,6 @@
       ],
       "type": "string"
     },
-    "ToolGrantSettings": {
-      "additionalProperties": false,
-      "description": "Tool grants editable through general settings. Approval requirements are\nsaved through the scoped security settings, and a save carrying them here\nis refused.",
-      "properties": {
-        "allow": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "bundles": {
-          "additionalProperties": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "type": "object"
-        },
-        "deny": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "allow",
-        "deny",
-        "bundles"
-      ],
-      "type": "object"
-    },
     "ToolOutcome": {
       "description": "What the dispatcher established about a call, independently of its payload.",
       "enum": [
@@ -8958,78 +9372,6 @@
         "cancelled"
       ],
       "type": "string"
-    },
-    "ToolPermissionConfig": {
-      "additionalProperties": false,
-      "properties": {
-        "allow": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "bundles": {
-          "additionalProperties": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "type": "object"
-        },
-        "deny": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "require_approval": {
-          "items": {
-            "$ref": "#/$defs/RequireApprovalEntry"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "allow",
-        "deny",
-        "bundles",
-        "require_approval"
-      ],
-      "type": "object"
-    },
-    "ToolRuntimeSettings": {
-      "properties": {
-        "max_output_bytes": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "python_execute": {
-          "$ref": "#/$defs/PythonExecuteToolConfig"
-        },
-        "search": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SearchProviderConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "shell_timeout_secs": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "shell_timeout_secs",
-        "python_execute",
-        "max_output_bytes"
-      ],
-      "type": "object"
     },
     "ToolScope": {
       "properties": {
@@ -9144,6 +9486,28 @@
       },
       "required": [
         "text"
+      ],
+      "type": "object"
+    },
+    "TranslatedRequestEnvelope": {
+      "description": "The request envelope Swage records for a translated endpoint. Only the\nbody is supplied by the translator, and it stays in the endpoint's format.",
+      "properties": {
+        "body": true,
+        "model_id": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "stream": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "provider",
+        "model_id",
+        "stream",
+        "body"
       ],
       "type": "object"
     },
@@ -9823,24 +10187,38 @@
     },
     "VoiceConfig": {
       "additionalProperties": false,
-      "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable.",
+      "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
       "properties": {
         "speech_model": {
-          "description": "Model id sent with text-to-speech requests.",
+          "default": null,
+          "description": "Model id sent with text-to-speech requests, such as tts-1.",
+          "title": "Speech model",
           "type": [
             "string",
             "null"
+          ],
+          "x-input-label": "Speech model",
+          "x-settings-levels": [
+            "Global"
           ]
         },
         "transcription_model": {
-          "description": "Model id sent with speech-to-text requests.",
+          "default": null,
+          "description": "Model id sent with speech-to-text requests, such as whisper-1.",
+          "title": "Transcription model",
           "type": [
             "string",
             "null"
+          ],
+          "x-input-label": "Transcription model",
+          "x-settings-levels": [
+            "Global"
           ]
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "voice",
+      "x-settings-save-route": "general"
     },
     "WorkerIsolation": {
       "description": "Runtime-managed isolation requested for a dispatched worker.",
@@ -13227,6 +13605,9 @@
     "transcribe_audio_response": {
       "$ref": "#/$defs/TranscribeAudioResponse"
     },
+    "translated_request": {
+      "$ref": "#/$defs/TranslatedRequestEnvelope"
+    },
     "trigger_schedule_response": {
       "$ref": "#/$defs/TriggerScheduleResponse"
     },
@@ -13363,6 +13744,7 @@
     "recent_sessions_query",
     "turn_list_query",
     "turn_list",
+    "translated_request",
     "conversation_list",
     "recent_sessions",
     "conversation_detail",

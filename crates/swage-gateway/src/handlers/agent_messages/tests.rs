@@ -295,7 +295,7 @@ async fn external_delegate_post_executes_granted_approval_gated_tool_without_par
     let topic = storage.general_scope().await.expect("create default topic");
     let executions = Arc::new(AtomicUsize::new(0));
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::RequireApprovalEntry::Simple("echo".into())];
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
@@ -610,27 +610,28 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
         "external delegated child should persist its dispatching agent bound"
     );
 
-    let captured_requests = captured_requests.lock().unwrap();
-    assert_eq!(captured_requests.len(), 2);
-    for request in captured_requests.iter() {
-        assert!(
-            request
-                .tool_definitions
-                .iter()
-                .any(|definition| definition["name"] == "shared"),
-            "the sender/target intersection should retain their shared tool: {:?}",
-            request.tool_definitions
-        );
-        assert!(
-            request
-                .tool_definitions
-                .iter()
-                .all(|definition| definition["name"] != "target_only"),
-            "the sender/target intersection should exclude the target-only tool: {:?}",
-            request.tool_definitions
-        );
+    {
+        let captured_requests = captured_requests.lock().unwrap();
+        assert_eq!(captured_requests.len(), 2);
+        for request in captured_requests.iter() {
+            assert!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .any(|definition| definition["name"] == "shared"),
+                "the sender/target intersection should retain their shared tool: {:?}",
+                request.tool_definitions
+            );
+            assert!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .all(|definition| definition["name"] != "target_only"),
+                "the sender/target intersection should exclude the target-only tool: {:?}",
+                request.tool_definitions
+            );
+        }
     }
-    drop(captured_requests);
 
     let child_threads = storage
         .list_by_session(child_sessions[0].id)

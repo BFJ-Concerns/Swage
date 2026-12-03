@@ -1,64 +1,86 @@
-//! Model completions made through a plugin's host.
+//! Model completions requested through the plugin host.
 
+use std::sync::Arc;
+
+use serde::Deserialize;
 use serde_json::{Value, json};
+use swage_context::succession::SummaryCapture;
 use swage_core::{ChatMessage, CompletionRequest, Role};
 use swage_plugin::HostCallFailure;
+use swage_protocol::plugin::isolate::{
+    CompletionRole, PluginCompletionReply, PluginCompletionRequest,
+};
 use swage_provider::{
     LlmProvider,
-    attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution, current_attribution},
+    attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
 };
 use swage_storage::NewAuditEvent;
 use uuid::Uuid;
 
-use super::invocation::{EffectError, InvocationCall, InvocationEffect};
+use super::invocation::{EffectError, InvocationCall, InvocationEffect, InvocationLifetime};
 use crate::state::AppState;
 
-/// Ask the gateway's active provider for a completion on a plugin's
-/// behalf and record it as the plugin's: `request` is
-/// `{ messages: [{ role, content }], model?, max_tokens?, temperature? }`.
-pub async fn complete_via_provider(
-    state: &AppState,
-    plugin: &str,
-    session_id: Option<Uuid>,
-    request: Value,
-) -> Result<Value, HostCallFailure> {
-    let provider = state.active_provider();
-    complete_on_provider(state, plugin, session_id, provider.as_ref(), request).await
+tokio::task_local! {
+    /// The succession slot records the provider exchange for each host call.
+    pub(super) static SUMMARY_CAPTURE: Arc<SummaryCapture>;
 }
 
-pub(super) async fn complete_on_provider(
-    state: &AppState,
-    plugin: &str,
-    session_id: Option<Uuid>,
-    provider: &dyn LlmProvider,
-    request: Value,
-) -> Result<Value, HostCallFailure> {
-    let reply = request_completion(plugin, session_id, provider, &request).await?;
-    let event = completion_event(Uuid::new_v4(), plugin, session_id, &request, Some(&reply));
-    if let Err(error) = state.storage.create_audit_event(event).await {
-        tracing::warn!(plugin, %error, "plugin completion could not be recorded");
-    }
-    Ok(reply)
+/// The function served by the host, with a backlink to the turn's tool call
+/// when it has one. The provider and audit record use the same turn.
+#[derive(Clone)]
+pub(super) struct CompletionCaller {
+    pub kind: &'static str,
+    pub name: String,
+    pub turn_id: Option<Uuid>,
+    pub parent_call_id: Option<String>,
 }
 
-/// The action owns provider work and its account until the account is
-/// written, even if the isolate abandons the call while the provider waits.
-pub(super) struct ModelCompletion {
-    pub state: AppState,
-    pub request: Value,
+pub(super) async fn complete(
+    state: &AppState,
+    lifetime: &InvocationLifetime,
+    caller: &CompletionCaller,
+    provider: Arc<dyn LlmProvider>,
+    request: Value,
+) -> Result<Value, HostCallFailure> {
+    let reply = lifetime
+        .effect(ModelCompletion {
+            state: state.clone(),
+            caller: caller.clone(),
+            provider,
+            request,
+            summary_capture: SUMMARY_CAPTURE.try_with(Arc::clone).ok(),
+        })
+        .await?;
+    Ok(serde_json::to_value(reply).expect("typed completion reply serialises"))
+}
+
+struct ModelCompletion {
+    state: AppState,
+    caller: CompletionCaller,
+    provider: Arc<dyn LlmProvider>,
+    request: Value,
+    summary_capture: Option<Arc<SummaryCapture>>,
 }
 
 #[async_trait::async_trait]
 impl InvocationEffect for ModelCompletion {
-    type Output = Value;
+    type Output = PluginCompletionReply;
 
-    async fn run(&mut self, call: &InvocationCall) -> Result<Value, HostCallFailure> {
-        let provider = self.state.active_provider();
+    async fn run(&mut self, call: &InvocationCall) -> Result<Self::Output, HostCallFailure> {
+        self.record(
+            call,
+            "plugin_completion_started",
+            Uuid::new_v4(),
+            "started",
+            json!({"requested_model": self.request.get("model")}),
+        )
+        .await?;
         request_completion(
-            &call.plugin,
-            call.session_id,
-            provider.as_ref(),
+            call,
+            self.caller.turn_id,
+            self.provider.as_ref(),
             &self.request,
+            self.summary_capture.as_deref(),
         )
         .await
     }
@@ -66,182 +88,147 @@ impl InvocationEffect for ModelCompletion {
     async fn settle(
         &mut self,
         call: &InvocationCall,
-        result: &Result<Value, EffectError>,
+        result: &Result<Self::Output, EffectError>,
     ) -> Result<(), HostCallFailure> {
-        let mut event = completion_event(
-            call.call_id,
-            &call.plugin,
-            call.session_id,
-            &self.request,
-            result.as_ref().ok(),
-        );
-        // These are the host request and answer. The provider accounts for
-        // its own attempts, including retries and their wire representation.
-        event.metadata["request"] = self.request.take();
-        let outcome = match result {
-            Ok(reply) => {
-                event.metadata["result"] = reply.clone();
-                "succeeded"
-            }
-            Err(EffectError::Failed(error)) => {
-                event.metadata["error"] = json!({"kind": error.name, "message": error.message});
-                "failed"
-            }
-            Err(EffectError::Interrupted) => "interrupted",
+        let (outcome, mut detail) = match result {
+            Ok(reply) => (
+                "succeeded",
+                json!({
+                    "model": reply.model,
+                    "input_tokens": reply.input_tokens,
+                    "output_tokens": reply.output_tokens,
+                    "result": reply,
+                }),
+            ),
+            Err(EffectError::Failed(error)) => (
+                "failed",
+                json!({"error": {"kind": error.name, "message": error.message}}),
+            ),
+            Err(EffectError::Interrupted) => ("interrupted", json!({})),
         };
-        event.summary = format!("Plugin {} completion {outcome}", call.plugin);
+        if detail.get("model").is_none() {
+            detail["model"] = json!(self.request.get("model").and_then(Value::as_str));
+        }
+        detail["request"] = self.request.take();
+        self.record(call, "plugin_completion", call.call_id, outcome, detail)
+            .await
+    }
+}
+
+impl ModelCompletion {
+    async fn record(
+        &self,
+        call: &InvocationCall,
+        event_kind: &str,
+        id: Uuid,
+        outcome: &str,
+        mut detail: Value,
+    ) -> Result<(), HostCallFailure> {
         match crate::turn::registered_secret_values(&self.state.secret_manager).await {
             Ok(values) => {
-                swage_core::secret_masking::mask_json_strings(&mut event.metadata, &values);
+                swage_core::secret_masking::mask_json_strings(&mut detail, &values);
             }
             Err(error) => {
                 tracing::warn!(%error, "plugin completion content omitted because redaction was unavailable");
-                event.metadata = json!({"content_omitted": true});
+                detail = json!({"content_omitted": true});
             }
         }
-        event.metadata["call_id"] = json!(call.call_id);
-        event.metadata["invocation_id"] = json!(call.invocation_id);
-        event.metadata["outcome"] = json!(outcome);
+        detail["call_id"] = json!(call.call_id);
+        detail["invocation_id"] = json!(call.invocation_id);
+        detail["function_kind"] = json!(self.caller.kind);
+        detail["function"] = json!(self.caller.name);
+        detail["turn_id"] = json!(self.caller.turn_id);
+        detail["parent_call_id"] = json!(self.caller.parent_call_id);
+        detail["outcome"] = json!(outcome);
         self.state
             .storage
-            .create_audit_event(event)
+            .create_audit_event(NewAuditEvent {
+                id: id.to_string(),
+                session_id: call.session_id,
+                entity_kind: "plugin".into(),
+                entity_id: call.plugin.clone(),
+                event_kind: event_kind.into(),
+                summary: format!("Plugin {} completion {outcome}", call.plugin),
+                metadata: detail,
+            })
             .await
             .map_err(|error| HostCallFailure {
                 name: "HostUnavailableError".into(),
-                message: format!(
-                    "the completion {outcome} but its outcome could not be recorded ({error})"
-                ),
+                message: format!("the completion account could not be written ({error})"),
             })?;
         Ok(())
     }
 }
 
-fn completion_event(
-    id: Uuid,
-    plugin: &str,
-    session_id: Option<Uuid>,
-    request: &Value,
-    reply: Option<&Value>,
-) -> NewAuditEvent {
-    NewAuditEvent {
-        id: id.to_string(),
-        session_id,
-        entity_kind: "plugin".to_owned(),
-        entity_id: plugin.to_owned(),
-        event_kind: "plugin_completion".to_owned(),
-        summary: format!("Plugin {plugin} asked the model for a completion"),
-        metadata: json!({
-            "model": reply
-                .and_then(|reply| reply.get("model"))
-                .and_then(Value::as_str)
-                .or_else(|| request.get("model").and_then(Value::as_str)),
-            "turn_id": current_attribution().and_then(|scope| scope.turn_id),
-            "input_tokens": reply.and_then(|reply| reply.get("input_tokens")),
-            "output_tokens": reply.and_then(|reply| reply.get("output_tokens")),
-        }),
-    }
-}
-
 async fn request_completion(
-    plugin: &str,
-    session_id: Option<Uuid>,
+    call: &InvocationCall,
+    turn_id: Option<Uuid>,
     provider: &dyn LlmProvider,
     request: &Value,
-) -> Result<Value, HostCallFailure> {
-    let messages = request
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| HostCallFailure {
-            name: "TypeError".into(),
-            message: "complete takes { messages: [{ role, content }], model?, max_tokens?, temperature? }".into(),
-        })?
-        .iter()
-        .map(|message| {
-            let role = match message.get("role").and_then(Value::as_str) {
-                Some("system") => Role::System,
-                Some("user") => Role::User,
-                Some("assistant") => Role::Assistant,
-                other => {
-                    return Err(HostCallFailure {
-                        name: "TypeError".into(),
-                        message: format!(
-                            "a message's role must be system, user or assistant, not {other:?}"
-                        ),
-                    });
-                }
-            };
-            let content = message
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            Ok(ChatMessage::new(role, content))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let max_tokens = request
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .and_then(|limit| u32::try_from(limit).ok());
-    let temperature = request.get("temperature").and_then(Value::as_f64);
+    summary_capture: Option<&SummaryCapture>,
+) -> Result<PluginCompletionReply, HostCallFailure> {
+    let input = PluginCompletionRequest::deserialize(request).map_err(|error| HostCallFailure {
+        name: "TypeError".into(),
+        message: format!("invalid model completion request: {error}"),
+    })?;
     let completion = CompletionRequest {
-        messages,
-        model: model.clone(),
+        messages: input
+            .messages
+            .into_iter()
+            .map(|message| {
+                let role = match message.role {
+                    CompletionRole::System => Role::System,
+                    CompletionRole::User => Role::User,
+                    CompletionRole::Assistant => Role::Assistant,
+                };
+                ChatMessage::new(role, message.content)
+            })
+            .collect(),
+        model: input.model.clone(),
         effort: None,
-        max_tokens,
-        temperature,
+        max_tokens: input.max_tokens,
+        temperature: input.temperature,
         stop_sequences: None,
         metadata: None,
         tool_definitions: Vec::new(),
     };
-    // A call made for a session is that session's completion wherever the
-    // plugin was invoked from, so the provider serves it as the session's —
-    // a plugin adapter under the topic's enablement — and the completion is
-    // recorded against it.
-    let completion = super::provider::completion_for_plugin(plugin, provider.complete(completion));
-    let response = match (current_attribution(), session_id) {
-        (None, Some(session_id)) => {
+    let future = super::provider::completion_for_plugin(&call.plugin, async {
+        if let Some(capture) = summary_capture {
+            provider
+                .complete_reporting(completion, &|observation| capture.observe(observation))
+                .await
+        } else {
+            provider.complete(completion).await
+        }
+    });
+    let response = match call.session_id {
+        Some(session_id) => {
             COMPLETION_ATTRIBUTION
                 .scope(
                     CompletionAttribution {
                         session_id,
-                        turn_id: None,
+                        turn_id,
                     },
-                    completion,
+                    future,
                 )
                 .await
         }
-        _ => completion.await,
+        None => future.await,
     }
     .map_err(|error| HostCallFailure {
         name: "ProviderError".into(),
         message: error.to_string(),
     })?;
-    let answered_by = response
-        .model
-        .clone()
-        .or(model)
-        .unwrap_or_else(|| provider.model_id().to_owned());
-    // Counts the provider did not report stay absent rather than read as
-    // a completion that spent nothing.
-    let (input_tokens, output_tokens) = if response.usage_reported {
-        (Some(response.input_tokens), Some(response.output_tokens))
-    } else {
-        (None, None)
-    };
-    let mut reply = json!({
-        "content": response.content,
-        "model": answered_by,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cost": response.cost,
-        "finish_reason": response.finish_reason,
-    });
-    if let Some(reason) = response.provider_stop_reason {
-        reply["provider_stop_reason"] = json!(reason);
-    }
-    Ok(reply)
+    Ok(PluginCompletionReply {
+        content: response.content,
+        model: response
+            .model
+            .or(input.model)
+            .unwrap_or_else(|| provider.model_id().to_owned()),
+        input_tokens: response.usage_reported.then_some(response.input_tokens),
+        output_tokens: response.usage_reported.then_some(response.output_tokens),
+        cost: response.cost,
+        finish_reason: response.finish_reason,
+        provider_stop_reason: response.provider_stop_reason,
+    })
 }

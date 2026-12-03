@@ -6,9 +6,10 @@ import type { SuccessionStage } from "./SuccessionStage";
  */
 export type SuccessionCall = { stage: SuccessionStage,
 /**
- * The provider-facing model id the call was sent to.
+ * The serving model reported by the provider, or the model addressed
+ * when the provider gave no model identity.
  */
-model: string, input_tokens: number, output_tokens: number, cost?: number | null,
+model: string, input_tokens?: number | null, output_tokens?: number | null, cost?: number | null,
 /**
  * What a reader reported. A synthesis's output is in
  * `CompactionRecord.diagnosis.synthesis`; summaries are carried in the
@@ -20,8 +21,7 @@ report?: string | null,
  */
 failure_reason?: string | null,
 /**
- * A summary call's request as the summariser sent it:
- * `{ messages: [{ role, content }], model, max_tokens, temperature }`,
+ * The provider request the adapter reported sending for this summary,
  * masked of every registered secret value.
  */
 request?: unknown,

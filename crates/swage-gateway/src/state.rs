@@ -80,8 +80,6 @@ pub struct AppState {
     /// not included in the `Storage` supertrait — consumers that need topic
     /// operations import it independently.
     pub topic_store: Arc<dyn TopicStore>,
-    /// LLM provider for streaming message generation.
-    pub provider: Arc<dyn LlmProvider>,
     /// Hot-swapped voice provider for speech-to-text and text-to-speech.
     pub voice_provider: Arc<RwLock<Arc<dyn VoiceProvider>>>,
     /// Resolved configuration (server, provider, workspace, etc.).
@@ -350,7 +348,6 @@ impl AppState {
             config_updates: Arc::new(AsyncMutex::new(())),
             storage: storage.clone(),
             topic_store,
-            provider: provider.clone(),
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
                 "voice is unavailable for the configured runtime",
             )))),
@@ -551,8 +548,8 @@ impl AppState {
         provider: Arc<dyn LlmProvider>,
         tool_dispatcher: ToolDispatcher,
     ) {
-        let previous_communication = self.active_config().communication;
-        let next_communication = config.communication.clone();
+        let previous_communication = self.active_config().runtime.communication;
+        let next_communication = config.runtime.communication.clone();
         *self
             .runtime_config
             .write()
@@ -589,7 +586,7 @@ impl AppState {
     }
 
     pub fn start_agent_message_expiry(&self) {
-        self.replace_agent_message_expiry(self.active_config().communication);
+        self.replace_agent_message_expiry(self.active_config().runtime.communication);
     }
 
     pub fn stop_agent_message_expiry(&self) {

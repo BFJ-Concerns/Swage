@@ -591,10 +591,20 @@ async fn host_call_against(
             .unwrap();
     }
 
-    let reply = crate::plugin::slot::complete_via_provider(
+    let lifetime = state
+        .plugin_invocations
+        .begin("note-taker", Some(session_id))
+        .unwrap();
+    let reply = crate::plugin::completion::complete(
         &state,
-        "note-taker",
-        Some(session_id),
+        &lifetime,
+        &crate::plugin::completion::CompletionCaller {
+            kind: "slot",
+            name: "succession".into(),
+            turn_id: None,
+            parent_call_id: None,
+        },
+        state.active_provider(),
         json!({ "messages": [{ "role": "user", "content": "Summarise the notes." }] }),
     )
     .await
@@ -792,16 +802,18 @@ swage.provide.tool("summarise", async (input) => {{
 
     // The tool's completion was refused at once, and the endpoint's second
     // round carries that refusal as the tool's answer.
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
-    let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
-    assert!(
-        answer["content"]
-            .as_str()
-            .unwrap()
-            .contains("cannot serve it"),
-        "{answer}"
-    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
+        let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
+        assert!(
+            answer["content"]
+                .as_str()
+                .unwrap()
+                .contains("cannot serve it"),
+            "{answer}"
+        );
+    }
     let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
     let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
     assert_eq!(turn.state, TurnState::Completed, "events: {events:?}");

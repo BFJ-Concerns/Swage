@@ -1062,7 +1062,7 @@ async fn coordinate_turn(
                     &session_variables,
                     &tokeniser,
                     &assembly_name,
-                    &config.context,
+                    &config.runtime.context,
                     kernel,
                 ) {
                     Ok(output) => {
@@ -1186,8 +1186,15 @@ async fn coordinate_turn(
                 ),
             ))
             .await;
-            let served = succession_ran(&output.report.compaction_applied)
-                .then(|| succession_summariser.clone());
+            let records = &output.report.compaction_applied;
+            let served = succession_ran(records).then(|| succession_summariser.clone());
+            let summary_failed = records.iter().any(|record| {
+                record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
+                    && record.failure_reason.is_some()
+                    && record.calls.iter().any(|call| {
+                        call.stage == swage_protocol::client::context::SuccessionStage::Summary
+                    })
+            });
             (
                 output,
                 SuccessionAccount::Configured {
@@ -1195,6 +1202,7 @@ async fn coordinate_turn(
                     summariser: succession_summariser,
                     served,
                     fallback: succession_fallback,
+                    summary_failed,
                 },
             )
         }
@@ -1286,7 +1294,7 @@ async fn coordinate_turn(
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let activity_tracker = state.activity_tracker.clone();
-    let pricing_config = state.active_config().pricing.clone();
+    let pricing_config = state.active_config().runtime.pricing.clone();
     let requested_effort = requested_effort(
         effort_override,
         session.metadata.as_ref(),
@@ -1890,8 +1898,8 @@ mod output_scratch_regressions {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.sandbox.allow_degraded_execution = true;
-        config.tools.max_output_bytes = 4;
-        config.tools.permissions.require_approval.clear();
+        config.runtime.tools.max_output_bytes = 4;
+        config.runtime.tools.permissions.require_approval.clear();
         let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
             &config,
             storage.clone(),

@@ -365,11 +365,11 @@ pub(crate) fn diagnosis_models(
     };
     let (reader_entry, reader) = resolve(
         "diagnosis_reader_model",
-        &config.context.diagnosis_reader_model,
+        &config.runtime.context.diagnosis_reader_model,
     )?;
     let (synthesis_entry, synthesis) = resolve(
         "diagnosis_synthesis_model",
-        &config.context.diagnosis_synthesis_model,
+        &config.runtime.context.diagnosis_synthesis_model,
     )?;
     Ok(DiagnosisModels {
         reader,
@@ -1987,8 +1987,8 @@ mod tests {
         let call = |stage, model: &str, report: Option<&str>| SuccessionCall {
             stage,
             model: model.to_string(),
-            input_tokens: 11,
-            output_tokens: 7,
+            input_tokens: Some(11),
+            output_tokens: Some(7),
             cost: Some(0.25),
             report: report.map(str::to_owned),
             failure_reason: None,
@@ -2340,8 +2340,14 @@ mod tests {
             }
             let summary = record.calls.last().unwrap();
             assert_eq!(summary.model, "recording");
-            assert_eq!(summary.input_tokens, if mode == "failed" { 0 } else { 11 });
-            assert_eq!(summary.output_tokens, if mode == "failed" { 0 } else { 7 });
+            assert_eq!(
+                summary.input_tokens,
+                if mode == "failed" { None } else { Some(11) }
+            );
+            assert_eq!(
+                summary.output_tokens,
+                if mode == "failed" { None } else { Some(7) }
+            );
             assert_eq!(
                 summary.cost,
                 if mode == "failed" { None } else { Some(0.25) }
@@ -2412,8 +2418,8 @@ mod tests {
             }),
             "unset, both are the session's model"
         );
-        config.context.diagnosis_reader_model = Some("reader".to_string());
-        config.context.diagnosis_synthesis_model = Some("cheap".to_string());
+        config.runtime.context.diagnosis_reader_model = Some("reader".to_string());
+        config.runtime.context.diagnosis_synthesis_model = Some("cheap".to_string());
         assert_eq!(
             diagnosis_models(&config),
             Ok(DiagnosisModels {
@@ -2424,7 +2430,7 @@ mod tests {
             }),
             "by alias or by entry key"
         );
-        config.context.diagnosis_synthesis_model = Some("absent".to_string());
+        config.runtime.context.diagnosis_synthesis_model = Some("absent".to_string());
         assert!(diagnosis_models(&config).is_err());
     }
 

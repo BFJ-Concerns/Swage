@@ -58,45 +58,69 @@ impl Drop for TestRepository {
 }
 
 #[test]
-fn catches_tags_in_comments_and_strings_across_tracked_file_types() {
+fn catches_retired_tracker_ids_in_comments_strings_and_prose() {
     let repo = TestRepository::new();
     repo.write(
         "source.rs",
         &format!(
-            "let text = \"[{}]\"; // [{}] [{}] [{}] [{}]",
-            "a1b2", "rrak", "8uce", "test", "utf8"
+            "let note = \"covered by [{}]\"; // [{}] [{}]",
+            "byi8", "rrak", "8uce"
         ),
     );
-    repo.write("notes.md", &format!("<!-- [{}] -->", "v7qg"));
+    repo.write(
+        "notes.md",
+        &format!(
+            "Related work [{}, {}] and [{}/{}].",
+            "0oq4", "8xkg", "xswh", "ivea"
+        ),
+    );
     repo.git(&["add", "--", "source.rs", "notes.md"]);
 
     let output = repo.scan();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for expected in ["source.rs", "notes.md", "a1b2", "rrak", "8uce", "v7qg"] {
-        assert!(stderr.contains(expected), "{stderr}");
-    }
-    for allowed in ["test", "utf8"] {
-        assert!(!stderr.contains(&format!("[{allowed}]")), "{stderr}");
+    for (path, id) in [
+        ("source.rs", "byi8"),
+        ("source.rs", "rrak"),
+        ("source.rs", "8uce"),
+        ("notes.md", "0oq4, 8xkg"),
+        ("notes.md", "xswh/ivea"),
+    ] {
+        assert!(stderr.contains(&format!("{path}:1 [{id}]")), "{stderr}");
     }
 }
 
 #[test]
-fn skips_local_files_deleted_paths_and_known_non_tags() {
+fn accepts_ordinary_source_and_prose() {
+    let repo = TestRepository::new();
+    repo.write(
+        "source.rs",
+        "let value = entries[kind]; let [item] = items; let bytes = [0xff];",
+    );
+    repo.write(
+        "notes.md",
+        "Install [just](https://just.systems/) and read [this][link]. \
+         The [utf8] label, [r2d2], and [1234] are ordinary text.",
+    );
+    repo.git(&["add", "--", "source.rs", "notes.md"]);
+
+    let output = repo.scan();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn skips_ignored_untracked_and_deleted_paths() {
     let repo = TestRepository::new();
     repo.write(".gitignore", "/ignored.rs\n");
-    let tag = format!("// [{}]\n", "a1b2");
+    let tag = format!("// [{}]\n", "8uce");
     repo.write("ignored.rs", &tag);
     repo.write("untracked.rs", &tag);
     repo.write("deleted.rs", &tag);
-    repo.write(
-        "ordinary.txt",
-        &format!(
-            "[1234] [A1b2] [a1b23] [{}] [{}] [{}] [{}] [{}]",
-            "main", "hitl", "0xff", "89ab", "utf8"
-        ),
-    );
-    repo.git(&["add", "--", ".gitignore", "deleted.rs", "ordinary.txt"]);
+    repo.git(&["add", "--", ".gitignore", "deleted.rs"]);
     repo.git(&["add", "--force", "--", "ignored.rs"]);
     fs::remove_file(repo.0.join("deleted.rs")).unwrap();
 

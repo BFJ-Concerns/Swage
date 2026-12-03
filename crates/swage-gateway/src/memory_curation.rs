@@ -144,7 +144,7 @@ pub async fn sessions_due_for_curation(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<Session>, GatewayError> {
-    let minutes = state.active_config().memory.curator_idle_minutes;
+    let minutes = state.active_config().runtime.memory.curator_idle_minutes;
     let Some(idle) = i64::try_from(minutes).ok().and_then(Duration::try_minutes) else {
         tracing::warn!(
             minutes,

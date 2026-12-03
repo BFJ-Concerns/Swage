@@ -36,8 +36,8 @@ use swage_core::{
     ProviderAttemptDestination, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-use swage_provider::LlmProvider;
 use swage_provider::attribution::{CompletionAttribution, current_attribution};
+use swage_provider::{CallObservation, CallReport, LlmProvider};
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
 
@@ -187,7 +187,24 @@ impl CompletionAccount {
         }
     }
 
+    fn observe_call(&mut self, observation: &CallObservation) {
+        match observation {
+            CallObservation::RequestSent { model, request } => {
+                self.model.clone_from(model);
+                self.sent_request = Some(request.clone());
+            }
+            CallObservation::ResponseModel(model) => self.model.clone_from(model),
+            CallObservation::Usage(usage) => {
+                self.input_tokens = Some(usage.input_tokens);
+                self.output_tokens = Some(usage.output_tokens);
+            }
+        }
+    }
+
     fn take_response(&mut self, response: &CompletionResponse) {
+        if let Some(model) = &response.model {
+            self.model.clone_from(model);
+        }
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.provider_stop_reason = response.provider_stop_reason.clone();
@@ -197,6 +214,9 @@ impl CompletionAccount {
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
+        if let Some(model) = &response.model {
+            self.model.clone_from(model);
+        }
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.input_tokens = response.usage_reported.then_some(response.input_tokens);
@@ -417,6 +437,14 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        observe: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
         let pending = std::sync::Mutex::new(self.pending(CompletionAccount::new(
@@ -425,10 +453,11 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         )));
-        let report = |chunk: StreamChunk| {
+        let report = |observation| {
             if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
-                account.take_chunk(&chunk);
+                account.observe_call(&observation);
             }
+            observe(observation);
         };
         let mut result = self.inner.complete_reporting(request, &report).await;
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -449,6 +478,14 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        observe: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
         let pending = std::sync::Mutex::new(self.pending(CompletionAccount::new(
@@ -457,10 +494,11 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         )));
-        let report = |chunk: StreamChunk| {
+        let report = |observation| {
             if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
-                account.take_chunk(&chunk);
+                account.observe_call(&observation);
             }
+            observe(observation);
         };
         let mut result = self
             .inner
@@ -501,7 +539,6 @@ impl LlmProvider for RecordingProvider {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use swage_provider::CallReport;
     use swage_provider::attribution::COMPLETION_ATTRIBUTION;
     use swage_storage::{
         AuditEventFilter, AuditStore, NewTopic, SessionStore, SqliteStorage, TopicStore,
@@ -558,7 +595,8 @@ mod tests {
             request: CompletionRequest,
             report: &CallReport<'_>,
         ) -> Result<CompletionResponse, ProviderError> {
-            report(StreamChunk::ProviderRequestSent {
+            report(CallObservation::RequestSent {
+                model: self.model_id().to_owned(),
                 request: json!({ "body": { "marker": "already-sent" } }),
             });
             self.complete(request).await
@@ -569,7 +607,8 @@ mod tests {
             _request: ToolCompletionRequest,
             report: &CallReport<'_>,
         ) -> Result<ToolCompletionResponse, ProviderError> {
-            report(StreamChunk::ProviderRequestSent {
+            report(CallObservation::RequestSent {
+                model: self.model_id().to_owned(),
                 request: json!({ "body": { "marker": "already-sent" } }),
             });
             tokio::time::sleep(self.delay).await;

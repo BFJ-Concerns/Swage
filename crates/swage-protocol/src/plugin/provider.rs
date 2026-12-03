@@ -12,7 +12,9 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::client::settings::DiscoveredModel;
-use crate::provider::{EffortControl, FinishReason, TokenUsage, ToolCall};
+use crate::provider::{
+    EffortControl, FinishReason, TokenUsage, ToolCall, message::ProviderMessage,
+};
 
 /// The input to `request`. Messages retain their content parts, reasoning,
 /// tool calls and correlated results in Swage's lossless conversation shape.
@@ -21,8 +23,7 @@ use crate::provider::{EffortControl, FinishReason, TokenUsage, ToolCall};
 pub struct ProviderInput {
     /// The selected, provider-local model id.
     pub model: String,
-    #[ts(type = "unknown[]")]
-    pub messages: Vec<Value>,
+    pub messages: Vec<ProviderMessage>,
     #[ts(type = "unknown[]")]
     pub tool_definitions: Vec<Value>,
     pub max_tokens: Option<u32>,
