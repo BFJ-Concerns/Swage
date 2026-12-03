@@ -2,6 +2,7 @@ export interface DesktopRuntimeInfo {
   shell: "electron";
   mode: "desktop";
   gatewayUrl: string;
+  rememberOperatorPairing?: (proof: string) => Promise<void>;
   managedGateway: boolean;
   versions: {
     chrome: string;

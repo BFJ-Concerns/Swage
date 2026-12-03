@@ -19,6 +19,7 @@
 //! admits — is install-wide configuration (`[server] access`), recorded like
 //! any other security relaxation and shown as relaxed.
 
+pub mod bootstrap;
 pub mod operator;
 
 use std::collections::HashMap;
@@ -69,7 +70,6 @@ const UNGATED_PATHS: &[&str] = &[
 ];
 
 /// The gate as this gateway runs it.
-#[derive(Debug)]
 pub struct AccessGate {
     /// Whether the bound address reaches beyond loopback; `false` means the
     /// gate never applies, whatever the mode.
@@ -79,6 +79,8 @@ pub struct AccessGate {
     /// a binding to a LAN address alone does not reach over loopback.
     bound_address: Option<IpAddr>,
     token: Option<String>,
+    operator_credential: Option<String>,
+    operator_directory: Option<PathBuf>,
     pairing: Mutex<PairingCodes>,
 }
 
@@ -97,6 +99,8 @@ impl AccessGate {
             beyond_loopback: false,
             bound_address: None,
             token: None,
+            operator_credential: None,
+            operator_directory: None,
             pairing: Mutex::default(),
         }
     }
@@ -110,8 +114,33 @@ impl AccessGate {
             beyond_loopback,
             bound_address: specific_address(host),
             token: Some(token),
+            operator_credential: None,
+            operator_directory: None,
             pairing: Mutex::default(),
         })
+    }
+
+    /// Attach credentials from a launch context that has already isolated
+    /// the operator's storage, processes and client profiles from tools.
+    /// The bootstrap secret stays off the network.
+    pub(crate) fn with_operator_custody(
+        mut self,
+        store: &swage_client::pairing::operator::OperatorPairings,
+        bootstrap: &str,
+    ) -> Self {
+        self.operator_credential = Some(operator::paired_credential(bootstrap));
+        self.operator_directory = Some(store.directory().to_owned());
+        self
+    }
+
+    pub(crate) fn operator_directory(&self) -> Option<&Path> {
+        self.operator_directory.as_deref()
+    }
+
+    pub(crate) fn operator_verifier(&self) -> Option<operator::OperatorPairing> {
+        self.operator_credential
+            .as_deref()
+            .map(operator::OperatorPairing::for_credential)
     }
 
     #[cfg(test)]
@@ -120,6 +149,8 @@ impl AccessGate {
             beyond_loopback: !host_is_loopback(host),
             bound_address: specific_address(host),
             token: Some(token.to_owned()),
+            operator_credential: None,
+            operator_directory: None,
             pairing: Mutex::default(),
         }
     }
@@ -216,7 +247,10 @@ pub async fn access_gate_middleware(
     if UNGATED_PATHS.contains(&path) {
         return next.run(request).await;
     }
-    if peer_is_local(gate, &request) || gate.admits(presented_token(&request).as_deref()) {
+    if peer_is_local(gate, &request)
+        || gate.admits(presented_token(&request).as_deref())
+        || operator::OperatorPairing::admits(&request)
+    {
         return next.run(request).await;
     }
     match mode {
@@ -245,7 +279,8 @@ pub fn access_status(state: &AppState, request: &Request<Body>) -> AccessStatusR
         mode,
         admitted: !gate.gated(mode)
             || peer_is_local(gate, request)
-            || gate.admits(presented_token(request).as_deref()),
+            || gate.admits(presented_token(request).as_deref())
+            || operator::OperatorPairing::admits(request),
     }
 }
 
@@ -273,8 +308,15 @@ pub fn pair_client(state: &AppState, request: PairClientRequest) -> Result<Respo
     let cookie = format!(
         "{TOKEN_COOKIE}={token}; Path=/; Max-Age={TOKEN_COOKIE_MAX_AGE_SECS}; HttpOnly; SameSite=Strict"
     );
-    let mut response = axum::Json(PairClientResponse { token }).into_response();
+    let mut response = axum::Json(PairClientResponse {
+        token,
+        operator_token: state.access_gate.operator_credential.clone(),
+    })
+    .into_response();
     *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie)

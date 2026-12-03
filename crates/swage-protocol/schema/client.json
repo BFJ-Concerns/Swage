@@ -3866,6 +3866,18 @@
       "x-settings-panel": "none",
       "x-settings-save-route": "general"
     },
+    "OperatorSocketTicket": {
+      "description": "One browser upgrade's offered subprotocol carrying operator proof.",
+      "properties": {
+        "protocol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol"
+      ],
+      "type": "object"
+    },
     "OrientationCardResult": {
       "properties": {
         "authored_by": {
@@ -3980,6 +3992,13 @@
     "PairClientResponse": {
       "description": "The paired client's token. The gateway also sets it as the `swage_token`\ncookie, so a browser's later requests and WebSocket connections carry it\nwithout the page keeping it anywhere.",
       "properties": {
+        "operator_token": {
+          "description": "Operator proof, delivered only when the launcher provides protected custody.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "token": {
           "type": "string"
         }
@@ -13614,6 +13633,9 @@
     "move_surface_module_request": {
       "$ref": "#/$defs/MoveSurfaceModuleRequest"
     },
+    "operator_socket_ticket": {
+      "$ref": "#/$defs/OperatorSocketTicket"
+    },
     "orientation_find": {
       "$ref": "#/$defs/OrientationFindResponse"
     },
@@ -13946,6 +13968,7 @@
     "pairing_code",
     "pair_client_request",
     "pair_client_response",
+    "operator_socket_ticket",
     "page_token",
     "page_token_query",
     "save_security_settings",

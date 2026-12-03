@@ -139,6 +139,7 @@ pub(crate) async fn dispatch_client_message(
     session_id: Uuid,
     tx: mpsc::UnboundedSender<ServerEvent>,
     subscription: Arc<Mutex<SubscriptionState>>,
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
 ) {
     use crate::skill::{SkillActivationResult, SkillError, SkillManager, SlashCommandResult};
     use swage_context::tokeniser::TiktokenTokeniser;
@@ -438,6 +439,7 @@ pub(crate) async fn dispatch_client_message(
                 return;
             };
             if let Err(error) = crate::approval_scope::decide_approval(
+                operator,
                 state,
                 &approval,
                 swage_agent::ApprovalDecision {
@@ -448,6 +450,15 @@ pub(crate) async fn dispatch_client_message(
             )
             .await
             {
+                if error.code() == swage_protocol::client::error::ErrorCode::Unauthorised {
+                    let _ = tx.send(ServerEvent::ApprovalDecisionError {
+                        approval_id: approval_uuid,
+                        error: "unauthorised".to_string(),
+                        message: error.message().to_string(),
+                        current_state: None,
+                    });
+                    return;
+                }
                 if error.code() != swage_protocol::client::error::ErrorCode::Conflict {
                     tracing::error!(%approval_uuid, %error, "failed to record approval decision");
                     let _ = tx.send(ServerEvent::Error {

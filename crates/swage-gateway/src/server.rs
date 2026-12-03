@@ -139,7 +139,8 @@ async fn registered_value_masking_middleware(
 /// - `GET /api/skills`, `POST /api/shutdown`, `GET /api/health`
 /// - `*` - embedded frontend SPA (with fallback)
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let operator = state.access_gate.operator_verifier();
+    let router = Router::new()
         // Topic CRUD
         .route(
             "/api/topics",
@@ -601,6 +602,10 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::access::issue_pairing_code),
         )
         .route("/api/pair", post(handlers::access::pair_client))
+        .route(
+            "/api/conversations/{id}/operator-socket-ticket",
+            post(handlers::access::issue_operator_socket_ticket),
+        )
         // What the gateway's own page reads before it opens a WebSocket and
         // presents on it (crate::page_token).
         .route(
@@ -703,7 +708,12 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             registered_value_masking_middleware,
         ))
-        .with_state(state)
+        .with_state(state);
+    if let Some(operator) = operator {
+        router.layer(axum::Extension(operator))
+    } else {
+        router
+    }
 }
 
 #[cfg(test)]
@@ -721,6 +731,85 @@ mod tests {
 
     use super::build_router;
     use crate::{state::AppState, turn::tests::MockProvider};
+
+    #[tokio::test]
+    async fn security_controls_require_distinct_operator_proof() {
+        use axum::extract::ConnectInfo;
+        use axum::http::{StatusCode, header};
+        use swage_client::pairing::operator::{HEADER, OperatorPairings};
+        use swage_protocol::client::access::PairClientResponse;
+        use swage_storage::sqlite::SqliteStorage;
+
+        let data = tempfile::tempdir().unwrap();
+        let state_home = tempfile::tempdir().unwrap();
+        let custody = OperatorPairings::provision(state_home.path()).unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            Arc::new(MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            data.path().into(),
+        );
+        let bootstrap = "fixture bootstrap";
+        state.access_gate = Arc::new(
+            crate::access_gate::AccessGate::with_token("127.0.0.1", "fixture admission")
+                .with_operator_custody(&custody, bootstrap),
+        );
+        let code = state
+            .access_gate
+            .issue_pairing_code(&crate::access_gate::operator::paired_operator());
+        let router = build_router(state.clone());
+        let paired = router
+            .clone()
+            .oneshot(
+                Request::post("/api/pair")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"pairing_code": code.pairing_code}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), StatusCode::OK);
+        assert_eq!(paired.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(
+            paired.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("swage_token=fixture admission;")
+        );
+        let paired: PairClientResponse =
+            serde_json::from_slice(&to_bytes(paired.into_body(), 512).await.unwrap()).unwrap();
+        let proof = paired.operator_token.unwrap();
+        assert_ne!(proof, paired.token);
+        let save = |name, value: &str| {
+            let mut request = Request::put("/api/settings/security")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(name, value)
+                .body(Body::from(r#"{"sandbox_enabled":false}"#))
+                .unwrap();
+            let loopback: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(loopback));
+            router.clone().oneshot(request)
+        };
+        for (name, invalid) in [
+            ("x-swage-token", paired.token.as_str()),
+            ("x-swage-token", proof.as_str()),
+            (HEADER, bootstrap),
+        ] {
+            assert_eq!(
+                save(name, invalid).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert!(state.active_config().sandbox.enabled);
+        assert_eq!(save(HEADER, &proof).await.unwrap().status(), StatusCode::OK);
+        assert!(!state.active_config().sandbox.enabled);
+    }
 
     /// A binding beyond loopback admits an unpaired request only to liveness
     /// and pairing; a paired request, or one from the gateway's own machine,

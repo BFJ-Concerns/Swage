@@ -505,10 +505,14 @@ async fn browser_survives_settings_save_and_grant_update() {
         "default_provider": "local", "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
         "default_model": "local:test", "models": {"local:test": {"provider_id": "local", "model_id": "test", "aliases": [], "capabilities": {"reasoning_replay": false, "effort": null}}}
     })).expect("settings request");
-    swage_gateway::settings::save_settings(&state, request.clone())
-        .await
-        .expect("initial settings");
-    let router = build_router(state.clone());
+    swage_gateway::settings::save_settings(
+        Some(&crate::support::fixture_operator().await),
+        &state,
+        request.clone(),
+    )
+    .await
+    .expect("initial settings");
+    let router = crate::support::operator_router(build_router(state.clone()));
     let (status, conversation) = http(&router, "POST", "/api/conversations").await;
     assert!(status.is_success(), "{conversation}");
     let session_id = conversation["id"].as_str().unwrap().parse().unwrap();
@@ -612,9 +616,13 @@ async fn browser_survives_settings_save_and_grant_update() {
     );
     // An in-flight turn can retain the old dispatcher while settings rebuild it.
     let _previous_dispatcher = state.active_tool_dispatcher();
-    swage_gateway::settings::save_settings(&state, request.clone())
-        .await
-        .expect("settings save");
+    swage_gateway::settings::save_settings(
+        Some(&crate::support::fixture_operator().await),
+        &state,
+        request.clone(),
+    )
+    .await
+    .expect("settings save");
     let (status, after) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "success", "{after}");
     assert!(
@@ -636,9 +644,13 @@ async fn browser_survives_settings_save_and_grant_update() {
     tools["deny"] = json!([]);
     tools["bundles"] = json!({});
     request.runtime.tools = Some(serde_json::from_value(tools).unwrap());
-    swage_gateway::settings::save_settings(&state, request.clone())
-        .await
-        .expect("remove navigation grant");
+    swage_gateway::settings::save_settings(
+        Some(&crate::support::fixture_operator().await),
+        &state,
+        request.clone(),
+    )
+    .await
+    .expect("remove navigation grant");
     let (status, denied) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "error", "{denied}");
     assert!(denied.to_string().contains("not permitted"), "{denied}");
@@ -651,9 +663,13 @@ async fn browser_survives_settings_save_and_grant_update() {
         .permissions
         .allow
         .push("browser_navigate".into());
-    swage_gateway::settings::save_settings(&state, request)
-        .await
-        .expect("restore navigation grant");
+    swage_gateway::settings::save_settings(
+        Some(&crate::support::fixture_operator().await),
+        &state,
+        request,
+    )
+    .await
+    .expect("restore navigation grant");
     let (status, restored) = navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "success", "{restored}");
     assert!(
@@ -1482,7 +1498,7 @@ async fn start_browser_tool_server(
         None,
         root.to_path_buf(),
     );
-    let router = build_router(state);
+    let router = crate::support::operator_router(build_router(state));
     let (addr, _server) = start_live_server(router.clone()).await;
     (router, addr)
 }
@@ -1517,7 +1533,7 @@ type WsStream = futures::stream::SplitStream<
 
 async fn connect_ws(addr: SocketAddr, conversation_id: &str) -> (WsSink, WsStream) {
     let url = format!("ws://{addr}/api/conversations/{conversation_id}/ws");
-    let (ws, _) = tokio_tungstenite::connect_async(&url)
+    let (ws, _) = tokio_tungstenite::connect_async(crate::support::operator_socket_request(&url))
         .await
         .expect("connect WebSocket");
     ws.split()

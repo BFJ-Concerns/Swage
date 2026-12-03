@@ -151,8 +151,16 @@ impl GatewayToolContext {
         self
     }
 
-    pub(crate) fn with_allowed_path(mut self, path: std::path::PathBuf) -> Self {
-        self.base.allowed_paths.push(path);
+    pub(crate) fn with_location_grant(
+        mut self,
+        path: std::path::PathBuf,
+        access: swage_protocol::client::question::LocationAccess,
+    ) -> Self {
+        use swage_protocol::client::question::LocationAccess;
+        match access {
+            LocationAccess::Read => self.base.read_granted_paths.push(path),
+            LocationAccess::Write => self.base.allowed_paths.push(path),
+        }
         self
     }
 
@@ -228,6 +236,10 @@ impl ToolContext for GatewayToolContext {
 
     fn allowed_paths(&self) -> &[std::path::PathBuf] {
         self.base.allowed_paths()
+    }
+
+    fn read_granted_paths(&self) -> &[std::path::PathBuf] {
+        self.base.read_granted_paths()
     }
 
     fn tool_output_directory(&self) -> Option<&std::path::Path> {

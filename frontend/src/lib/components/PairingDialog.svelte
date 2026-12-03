@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { pairClient } from "../protocol/client";
+  import { rememberOperatorProof } from "../api/operator-proof";
   import { markPaired, pairingRequired } from "../stores/access";
 
   let code = $state("");
@@ -19,7 +20,8 @@
     busy = true;
     error = null;
     try {
-      await pairClient({ pairing_code: trimmed });
+      const paired = await pairClient({ pairing_code: trimmed });
+      if (paired.operator_token) await rememberOperatorProof(paired.operator_token);
       markPaired();
       window.location.reload();
     } catch (err) {
@@ -35,10 +37,8 @@
     <form class="pairing-dialog" onsubmit={pair}>
       <h2 id="pairing-title">Pair this device</h2>
       <p>
-        This gateway is reachable over the network and admits paired devices only.
-        On the machine the gateway runs on, run <code>swage gateway pair</code> and
-        enter the code it prints here within ten minutes. Pairing is remembered: you
-        will not be asked again on this device.
+        Run <code>swage gateway pair</code> on the gateway's machine and enter
+        the code within ten minutes. This browser remembers the pairing.
       </p>
       <label>
         Pairing code

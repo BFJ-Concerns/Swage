@@ -409,6 +409,7 @@ impl ReplyControlHost {
             session_id: self.session.id.to_string(),
             working_directory: agent_config.working_directory.clone(),
             allowed_paths: agent_config.allowed_paths.clone(),
+            read_granted_paths: Vec::new(),
             tool_output_directory: agent_config
                 .tool_output_directory
                 .clone()
@@ -791,6 +792,7 @@ mod tests {
             .unwrap()
             .unwrap();
         crate::approval_scope::decide_approval(
+            Some(&crate::access_gate::operator::paired_operator()),
             &fixture.state,
             &approval,
             swage_protocol::client::approval::ApprovalDecision {

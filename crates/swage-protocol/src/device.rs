@@ -39,6 +39,8 @@ pub struct SerializableToolContext {
     pub session_id: String,
     pub working_directory: PathBuf,
     pub allowed_paths: Vec<PathBuf>,
+    /// Locations opened for reading by a call-scoped answer.
+    pub read_granted_paths: Vec<PathBuf>,
     /// Writable runtime storage for tool-output artefacts, separate from workspaces.
     pub tool_output_directory: Option<ToolOutputLocation>,
     pub user_info: Option<UserInfo>,
@@ -175,6 +177,7 @@ mod tests {
                 session_id: "s".into(),
                 working_directory: PathBuf::from("/work"),
                 allowed_paths: vec![],
+                read_granted_paths: Vec::new(),
                 tool_output_directory: None,
                 user_info: None,
                 call_id: None,

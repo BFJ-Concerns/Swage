@@ -1580,12 +1580,6 @@ impl TurnApprovalScope {
         scope
     }
 
-    /// Whether `asked` is reached only because the session asks nothing,
-    /// with no answer covering it: such reach is recorded.
-    fn reached_unanswered(&self, asked: &QuestionSubject) -> bool {
-        self.bypasses_permissions && !self.allowed.iter().any(|allowed| allowed.covers(asked))
-    }
-
     fn mark_unattended(&mut self) {
         self.unattended = true;
     }
@@ -1604,9 +1598,8 @@ impl TurnApprovalScope {
         self.bypasses_permissions || self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
-    /// The root through which an answer already given opens the location
-    /// `asked` names, with the access it asks for: the location itself
-    /// where the gateway bypasses permissions. An answer for a place outside
+    /// The root through which a remembered answer opens the location
+    /// `asked` names, with the access it asks for. An answer for a place outside
     /// `within_private`, the private place holding the location, does not
     /// open it (`FilesystemAuthority`). The call's tool still checks each
     /// attachment's write limit itself, so none is consulted here.
@@ -1618,9 +1611,6 @@ impl TurnApprovalScope {
         let QuestionSubject::Location { path, access } = asked else {
             return None;
         };
-        if self.bypasses_permissions {
-            return Some(std::path::PathBuf::from(path));
-        }
         let remembered: Vec<(std::path::PathBuf, LocationAccess)> = self
             .allowed
             .iter()
@@ -3268,19 +3258,19 @@ impl Agent {
             access,
         };
         let mut approved_ctx = ctx.clone();
-        approved_ctx
-            .allowed_paths
-            .push(std::path::PathBuf::from(&path));
+        approved_ctx.grant_location(std::path::PathBuf::from(&path), access);
 
-        if let Some(root) = approval_scope.location_root(&subject, within_private.as_deref()) {
-            if approval_scope.reached_unanswered(&subject) {
+        let remembered_root = approval_scope.location_root(&subject, within_private.as_deref());
+        if remembered_root.is_some() || approval_scope.bypasses_permissions {
+            let reached_ctx = if let Some(root) = remembered_root {
+                let mut granted_ctx = ctx.clone();
+                granted_ctx.grant_location(root, access);
+                granted_ctx
+            } else {
                 self.record_unanswered_reach(execution, action, &subject)
                     .await?;
-            }
-            // The call runs through the root that grants it, which opens no
-            // private place the person has not answered for.
-            let mut granted_ctx = ctx.clone();
-            granted_ctx.allowed_paths.push(root);
+                approved_ctx
+            };
             return self
                 .dispatch_into_locations(
                     dispatcher,
@@ -3290,7 +3280,7 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    &granted_ctx,
+                    &reached_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
                 )
@@ -3513,7 +3503,7 @@ impl Agent {
                 timeout_secs,
                 timeout_policy,
                 ..
-            }) if !reached_ctx.allowed_paths.iter().any(|reached| {
+            }) if !swage_tool::context::path_grants(reached_ctx, access).any(|reached| {
                 use std::path::Path;
                 swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
                     reached,
@@ -4745,6 +4735,7 @@ mod judge_seam_tests {
             if ctx
                 .allowed_paths()
                 .iter()
+                .chain(ctx.read_granted_paths())
                 .any(|granted| granted.to_str() == Some(path.as_str()))
             {
                 Ok(json!({ "read": path }))
@@ -5127,7 +5118,36 @@ mod judge_seam_tests {
         let (mut agent, execution, _storage) = unattended_fixture(Some(judge.clone())).await;
         let original = Arc::new(AtomicUsize::new(0));
         let mut registry = swage_tool::registry::ToolRegistry::new();
-        registry.register(Arc::new(OutsideReadTool)).unwrap();
+        struct ApprovedRead;
+
+        #[async_trait]
+        impl Tool for ApprovedRead {
+            fn name(&self) -> &str {
+                OutsideReadTool.name()
+            }
+
+            fn description(&self) -> &str {
+                OutsideReadTool.description()
+            }
+
+            fn parameters(&self) -> Value {
+                OutsideReadTool.parameters()
+            }
+
+            async fn execute(
+                &self,
+                args: Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                let result = OutsideReadTool.execute(args, ctx).await?;
+                let expected = std::path::Path::new(OUTSIDE);
+                assert!(ctx.read_granted_paths().iter().any(|path| path == expected));
+                assert!(!ctx.allowed_paths().iter().any(|path| path == expected));
+                Ok(result)
+            }
+        }
+
+        registry.register(Arc::new(ApprovedRead)).unwrap();
         registry
             .register(Arc::new(ModelChoice(Arc::clone(&original))))
             .unwrap();
@@ -5572,6 +5592,7 @@ mod judge_seam_tests {
             if ctx
                 .allowed_paths()
                 .iter()
+                .chain(ctx.read_granted_paths())
                 .any(|path| path.to_str() == Some(OUTSIDE))
             {
                 let rows = self

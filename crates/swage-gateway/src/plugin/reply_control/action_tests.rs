@@ -670,6 +670,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
     let _ = request.await;
 
     crate::approval_scope::decide_approval(
+        Some(&crate::access_gate::operator::paired_operator()),
         &fixture.state,
         &approval,
         ApprovalDecision {

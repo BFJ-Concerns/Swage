@@ -57,6 +57,8 @@ pub struct SandboxPolicy {
     /// empty; a file reads as empty. Enforced by the mount layer, so the
     /// fallback backend cannot honour them.
     pub masked_paths: Vec<PathBuf>,
+    /// Paths the mount layer must hide even within a granted location.
+    pub protected_paths: Vec<PathBuf>,
     /// Files shown read-only in place of what the host has at their path.
     /// Enforced by the mount layer, so the fallback backend cannot honour
     /// them.
@@ -234,6 +236,7 @@ impl SandboxPolicyBuilder {
             write_paths: self.write_paths,
             read_only_paths: self.read_only_paths,
             masked_paths: self.masked_paths,
+            protected_paths: Vec::new(),
             substituted_files: Vec::new(),
             tool_output_directory: self.tool_output_directory,
             host_network: self.host_network,

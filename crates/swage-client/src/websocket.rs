@@ -37,6 +37,29 @@ impl GatewayWebSocket {
         conversation_id: Uuid,
         token: Option<&str>,
     ) -> Result<Self, ClientError> {
+        Self::connect_with_credentials(address, conversation_id, token, None).await
+    }
+
+    /// Connect to the origin selected by an HTTP client, preserving admission and operator proof.
+    pub async fn connect_to(
+        client: &crate::http::GatewayClient,
+        conversation_id: Uuid,
+    ) -> Result<Self, ClientError> {
+        Self::connect_with_credentials(
+            client.base_url(),
+            conversation_id,
+            client.token(),
+            client.operator_token(),
+        )
+        .await
+    }
+
+    async fn connect_with_credentials(
+        address: &str,
+        conversation_id: Uuid,
+        token: Option<&str>,
+        operator: Option<&str>,
+    ) -> Result<Self, ClientError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let url =
             build_ws_url(address, conversation_id).map_err(|msg| ClientError::WebSocketFailed {
@@ -50,15 +73,21 @@ impl GatewayWebSocket {
                     address: address.to_owned(),
                     message: error.to_string(),
                 })?;
-        if let Some(token) = token {
-            let mut value = token
+        for (header, credential) in [
+            ("X-Swage-Token", token),
+            (crate::pairing::operator::HEADER, operator),
+        ] {
+            let Some(credential) = credential else {
+                continue;
+            };
+            let mut value = credential
                 .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
                 .map_err(|_| ClientError::WebSocketFailed {
                     address: address.to_owned(),
                     message: "invalid gateway token".into(),
                 })?;
             value.set_sensitive(true);
-            request.headers_mut().insert("X-Swage-Token", value);
+            request.headers_mut().insert(header, value);
         }
         let (stream, _response) =
             connect_async(request)

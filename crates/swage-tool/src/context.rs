@@ -16,6 +16,10 @@ pub trait ToolContext: Send + Sync {
     fn session_id(&self) -> &str;
     fn working_directory(&self) -> &Path;
     fn allowed_paths(&self) -> &[PathBuf];
+
+    fn read_granted_paths(&self) -> &[PathBuf] {
+        &[]
+    }
     // Note: returns Option<&UserInfo> rather than Option<UserInfo> to avoid
     // allocating on every call, but this is fine because &UserInfo is a reference
     // into the concrete type's storage.
@@ -107,6 +111,7 @@ pub fn context_within_workspaces(ctx: &dyn ToolContext, workspace_roots: &[PathB
         && ctx
             .allowed_paths()
             .iter()
+            .chain(ctx.read_granted_paths())
             .all(|path| path_within_any_workspace(path, &canonical_roots))
 }
 
@@ -146,6 +151,19 @@ fn normalise_lexically(path: &Path) -> PathBuf {
     normalised
 }
 
+/// Context roots usable at the requested level.
+pub fn path_grants(
+    ctx: &dyn ToolContext,
+    access: swage_protocol::client::question::LocationAccess,
+) -> impl Iterator<Item = &PathBuf> {
+    use swage_protocol::client::question::LocationAccess;
+    let reads = match access {
+        LocationAccess::Read => ctx.read_granted_paths(),
+        LocationAccess::Write => &[],
+    };
+    ctx.allowed_paths().iter().chain(reads)
+}
+
 /// Snapshot an opaque context into the serialisable wire representation.
 pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext {
     SerializableToolContext {
@@ -153,6 +171,7 @@ pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext 
         session_id: ctx.session_id().to_owned(),
         working_directory: ctx.working_directory().to_owned(),
         allowed_paths: ctx.allowed_paths().to_owned(),
+        read_granted_paths: ctx.read_granted_paths().to_owned(),
         tool_output_directory: ctx
             .tool_output_directory()
             .map(|directory| ToolOutputLocation {
@@ -185,6 +204,10 @@ impl ToolContext for SerializableToolContext {
         &self.allowed_paths
     }
 
+    fn read_granted_paths(&self) -> &[PathBuf] {
+        &self.read_granted_paths
+    }
+
     fn tool_output_directory(&self) -> Option<&Path> {
         self.tool_output_directory
             .as_ref()
@@ -214,6 +237,7 @@ pub struct MockToolContext {
     pub session_id: String,
     pub working_directory: PathBuf,
     pub allowed_paths: Vec<PathBuf>,
+    pub read_granted_paths: Vec<PathBuf>,
     pub user_info: Option<UserInfo>,
     pub call_id: Option<String>,
     pub turn_id: Option<uuid::Uuid>,
@@ -227,6 +251,7 @@ impl MockToolContext {
             session_id: session_id.into(),
             working_directory: PathBuf::from("/tmp"),
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -255,6 +280,10 @@ impl ToolContext for MockToolContext {
         &self.allowed_paths
     }
 
+    fn read_granted_paths(&self) -> &[PathBuf] {
+        &self.read_granted_paths
+    }
+
     fn user_info(&self) -> Option<&UserInfo> {
         self.user_info.as_ref()
     }
@@ -281,6 +310,7 @@ mod tests {
             agent_id: "agent-1".to_string(),
             session_id: "sess-abc".to_string(),
             working_directory: PathBuf::from("/home/user/topic"),
+            read_granted_paths: vec![],
             allowed_paths: vec![
                 PathBuf::from("/home/user/topic"),
                 PathBuf::from("/tmp/scratch"),

@@ -125,7 +125,7 @@ async fn start_test_server(
         dispatcher,
         None,
     );
-    let router: Router = build_router(state.clone());
+    let router: Router = crate::support::operator_router(build_router(state.clone()));
     let (addr, _server) = start_live_server(router).await;
     (addr, state)
 }
@@ -276,6 +276,10 @@ async fn run_turn_and_collect_tool_result(
                     .topic_id
                     .expect("a topic-scoped conversation projects its topic")
             ))
+            .header(
+                swage_client::pairing::operator::HEADER,
+                crate::support::TEST_OPERATOR,
+            )
             .json(&json!({
                 "path": workspace_root,
                 "label": "device test workspace",
@@ -925,6 +929,10 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
     let topic = state.topic_store.general_scope().await.unwrap();
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/topics/{}/workspaces", topic.id))
+        .header(
+            swage_client::pairing::operator::HEADER,
+            crate::support::TEST_OPERATOR,
+        )
         .json(&json!({"path": protected, "permissions": ["read"], "is_trusted": true}))
         .send()
         .await

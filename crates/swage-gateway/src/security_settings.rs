@@ -1237,6 +1237,7 @@ mod tests {
         let general_state = state.clone();
         let general_save = tokio::spawn(async move {
             crate::settings::save_settings(
+                Some(&crate::access_gate::operator::paired_operator()),
                 &general_state,
                 serde_json::from_value(general).unwrap(),
             )

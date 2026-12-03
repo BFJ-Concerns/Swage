@@ -32,6 +32,7 @@ pub struct AgentToolContext {
     pub thread_id: Option<Uuid>,
     pub working_directory: PathBuf,
     pub allowed_paths: Vec<PathBuf>,
+    pub read_granted_paths: Vec<PathBuf>,
     /// Writable runtime storage for tool-output artefacts, separate from workspaces.
     pub tool_output_directory: Option<PathBuf>,
     pub user_info: Option<UserInfo>,
@@ -60,10 +61,23 @@ impl AgentToolContext {
             thread_id: None,
             working_directory: working_directory.into(),
             allowed_paths: Vec::new(),
+            read_granted_paths: Vec::new(),
             tool_output_directory: None,
             user_info: None,
             call_id: None,
             turn_id: None,
+        }
+    }
+
+    pub(crate) fn grant_location(
+        &mut self,
+        path: PathBuf,
+        access: swage_protocol::client::question::LocationAccess,
+    ) {
+        use swage_protocol::client::question::LocationAccess;
+        match access {
+            LocationAccess::Read => self.read_granted_paths.push(path),
+            LocationAccess::Write => self.allowed_paths.push(path),
         }
     }
 
@@ -113,6 +127,10 @@ impl ToolContext for AgentToolContext {
 
     fn allowed_paths(&self) -> &[PathBuf] {
         &self.allowed_paths
+    }
+
+    fn read_granted_paths(&self) -> &[PathBuf] {
+        &self.read_granted_paths
     }
 
     fn tool_output_directory(&self) -> Option<&std::path::Path> {

@@ -184,12 +184,22 @@ async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), A
 /// credential, then apply the result. A credential that cannot be stored
 /// leaves the configuration saved and is named in the error.
 pub async fn save_settings(
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
     state: &AppState,
     request: SaveSettingsRequest,
 ) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
+    let previous_config = state.active_config();
+    let previous_permissions = &previous_config.runtime.tools.permissions;
+    if let Some(tools) = &request.runtime.tools
+        && (tools.permissions.allow != previous_permissions.allow
+            || tools.permissions.deny != previous_permissions.deny
+            || tools.permissions.bundles != previous_permissions.bundles)
+    {
+        crate::access_gate::operator::OperatorAuthority::require(operator)?;
+    }
     validate_settings_request(&request)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
@@ -204,7 +214,6 @@ pub async fn save_settings(
         runtime,
     } = request;
 
-    let previous_config = state.active_config();
     let mut providers = HashMap::new();
     for (provider_id, provider) in &requested_providers {
         providers.insert(
@@ -1857,6 +1866,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    async fn save_settings(
+        state: &AppState,
+        request: SaveSettingsRequest,
+    ) -> Result<SettingsResponse, ApiError> {
+        super::save_settings(
+            Some(&crate::access_gate::operator::paired_operator()),
+            state,
+            request,
+        )
+        .await
+    }
 
     /// A general save of `[tools]` as a client sends it: every general field,
     /// without the approval list.

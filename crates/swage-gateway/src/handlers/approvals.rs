@@ -88,6 +88,7 @@ impl ApprovalOutcome {
 /// Routes through the same approval channel mechanism as WebSocket decisions.
 /// Returns 200 on success, 404 if the approval doesn't exist, 409 if already decided.
 pub async fn decide_approval(
+    operator: Option<crate::access_gate::operator::OperatorAuthority>,
     State(state): State<AppState>,
     Path(approval_id): Path<Uuid>,
     Json(req): Json<ApprovalDecisionRequest>,
@@ -111,7 +112,7 @@ pub async fn decide_approval(
         scope: req.scope,
         reason: req.reason.clone(),
     };
-    crate::approval_scope::decide_approval(&state, &approval, decision).await?;
+    crate::approval_scope::decide_approval(operator.as_ref(), &state, &approval, decision).await?;
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({

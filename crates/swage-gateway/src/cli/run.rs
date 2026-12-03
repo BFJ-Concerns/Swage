@@ -78,15 +78,22 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
 pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
     let url = resolve_gateway_url(args);
     let path = swage_client::pairing::token_path();
-    let mut client = GatewayClient::with_saved_pairing(&url, &path)?;
+    use swage_client::pairing::operator::{OperatorPairings, state_home};
+
+    let paired = match state_home().and_then(|state| OperatorPairings::open(&state)) {
+        Ok(store) => store.client_if_paired(&url)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(ClientError::OperatorPairing(error)),
+    };
+    let mut client = match paired {
+        Some(client) => client,
+        None => GatewayClient::with_saved_pairing(&url, &path)?,
+    };
     let access = client.access_status().await?;
-    // A code given on the command line pairs whenever the gate applies, so
-    // the client stays paired when warn is tightened back to token; only
-    // the token mode asks for one.
-    let pairs = access.gated
-        && !access.admitted
-        && (args.pairing_code.is_some()
-            || access.mode == swage_protocol::client::access::AccessGateMode::Token);
+    let pairs = args.pairing_code.is_some()
+        || (access.gated
+            && !access.admitted
+            && access.mode == swage_protocol::client::access::AccessGateMode::Token);
     if pairs {
         let code = if let Some(code) = &args.pairing_code {
             code.clone()
@@ -121,8 +128,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
     let conversation = client
         .create_conversation_with_model(args.model.as_deref())
         .await?;
-    let mut ws =
-        GatewayWebSocket::connect_with_token(&url, conversation.id, client.token()).await?;
+    let mut ws = GatewayWebSocket::connect_to(&client, conversation.id).await?;
 
     ws.send(ClientEvent::SendMessage {
         client_id: None,

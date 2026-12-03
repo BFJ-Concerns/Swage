@@ -24924,6 +24924,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                     session_id,
                     tx,
                     Arc::new(Mutex::new(SubscriptionState::new(true))),
+                    Some(&crate::access_gate::operator::paired_operator()),
                 )
                 .await;
                 match rx.recv().await.unwrap() {
@@ -24937,6 +24938,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
                 }
             } else {
                 match crate::handlers::approvals::decide_approval(
+                    Some(crate::access_gate::operator::paired_operator()),
                     State(state),
                     Path(approval_id),
                     Json(crate::handlers::approvals::ApprovalDecisionRequest {
@@ -25098,7 +25100,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
             let (tx, mut rx) = mpsc::unbounded_channel();
             crate::websocket::dispatch_client_message(
                 &serde_json::json!({"type":"approval_decision", "approval_id":approval.id, "decision":"approved", "scope":scope}).to_string(),
-                &decision_state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true))),
+                &decision_state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true))), Some(&crate::access_gate::operator::paired_operator()),
             ).await;
             match rx.recv().await.unwrap() {
                 ServerEvent::ApprovalConfirmed { .. } => 200,
@@ -25109,6 +25111,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
             }
         } else {
             match crate::handlers::approvals::decide_approval(
+                Some(crate::access_gate::operator::paired_operator()),
                 State(decision_state),
                 Path(approval.id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
@@ -25209,6 +25212,40 @@ async fn waiting_question(
 }
 
 #[tokio::test]
+async fn a_once_approval_requires_operator_proof_before_settlement() {
+    let (state, storage, _session_id, approval, receiver, _root) =
+        waiting_question(tool_question("shell")).await;
+    let decision = swage_agent::ApprovalDecision {
+        decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+        scope: AnswerScope::Once,
+        reason: None,
+    };
+
+    let denied = crate::approval_scope::decide_approval(None, &state, &approval, decision.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        denied.code(),
+        swage_protocol::client::error::ErrorCode::Unauthorised
+    );
+    assert_eq!(
+        storage
+            .get_approval(approval.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    let operator = crate::access_gate::operator::paired_operator();
+    crate::approval_scope::decide_approval(Some(&operator), &state, &approval, decision)
+        .await
+        .unwrap();
+    assert!(receiver.await.unwrap().is_approved());
+}
+
+#[tokio::test]
 async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays_open() {
     use crate::error::{Json, Path};
     use axum::extract::State;
@@ -25217,6 +25254,7 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
         waiting_question(tool_question("shell")).await;
 
     let Err(refused) = crate::handlers::approvals::decide_approval(
+        Some(crate::access_gate::operator::paired_operator()),
         State(state.clone()),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
@@ -25246,6 +25284,7 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
     assert!(storage.db.lock().await.remembered_answers.is_empty());
 
     crate::handlers::approvals::decide_approval(
+        Some(crate::access_gate::operator::paired_operator()),
         State(state),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
@@ -25271,6 +25310,7 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
         waiting_question(location_question(location, LocationAccess::Read)).await;
 
     crate::handlers::approvals::decide_approval(
+        Some(crate::access_gate::operator::paired_operator()),
         State(state.clone()),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
@@ -25416,13 +25456,14 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
         .timeout_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
     let response_failed = if websocket {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision", "approval_id":approval_id, "decision":"approved", "scope":"everywhere"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true)))).await;
+        crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision", "approval_id":approval_id, "decision":"approved", "scope":"everywhere"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true))), Some(&crate::access_gate::operator::paired_operator()),).await;
         matches!(
             rx.recv().await,
             Some(ServerEvent::ApprovalDecisionError { .. })
         )
     } else {
         crate::handlers::approvals::decide_approval(
+            Some(crate::access_gate::operator::paired_operator()),
             State(state),
             Path(approval_id),
             Json(crate::handlers::approvals::ApprovalDecisionRequest {
@@ -25891,13 +25932,14 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
     async fn send(state: AppState, session_id: Uuid, approval_id: Uuid, websocket: bool) -> bool {
         if websocket {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision","approval_id":approval_id,"decision":"approved"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true)))).await;
+            crate::websocket::dispatch_client_message(&serde_json::json!({"type":"approval_decision","approval_id":approval_id,"decision":"approved"}).to_string(), &state, session_id, tx, Arc::new(Mutex::new(SubscriptionState::new(true))), Some(&crate::access_gate::operator::paired_operator()),).await;
             matches!(
                 rx.recv().await.unwrap(),
                 ServerEvent::ApprovalConfirmed { .. }
             )
         } else {
             crate::handlers::approvals::decide_approval(
+                Some(crate::access_gate::operator::paired_operator()),
                 State(state),
                 Path(approval_id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {

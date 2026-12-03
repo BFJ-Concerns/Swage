@@ -22,10 +22,15 @@ interface Read {
 
 const reads: Read[] = [];
 
-vi.mock("../api/gateway-socket", () => ({
-  gatewaySocketUrl: (path: string) =>
-    new Promise<string>((resolve, reject) => reads.push({ path, resolve, reject })),
-}));
+vi.mock("../api/gateway-socket", () => {
+  const wait = (path: string) =>
+    new Promise<string>((resolve, reject) => reads.push({ path, resolve, reject }));
+  return {
+    gatewaySocketUrl: wait,
+    gatewayConversationSocket: (id: string) =>
+      wait(`/api/conversations/${id}/ws`).then((url) => ({ url })),
+  };
+});
 
 class FakeSocket {
   static instances: FakeSocket[] = [];

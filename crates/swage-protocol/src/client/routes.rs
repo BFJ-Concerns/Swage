@@ -14,7 +14,10 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 
 use super::{
-    access::{AccessStatusResponse, PairClientRequest, PairClientResponse, PairingCodeResponse},
+    access::{
+        AccessStatusResponse, OperatorSocketTicket, PairClientRequest, PairClientResponse,
+        PairingCodeResponse,
+    },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
         CreateChannelLinkCodeRequest,
@@ -1417,13 +1420,30 @@ pub fn routes() -> Vec<Route> {
             path: "/api/pair",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Redeem a pairing code for the gateway's token, set as the browser's cookie; a few wrong codes spend every outstanding code.",
+            summary: "Redeem a one-time pairing code for admission and, when configured, separate operator proof.",
             request_optional: false,
 
             request: schema::<PairClientRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<PairClientResponse>(),
+            },
+        },
+        Route {
+            operation_id: "issue_operator_socket_ticket",
+            method: Method::Post,
+            path: "/api/conversations/{id}/operator-socket-ticket",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Issue a one-use browser socket ticket for this origin and conversation.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<OperatorSocketTicket>(),
             },
         },
         Route {

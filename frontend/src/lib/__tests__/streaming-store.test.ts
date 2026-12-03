@@ -24,6 +24,8 @@
  *   - startTurn: clears activeToolCalls from prior turn
  */
 import { describe, it, expect, vi } from "vitest";
+import { get } from "svelte/store";
+import { markPaired, pairingRequired } from "../stores/access";
 
 import {
   createStreamingStore,
@@ -1742,6 +1744,21 @@ describe("approval card", () => {
     type: "approval_required", approval_id, turn_id: "turn", agent_id: "gateway",
     subject: { kind: "tool_call", tool }, offered: ["once"], tool_name: tool,
     prompt: `Approval required to execute tool: ${tool}`, timeout_policy: "reject",
+  });
+
+  it("keeps the question open while the operator pairs", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(question("first", "file_write"));
+    try {
+      store.handleServerEvent({
+        type: "approval_decision_error", approval_id: "first", error: "unauthorised",
+        message: "Pair this operator client to continue.",
+      });
+      expect(get(pairingRequired)).toBe(true);
+      expect(store.pendingApproval?.approval_id).toBe("first");
+    } finally {
+      markPaired();
+    }
   });
 
   it("keeps the next question's card when a repeated answer to the last one arrives", () => {

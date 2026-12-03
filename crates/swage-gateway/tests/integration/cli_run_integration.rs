@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::support::fixture_operator;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -439,22 +440,6 @@ async fn run_command_rejects_audio_input_when_voice_support_is_unavailable() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-async fn fixture_operator() -> swage_gateway::access_gate::operator::OperatorAuthority {
-    use axum::{extract::FromRequestParts, http::Request};
-    use swage_gateway::access_gate::operator::{OperatorAuthority, OperatorPairing};
-
-    let token = "fixture operator credential";
-    let (mut parts, ()) = Request::builder()
-        .header("x-swage-token", token)
-        .extension(OperatorPairing::for_credential(token))
-        .body(())
-        .unwrap()
-        .into_parts();
-    OperatorAuthority::from_request_parts(&mut parts, &())
-        .await
-        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -140,6 +140,7 @@ pub(crate) async fn switch(
 /// Settle the person's answer to a session's unrestricted confirmation. The
 /// answer, remembered scope and preset settle in one transaction.
 pub(crate) async fn decide(
+    _operator: &OperatorAuthority,
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
@@ -442,6 +443,7 @@ mod tests {
             .unwrap()
             .unwrap();
         crate::approval_scope::decide_approval(
+            Some(&crate::access_gate::operator::paired_operator()),
             state,
             &question,
             ApprovalDecision {

@@ -42,9 +42,10 @@
 //! Credentials and tickets stay out of URLs, tool inputs and the record.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -56,12 +57,50 @@ use crate::http::GatewayClient;
 /// whole directory, so atomic writes and local sockets share its protection.
 pub const DIRECTORY: &str = "swage/operator";
 
+/// The native transport header reserved for operator proof.
+pub const HEADER: &str = "x-swage-operator";
+
+/// Resolve state home in the operator's launch context.
+pub fn state_home() -> io::Result<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join(".local/state"))
+        })
+        .filter(|path| path.is_absolute());
+    state.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no absolute operator state home",
+        )
+    })
+}
+
 /// A directory provisioned in the operator's security context.
 pub struct OperatorPairings {
     directory: PathBuf,
 }
 
 impl OperatorPairings {
+    /// Create the store from the trusted launcher's filesystem namespace.
+    /// The launcher must keep this directory and its ancestors beyond tool reach.
+    pub fn provision(state_home: &Path) -> io::Result<Self> {
+        if !state_home.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "operator state home must be absolute",
+            ));
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(state_home.join(DIRECTORY))?;
+        Self::open(state_home)
+    }
+
     /// Open existing state in the trusted launcher's filesystem namespace.
     pub fn open(state_home: &Path) -> io::Result<Self> {
         if !state_home.is_absolute() {
@@ -100,6 +139,33 @@ impl OperatorPairings {
         ))
     }
 
+    /// A per-installation socket selected independently of gateway metadata.
+    pub fn bootstrap_socket(&self, data_root: &Path) -> io::Result<PathBuf> {
+        let credential = self.installation_credential(data_root)?;
+        let name = credential
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("installation slot has an ASCII name");
+        Ok(self.directory.join(format!("{}.sock", &name[..24])))
+    }
+
+    pub async fn issue_local_code(
+        &self,
+        data_root: &Path,
+    ) -> Result<swage_protocol::client::access::PairingCodeResponse, ClientError> {
+        let socket = self
+            .bootstrap_socket(data_root)
+            .map_err(ClientError::OperatorPairing)?;
+        let bootstrap = self
+            .installation_credential(data_root)
+            .and_then(|credential| credential.read())
+            .map_err(ClientError::OperatorPairing)?;
+        GatewayClient::for_operator_bootstrap(&socket, &bootstrap)?
+            .issue_pairing_code()
+            .await
+    }
+
     /// Destination for an atomic native pairing write after code redemption.
     pub fn client_credential(&self, address: &str) -> io::Result<CredentialFile> {
         let origin = super::origin(address)?;
@@ -114,7 +180,18 @@ impl OperatorPairings {
             .client_file(&origin)
             .read()
             .map_err(ClientError::OperatorPairing)?;
-        GatewayClient::with_token(&origin, Some(&token))
+        GatewayClient::with_operator_token(&origin, &token)
+    }
+
+    /// Restore a pairing if this origin has one.
+    pub fn client_if_paired(&self, address: &str) -> Result<Option<GatewayClient>, ClientError> {
+        match self.paired_client(address) {
+            Ok(client) => Ok(Some(client)),
+            Err(ClientError::OperatorPairing(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn client_file(&self, origin: &str) -> CredentialFile {
@@ -134,6 +211,65 @@ impl CredentialFile {
         &self.0
     }
 
+    /// Publish the installation's first credential. Concurrent launchers
+    /// read the credential that won publication.
+    pub fn initialise(&self, credential: &str) -> io::Result<String> {
+        let lock_path = self.path().with_extension("lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(lock_path)?;
+        let metadata = lock.metadata()?;
+        if !metadata.is_file() || !owned_with_mode(&metadata, 0o600) || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "operator credential lock requires a private file",
+            ));
+        }
+        // SAFETY: the lock descriptor is valid and held until this method returns.
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        match self.read() {
+            Ok(existing) => Ok(existing),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.replace(credential)?;
+                Ok(credential.to_owned())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Publish a complete private credential for a pairing.
+    pub fn replace(&self, credential: &str) -> io::Result<()> {
+        validate_credential(credential)?;
+        let parent = self
+            .path()
+            .parent()
+            .expect("credential lives in the protected directory");
+        let temporary = parent.join(format!(".credential-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        let result = (|| {
+            file.write_all(credential.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temporary, self.path())?;
+            fs::File::open(parent)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
     /// Read a complete private credential for presentation or verification.
     pub fn read(&self) -> io::Result<String> {
         let file = fs::OpenOptions::new()
@@ -150,17 +286,23 @@ impl CredentialFile {
 
         let mut token = String::new();
         file.take(65).read_to_string(&mut token)?;
-        if token.len() != 64
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid operator credential",
-            ));
-        }
+        validate_credential(&token)?;
         Ok(token)
+    }
+}
+
+fn validate_credential(credential: &str) -> io::Result<()> {
+    if credential.len() == 64
+        && credential
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid operator credential",
+        ))
     }
 }
 
@@ -175,4 +317,44 @@ fn storage_key(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_launchers_share_the_first_complete_credential() {
+        let state = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = OperatorPairings::provision(state.path()).unwrap();
+        std::thread::scope(|scope| {
+            let initialisers = ['a', 'b', 'c', 'd'].map(|character| {
+                let slot = store.installation_credential(data.path()).unwrap();
+                scope.spawn(move || slot.initialise(&character.to_string().repeat(64)).unwrap())
+            });
+            let results = initialisers.map(|initialiser| initialiser.join().unwrap());
+            let stored = store
+                .installation_credential(data.path())
+                .unwrap()
+                .read()
+                .unwrap();
+            assert!(results.into_iter().all(|credential| credential == stored));
+        });
+    }
+
+    #[test]
+    fn replacing_one_origin_leaves_the_other_pairing_intact() {
+        let state = tempfile::tempdir().unwrap();
+        let store = OperatorPairings::provision(state.path()).unwrap();
+        let left = store.client_credential("http://127.0.0.1:3000").unwrap();
+        let right = store.client_credential("http://127.0.0.1:4000").unwrap();
+        left.replace(&"a".repeat(64)).unwrap();
+        right.replace(&"b".repeat(64)).unwrap();
+        left.replace(&"c".repeat(64)).unwrap();
+
+        assert!(left.replace("invalid").is_err());
+        assert_eq!(left.read().unwrap(), "c".repeat(64));
+        assert_eq!(right.read().unwrap(), "b".repeat(64));
+    }
 }

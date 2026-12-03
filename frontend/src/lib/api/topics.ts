@@ -15,6 +15,7 @@ import type {
 } from "../types";
 import * as generated from "../protocol/client";
 import { ApiError } from "./error";
+import { gatewayFetch } from "./operator-proof";
 
 // Base URL prepended to every request. Defaults to "" so requests resolve to
 // the same origin — the Vite dev proxy then forwards /api/* to the gateway.
@@ -41,7 +42,7 @@ async function request(
   method: string,
   body?: unknown,
 ): Promise<Response> {
-  const response = await fetch(`${baseUrl}${path}`, generated.gatewayRequestInit(method, body));
+  const response = await gatewayFetch(`${baseUrl}${path}`, generated.gatewayRequestInit(method, body));
 
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);

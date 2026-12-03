@@ -4,6 +4,10 @@ import type { UserInfo } from "./UserInfo";
 
 export type SerializableToolContext = { agent_id: string, session_id: string, working_directory: string, allowed_paths: Array<string>,
 /**
+ * Locations opened for reading by a call-scoped answer.
+ */
+read_granted_paths: Array<string>,
+/**
  * Writable runtime storage for tool-output artefacts, separate from workspaces.
  */
 tool_output_directory?: ToolOutputLocation | null, user_info?: UserInfo | null, call_id?: string | null, turn_id?: string | null, };

@@ -7,9 +7,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { gatewaySocketUrl } from "../api/gateway-socket";
+import { gatewayConversationSocket, gatewaySocketUrl } from "../api/gateway-socket";
+import { operatorProof } from "../api/operator-proof";
 import { ApiError } from "../api/error";
 import type { PageTokenResponse } from "../protocol/PageTokenResponse";
+
+vi.mock("../api/operator-proof", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/operator-proof")>(),
+  operatorProof: vi.fn(),
+}));
 
 /** The gateway's answer on the page-token route for one run. */
 function issues(pageToken: string): Response {
@@ -19,6 +25,7 @@ function issues(pageToken: string): Response {
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn());
+  vi.mocked(operatorProof).mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -65,4 +72,21 @@ describe("gatewaySocketUrl", () => {
 
     await expect(gatewaySocketUrl("/api/work-surface/ws")).rejects.toBeInstanceOf(ApiError);
   });
+});
+
+
+it("offers the operator ticket through a subprotocol on the paired origin", async () => {
+  vi.mocked(operatorProof).mockResolvedValue("a".repeat(64));
+  vi.mocked(fetch)
+    .mockResolvedValueOnce(issues("page"))
+    .mockResolvedValueOnce({
+      ok: true, status: 200, json: async () => ({ protocol: "swage.operator.ticket" }),
+    } as Response);
+
+  const socket = await gatewayConversationSocket("conversation");
+
+  expect(socket.url).toBe("ws://localhost/api/conversations/conversation/ws?page_token=page");
+  expect(socket.protocols).toEqual(["swage", "swage.operator.ticket"]);
+  expect(fetch).toHaveBeenLastCalledWith("/api/conversations/conversation/operator-socket-ticket",
+    expect.objectContaining({ method: "POST" }));
 });

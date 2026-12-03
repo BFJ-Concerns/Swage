@@ -124,12 +124,21 @@ impl PolicySource {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
         let workspace_policy = self.workspace_policy().await;
-        build_sandbox_config(
+        let mut sandbox = build_sandbox_config(
             &self.agent_config,
             Some(&workspace_policy),
             &roots,
             &self.config,
-        )
+        )?;
+        if let Some(path) = self.state.access_gate.operator_directory() {
+            if sandbox.working_directory.starts_with(path) {
+                return Err(swage_core::SandboxError::Unavailable {
+                    message: "the working directory is in protected operator storage".into(),
+                });
+            }
+            sandbox.protected_paths.push(path.to_owned());
+        }
+        Ok(sandbox)
     }
 
     /// `reach` as a command is started under it: with the host's git

@@ -1814,6 +1814,13 @@
           },
           "type": "array"
         },
+        "protected_paths": {
+          "description": "Paths the mount layer must hide even within a granted location.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "read_only_paths": {
           "description": "Paths kept read-only even where a write path above them would allow\nwriting: a read-only attachment inside a writable tree, say.",
           "items": {
@@ -1871,6 +1878,7 @@
         "write_paths",
         "read_only_paths",
         "masked_paths",
+        "protected_paths",
         "substituted_files",
         "host_network",
         "environment",

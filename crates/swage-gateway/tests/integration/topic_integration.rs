@@ -59,7 +59,7 @@ fn make_test_router() -> (Router, Arc<SqliteStorage>) {
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let router = build_router(state);
+    let router = crate::support::operator_router(build_router(state));
     (router, storage)
 }
 
@@ -107,7 +107,10 @@ async fn http_json(
         None => Body::empty(),
     };
 
-    let mut builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder().method(method).uri(uri).header(
+        swage_client::pairing::operator::HEADER,
+        crate::support::TEST_OPERATOR,
+    );
     if has_body {
         builder = builder.header("content-type", "application/json");
     }
@@ -1871,7 +1874,7 @@ model_id = "b-wire"
             None,
             root.path().to_path_buf(),
         );
-        let router = build_router(state);
+        let router = crate::support::operator_router(build_router(state));
         for topic in &topics {
             let (status, created) = http_json(
                 &router,

@@ -17,7 +17,7 @@ use crate::tool::Tool;
 use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
 use crate::tool::workspace::{
     FileContent, binary_size_description, location_approval_error, read_file_content,
-    require_workspace_write_access, resolve_context_path,
+    require_workspace_write_access, resolve_context_path_for_access,
 };
 
 // ---------------------------------------------------------------------------
@@ -264,15 +264,16 @@ fn parse_changes(
     for change in changes {
         validate_object_keys(change, &["path", "edits"], tool_name)?;
         let requested_path = parse_change_path(change, tool_name)?.to_owned();
-        let resolved = resolve_context_path(ctx, &requested_path).map_err(|_| {
-            location_approval_error(
-                tool_name,
-                ctx,
-                &requested_path,
-                LocationAccess::Write,
-                false,
-            )
-        })?;
+        let resolved = resolve_context_path_for_access(ctx, &requested_path, LocationAccess::Write)
+            .map_err(|_| {
+                location_approval_error(
+                    tool_name,
+                    ctx,
+                    &requested_path,
+                    LocationAccess::Write,
+                    false,
+                )
+            })?;
         if !seen_paths.insert(resolved.path.clone()) {
             return Err(invalid(
                 tool_name,

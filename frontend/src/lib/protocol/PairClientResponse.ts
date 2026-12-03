@@ -5,4 +5,8 @@
  * cookie, so a browser's later requests and WebSocket connections carry it
  * without the page keeping it anywhere.
  */
-export type PairClientResponse = { token: string, };
+export type PairClientResponse = { token: string,
+/**
+ * Operator proof, delivered only when the launcher provides protected custody.
+ */
+operator_token?: string | null, };

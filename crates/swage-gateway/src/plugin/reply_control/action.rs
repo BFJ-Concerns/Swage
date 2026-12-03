@@ -388,8 +388,8 @@ impl ReplyAction {
                     timeout_secs,
                     timeout_policy,
                     ..
-                }) if !locations_asked.contains(&path) => {
-                    locations_asked.push(path.clone());
+                }) if !locations_asked.contains(&(path.clone(), access)) => {
+                    locations_asked.push((path.clone(), access));
                     // What the person has already allowed is weighed by the
                     // shared filesystem authority, which never opens a
                     // protected place through an answer for the place
@@ -403,7 +403,7 @@ impl ReplyAction {
                     )
                     .await
                     {
-                        context = context.with_allowed_path(root);
+                        context = context.with_location_grant(root, access);
                         continue;
                     }
                     let policy = dispatcher.call_policy().ok_or_else(|| {
@@ -427,7 +427,7 @@ impl ReplyAction {
                             ));
                         }
                         Reach::Granted(root) => {
-                            context = context.with_allowed_path(root);
+                            context = context.with_location_grant(root, access);
                             continue;
                         }
                         Reach::AllowAndRecord(root, subject) => {
@@ -452,7 +452,7 @@ impl ReplyAction {
                                     ),
                                 ));
                             }
-                            context = context.with_allowed_path(root);
+                            context = context.with_location_grant(root, access);
                             continue;
                         }
                     };
@@ -469,7 +469,9 @@ impl ReplyAction {
             };
             let timer = self.question_timer(subject.kind(), timeout_secs, timeout_policy);
             let location = match &subject {
-                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
+                QuestionSubject::Location { path, access } => {
+                    Some((std::path::PathBuf::from(path), *access))
+                }
                 _ => None,
             };
             let agent_id = context.agent_id().to_owned();
@@ -502,7 +504,7 @@ impl ReplyAction {
                 })?;
             match answer {
                 ActionAnswer::Allowed(_) => match location {
-                    Some(path) => context = context.with_allowed_path(path),
+                    Some((path, access)) => context = context.with_location_grant(path, access),
                     None => tool_allowed = true,
                 },
                 ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {

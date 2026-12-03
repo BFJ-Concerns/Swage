@@ -350,6 +350,25 @@ fn policy_mounts<'a>(
             mounts.push((path.as_path(), PolicyMount::MaskFile));
         }
     }
+    let protected = |path: &Path| {
+        if config.protected_paths.is_empty() {
+            return false;
+        }
+        let resolved = path.canonicalize().ok();
+        config.protected_paths.iter().any(|root| {
+            path.starts_with(root) || resolved.as_ref().is_some_and(|path| path.starts_with(root))
+        })
+    };
+    mounts.retain(|(path, mount)| {
+        !protected(path) && !matches!(mount, PolicyMount::Substitute(source) if protected(source))
+    });
+    for path in &config.protected_paths {
+        if path.is_dir() {
+            mounts.push((path.as_path(), PolicyMount::MaskDirectory));
+        } else if path.is_file() {
+            mounts.push((path.as_path(), PolicyMount::MaskFile));
+        }
+    }
     // Only reopen executables hidden by an overlay. Binding an already
     // visible executable is unnecessary and fails for symlink destinations
     // such as /usr/bin/python3. The mount covering an executable is the one
@@ -359,6 +378,9 @@ fn policy_mounts<'a>(
     let executable_mounts: Vec<_> = executables
         .iter()
         .filter(|path| {
+            if protected(path) {
+                return false;
+            }
             let covering = mounts
                 .iter()
                 .filter(|(parent, _)| path.starts_with(parent))
@@ -937,6 +959,38 @@ mod tests {
             })
             .expect("the read-only path is overlaid");
         assert!(write < read_only, "the overlay must follow the write bind");
+    }
+
+    #[test]
+    fn protected_storage_stays_masked_under_explicit_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let protected = root.path().join("operator");
+        std::fs::create_dir(&protected).unwrap();
+        let child = protected.join("credential");
+        std::fs::write(&child, "fixture").unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&child, &alias).unwrap();
+        let mut config = SandboxConfig::builder()
+            .working_directory(root.path())
+            .write_path(root.path())
+            .write_path(&protected)
+            .read_only_path(&alias)
+            .build()
+            .unwrap();
+        config.protected_paths.push(protected.clone());
+
+        let mounts = policy_mounts(&config, &[child.as_path()], &[alias.as_path()], None);
+        assert_eq!(mounts.len(), 2);
+        assert!(
+            mounts.iter().any(|(p, mount)| {
+                *p == protected && matches!(mount, PolicyMount::MaskDirectory)
+            })
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|(p, mount)| *p == root.path() && matches!(mount, PolicyMount::Write))
+        );
     }
 
     #[test]

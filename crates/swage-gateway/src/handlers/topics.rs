@@ -96,6 +96,7 @@ pub async fn list_topic_workspaces(
 
 /// `POST /api/topics/:id/workspaces` — attach an external workspace.
 pub async fn attach_topic_workspace(
+    _operator: crate::access_gate::operator::OperatorAuthority,
     State(state): State<AppState>,
     Path(topic_id): Path<Uuid>,
     Json(req): Json<CreateWorkspaceAttachmentRequest>,
@@ -109,6 +110,7 @@ pub async fn attach_topic_workspace(
 
 /// `PUT /api/topics/:topic_id/workspaces/:workspace_id/trust` — set workspace trust.
 pub async fn update_topic_workspace_trust(
+    _operator: crate::access_gate::operator::OperatorAuthority,
     State(state): State<AppState>,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateWorkspaceTrustRequest>,
@@ -119,6 +121,7 @@ pub async fn update_topic_workspace_trust(
 
 /// `PUT /api/topics/:topic_id/workspaces/:workspace_id/relink` — change an attachment's path.
 pub async fn relink_topic_workspace(
+    _operator: crate::access_gate::operator::OperatorAuthority,
     State(state): State<AppState>,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RelinkWorkspaceAttachmentRequest>,
@@ -131,6 +134,7 @@ pub async fn relink_topic_workspace(
 
 /// `DELETE /api/topics/:topic_id/workspaces/:workspace_id` — detach a workspace.
 pub async fn detach_topic_workspace(
+    _operator: crate::access_gate::operator::OperatorAuthority,
     State(state): State<AppState>,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {

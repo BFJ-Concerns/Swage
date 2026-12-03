@@ -98,11 +98,17 @@ fn restore_approval_waiter(
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
 pub(crate) async fn decide_approval(
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
 ) -> Result<(), ApiError> {
+    use crate::access_gate::operator::OperatorAuthority;
     use swage_storage::ApprovalState;
+
+    if decision.is_approved() {
+        OperatorAuthority::require(operator)?;
+    }
 
     if approval.state != ApprovalState::Pending {
         return Err(ApiError::conflict(format!(
@@ -120,7 +126,13 @@ pub(crate) async fn decide_approval(
         // A session's question has no live waiter: the answer itself makes
         // the change it asked about, or records its refusal.
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision).await;
+            return crate::permission_preset::decide(
+                OperatorAuthority::require(operator)?,
+                state,
+                approval,
+                decision,
+            )
+            .await;
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
