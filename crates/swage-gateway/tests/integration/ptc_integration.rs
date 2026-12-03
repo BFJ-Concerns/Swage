@@ -807,10 +807,12 @@ async fn run_program_answering_its_nested_question(
 ) -> (Vec<Value>, Arc<SqliteStorage>) {
     let interrupts = matches!(
         shell,
-        swage_config::model::RequireApprovalEntry::WithOptions {
-            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
-            ..
-        }
+        swage_config::model::RequireApprovalEntry::WithOptions(
+            swage_config::model::RequireApprovalOptions {
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                ..
+            },
+        )
     );
     let provider = MultiRoundProvider::new(vec![
         vec![
@@ -922,11 +924,13 @@ fn shell_asks() -> swage_config::model::RequireApprovalEntry {
 #[tokio::test(flavor = "multi_thread")]
 async fn ptc_nested_question_keeps_its_tools_approval_timer() {
     let (events, _) = run_program_answering_its_nested_question(
-        swage_config::model::RequireApprovalEntry::WithOptions {
-            tool: "shell".into(),
-            timeout: Some(1),
-            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Reject),
-        },
+        swage_config::model::RequireApprovalEntry::WithOptions(
+            swage_config::model::RequireApprovalOptions {
+                tool: "shell".into(),
+                timeout: Some(1),
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Reject),
+            },
+        ),
         None,
     )
     .await;
@@ -952,11 +956,13 @@ async fn ptc_nested_question_interrupt_settles_the_parent_and_child_records() {
     use swage_storage::store::{INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS};
 
     let (events, storage) = run_program_answering_its_nested_question(
-        swage_config::model::RequireApprovalEntry::WithOptions {
-            tool: "shell".into(),
-            timeout: Some(1),
-            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
-        },
+        swage_config::model::RequireApprovalEntry::WithOptions(
+            swage_config::model::RequireApprovalOptions {
+                tool: "shell".into(),
+                timeout: Some(1),
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            },
+        ),
         None,
     )
     .await;
