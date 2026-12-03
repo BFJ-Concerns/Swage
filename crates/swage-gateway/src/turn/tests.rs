@@ -24667,7 +24667,7 @@ async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_a
 
     let storage = Arc::new(MockStorage::new());
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.compaction_threshold =
+    config.runtime.context.compaction_threshold =
         Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
