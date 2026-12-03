@@ -23,9 +23,10 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetDocumentParams, QuerySelectorParams, ResolveNodeParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, NavigateParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, GetFrameTreeParams, NavigateParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
+use chromiumoxide::error::CdpError;
 use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use reqwest::Url;
@@ -48,6 +49,7 @@ use session_pages::SessionPages;
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
+const APPROVED_NAVIGATION_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The one Chromium is the install's, shared by every session's pages.
 const INSTALL_SCOPE: &str = "install";
 
@@ -557,13 +559,36 @@ impl BrowserTurn {
                 };
                 self.refresh_site_settings(page);
                 let _hold = self.install_site_decisions(sites);
-                page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped = None;
+                let previous_loader = page
+                    .page
+                    .execute(GetFrameTreeParams::default())
+                    .await
+                    .ok()
+                    .map(|tree| tree.result.frame_tree.frame.loader_id);
+                let released = {
+                    let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    gate.stopped = None;
+                    gate.released
+                };
                 let went = page
                     .page
                     .goto(NavigateParams::new(parsed.as_str()))
                     .await
                     .map(drop);
                 page.settle().await;
+                let approved = {
+                    let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    gate.stopped.is_none() && gate.released > released
+                };
+                // CDP can time out while the document request is held. A
+                // late approval recovers that timeout only if a new page loads.
+                let recovered = matches!(went, Err(CdpError::Timeout))
+                    && approved
+                    && if let Some(previous_loader) = previous_loader {
+                        page.wait_for_approved_document(&previous_loader).await
+                    } else {
+                        false
+                    };
                 let stopped = page
                     .sites
                     .lock()
@@ -574,7 +599,9 @@ impl BrowserTurn {
                     page.refs.clear();
                     return Err(stopped.into_error("browser_navigate"));
                 }
-                went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
+                if !recovered {
+                    went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
+                }
                 page.refs.clear();
                 page.masked_backend_nodes.clear();
                 page.masked_selectors.clear();
@@ -1394,6 +1421,46 @@ impl PageSession {
             self.released_seen = released;
             tokio::time::sleep(LOAD_SETTLE).await;
         }
+    }
+
+    async fn wait_for_approved_document(
+        &self,
+        previous_loader: &chromiumoxide::cdp::browser_protocol::network::LoaderId,
+    ) -> bool {
+        tokio::time::timeout(APPROVED_NAVIGATION_LOAD_TIMEOUT, async {
+            loop {
+                {
+                    let gate = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    if gate.stopped.is_some() {
+                        return Ok::<_, CdpError>(false);
+                    }
+                }
+                let frame = self
+                    .page
+                    .execute(GetFrameTreeParams::default())
+                    .await?
+                    .result
+                    .frame_tree
+                    .frame;
+                if frame.loader_id != *previous_loader {
+                    if frame.unreachable_url.is_some() || frame.url.starts_with("chrome-error:") {
+                        return Ok(false);
+                    }
+                    if self
+                        .page
+                        .evaluate("document.readyState")
+                        .await?
+                        .into_value::<String>()?
+                        == "complete"
+                    {
+                        return Ok(true);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
     }
 
     async fn mask_ref_target(&mut self, target: &RefEntry) {
