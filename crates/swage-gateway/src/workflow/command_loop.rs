@@ -1233,116 +1233,101 @@ async fn run_host_commands_inner(
                 let request_json =
                     serde_json::to_value(&request).expect("workflow request serialises");
                 let hash = journal_args_hash(&request_json);
-                // A fresh call resolves its target before it reserves a
-                // sequence number: an unresolvable reference, or arguments the
-                // child's schema refuses, journals no row, and a consumed slot
-                // with no row would shift every later command out of its
-                // recorded position on replay.
-                let resolved =
-                    if recorded_call(&replay, seq.load(Ordering::SeqCst), "workflow_call", &hash)
-                        .is_some()
-                    {
-                        None
-                    } else {
-                        match resolve_composed_workflow(&state, run_id, topic_id, &request)
-                            .await
-                            .and_then(|script| {
-                                check_workflow_arguments(
-                                    script.argument_schema.as_ref(),
-                                    &request.args,
-                                )
-                                .map_err(|error| {
-                                    format!("WorkflowArgumentsError: {:?}: {error}", request.name)
-                                })?;
-                                Ok(script)
-                            }) {
-                            Ok(script) => Some(script),
+                let current_seq = seq.load(Ordering::SeqCst);
+                let (entry, resolved) = if let Some(entry) =
+                    recorded_call(&replay, current_seq, "workflow_call", &hash)
+                {
+                    (entry.clone(), None)
+                } else {
+                    let script =
+                        match resolve_composed_workflow(&state, run_id, topic_id, &request).await {
+                            Ok(script) => script,
                             Err(error) => {
                                 let _ = reply.send(Err(error));
                                 continue;
                             }
-                        }
+                        };
+                    if journal_entry_at(&replay, current_seq).is_some() {
+                        let _ = reply.send(Err("NondeterministicReplayError".into()));
+                        continue;
+                    }
+                    let intent = NewWorkflowJournalIntent {
+                        run_id,
+                        seq: current_seq,
+                        kind: "workflow_call".into(),
+                        args_hash: hash,
+                        request: request_json,
+                        effect_kind: None,
+                        idempotency_key: None,
+                        target_kind: None,
                     };
-                let current_seq = seq.fetch_add(1, Ordering::SeqCst);
-                let existing = journal_entry_at(&replay, current_seq).cloned();
+                    if let Err(error) =
+                        check_workflow_arguments(script.argument_schema.as_ref(), &request.args)
+                    {
+                        // The script can catch the refusal and issue another call.
+                        // Commit its position before replying, even though no child starts.
+                        let error = format!("WorkflowArgumentsError: {:?}: {error}", request.name);
+                        let result = match state
+                            .create_failed_workflow_journal_entry(intent, &error)
+                            .await
+                        {
+                            Ok(_) => {
+                                seq.fetch_add(1, Ordering::SeqCst);
+                                Err(error)
+                            }
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                    match state.create_workflow_journal_intent(intent).await {
+                        Ok(entry) => (entry, Some(script)),
+                        Err(error) => {
+                            let _ = reply.send(Err(error.to_string()));
+                            continue;
+                        }
+                    }
+                };
+                seq.fetch_add(1, Ordering::SeqCst);
+                if entry.status == "failed" {
+                    let error = entry
+                        .error_message
+                        .unwrap_or_else(|| "recorded child workflow failure".into());
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
+
                 let state = state.clone();
                 let work = parking.begin_work();
                 let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
                 let replay_release_rank = Arc::clone(&replay_release_rank);
                 let replay_release_notify = Arc::clone(&replay_release_notify);
-                // Spawned so a slow child run does not block the host loop —
-                // log records and timer arms must keep flowing while a child
-                // works. Seq was assigned at the channel boundary above.
+                // A slow child must leave the host loop free to serve other commands.
                 tokio::spawn(async move {
-                    let result = match existing {
-                        Some(entry) if entry.args_hash != hash => {
-                            Err("NondeterministicReplayError".into())
-                        }
-                        Some(entry) if entry.status == "completed" => {
-                            let result = entry.result.clone().ok_or_else(|| {
-                                "completed workflow entry has no result".to_string()
-                            });
-                            if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
-                                await_replay_release(
-                                    rank,
-                                    &replay_release_rank,
-                                    &replay_release_notify,
-                                )
-                                .await;
-                            }
-                            result
-                        }
-                        Some(entry) => {
-                            complete_workflow_call_entry(
-                                &state,
-                                run_id,
-                                topic_id,
-                                entry.id,
-                                current_seq,
-                                request,
-                                cancellation,
-                                None,
+                    let result = if entry.status == "completed" {
+                        if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
+                            await_replay_release(
+                                rank,
+                                &replay_release_rank,
+                                &replay_release_notify,
                             )
-                            .await
+                            .await;
                         }
-                        None => {
-                            match resolved {
-                                // Only a call whose own row is recorded at this
-                                // slot skips resolution, so an empty slot always
-                                // carries its freshly resolved script.
-                                None => Err("NondeterministicReplayError".into()),
-                                Some(script) => {
-                                    match state
-                                        .create_workflow_journal_intent(NewWorkflowJournalIntent {
-                                            run_id,
-                                            seq: current_seq,
-                                            kind: "workflow_call".into(),
-                                            args_hash: hash,
-                                            request: request_json,
-                                            effect_kind: None,
-                                            idempotency_key: None,
-                                            target_kind: None,
-                                        })
-                                        .await
-                                    {
-                                        Ok(intent) => {
-                                            complete_workflow_call_entry(
-                                                &state,
-                                                run_id,
-                                                topic_id,
-                                                intent.id,
-                                                current_seq,
-                                                request,
-                                                cancellation,
-                                                Some(script),
-                                            )
-                                            .await
-                                        }
-                                        Err(error) => Err(error.to_string()),
-                                    }
-                                }
-                            }
-                        }
+                        entry
+                            .result
+                            .ok_or_else(|| "completed workflow entry has no result".to_string())
+                    } else {
+                        complete_workflow_call_entry(
+                            &state,
+                            run_id,
+                            topic_id,
+                            entry.id,
+                            current_seq,
+                            request,
+                            cancellation,
+                            resolved,
+                        )
+                        .await
                     };
                     let settled = work.settle();
                     let _ = reply.send(result);

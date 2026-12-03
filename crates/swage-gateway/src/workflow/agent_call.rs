@@ -406,15 +406,11 @@ async fn run_ephemeral_agent_call_with_admission(
             "AgentCallError: {error}"
         )));
     }
-    // A named model the catalogue lacks reaches here only when its declared
-    // fallback will serve the call, and `call_config` then names neither.
-    if let Some(floor) = request.min_effort
-        && request.model.as_deref().is_none_or(|model| {
-            crate::turn::resolve_requested_turn_model(&call_config, model).is_ok()
-        })
-    {
-        refuse_below_effort_floor(state, &call_config, &request, floor).await?;
-    }
+    // Recheck against the launch configuration, which may differ from
+    // admission and also governs turns sent to an already open worker.
+    check_agent_effort_floor(state, &call_config, &request)
+        .await
+        .map_err(|error| error.to_string())?;
     // This identity deliberately cannot name an agent definition: definition
     // ids exclude underscores. Bare workflow workers therefore receive the
     // inherited session configuration, bounded by their dispatch ancestry,
@@ -982,6 +978,9 @@ pub(super) async fn resolve_agent_budget_route(
     request: &AgentCallRequest,
 ) -> Result<Option<String>, AgentCallRouteError> {
     let config = resolve_agent_call_config(state, topic_id, request).await?;
+    if request.worker.is_none() {
+        check_agent_effort_floor(state, &config, request).await?;
+    }
     if let Some(route) = swage_config::resolve_provider_route(
         &config.models,
         &config.providers,
@@ -1084,20 +1083,24 @@ async fn resolve_agent_call_config(
     ))
 }
 
-/// Refuse a call that declares the least effort it accepts (`minEffort`)
-/// where the model it would run on would serve it below that: its effort
-/// clamped to a lower level the model does support, no effort set for it at
-/// all, or a model that takes no effort control. The refusal is the call's
-/// own failure, raised before a worker exists and journalled with the call.
-///
-/// `config` is the call's resolved configuration, its default model the one
-/// the call would run on.
-async fn refuse_below_effort_floor(
+/// Check whether the resolved model can serve the call's minimum effort.
+async fn check_agent_effort_floor(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     request: &AgentCallRequest,
-    floor: swage_core::Effort,
-) -> Result<(), WorkflowHostError> {
+) -> Result<(), AgentCallRouteError> {
+    let Some(floor) = request.min_effort else {
+        return Ok(());
+    };
+    // A missing named model has no effort to check here. Model resolution
+    // decides whether its declared fallback can serve the call.
+    if request
+        .model
+        .as_deref()
+        .is_some_and(|model| crate::turn::resolve_requested_turn_model(config, model).is_err())
+    {
+        return Ok(());
+    }
     let continued_session_metadata = match request.session.as_ref() {
         Some(session_ref) => state
             .storage
@@ -1113,7 +1116,7 @@ async fn refuse_below_effort_floor(
         None,
         config,
     )
-    .map_err(|error| format!("AgentCallError: {error}"))?;
+    .map_err(AgentCallRouteError::from)?;
     // The catalogue id, as a script names the model.
     let model = &config.models.default;
     let shortfall = match requested {
@@ -1136,7 +1139,7 @@ async fn refuse_below_effort_floor(
     };
     match shortfall {
         None => Ok(()),
-        Some(shortfall) => Err(WorkflowHostError::Message(format!(
+        Some(shortfall) => Err(AgentCallRouteError::Refused(format!(
             "EffortFloorError: the call accepts no effort below {floor} (minEffort), but {shortfall}"
         ))),
     }

@@ -1844,32 +1844,52 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         });
         return { refusals, answer };
     "#;
-    let Json(started) = start_inline_run(
-        State(state.clone()),
-        Path(topic.id),
-        Json(StartInlineWorkflowRunRequest {
-            source: source.into(),
-            args: Value::Null,
-            budget: None,
-        }),
-    )
-    .await
-    .expect("start workflow");
+    let api = WorkflowTestApi::start(state.clone()).await;
+    let started = api
+        .start_inline(
+            topic.id,
+            StartInlineWorkflowRunRequest {
+                source: source.into(),
+                args: Value::Null,
+                budget: Some(WorkflowBudget {
+                    max_agent_calls: Some(1),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await;
     wait_for_terminal(&state, started.id).await;
-    let run = storage
-        .get_workflow_run(started.id)
-        .await
-        .expect("run")
-        .expect("present");
+    let detail = api.detail(started.id).await;
+    let calls = detail
+        .journal
+        .iter()
+        .filter(|entry| entry.kind == WorkflowJournalEntryKind::AgentCall)
+        .collect::<Vec<_>>();
+    let account = detail.run.terminal_account.expect("terminal detail");
+    let worker_details = calls
+        .iter()
+        .map(|call| call.agent_call.is_some())
+        .collect::<Vec<_>>();
     assert_eq!(
-        run.final_output,
-        Some(serde_json::json!({
-            "refusals": [
-                "EffortFloorError: the call accepts no effort below xhigh (minEffort), but model 'pinned' would serve max as high",
-                "EffortFloorError: the call accepts no effort below low (minEffort), but no effort is set for the call and model 'pinned' has no default effort",
-            ],
-            "answer": "served",
-        }))
+        (
+            detail.run.final_output,
+            worker_details,
+            account.workers.done.len(),
+            account.workers.failed.len()
+        ),
+        (
+            Some(serde_json::json!({
+                "refusals": [
+                    "EffortFloorError: the call accepts no effort below xhigh (minEffort), but model 'pinned' would serve max as high",
+                    "EffortFloorError: the call accepts no effort below low (minEffort), but no effort is set for the call and model 'pinned' has no default effort",
+                ],
+                "answer": "served",
+            })),
+            vec![false, false, true],
+            1,
+            0
+        ),
+        "effort refusals must leave the one-call allowance for the worker that actually runs"
     );
     assert_eq!(
         provider.requests.lock().expect("requests").len(),
