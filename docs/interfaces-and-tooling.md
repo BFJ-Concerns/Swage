@@ -17,7 +17,7 @@ The installed gateway starts on the system socket, with a default address of
 For example, a new private-network installation can reserve one LAN address:
 
 ```bash
-just install-lan manifest="$PWD/placement.toml" host=192.0.2.10 port=3000
+just install-lan host=192.0.2.10 port=3000
 ```
 
 The CLI checks that explicit `--host` and `--port` arguments match the

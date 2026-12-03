@@ -14,9 +14,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use swage_protocol::client::question::LocationAccess;
+use swage_sandbox::first_run::FirstRunResources;
 use swage_sandbox::launcher::supervisor::{
-    CodexPlacement, GatewayGeneration, ManagedExport, OpenToolNetwork, PlacementExports,
-    RegisteredExport, RegisteredToolWorker, ToolSubnets, WorkerIdMap,
+    CodexPlacement, ManagedExport, OpenToolNetwork, PlacementExports, RegisteredExport,
+    RegisteredToolWorker, ToolSubnets, WorkerIdMap,
 };
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -109,34 +110,30 @@ pub async fn run(config: &Path) -> io::Result<()> {
     if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let origin = Arc::new(activation_listener()?);
+    let origin = activation_listener()?;
     let address = origin.local_addr()?;
     let mut config_text = String::new();
     owned_file(config)?.read_to_string(&mut config_text)?;
     let installation: Installation = toml::from_str(&config_text).map_err(io::Error::other)?;
     let directory = prepare_directory()?;
     let _lock = lock_directory(directory)?;
-    let policy_path = installation.policy_directory()?;
-    let policy_directory = policy_path
-        .as_ref()
-        .map(|path| {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                .open(path)
-        })
-        .transpose()?;
-    let codex = installation.codex_placement(directory, policy_path.as_deref())?;
+    let policy_path = installation
+        .policy_directory()?
+        .ok_or_else(|| refused("the gateway installation requires private operator state"))?;
+    let policy_directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&policy_path)?;
+    let codex = installation.codex_placement(directory, Some(&policy_path))?;
     let codex_enabled = codex.is_some();
-    if policy_path.is_some() {
-        use swage_sandbox::launcher::{ToolPlacement, supervisor::verify_worker_unit};
-        let probe = ToolPlacement::new(uuid::Uuid::nil());
-        verify_worker_unit(&probe.relaxed_worker_unit(), &probe)?;
-        if codex_enabled {
-            verify_worker_unit(&probe.codex_app_server_unit(), &probe)?;
-        }
+    use swage_sandbox::launcher::{ToolPlacement, supervisor::verify_worker_unit};
+    let probe = ToolPlacement::new(uuid::Uuid::nil());
+    verify_worker_unit(&probe.relaxed_worker_unit(), &probe)?;
+    if codex_enabled {
+        verify_worker_unit(&probe.codex_app_server_unit(), &probe)?;
     }
-    let tools = Arc::new(installation.tool_worker(codex)?);
+    let resources =
+        FirstRunResources::new(installation.tool_worker(codex)?, origin, policy_directory)?;
     let (origins, origin_path) = Endpoint::bind(directory, "supervisor.sock", &installation)?;
     let (placements, placement_path) = Endpoint::bind(directory, "placement.sock", &installation)?;
     let excluded = installation
@@ -180,13 +177,7 @@ pub async fn run(config: &Path) -> io::Result<()> {
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("gateway exited before registration"))?;
-    let generation = GatewayGeneration::new(pid, installation.operator_uid)?;
-    let gateway = Arc::new(match policy_directory {
-        Some(directory) => generation.with_policy_directory(directory)?,
-        None => generation,
-    });
-
-    let supervisor = tools.serve_generation(gateway, origin, origins, placements);
+    let supervisor = resources.serve_generation(pid, origins, placements);
     tokio::pin!(supervisor);
     tokio::select! {
         result = &mut supervisor => result?,

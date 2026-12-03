@@ -65,25 +65,26 @@ with [rustup](https://rustup.rs/) (the version is pinned by
 `rust-toolchain.toml`) and **Node 24 with npm**. The frontend dependencies
 support Node 22 from **22.13.0**, or **24 and later**; Node 24 is recommended.
 
-Building needs a C toolchain, `pkg-config`, and OpenSSL development headers.
-The per-turn sandbox needs
-[bubblewrap](https://github.com/containers/bubblewrap). On Debian/Ubuntu,
-install these packages, plus Git for cloning the repository and curl for fetching V8:
+Use Linux with systemd 257 or later, FUSE, and a default IPv4 route. On
+Debian 13 or newer, install the build tools and gateway dependencies.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libssl-dev bubblewrap git curl ca-certificates
+sudo apt-get install -y build-essential pkg-config libssl-dev bubblewrap git curl ca-certificates just python3 iproute2 nftables e2fsprogs
 ```
-
-Clone the repository and prepare the [Linux placement manifest](crates/swage-sandbox/systemd/first-run.md). The installed gateway uses systemd 257 or later, FUSE, iproute2 and nftables. It needs an administrator to provision the tool account, worker runtime, private export storage and outbound network described in the installation guide.
 
 ```bash
 git clone https://github.com/BFJ-Concerns/Swage.git && cd Swage
-just install manifest="$PWD/placement.toml"
+just install
 "$HOME/.local/bin/swage" gateway start
 ```
 
-The installer builds the embedded interface as your user and uses sudo to publish the system service and reserve its listener. Open the address printed by `gateway start` (normally `http://127.0.0.1:3000`), then open **Settings → Providers**. If the browser asks to pair, run `swage gateway pair` on the gateway's machine and enter the one-time code. This gives the browser the operator proof needed to change security controls, attach workspaces and answer approval questions.
+The default install prepares the tool account, runtime, private data volume
+and outbound network. Use a fresh `SWAGE_HOME` if `~/.swage` already holds an
+instance. The [Linux installation guide](crates/swage-sandbox/systemd/first-run.md)
+covers custom data locations, project exports and LAN binds.
+
+The installer builds the embedded interface as your user and uses sudo to publish the system service and reserve its listener. Open the address printed by `gateway start` (normally `http://127.0.0.1:3000`), then open **Settings → Providers**. If the browser asks to pair, run `"$HOME/.local/bin/swage" gateway pair` on the gateway's machine and enter the one-time code. This gives the browser the operator proof needed to change security controls, attach workspaces and answer approval questions.
 
 For source build and test commands, see [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands). The V8 fetch verifies its archive against `v8-archive.toml`. [Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source) covers other targets.
 
@@ -234,7 +235,7 @@ extends or shadows the more general one.
 The installed gateway listens on `127.0.0.1:3000` by default. To select a private-network address for a new installation, set the system socket at installation time:
 
 ```bash
-just install-lan manifest="$PWD/placement.toml" host=192.0.2.10 port=3000
+just install-lan host=192.0.2.10 port=3000
 ```
 
 Bound to any address but loopback, the gateway serves another machine only

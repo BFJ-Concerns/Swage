@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -159,7 +160,8 @@ impl Drop for OpenNetworkLease {
         }
         if self.rules_installed
             && let Err(error) =
-                run(Command::new("/usr/bin/nft").args(["delete", "table", "inet", &self.name]))
+                run(Command::new(network_program("nft"))
+                    .args(["delete", "table", "inet", &self.name]))
         {
             tracing::error!(%error, table = %self.name, "could not remove tool network filters");
             return;
@@ -222,7 +224,7 @@ fn install_rules(lease: &OpenNetworkLease) -> io::Result<()> {
             }}
         }}"#
     );
-    let mut command = Command::new("/usr/bin/nft")
+    let mut command = Command::new(network_program("nft"))
         .args(["-f", "-"])
         .env_clear()
         .stdin(Stdio::piped())
@@ -255,14 +257,24 @@ fn addresses(host: &str, ns: &str, gateway: IpAddr, tool: IpAddr, prefix: u8) ->
 }
 
 fn ip(args: &[&str]) -> io::Result<()> {
-    run(Command::new("/usr/bin/ip").args(args))
+    run(Command::new(network_program("ip")).args(args))
 }
 
 fn namespace_ip(namespace: &str, args: &[&str]) -> io::Result<()> {
     run(Command::new("/usr/bin/nsenter")
         .arg(format!("--net={namespace}"))
-        .args(["--", "/usr/bin/ip"])
+        .arg("--")
+        .arg(network_program("ip"))
         .args(args))
+}
+
+fn network_program(name: &str) -> PathBuf {
+    let bin = Path::new("/usr/bin").join(name);
+    if bin.is_file() {
+        bin
+    } else {
+        Path::new("/usr/sbin").join(name)
+    }
 }
 
 fn run(command: &mut Command) -> io::Result<()> {
@@ -407,7 +419,8 @@ mod tests {
         drop(lease);
         assert!(ip(&["link", "show", &interface]).is_err());
         assert!(
-            run(Command::new("/usr/bin/nft").args(["list", "table", "inet", &interface])).is_err()
+            run(Command::new(network_program("nft")).args(["list", "table", "inet", &interface]))
+                .is_err()
         );
         assert_eq!(root.available.lock().unwrap().len(), 1);
     }

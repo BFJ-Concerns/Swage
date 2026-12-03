@@ -873,13 +873,8 @@ fn install(options: &InstallOptions) -> Result<()> {
     let manifest = options
         .placement_manifest
         .as_deref()
-        .unwrap_or_else(|| Path::new("/etc/swage/placement.toml"));
-    ensure_file(
-        manifest,
-        "prepare the Linux placement manifest and pass --placement-manifest FILE. See crates/swage-sandbox/systemd/first-run.md",
-    )?;
-    let manifest = manifest.canonicalize()?;
-
+        .map(Path::canonicalize)
+        .transpose()?;
     if options.skip_frontend {
         ensure_file(
             FRONTEND_DIST_INDEX,
@@ -910,7 +905,7 @@ fn install(options: &InstallOptions) -> Result<()> {
     let binary = release_binary_path(&cargo_target_directory()?);
     run_command(
         "Publishing the system-managed gateway",
-        placement_install_command(&binary, &manifest, options),
+        placement_install_command(&binary, manifest.as_deref(), options),
     )?;
     fs::create_dir_all(&options.prefix)?;
     let installed_binary = options.prefix.join(BINARY_NAME);
@@ -959,7 +954,11 @@ fn release_binary_path(target_directory: &Path) -> PathBuf {
     target_directory.join("release").join(BINARY_NAME)
 }
 
-fn placement_install_command(binary: &Path, manifest: &Path, options: &InstallOptions) -> Command {
+fn placement_install_command(
+    binary: &Path,
+    manifest: Option<&Path>,
+    options: &InstallOptions,
+) -> Command {
     let mut command = Command::new("sudo");
     command.args([
         "--",
@@ -967,7 +966,16 @@ fn placement_install_command(binary: &Path, manifest: &Path, options: &InstallOp
         "-I",
         "crates/swage-sandbox/systemd/install.py",
     ]);
-    command.arg(binary).arg(manifest);
+    command.arg(binary);
+    if let Some(manifest) = manifest {
+        command.arg(manifest);
+    } else {
+        for (name, flag) in [("SWAGE_HOME", "--data"), ("XDG_STATE_HOME", "--state")] {
+            if let Some(value) = std::env::var_os(name) {
+                command.arg(flag).arg(value);
+            }
+        }
+    }
     if options.lan_mode {
         command.arg("--lan");
         if let Some(host) = &options.host {
@@ -1684,7 +1692,7 @@ mod tests {
         .unwrap();
         let command = placement_install_command(
             Path::new("/isolated/swage"),
-            Path::new("/isolated/placement.toml"),
+            Some(Path::new("/isolated/placement.toml")),
             &options,
         );
         let args: Vec<_> = command

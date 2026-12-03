@@ -76,12 +76,12 @@ release: fetch-v8
 release-force: fetch-v8
     cargo run -p xtask -- release --force-frontend
 
-install prefix=(env("HOME") / ".local/bin") manifest="/etc/swage/placement.toml": fetch-v8
-    cargo run -p xtask -- install --prefix {{ quote(prefix) }} --placement-manifest {{ quote(manifest) }}
+install prefix=(env("HOME") / ".local/bin") manifest="": fetch-v8
+    cargo run -p xtask -- install --prefix {{ quote(prefix) }} {{ if manifest == "" { "" } else { "--placement-manifest " + quote(manifest) } }}
 
 # Omitted flags keep an existing system socket or initialise a LAN binding.
-install-lan prefix=(env("HOME") / ".local/bin") host="" port="" manifest="/etc/swage/placement.toml": fetch-v8
-    cargo run -p xtask -- install --prefix {{ quote(prefix) }} --placement-manifest {{ quote(manifest) }} --lan {{ if host == "" { "" } else { "--host " + quote(host) } }} {{ if port == "" { "" } else { "--port " + quote(port) } }}
+install-lan prefix=(env("HOME") / ".local/bin") host="" port="" manifest="": fetch-v8
+    cargo run -p xtask -- install --prefix {{ quote(prefix) }} {{ if manifest == "" { "" } else { "--placement-manifest " + quote(manifest) } }} --lan {{ if host == "" { "" } else { "--host " + quote(host) } }} {{ if port == "" { "" } else { "--port " + quote(port) } }}
 
 install-hooks:
     git config core.hooksPath .githooks

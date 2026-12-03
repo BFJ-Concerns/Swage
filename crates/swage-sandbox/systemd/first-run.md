@@ -9,14 +9,26 @@ person finds the command. The service always executes the installed binary.
 
 The release step in `just install` (or `just install-lan` for a private
 network) builds the binary with the frontend embedded. Run Cargo and npm
-under the operator account. The privileged publication step installs these resources before it enables the socket.
+under the operator account. The privileged step creates the worker account, runtime, data volume and
+network configuration before it enables the socket.
+
+```sh
+just install
+"$HOME/.local/bin/swage" gateway start
+```
+
+The default data root is `~/.swage` and the state home is `~/.local/state`.
+For a fresh instance in another location, set `SWAGE_HOME` and, if needed,
+`XDG_STATE_HOME` when running `just install`. The data root must be empty at
+first installation. Project volumes are configured separately. The default
+installation provides a managed scratch workspace for each general session.
 
 | Resource | Custody and contents |
 | --- | --- |
 | `/usr/bin/swage` and the system units | A trusted build and its embedded UI, the placement supervisor service and socket, and the worker unit. Root controls these files, their ancestors and unit overrides. The person's CLI and browser profile also stay outside tool write reach. |
 | `/etc/swage/placement.toml` | Root-owned, readable by the operator, with no secrets. Record the actual operator UID, primary GID, canonical data directory and explicit state home. The CLI reads this same file. |
-| Worker account and runtime | Create the unprivileged `swage-tool` user and group once. Populate the root-owned worker runtime with the installed worker executable, tools, libraries and resolver. Supply the private export mounts and routed subnets the supervisor consumes. |
-| Operator state | Create the canonical state home with protected ancestors. The supervisor provisions the private policy directory. The gateway and CLI use the existing installation slot under `swage/operator` for bootstrap. |
+| Worker account and runtime | The installer creates the unprivileged `swage-tool` account once and stages the worker executable, distribution tools, libraries and resolver in a root-owned runtime. It selects the default IPv4 uplink and a pool of unused private placement subnets. |
+| Data and operator state | The installer creates a sparse ext4 volume under `/var/lib/swage/private` and a system mount dependency. The supervisor opens private policy under `swage/operator` in the operator's state home. |
 | Reserved origin | Install the loopback socket as shipped. For an explicit LAN installation replace its single `ListenStream` via a root-owned drop-in (clear the list first). Keep `ReusePort=no`. Pair clients only at origins the installation controls for the lifetime of those pairings. |
 
 The host needs the worker unit's systemd isolation directives (257 or later),
@@ -30,11 +42,11 @@ operator’s installation choices. Data-root defaults cannot widen the bind.
 A failed reservation reports the bind error and leaves bootstrap closed. Ordinary gateway stop,
 restart and binary replacement retain the socket.
 
-## Worked loopback installation
+## Custom exports and network
 
-For operator UID/GID 1000, the following are inputs to the supervisor's
-existing `Installation` decoder. The installer prepares empty mountpoints
-for the data root and projects.
+To supply your own layout and register project volumes, pass a manifest
+explicitly. This example uses operator UID/GID 1000. Prepare empty
+mountpoints for the data root and projects.
 Each backing directory lives on its own filesystem under a root-owned 0700
 parent. Its contents belong to the operator. The supervisor mounts the
 operator views and projects individual grants from them, including session
@@ -84,15 +96,12 @@ sockets stay in protected storage. Relaxing the per-turn sandbox keeps the
 separate tool UID, projected files and private network for local execution.
 [Worker placement](placement.md) · [Mixed project trees](mixed-tree.md)
 
-## Publishing the installation
+For a custom layout, run `just install manifest="$PWD/placement.toml"` as
+the operator. Add `manifest="$PWD/placement.toml"` to `just install-lan`
+for a private-network installation with the same layout. Later installs
+reuse `/etc/swage/placement.toml` unless you supply a manifest.
 
-Save the manifest as `placement.toml` in the checkout and run
-`just install manifest="$PWD/placement.toml"` as the operator. For a
-private-network install, use `just install-lan manifest="$PWD/placement.toml"
-host=192.0.2.10 port=3000` with the chosen address and port. Later installs
-reuse `/etc/swage/placement.toml` by default.
-
-Before publication, match the account in the unit with the manifest's UID
+Before publishing a custom manifest, match the account in the unit with the manifest's UID
 and GID, and prepare a worker runtime compatible with the installed build.
 For example, use a minimal root of the same distribution under
 `/usr/lib/swage/worker`, with `/usr/bin/env`, a shell, Git, Python and their

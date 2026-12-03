@@ -2,6 +2,7 @@
 
 import argparse
 import grp
+import importlib.util
 import ipaddress
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import pwd
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -17,6 +19,7 @@ SYSTEM_BINARY = Path("/usr/bin/swage")
 SYSTEM_UNITS = Path("/etc/systemd/system")
 SOCKET = "swage-placement-supervisor.socket"
 SERVICE = "swage-placement-supervisor.service"
+
 UNITS = (SOCKET, SERVICE, "swage-relaxed-worker@.service", "swage-codex-app-server@.service")
 
 
@@ -69,12 +72,51 @@ def verify_account(manifest, role, account):
 
 def install(args):
     units = Path(__file__).resolve().parent
-    body = args.manifest.read_bytes()
-    manifest = tomllib.loads(body.decode())
     uid = int(os.environ.get("SUDO_UID", "0"))
-    if uid == 0 or manifest["operator_uid"] != uid:
+    if uid == 0:
         raise ValueError("run installation as the operator with sudo for system publication")
     operator = pwd.getpwuid(uid)
+    current = None
+    if MANIFEST.exists() or MANIFEST.is_symlink():
+        trusted_directory(MANIFEST.parent)
+        metadata = MANIFEST.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+            raise ValueError("the installed placement manifest is not root-controlled")
+        installed = MANIFEST.read_bytes()
+        current = tomllib.loads(installed.decode())
+
+    dropin = SYSTEM_UNITS / (SOCKET + ".d") / "10-swage-bind.conf"
+    active = systemctl("is-active", "--quiet", SOCKET).returncode == 0
+    default = "127.0.0.1:3000"
+    binding = None
+    if active or current is not None:
+        live = systemctl("show", "--property=Listen", "--value", SOCKET, capture_output=True, text=True, check=True).stdout.strip()
+        if args.host is not None or args.port is not None:
+            address = live.removesuffix(" (Stream)")
+            host, port = address.rsplit(":", 1)
+            requested = bind_address(args.host or host, args.port if args.port is not None else int(port))
+            if live != f"{requested} (Stream)":
+                raise ValueError("the system socket owns the paired origin. Its address cannot be changed by reinstalling")
+    elif args.lan:
+        binding = bind_address(args.host or "0.0.0.0", args.port if args.port is not None else 3000)
+
+    if args.manifest is not None:
+        body = args.manifest.read_bytes()
+    elif current is not None:
+        body = installed
+        for flag, key in ((args.data, "data_directory"), (args.state, "operator_state_home")):
+            if flag is not None and flag.resolve() != Path(current[key]):
+                raise ValueError(f"{key} differs from the existing gateway installation")
+    else:
+        source = importlib.util.spec_from_file_location("swage_provision", units / "provision.py")
+        provision = importlib.util.module_from_spec(source)
+        source.loader.exec_module(provision)
+        body = provision.default_manifest(
+            args, operator, publish, trusted_directory, systemctl, SYSTEM_UNITS,
+        )
+    manifest = tomllib.loads(body.decode())
+    if manifest["operator_uid"] != uid:
+        raise ValueError("the manifest must name the invoking operator")
     if operator.pw_gid != manifest["operator_gid"]:
         raise ValueError("the manifest must name the operator's primary group")
     verify_account(manifest, "tool", "swage-tool")
@@ -94,26 +136,7 @@ def install(args):
     if not manifest.get("uplink", {}).get("subnets"):
         raise ValueError("provide an uplink and at least one private tool subnet")
 
-    dropin = SYSTEM_UNITS / (SOCKET + ".d") / "10-swage-bind.conf"
-    active = systemctl("is-active", "--quiet", SOCKET).returncode == 0
-    default = "127.0.0.1:3000"
-    binding = None
-    if active or MANIFEST.exists():
-        live = systemctl("show", "--property=Listen", "--value", SOCKET, capture_output=True, text=True, check=True).stdout.strip()
-        if args.host is not None or args.port is not None:
-            address = live.removesuffix(" (Stream)")
-            host, port = address.rsplit(":", 1)
-            requested = bind_address(args.host or host, args.port if args.port is not None else int(port))
-            if live != f"{requested} (Stream)":
-                raise ValueError("the system socket owns the paired origin. Its address cannot be changed by reinstalling")
-    elif args.lan:
-        binding = bind_address(args.host or "0.0.0.0", args.port if args.port is not None else 3000)
-    if MANIFEST.exists():
-        trusted_directory(MANIFEST.parent)
-        metadata = MANIFEST.lstat()
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
-            raise ValueError("the installed placement manifest is not root-controlled")
-        current = tomllib.loads(MANIFEST.read_text())
+    if current is not None:
         for key in ("operator_uid", "operator_state_home", "data_directory"):
             if manifest[key] != current[key]:
                 raise ValueError(f"{key} differs from the existing gateway installation")
@@ -135,9 +158,12 @@ def install(args):
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    parser.add_argument("manifest", type=Path)
+    parser.add_argument("manifest", type=Path, nargs="?")
+    parser.add_argument("--data", type=Path)
+    parser.add_argument("--state", type=Path)
     parser.add_argument("--lan", action="store_true")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
