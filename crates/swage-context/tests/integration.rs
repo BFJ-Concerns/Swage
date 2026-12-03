@@ -450,18 +450,18 @@ budget = 20000
 
     // Topic budget should override global
     assert_eq!(
-        config.context.budget,
+        config.runtime.context.budget,
         Some(20000),
         "topic budget should override global"
     );
     // Timeout should inherit from global (not overridden by topic)
     assert_eq!(
-        config.context.timeout, 10,
+        config.runtime.context.timeout, 10,
         "timeout should inherit from global level"
     );
     // Assembly should use the default
     assert_eq!(
-        config.context.assembly, "default",
+        config.runtime.context.assembly, "default",
         "assembly should default to 'default'"
     );
 }

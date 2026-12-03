@@ -2,14 +2,15 @@
 
 /**
  * Model routes for voice, served by the default provider's endpoint. An
- * unset id leaves that capability unavailable.
+ * unset id leaves that capability unavailable; voice never falls back to
+ * the default chat model.
  */
 export type VoiceConfig = {
 /**
- * Model id sent with speech-to-text requests.
+ * Model id sent with speech-to-text requests, such as whisper-1.
  */
 transcription_model?: string | null,
 /**
- * Model id sent with text-to-speech requests.
+ * Model id sent with text-to-speech requests, such as tts-1.
  */
 speech_model?: string | null, };

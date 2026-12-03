@@ -172,10 +172,11 @@ pub struct DiagnosisRecord {
 #[ts(optional_fields = nullable)]
 pub struct SuccessionCall {
     pub stage: SuccessionStage,
-    /// The provider-facing model id the call was sent to.
+    /// The serving model reported by the provider, or the model addressed
+    /// when the provider gave no model identity.
     pub model: String,
-    pub input_tokens: u32,
-    pub output_tokens: u32,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub cost: Option<f64>,
@@ -189,8 +190,7 @@ pub struct SuccessionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub failure_reason: Option<String>,
-    /// A summary call's request as the summariser sent it:
-    /// `{ messages: [{ role, content }], model, max_tokens, temperature }`,
+    /// The provider request the adapter reported sending for this summary,
     /// masked of every registered secret value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "unknown")]
@@ -266,6 +266,10 @@ pub struct ProviderAttemptRecord {
     #[ts(optional, type = "number | null")]
     pub ended_at_ms: Option<u64>,
     pub outcome: ProviderAttemptOutcome,
+    /// Counts reported for this attempt, including an attempt that failed
+    /// before releasing output into the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::provider::TokenUsage>,
     pub error: Option<String>,
 }
 

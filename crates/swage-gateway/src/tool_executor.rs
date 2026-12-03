@@ -26,11 +26,24 @@ use crate::secret::SecretManager;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 
+/// Where a turn's Python runs: the boundary its shell commands run under,
+/// with the turn's sandbox whose policy at each call that call's worker
+/// takes.
+#[derive(Clone)]
+pub(crate) enum PythonBoundary {
+    /// On the host with no boundary: the turn's sandbox is switched off.
+    Host,
+    /// Inside bubblewrap under the turn's policy.
+    Sandboxed(Arc<crate::turn::TurnSandbox>),
+    /// On the host under the turn's policy, as Landlock rules where the
+    /// kernel has Landlock and unconfined where it has not: the permitted
+    /// fallback where bubblewrap cannot run.
+    Governed(Arc<crate::turn::TurnSandbox>),
+}
+
 #[derive(Clone)]
 pub struct PythonExecution {
-    /// The turn's sandbox, whose policy at each call that call's worker
-    /// runs under; none where the turn runs Python on the host.
-    pub(crate) sandbox: Option<Arc<crate::turn::TurnSandbox>>,
+    pub(crate) boundary: PythonBoundary,
     pub egress: Option<swage_sandbox::EgressSetup>,
     /// Nested calls covered by the model turn's Python approval use this
     /// dispatcher. Reply-action children use the session dispatcher and

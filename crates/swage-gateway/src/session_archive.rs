@@ -29,7 +29,7 @@ pub async fn archive_inactive_sessions(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>, GatewayError> {
-    let days = state.active_config().sessions.archive_after_days;
+    let days = state.active_config().runtime.sessions.archive_after_days;
     // A delay past the bound archives nothing rather than panicking the
     // maintenance loop; validation keeps configured values well inside it.
     let Some(delay) = i64::try_from(days).ok().and_then(Duration::try_days) else {
@@ -40,7 +40,12 @@ pub async fn archive_inactive_sessions(
         return Ok(Vec::new());
     };
     let inactive_before = now - delay;
-    let executing: Vec<Uuid> = state.active_turns.lock().await.keys().copied().collect();
+    let executing: Vec<Uuid> = state
+        .turn_ownership
+        .held_sessions()
+        .await
+        .into_iter()
+        .collect();
     let archived = state
         .storage
         .archive_inactive_sessions(inactive_before, &executing)
@@ -108,7 +113,7 @@ mod tests {
     fn make_state(archive_after_days: u64) -> (AppState, Arc<SqliteStorage>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let mut config = swage_config::ResolvedConfig::default();
-        config.sessions.archive_after_days = archive_after_days;
+        config.runtime.sessions.archive_after_days = archive_after_days;
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -171,11 +176,7 @@ mod tests {
         let stale = session_spoken(&storage, 5).await;
         let busy = session_spoken(&storage, 5).await;
         let recent = session_spoken(&storage, 1).await;
-        state
-            .active_turns
-            .lock()
-            .await
-            .insert(busy, CancellationToken::new());
+        state.occupy_session(busy, CancellationToken::new()).await;
 
         let mut signals = state.broadcast.subscribe();
         let archived = archive_inactive_sessions(&state, Utc::now())

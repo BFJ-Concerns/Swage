@@ -16,6 +16,8 @@
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
+    // Base URL text each provider's field refuses, held by the page.
+    baseUrlDrafts?: Record<string, string>;
   }
 
   let {
@@ -24,6 +26,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
+    baseUrlDrafts = $bindable({}),
   }: Props = $props();
   let selectedProvider = $state("");
   let modelQuery = $state("");
@@ -77,16 +80,21 @@
   let adapters = $state<ProviderAdapterChoice[]>([]);
   const offeredKinds = $derived(PROVIDER_KINDS.filter((kind) => kind.id !== "Plugin" || adapters.length > 0));
 
+  // Whether the installed plugins have been listed: until they have, a
+  // configured adapter missing from the list may yet be installed.
+  let adapterListing = $state<"loading" | "failed" | "loaded">("loading");
+
   async function loadAdapters(): Promise<void> {
+    adapterListing = "loading";
     try {
       adapters = (await listPlugins()).flatMap((plugin) => (plugin.provides.providers ?? []).map((provider) => ({
         value: `${plugin.name}/${provider}`,
         label: `${provider} — ${plugin.name}`,
       })));
+      adapterListing = "loaded";
     } catch {
-      // Without the plugin list there is nothing to choose; a configured
-      // plugin provider still shows the adapter it names.
       adapters = [];
+      adapterListing = "failed";
     }
   }
   const providerIds = $derived(Object.keys(settings.providers).sort());
@@ -119,14 +127,33 @@
 
   onDestroy(() => {
     discoveryRequest += 1;
+    clearTimeout(rediscovery);
     for (const poll of signInPolls.values()) clearTimeout(poll);
   });
 
   let discoveryRequest = 0;
+  // The endpoint a discovery asked: its models belong to that endpoint alone,
+  // so they are offered only while the provider still names it.
+  function discoverySource(id: string): string {
+    const provider = settings.providers[id];
+    return provider ? JSON.stringify([id, provider.protocol, provider.adapter ?? null, provider.base_url ?? null]) : "";
+  }
+  let discoveredFrom = $state("");
+  const offeredModels = $derived(discoveredFrom === discoverySource(selectedProvider) ? discoveredModels : []);
+  // Changing the adapter or endpoint asks the new one, once the edit settles.
+  let rediscovery: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const source = discoverySource(selectedProvider);
+    untrack(() => {
+      clearTimeout(rediscovery);
+      if (discoveredFrom && source && source !== discoveredFrom) rediscovery = setTimeout(() => void loadModels(), 400);
+    });
+  });
 
   async function loadModels(): Promise<void> {
     const request = ++discoveryRequest;
     discoveredModels = [];
+    discoveredFrom = discoverySource(selectedProvider);
     if (!selectedProvider) return;
     const provider = settings.providers[selectedProvider];
     if (!provider) return;
@@ -228,7 +255,7 @@
   }
 
   function addDiscoveredModel(model: DiscoveredModel): void {
-
+    if (!offeredModels.some((offered) => offered.id === model.id)) return;
     const id = `${selectedProvider}:${model.id}`;
     if (settings.models[id]) return; // Already added — chip shows ADDED.
     settings.models[id] = {
@@ -321,7 +348,8 @@
   }
 
   function removeProvider(id: string): void {
-
+    const { [id]: _dropped, ...drafts } = baseUrlDrafts;
+    baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
       if (settings.models[modelId].provider_id === id) removeModel(modelId);
     }
@@ -389,9 +417,9 @@
 {#each providerIds as id, ix (id)}
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
-    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
-    defaultModel={settings.default_model} saved={savedProviderIds.has(id)} signInState={signInByProvider[id]}
-    {deviceCode} selected={selectedProvider === id} query={modelQuery} {discoveredModels} {addedModelIds} {isPersisting}
+    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} onretryadapters={() => void loadAdapters()} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
+    defaultModel={settings.default_model} saved={savedProviderIds.has(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
+    {deviceCode} selected={selectedProvider === id} query={modelQuery} discoveredModels={offeredModels} {addedModelIds} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
     onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels} ondiscoveradd={addDiscoveredModel}
     onbegin={beginSignIn} oncheck={loadSignInState} oncopy={copyDeviceCode} onend={endSignIn}

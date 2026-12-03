@@ -5,10 +5,15 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
 
+use swage_client::{
+    http::GatewayClient,
+    websocket::{ClientEvent, GatewayWebSocket, ServerEvent},
+};
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
@@ -20,7 +25,7 @@ use swage_provider::{
 };
 use swage_storage::SqliteStorage;
 
-use crate::support::start_live_server;
+use crate::support::{LiveTestGateway, start_live_server};
 
 struct MockProvider {
     chunks: std::sync::Mutex<Vec<StreamChunk>>,
@@ -121,6 +126,151 @@ async fn start_test_server(
     let router: Router = build_router(state);
 
     start_live_server(router).await.0
+}
+
+const ADMISSION_REFUSAL: &str = "Inbound guard refused this prompt";
+
+#[derive(Clone, Default)]
+struct RefusingInboundHook {
+    entered: tokio_util::sync::CancellationToken,
+    proceed: tokio_util::sync::CancellationToken,
+}
+
+#[async_trait]
+impl swage_hook::Hook for RefusingInboundHook {
+    fn name(&self) -> &str {
+        "refusing-inbound"
+    }
+
+    async fn execute(&self, event: &swage_hook::HookEvent) -> swage_hook::HookOutcome {
+        if !matches!(event, swage_hook::HookEvent::BeforeInbound { .. }) {
+            return swage_hook::HookOutcome::Continue;
+        }
+        self.entered.cancel();
+        self.proceed.cancelled().await;
+        swage_hook::HookOutcome::Block(ADMISSION_REFUSAL.into())
+    }
+}
+
+async fn admission_gateway() -> (LiveTestGateway, AppState, RefusingInboundHook) {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let hook = RefusingInboundHook::default();
+    let mut hooks = swage_hook::HookRegistry::new();
+    hooks.register(swage_hook::HookRegistration::new(Arc::new(hook.clone())));
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        storage,
+        Arc::new(MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        Some(Arc::new(hooks)),
+        root.path().to_path_buf(),
+    );
+    let gateway = LiveTestGateway::start(build_router(state.clone()), root).await;
+    (gateway, state, hook)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_exits_with_the_recorded_admission_refusal() {
+    let (gateway, state, hook) = admission_gateway().await;
+    let url = format!("http://{}", gateway.address);
+    let client = GatewayClient::new(&url);
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+        .args(["run", "--url", &url, "Refuse this prompt"])
+        .env("SWAGE_HOME", &state.config_root)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let message = tokio::time::timeout(Duration::from_secs(15), async {
+        hook.entered.cancelled().await;
+        let conversations = client.list_conversations().await.unwrap();
+        let [conversation] = conversations.as_slice() else {
+            panic!("expected one CLI conversation");
+        };
+        let (listener, mut events) = tokio::sync::mpsc::unbounded_channel();
+        state.listen_to_session(conversation.id, listener).await;
+        hook.proceed.cancel();
+
+        loop {
+            if let ServerEvent::TurnFailed {
+                turn_id, message, ..
+            } = events.recv().await.unwrap()
+            {
+                let turn = client.poll_turn(turn_id).await.unwrap();
+                assert_eq!(turn.state, "failed");
+                assert_eq!(turn.failure_message.as_deref(), Some(message.as_str()));
+                assert!(message.contains(ADMISSION_REFUSAL), "{message}");
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("the gateway should record and emit the admission refusal");
+
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("the CLI waited after the gateway recorded and emitted TurnFailed")
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&message), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_admission_announces_the_recorded_cancellation() {
+    let (gateway, _, hook) = admission_gateway().await;
+    let url = format!("http://{}", gateway.address);
+    let client = GatewayClient::new(&url);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let conversation = client.create_conversation().await.unwrap();
+        let mut ws = GatewayWebSocket::connect(&url, conversation.id)
+            .await
+            .unwrap();
+        ws.send(ClientEvent::SendMessage {
+            client_id: None,
+            content: "Stop this prompt".into(),
+            attachments: vec![],
+            thread_id: None,
+            selected_model_id: None,
+        })
+        .await
+        .unwrap();
+        hook.entered.cancelled().await;
+        let stopped = reqwest::Client::new()
+            .post(format!(
+                "{url}/api/conversations/{}/cancel",
+                conversation.id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), reqwest::StatusCode::NO_CONTENT);
+        hook.proceed.cancel();
+
+        loop {
+            let event = ws.next_event().await.unwrap().unwrap();
+            let turn_id = match event {
+                ServerEvent::Cancelled { turn_id } | ServerEvent::TurnFailed { turn_id, .. } => {
+                    turn_id
+                }
+                _ => continue,
+            };
+            let turn = client.poll_turn(turn_id).await.unwrap();
+            assert_eq!(turn.state, "cancelled");
+            assert!(
+                matches!(event, ServerEvent::Cancelled { .. }),
+                "recorded cancellation was announced as {event:?}"
+            );
+            break;
+        }
+    })
+    .await
+    .expect("the stopped turn should publish its terminal event");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -943,3 +943,126 @@ async fn responses_reports_the_output_limit_after_a_finished_tool_call() {
         "{chunks:?}"
     );
 }
+
+#[tokio::test]
+async fn native_non_streamed_calls_report_the_sent_body_serving_model_and_usage() {
+    use std::sync::Mutex;
+    use swage_provider::CallObservation;
+
+    type NativeAdapter = fn(ProviderConfig) -> Box<dyn LlmProvider>;
+    let fixtures: [(NativeAdapter, Value); 4] = [
+        (
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            json!({
+                "model": "serving-version",
+                "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+            }),
+        ),
+        (
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            json!({
+                "model": "serving-version", "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "answer"}]}],
+                "usage": {"input_tokens": 3, "output_tokens": 2}
+            }),
+        ),
+        (
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            json!({
+                "model": "serving-version", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "answer"}],
+                "usage": {"input_tokens": 3, "output_tokens": 2}
+            }),
+        ),
+        (
+            |config| Box::new(GoogleProvider::from_config(config)),
+            json!({
+                "modelVersion": "serving-version",
+                "candidates": [{"content": {"parts": [{"text": "answer"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
+            }),
+        ),
+    ];
+    for (provider, answer) in fixtures {
+        let (config, endpoint) = server("application/json", answer.to_string());
+        let provider = provider(config);
+        let observed = Mutex::new(Vec::new());
+        let response = provider
+            .complete_reporting(request(), &|observation| {
+                observed.lock().unwrap().push(observation)
+            })
+            .await
+            .unwrap();
+        let sent = endpoint.join().unwrap();
+        assert_eq!(response.model.as_deref(), Some("serving-version"));
+        assert_eq!(response.content, "answer");
+        assert_eq!((response.input_tokens, response.output_tokens), (3, 2));
+
+        let observed = observed.into_inner().unwrap();
+        let [
+            CallObservation::RequestSent { model, request },
+            CallObservation::ResponseModel(served),
+            CallObservation::Usage(usage),
+        ] = observed.as_slice()
+        else {
+            panic!("expected request, serving model and usage: {observed:?}");
+        };
+        assert_eq!(model, "test-model");
+        assert_eq!(request["body"], sent);
+        assert_eq!(served, "serving-version");
+        assert_eq!(
+            usage,
+            &TokenUsage {
+                input_tokens: 3,
+                output_tokens: 2
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_counts_before_output_are_kept_on_the_failed_attempt() {
+    use swage_core::ProviderAttemptOutcome;
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+
+    let body = events(
+        &[json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "usage": {"input_tokens": 21, "output_tokens": 0},
+                "error": {"message": "failed before output"}
+            }
+        })],
+        true,
+    );
+    let (config, endpoint) = server("text/event-stream", body);
+    let provider = RetryProvider::new(
+        ResponsesProvider::from_config(config),
+        RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+    );
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    endpoint.join().unwrap();
+    let attempt = chunks
+        .iter()
+        .find_map(|chunk| match chunk {
+            StreamChunk::ProviderAttempt(attempt)
+                if attempt.outcome == ProviderAttemptOutcome::Failed =>
+            {
+                Some(attempt)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("failed attempt missing from {chunks:?}"));
+    assert_eq!(
+        attempt.usage,
+        Some(TokenUsage {
+            input_tokens: 21,
+            output_tokens: 0
+        })
+    );
+}

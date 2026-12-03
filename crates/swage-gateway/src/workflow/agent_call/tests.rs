@@ -1308,9 +1308,12 @@ async fn workflow_dispatch_re_resolves_and_applies_named_tasks() {
             .into_iter()
             .collect(),
         },
-        tools: swage_config::ToolConfig {
-            permissions: swage_config::ToolPermissionConfig {
-                allow: vec!["shell".into()],
+        runtime: swage_protocol::client::runtime_settings::RuntimeSettings {
+            tools: swage_config::ToolConfig {
+                permissions: swage_config::ToolPermissionConfig {
+                    allow: vec!["shell".into()],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..Default::default()
@@ -1534,7 +1537,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     }
     wait_for_worker_turn_cancelled(&storage).await;
     assert!(
-        state.active_turns.lock().await.is_empty(),
+        state.occupied_sessions().await.is_empty(),
         "timed-out worker must release its active-turn registration"
     );
 
@@ -1653,7 +1656,7 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
     assert_eq!(provider.requests.lock().expect("requests").len(), 1);
     wait_for_worker_turn_cancelled(&storage).await;
     assert!(
-        state.active_turns.lock().await.is_empty(),
+        state.occupied_sessions().await.is_empty(),
         "cancelled worker must release its active-turn registration"
     );
 }
