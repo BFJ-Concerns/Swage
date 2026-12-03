@@ -323,13 +323,6 @@ impl TurnGraphService {
                     step.slot.as_str()
                 ));
             }
-            if step.position != StepPosition::Body {
-                return Err(format!(
-                    "step '{}': the kernel has no added-step handler at '{}'",
-                    step.id,
-                    step.slot.as_str()
-                ));
-            }
             self.validate_filler(step).await?;
         }
         if let Some(missing) = TurnSlot::ALL
@@ -463,6 +456,21 @@ impl TurnGraphService {
     /// Whether `step`'s filler can serve: the kind its slot's kernel point
     /// takes, and the plugin or workflow it names installed now.
     async fn validate_filler(&self, step: &TurnStep) -> Result<(), String> {
+        if step.position != StepPosition::Body {
+            if step.slot != TurnSlot::Succession {
+                return Err(format!(
+                    "step '{}': the kernel has no added-step handler at '{}'",
+                    step.id,
+                    step.slot.as_str()
+                ));
+            }
+            if matches!(step.filler, StepFiller::Builtin) {
+                return Err(format!(
+                    "step '{}': an added succession step takes a plugin or a saved workflow",
+                    step.id
+                ));
+            }
+        }
         if !takes(step.slot, &step.filler) {
             return Err(format!(
                 "step '{}': slot '{}' takes {} — the kernel's point there runs no {} filler",
@@ -623,11 +631,6 @@ fn mode_name(mode: HookMode) -> &'static str {
         HookMode::Rewrite => "rewrite",
         HookMode::Veto => "veto",
     }
-}
-
-/// The slot names the gateway has, as a plugin's manifest names them.
-pub fn known_slot(name: &str) -> bool {
-    TurnSlot::ALL.iter().any(|slot| slot.as_str() == name)
 }
 
 /// The hook points the gateway has, as a plugin's manifest names them.

@@ -115,6 +115,30 @@ impl PluginHost for CompletionRecorder {
 /// cut at its output limit, refused or filtered fails the pass, as the
 /// kernel's does; an empty one is recorded as such, and the summary the
 /// plugin writes is judged on its own.
+/// A rewrite is passed to another implementation or to the turn's model.
+/// Limit its host to the effects that cannot release a credential into
+/// that rewritten payload.
+struct SummaryTransformHost(Arc<dyn PluginHost>);
+
+#[async_trait]
+impl PluginHost for SummaryTransformHost {
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
+        self.0.call_tool(name, arguments).await
+    }
+
+    async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
+        self.0.complete(request).await
+    }
+
+    fn log(&self, message: &str) {
+        self.0.log(message);
+    }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.0.invocation_stop()
+    }
+}
+
 fn summary_call(reply: &Value) -> RecordedSummaryCall {
     let tokens = |key: &str| {
         reply
@@ -322,19 +346,64 @@ impl PluginSlot {
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
         let input = succession::summary_request_record(&completion);
+        let output = self
+            .invoke_summary_step(
+                "succession",
+                &input,
+                completion.model,
+                calls,
+                self.summary_host("succession")?,
+            )
+            .await?;
+        let summary: swage_protocol::plugin::isolate::SuccessionSummary =
+            serde_json::from_value(output).map_err(|error| {
+                SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.plugin))
+            })?;
+        if summary.summary.trim().is_empty() {
+            return Err(SuccessionError::Summariser(format!(
+                "{}: the slot answered without a summary",
+                self.plugin
+            )));
+        }
+        Ok(summary.summary)
+    }
+
+    pub(crate) async fn transform_summary(
+        &self,
+        function: &str,
+        input: &Value,
+        model: Option<String>,
+        calls: &mut Vec<SuccessionCall>,
+    ) -> Result<Value, SuccessionError> {
+        let host = Arc::new(SummaryTransformHost(self.summary_host(function)?));
+        self.invoke_summary_step(function, input, model, calls, host)
+            .await
+    }
+
+    fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {
+        self.invocation_host("slot", function)
+            .map_err(|error| SuccessionError::Summariser(error.to_string()))
+    }
+
+    async fn invoke_summary_step(
+        &self,
+        function: &str,
+        input: &Value,
+        model: Option<String>,
+        calls: &mut Vec<SuccessionCall>,
+        host: Arc<dyn PluginHost>,
+    ) -> Result<Value, SuccessionError> {
         let recorder = Arc::new(CompletionRecorder {
-            inner: self
-                .invocation_host("slot", "succession")
-                .map_err(|error| SuccessionError::Summariser(error.to_string()))?,
+            inner: host,
             completions: std::sync::Mutex::new(Vec::new()),
             attribution: current_attribution(),
-            model: completion.model,
+            model,
         });
         let output = self
             .runtime
             .invoke_slot(
-                "succession",
-                &input,
+                function,
+                input,
                 &self.context,
                 Arc::clone(&recorder) as Arc<dyn PluginHost>,
             )
@@ -354,7 +423,7 @@ impl PluginSlot {
                 }),
         );
         let output = output.map_err(|error| {
-            self.note_failure("the succession slot", &error);
+            self.note_failure(function, &error);
             SuccessionError::Summariser(format!("{}: {error}", self.plugin))
         })?;
         // Notes written from a reply cut, refused or filtered are not
@@ -362,17 +431,7 @@ impl PluginSlot {
         if let Some(unusable) = fails_pass {
             return Err(unusable);
         }
-        output
-            .get("summary")
-            .and_then(Value::as_str)
-            .filter(|summary| !summary.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                SuccessionError::Summariser(format!(
-                    "{}: the slot answered without a summary",
-                    self.plugin
-                ))
-            })
+        Ok(output)
     }
 
     /// The context-program slot: the turn's elements go to the plugin as

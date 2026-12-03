@@ -24,9 +24,7 @@ use swage_agent::{
 };
 use swage_context::tokeniser::TiktokenTokeniser;
 use swage_core::DelegateCompletionMode;
-use swage_protocol::client::turn_graph::{
-    HookPoint, RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount, TurnSlot,
-};
+use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -440,39 +438,48 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             },
         )
         .await;
-        let output = context_program.assemble(
-            &elements,
-            &session_variables,
-            &tokeniser,
-            &assembly_name,
-            &self.config.context,
-            || {
-                execute_context_assembly(
-                    &assembly_name,
-                    &self.config,
-                    &elements,
-                    &tokeniser,
-                    Some(&self.swage_root),
-                    &self.topic.location(),
-                    &self.agent_id,
-                    &session_variables,
-                )
-            },
-        );
-        let mut assembly_report = output.report;
-        // The child uses its agent's runtime compaction. Its graph account
-        // records the succession declaration without claiming a pass ran.
-        let succession = match active_graph.graph.live_step(TurnSlot::Succession) {
-            Some(step) => SuccessionAccount::Configured {
-                filler: step.filler.clone(),
-                summariser: "not selected".into(),
-                served: None,
-                fallback: None,
-            },
-            None => SuccessionAccount::Removed {
-                removed: RemovedStep,
-            },
+        let mut assemble = |elements: &[Box<dyn swage_context::element::ContextElement>]| {
+            context_program.assemble(
+                elements,
+                &session_variables,
+                &tokeniser,
+                &assembly_name,
+                &self.config.context,
+                || {
+                    execute_context_assembly(
+                        &assembly_name,
+                        &self.config,
+                        elements,
+                        &tokeniser,
+                        Some(&self.swage_root),
+                        &self.topic.location(),
+                        &self.agent_id,
+                        &session_variables,
+                    )
+                },
+            )
         };
+        let output = assemble(&elements);
+        let (output, succession) = Box::pin(super::succession::apply_succession(
+            super::succession::SuccessionTurn {
+                state: &self.state,
+                graph: &active_graph,
+                config: &self.config,
+                context: &slot_context,
+                topic_id: self.topic.id,
+                session_id: session.id,
+                turn_id,
+                diagnosis_thread: None,
+                focus: None,
+                variables: &session_variables,
+                tokeniser: &tokeniser,
+            },
+            elements,
+            output,
+            assemble,
+        ))
+        .await;
+        let mut assembly_report = output.report;
         assembly_report.turn_graph = Some(TurnGraphAccount {
             revision: active_graph.revision,
             context_program: context_program.account,

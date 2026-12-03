@@ -14,11 +14,9 @@ use swage_core::{
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
 use swage_protocol::client::turn::MessageAttachment;
-use swage_protocol::client::turn_graph::{
-    RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount,
-};
+use swage_protocol::client::turn_graph::{TurnGraphAccount, TurnHookAccount};
 use swage_protocol::client::workflow::{WorkflowAttemptResolution, WorkflowProviderRoundOutcome};
-use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+use swage_provider::attribution::CompletionAttribution;
 use swage_storage::model::{
     AppendMessage, ApprovalState, InboundAudit, NewAgentMessage, NewApprovalRequest, NewTurn,
     ToolCallRecord, TurnState,
@@ -774,118 +772,25 @@ pub(super) async fn process_turn_with_composition_and_focus(
         )
     };
     let output = assemble(&elements);
-    // A revision without the succession step runs none: the first assembly
-    // stands, and over the threshold the agent runtime compacts as it does
-    // when a pass fails.
-    let succession_step = active_graph
-        .graph
-        .live_step(swage_protocol::client::turn_graph::TurnSlot::Succession)
-        .cloned();
-    let (output, succession_record) = match succession_step {
-        None => (
-            output,
-            SuccessionAccount::Removed {
-                removed: RemovedStep,
-            },
-        ),
-        Some(succession_step) => {
-            let succession_filler = succession_step.filler;
-            let succession_provider =
-                crate::startup::conversation_completion_provider(state, &config).await;
-            let diagnosis_models = succession::diagnosis_models(&config);
-            let diagnosis_entries = diagnosis_models.as_ref().ok();
-            let reader_provider = succession::diagnosis_stage_provider(
-                state,
-                &config,
-                diagnosis_entries.and_then(|models| models.reader_entry.as_deref()),
-                &succession_provider,
-            )
-            .await;
-            let synthesis_provider = succession::diagnosis_stage_provider(
-                state,
-                &config,
-                diagnosis_entries.and_then(|models| models.synthesis_entry.as_deref()),
-                &succession_provider,
-            )
-            .await;
-
-            let (mut summariser, succession_fallback) = Box::pin(summariser_for(
-                state,
-                &config.experimentation,
-                &succession_filler,
-                &slot_context,
-                Some(topic_id),
-                session_id,
-                Some(prepared_turn_id),
-            ))
-            .await;
-            summariser.use_provider(state, &succession_provider);
-            let succession_summariser = summariser.describe();
-            let mut shadows = Box::pin(succession_shadows(
-                state,
-                &active_graph.graph,
-                &config,
-                session_id,
-                prepared_turn_id,
-                &slot_context,
-                Some(topic_id),
-            ))
-            .await;
-            for shadow in &mut shadows {
-                shadow.summariser.use_provider(state, &succession_provider);
-            }
-            // Over the compaction threshold, or after the thread's recent turns kept
-            // hitting walls, the turn runs on a successor: the same elements rendered
-            // afresh, the older history summarised against them or diagnosed from
-            // outside (turn/succession.rs). Otherwise the first assembly stands.
-            let output = Box::pin(COMPLETION_ATTRIBUTION.scope(
-                CompletionAttribution {
-                    session_id,
-                    turn_id: Some(prepared_turn_id),
-                },
-                succession::succeed_over_threshold(
-                    succession::SuccessionSite {
-                        provider: succession_provider.as_ref(),
-                        diagnosis_providers: succession::DiagnosisProviders {
-                            reader: reader_provider.as_ref(),
-                            synthesis: synthesis_provider.as_ref(),
-                        },
-                        threshold: &compaction_threshold(&config),
-                        model: Some(config.default_model_id()).filter(|model| !model.is_empty()),
-                        focus: compaction_focus.as_deref(),
-                        variables: &session_variables,
-                        tokeniser: &tokeniser,
-                        degradation:
-                            succession::recent_degradation(state.storage.as_ref(), thread_id).await,
-                        diagnosis_models,
-                        summariser,
-                        shadows,
-                        summary_instructions: &succession::SessionSummaryInstructions {
-                            state,
-                            config: &config.experimentation,
-                            session_id,
-                            turn_id: prepared_turn_id,
-                        },
-                    },
-                    elements,
-                    output,
-                    assemble,
-                ),
-            ))
-            .await;
-            let served = succession_ran(&output.report.compaction_applied)
-                .then(|| succession_summariser.clone());
-            (
-                output,
-                SuccessionAccount::Configured {
-                    filler: succession_filler,
-                    summariser: succession_summariser,
-                    served,
-                    fallback: succession_fallback,
-                },
-            )
-        }
-    };
+    let (output, succession_record) = Box::pin(succession::apply_succession(
+        succession::SuccessionTurn {
+            state,
+            graph: &active_graph,
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            diagnosis_thread: Some(thread_id),
+            focus: compaction_focus.as_deref(),
+            variables: &session_variables,
+            tokeniser: &tokeniser,
+        },
+        elements,
+        output,
+        assemble,
+    ))
+    .await;
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
     redact_report_texts(state, &mut assembly_report).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {

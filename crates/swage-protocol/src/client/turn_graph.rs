@@ -135,6 +135,10 @@ pub enum StepPosition {
 }
 
 impl StepPosition {
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes the field by reference"
+    )]
     fn is_body(&self) -> bool {
         *self == Self::Body
     }

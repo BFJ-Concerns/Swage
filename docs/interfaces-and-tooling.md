@@ -1404,7 +1404,7 @@ shipped `context-program` plugin and the succession step by the shipped
 `succession-summariser` plugin, every other slot the kernel's own. `POST
 /api/turn-graph/revisions` proposes
 a new one: it is validated against what is installed now — known slots,
-each once on the live path and every one present but `succession` (a
+each with one body on the live path except optional `succession` (a
 revision without the succession step runs no succession pass, and the
 turn's record says the step was removed), a filler of a kind the slot's kernel point
 runs (`context_program` takes a plugin; `succession` a plugin or a
@@ -1418,11 +1418,24 @@ why, and the revision that served before keeps serving. `GET
 /api/turn-graph` lists the active revision and every one recorded, `GET
 /api/turn-graph/revisions/{n}` one of them, `GET
 /api/turn-graph/diff/{from}/{to}` what changed (a step is the same step
-when its id and slot match; hooks reordered is a change), and `POST
+when its id, slot and position match. Hook order is included), and `POST
 /api/turn-graph/revisions/{n}/activate` makes an earlier good one serve
 again, re-validated — a refusal there is recorded as a failed revision of
 its own, naming the candidate and why. Settings → Turn graph shows the
 same.
+
+Around the succession body, a revision may declare steps with
+`position: "before"` or `position: "after"`. Each side runs in declaration
+order. A plugin declares and registers the added step under its graph step
+ID. A saved workflow receives the same input as a plugin at that position.
+Before steps receive a `PluginCompletionRequest` and return that shape with
+updated messages. The selected model and generation limits must match the
+request. After steps receive and return `SuccessionSummary` (`{ summary }`).
+An invalid or failed transform stops the pass and leaves the ordinary
+runtime compaction fallback available. The `turn_graph_step` audit events
+identify the captured graph revision, turn, step, implementation and
+outcome and result. Ordinary and delegated turns use this contract when their
+history is eligible for succession.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

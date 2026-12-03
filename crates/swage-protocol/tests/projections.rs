@@ -32,11 +32,13 @@ fn typescript_bindings_are_regenerated() {
 
     use plugin::isolate::{
         PluginCompletionReply, PluginCompletionRequest, PluginHandlerContext, ReplyControlInput,
+        SuccessionSummary,
     };
     PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
     ReplyControlInput::export_all(&cfg).expect("export reply control input");
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
+    SuccessionSummary::export_all(&cfg).expect("export succession summary");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");

@@ -252,6 +252,18 @@
         "message"
       ],
       "type": "object"
+    },
+    "SuccessionSummary": {
+      "description": "Notes returned by a succession filler or passed between its after steps.",
+      "properties": {
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -270,6 +282,9 @@
     },
     "reply_control_result": {
       "$ref": "#/$defs/ReplyControlResult"
+    },
+    "succession_summary": {
+      "$ref": "#/$defs/SuccessionSummary"
     }
   },
   "required": [
@@ -277,7 +292,8 @@
     "reply_control_input",
     "reply_control_result",
     "completion_request",
-    "completion_reply"
+    "completion_reply",
+    "succession_summary"
   ],
   "title": "PluginIsolateSurface",
   "type": "object"

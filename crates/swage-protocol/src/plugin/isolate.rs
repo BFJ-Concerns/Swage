@@ -77,6 +77,12 @@ pub struct PluginCompletionReply {
     pub provider_stop_reason: Option<String>,
 }
 
+/// Notes returned by a succession filler or passed between its after steps.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SuccessionSummary {
+    pub summary: String,
+}
+
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 pub struct PluginIsolateSurface {
@@ -85,4 +91,5 @@ pub struct PluginIsolateSurface {
     reply_control_result: ReplyControlResult,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
+    succession_summary: SuccessionSummary,
 }

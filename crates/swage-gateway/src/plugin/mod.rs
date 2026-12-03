@@ -607,21 +607,8 @@ impl PluginService {
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let name = package.manifest.name.clone();
-        // A slot or hook point the gateway does not have is refused here,
-        // as a kind the kernel cannot load is refused at parse.
-        for slot in &package.manifest.provides.slots {
-            if !crate::turn_graph::known_slot(&slot.name) {
-                return Err(PluginServiceError::Refused(format!(
-                    "slot '{}' is not a step of the turn; the slots are {}",
-                    slot.name,
-                    swage_protocol::client::turn_graph::TurnSlot::ALL
-                        .iter()
-                        .map(|slot| slot.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-        }
+        // Added steps name their handler independently of the kernel slot
+        // that reaches them. The graph checks that pairing at activation.
         for hook in &package.manifest.provides.hooks {
             if !crate::turn_graph::known_hook_point(&hook.point) {
                 return Err(PluginServiceError::Refused(format!(
