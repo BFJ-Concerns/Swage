@@ -94,19 +94,19 @@ async fn workflow_refusals_appear_as_call_outcomes_in_gateway_detail() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workflow_refusals_replay_after_a_missing_model_is_installed() {
-    assert_catalogue_refusal_replays(
+    Box::pin(assert_catalogue_refusal_replays(
         serde_json::json!({"model": "new-model"}),
         "unknown model 'new-model'",
-    )
+    ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workflow_refusals_replay_after_a_missing_task_is_installed() {
-    assert_catalogue_refusal_replays(
+    Box::pin(assert_catalogue_refusal_replays(
         serde_json::json!({"task": "new-task"}),
         "no task definition 'new-task'",
-    )
+    ))
     .await;
 }
 
