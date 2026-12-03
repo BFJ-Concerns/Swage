@@ -111,6 +111,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
         state,
         crate::turn::GatewayDispatcherRequest {
             tool_surface: None,
+            browser: None,
             config: &scope.config,
             agent_config: &scope.agent_config,
             session_metadata: session.metadata.as_ref(),
