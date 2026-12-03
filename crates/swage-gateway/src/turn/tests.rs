@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use tokio::sync::{Mutex, Notify, mpsc};
 
+use swage_agent::fixtures::TraceRecorder;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, DelegateCompletionMode,
     MessageStatus, ProviderError, SandboxError, StreamChunk, ToolCompletionRequest,
@@ -485,93 +486,84 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     );
 }
 
-#[test]
-fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
-    use swage_agent::fixtures::MessageRecorder;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
+#[tokio::test]
+async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
+    let recorder = TraceRecorder::default();
 
-    let messages = MessageRecorder::default();
-    let captured_messages = Arc::clone(&messages.0);
-    let subscriber = Registry::default().with(messages);
+    recorder
+        .capture(async {
+            let storage = Arc::new(MockStorage::new());
+            let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+            let ordinary_turn_id = Uuid::new_v4();
+            let delegated_turn_id = Uuid::new_v4();
+            let mut ordinary_report = serde_json::json!({"assembly": "same input"});
+            let delegated_report = serde_json::json!({"assembly": "same input"});
+            let expected_provider_visible = serde_json::json!({
+                "capture_errors": [{
+                    "round": 4,
+                    "kind": "secret_redaction_unavailable",
+                }],
+            });
 
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build test runtime")
-            .block_on(async {
-                let storage = Arc::new(MockStorage::new());
-                let (state, session_id) =
-                    make_state_with_storage(vec![], Arc::clone(&storage)).await;
-                let ordinary_turn_id = Uuid::new_v4();
-                let delegated_turn_id = Uuid::new_v4();
-                let mut ordinary_report = serde_json::json!({"assembly": "same input"});
-                let delegated_report = serde_json::json!({"assembly": "same input"});
-                let expected_provider_visible = serde_json::json!({
-                    "capture_errors": [{
-                        "round": 4,
-                        "kind": "secret_redaction_unavailable",
-                    }],
-                });
+            storage
+                .store_snapshot(delegated_turn_id, &delegated_report.to_string())
+                .await
+                .expect("seed delegated snapshot");
+            storage.fail_secret_reads();
 
-                storage
-                    .store_snapshot(delegated_turn_id, &delegated_report.to_string())
-                    .await
-                    .expect("seed delegated snapshot");
-                storage.fail_secret_reads();
-                tracing::callsite::rebuild_interest_cache();
-
-                apply_provider_snapshot_event(
-                    &state,
-                    &mut ordinary_report,
+            apply_provider_snapshot_event(
+                &state,
+                &mut ordinary_report,
+                AgentEvent::ProviderRequestPrepared {
+                    turn_id: ordinary_turn_id,
+                    round: 4,
+                    request: serde_json::json!({"messages": ["secret request"]}),
+                },
+                ProviderSnapshotCapturePath::Ordinary,
+            )
+            .await;
+            delegation_snapshot_recorder_for_state(state.clone())
+                .record_event(
+                    session_id,
                     AgentEvent::ProviderRequestPrepared {
-                        turn_id: ordinary_turn_id,
+                        turn_id: delegated_turn_id,
                         round: 4,
                         request: serde_json::json!({"messages": ["secret request"]}),
                     },
-                    ProviderSnapshotCapturePath::Ordinary,
                 )
-                .await;
-                delegation_snapshot_recorder_for_state(state.clone())
-                    .record_event(
-                        session_id,
-                        AgentEvent::ProviderRequestPrepared {
-                            turn_id: delegated_turn_id,
-                            round: 4,
-                            request: serde_json::json!({"messages": ["secret request"]}),
-                        },
-                    )
+                .await
+                .expect("record delegated redaction failure");
+            let delegated_report: serde_json::Value = serde_json::from_str(
+                &storage
+                    .get_snapshot(delegated_turn_id)
                     .await
-                    .expect("record delegated redaction failure");
-                let delegated_report: serde_json::Value = serde_json::from_str(
-                    &storage
-                        .get_snapshot(delegated_turn_id)
-                        .await
-                        .expect("read delegated snapshot")
-                        .expect("delegated snapshot"),
-                )
-                .expect("delegated snapshot JSON");
+                    .expect("read delegated snapshot")
+                    .expect("delegated snapshot"),
+            )
+            .expect("delegated snapshot JSON");
 
-                assert_eq!(
-                    ordinary_report["provider_visible"],
-                    expected_provider_visible
-                );
-                assert_eq!(
-                    delegated_report["provider_visible"],
-                    expected_provider_visible
-                );
-                assert!(ordinary_report["provider_visible"]["requests"].is_null());
-                assert!(delegated_report["provider_visible"]["requests"].is_null());
-            });
-    });
+            assert_eq!(
+                ordinary_report["provider_visible"],
+                expected_provider_visible
+            );
+            assert_eq!(
+                delegated_report["provider_visible"],
+                expected_provider_visible
+            );
+            assert!(ordinary_report["provider_visible"]["requests"].is_null());
+            assert!(delegated_report["provider_visible"]["requests"].is_null());
+        })
+        .await;
 
-    let messages = captured_messages.lock().expect("recorded messages");
+    let messages = recorder.messages();
     assert!(messages.iter().any(|event| {
-        event.message
-            == "provider-visible request capture omitted because secret redaction was unavailable"
+        event.message()
+            == Some(
+                "provider-visible request capture omitted because secret redaction was unavailable",
+            )
     }));
     assert!(messages.iter().any(|event| {
-        event.message == "delegated provider-visible request capture omitted because secret redaction was unavailable"
+        event.message() == Some("delegated provider-visible request capture omitted because secret redaction was unavailable")
     }));
 }
 
@@ -18358,112 +18350,45 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
 /// The `process_turn` function creates a tracing span named "turn" carrying
 /// `turn_id` and `session_id` fields so that all log entries within the turn
 /// are correlated by the same identifiers.
-///
-/// Uses a custom `Layer` that records span metadata to an in-process buffer,
-/// avoiding external log capture and filesystem dependencies.
-#[test]
-fn process_turn_creates_correlation_span() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
+#[tokio::test]
+async fn process_turn_creates_correlation_span() {
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let chunks = vec![
+                StreamChunk::Delta {
+                    content: "ok".to_string(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ];
+            let (state, session_id) = make_state_with_session(chunks).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
 
-    // Accumulates (span_name, [field_names]) for every span created
-    // during process_turn. Shared between the subscriber and the assertions.
-    type RecordedFields = Vec<(String, Vec<String>)>;
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .expect("turn should complete");
+        })
+        .await;
 
-    let recorded: StdArc<StdMutex<RecordedFields>> = StdArc::new(StdMutex::new(Vec::new()));
-    let captured = StdArc::clone(&recorded);
-
-    // Minimal Layer that records span names and field names on creation.
-    struct SpanFieldRecorder(StdArc<StdMutex<RecordedFields>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanFieldRecorder {
-        fn on_new_span(
-            &self,
-            attrs: &tracing::span::Attributes<'_>,
-            _id: &tracing::span::Id,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let name = attrs.metadata().name().to_string();
-            let mut fields = Vec::new();
-
-            // Collect field names from metadata — this captures both
-            // value-filled and Empty (deferred) fields, so turn_id is
-            // visible even though it's recorded after span creation.
-            attrs.metadata().fields().iter().for_each(|f| {
-                fields.push(f.name().to_string());
-            });
-            self.0.lock().unwrap().push((name, fields));
-        }
-    }
-
-    let subscriber = Registry::default().with(SpanFieldRecorder(captured));
-
-    // Scope the subscriber around the entire async execution via with_default.
-    // This is more reliable than set_default inside #[tokio::test] because
-    // with_default brackets the runtime creation itself, ensuring the subscriber
-    // is active when tracing rebuilds callsite interest caches (which happens
-    // when SCOPED_COUNT transitions 0→1). A gap between set_default and
-    // process_turn can let concurrent tests drain SCOPED_COUNT to 0, causing
-    // tracing to rebuild with a noop subscriber and cache "never" interest —
-    // so spans are silently dropped before reaching our recorder.
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let chunks = vec![
-                    StreamChunk::Delta {
-                        content: "ok".to_string(),
-                    },
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ];
-                let (state, session_id) = make_state_with_session(chunks).await;
-                let (tx, _rx) = mpsc::unbounded_channel();
-
-                // Re-seed callsite interest immediately before process_turn.
-                // In a parallel test run, concurrent tests can trigger
-                // rebuild_interest_cache() on their own threads (when their
-                // scoped subscriber guards drop), resetting our callsite's
-                // interest to "never". Calling it here — with our subscriber
-                // still active — re-establishes "sometimes" interest just
-                // before the span would be created.
-                tracing::callsite::rebuild_interest_cache();
-
-                process_turn(
-                    &state,
-                    session_id,
-                    None,
-                    "test".to_string(),
-                    tx,
-                    Arc::new(Mutex::new(SubscriptionState::new(true))),
-                    None,
-                )
-                .await
-                .expect("turn should complete");
-            });
-    });
-
-    let spans = recorded.lock().unwrap();
-    let turn_spans: Vec<_> = spans.iter().filter(|(name, _)| name == "turn").collect();
-
-    assert!(
-        !turn_spans.is_empty(),
-        "expected a 'turn' span during process_turn; saw spans: {:?}",
-        spans.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-    );
-
-    let (_, fields) = &turn_spans[0];
-    assert!(
-        fields.contains(&"turn_id".to_string()),
-        "turn span should have 'turn_id' field, got: {fields:?}",
-    );
-    assert!(
-        fields.contains(&"session_id".to_string()),
-        "turn span should have 'session_id' field, got: {fields:?}",
-    );
+    let spans = recorder.spans();
+    let turn = spans
+        .iter()
+        .find(|span| span.name() == "turn")
+        .unwrap_or_else(|| {
+            panic!("expected a 'turn' span during process_turn; saw spans: {spans:?}")
+        });
+    assert!(turn.fields().field("turn_id").is_some());
+    assert!(turn.fields().field("session_id").is_some());
 }
 
 // -----------------------------------------------------------------------
@@ -18474,195 +18399,120 @@ fn process_turn_creates_correlation_span() {
 /// completion that includes input_tokens, output_tokens, and
 /// cost_microcents as structured fields. This event extends the turn span
 /// with cost-visibility for operators reading JSON logs.
-#[test]
-fn process_turn_logs_token_usage_at_completion() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+#[tokio::test]
+async fn process_turn_logs_token_usage_at_completion() {
     use swage_core::TokenUsage;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
 
-    // Accumulates (level_str, [field_names]) for every event emitted
-    // during process_turn. Shared between the layer and the assertions.
-    type RecordedFields = Vec<(String, Vec<String>)>;
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let chunks = vec![
+                StreamChunk::Delta {
+                    content: "ok".to_string(),
+                },
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                }),
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ];
+            let (state, session_id) = make_state_with_session(chunks).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
 
-    let recorded: StdArc<StdMutex<RecordedFields>> = StdArc::new(StdMutex::new(Vec::new()));
-    let captured = StdArc::clone(&recorded);
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .expect("turn should complete");
+        })
+        .await;
 
-    struct EventFieldRecorder(StdArc<StdMutex<RecordedFields>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventFieldRecorder {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let level = event.metadata().level().to_string();
-            let fields: Vec<String> = event
-                .metadata()
-                .fields()
-                .iter()
-                .map(|f| f.name().to_string())
-                .collect();
-            self.0.lock().unwrap().push((level, fields));
-        }
-    }
-
-    let subscriber = Registry::default().with(EventFieldRecorder(captured));
-
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let chunks = vec![
-                    StreamChunk::Delta {
-                        content: "ok".to_string(),
-                    },
-                    StreamChunk::Usage(TokenUsage {
-                        input_tokens: 100,
-                        output_tokens: 50,
-                    }),
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ];
-                let (state, session_id) = make_state_with_session(chunks).await;
-                let (tx, _rx) = mpsc::unbounded_channel();
-
-                tracing::callsite::rebuild_interest_cache();
-
-                process_turn(
-                    &state,
-                    session_id,
-                    None,
-                    "test".to_string(),
-                    tx,
-                    Arc::new(Mutex::new(SubscriptionState::new(true))),
-                    None,
-                )
-                .await
-                .expect("turn should complete");
-            });
-    });
-
-    let events = recorded.lock().unwrap();
-
-    // Find an INFO event that carries token usage fields.
-    let usage_events: Vec<_> = events
+    let events = recorder.events();
+    let usage = events
         .iter()
-        .filter(|(level, fields)| level == "INFO" && fields.contains(&"input_tokens".to_string()))
-        .collect();
-
-    assert!(
-        !usage_events.is_empty(),
-        "expected an INFO event with input_tokens field; got events: {events:?}",
-    );
-
-    let (_, fields) = &usage_events[0];
-    assert!(
-        fields.contains(&"output_tokens".to_string()),
-        "usage event should have output_tokens field, got: {fields:?}",
-    );
-    assert!(
-        fields.contains(&"cost_microcents".to_string()),
-        "usage event should have cost_microcents field, got: {fields:?}",
-    );
+        .find(|event| {
+            *event.metadata.level() == tracing::Level::INFO
+                && event.metadata.fields().field("input_tokens").is_some()
+        })
+        .unwrap_or_else(|| {
+            panic!("expected an INFO event with input_tokens; saw events: {events:?}")
+        });
+    assert!(usage.metadata.fields().field("output_tokens").is_some());
+    assert!(usage.metadata.fields().field("cost_microcents").is_some());
 }
 
-#[test]
-fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
-
-    struct Recorder(StdArc<StdMutex<Vec<HashMap<String, String>>>>);
-    struct Fields(HashMap<String, String>);
-    impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.insert(field.name().into(), format!("{value:?}"));
-        }
-    }
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let mut fields = Fields(HashMap::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
-    let recorded = StdArc::new(StdMutex::new(Vec::new()));
-    let subscriber = Registry::default().with(Recorder(recorded.clone()));
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (state, session_id) = make_state_with_session(vec![
-                    StreamChunk::Delta {
-                        content: "ok".into(),
-                    },
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ])
-                .await;
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                tracing::callsite::rebuild_interest_cache();
-                process_turn(
-                    &state,
-                    session_id,
-                    None,
-                    "test".to_string(),
-                    tx,
-                    Arc::new(Mutex::new(SubscriptionState::new(true))),
-                    None,
-                )
-                .await
-                .unwrap();
-                let mut completed = None;
-                while let Ok(event) = rx.try_recv() {
-                    if let ServerEvent::TurnComplete {
-                        input_tokens,
-                        output_tokens,
-                        cost_microcents,
-                        ..
-                    } = event
-                    {
-                        completed = Some((input_tokens, output_tokens, cost_microcents));
-                    }
+#[tokio::test]
+async fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let (state, session_id) = make_state_with_session(vec![
+                StreamChunk::Delta {
+                    content: "ok".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ])
+            .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut completed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let ServerEvent::TurnComplete {
+                    input_tokens,
+                    output_tokens,
+                    cost_microcents,
+                    ..
+                } = event
+                {
+                    completed = Some((input_tokens, output_tokens, cost_microcents));
                 }
-                assert_eq!(
-                    completed,
-                    Some((None, None, None)),
-                    "completion must not invent zero usage"
-                );
-            });
-    });
-    let events = recorded.lock().unwrap();
-    let completion = events
-        .iter()
-        .find(|fields| {
-            fields
-                .get("message")
-                .is_some_and(|message| message.contains("turn_complete"))
+            }
+            assert_eq!(
+                completed,
+                Some((None, None, None)),
+                "completion must not invent zero usage"
+            );
         })
-        .expect("completion must be logged");
+        .await;
+    let events = recorder.messages();
+    let completion = &events
+        .iter()
+        .find(|event| event.message() == Some("turn_complete"))
+        .unwrap_or_else(|| panic!("completion must be logged; saw events: {events:?}"))
+        .fields;
     assert_eq!(completion.get("input_tokens"), None);
     assert_eq!(completion.get("output_tokens"), None);
     assert_eq!(
         completion
             .get("input_unavailable_reason")
             .map(String::as_str),
-        Some("\"provider reported no input count\"")
+        Some("provider reported no input count")
     );
     assert_eq!(
         completion
             .get("output_unavailable_reason")
             .map(String::as_str),
-        Some("\"provider reported no output count\"")
+        Some("provider reported no output count")
     );
     assert_eq!(
         completion.get("cost_microcents").map(String::as_str),
@@ -18672,7 +18522,7 @@ fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
         completion
             .get("cost_unavailable_reason")
             .map(String::as_str),
-        Some("\"provider reported no cost and token usage is incomplete\"")
+        Some("provider reported no cost and token usage is incomplete")
     );
 }
 
