@@ -1051,6 +1051,34 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent).toContain("Saved");
   });
 
+  it.each([true, false])("saves a newer draft after an earlier request fails (active: %s)", async (staysActive) => {
+    const firstSave = Promise.withResolvers<SettingsResponse>();
+    vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(firstSave.promise);
+    const active = writable(true);
+    const route = fromStore(active);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "automation", get active() { return route.current; } },
+    });
+    await flushUi();
+    vi.useFakeTimers();
+
+    const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
+    flushSync(() => type(delay, "8"));
+    await vi.advanceTimersByTimeAsync(650);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].sessions?.archive_after_days).toBe(8);
+
+    flushSync(() => type(delay, "9"));
+    flushSync(() => active.set(staysActive));
+    firstSave.reject(new Error("The earlier save was refused"));
+    await vi.advanceTimersByTimeAsync(700);
+
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].sessions?.archive_after_days).toBe(9);
+    expect(document.querySelector(".notice.error")).toBeNull();
+  });
+
   it("offers Retry after a failed save and sends the same edits again", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Network unreachable"));

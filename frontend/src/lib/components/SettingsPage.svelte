@@ -293,6 +293,7 @@
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
+    const sentDraft = JSON.stringify(request);
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
     isPersisting = true;
@@ -330,7 +331,7 @@
       return true;
     } catch (err) {
       failedSave = {
-        draft: pendingRequest,
+        draft: sentDraft,
         message: err instanceof Error ? err.message : "Failed to save settings.",
       };
       return false;
@@ -461,17 +462,16 @@
   $effect(() => {
     if (active) retainDraft = true;
     if (isPersisting) return;
+    // A different draft can autosave. Retry can resend the failed draft.
+    const canAutosave = editsPending && pendingRequest !== failedSave?.draft;
     if (!active) {
       // Navigation hides the form. Keep its draft through the last write
       // or until the person can recover a failed save.
-      if (saveFailed) return;
-      if (editsPending) void untrack(persist);
-      else retainDraft = false;
+      if (canAutosave) void untrack(persist);
+      else if (!saveFailed) retainDraft = false;
       return;
     }
-    // After a failure, a different draft can autosave and Retry can resend
-    // the current one.
-    if (!editsPending || pendingRequest === failedSave?.draft) return;
+    if (!canAutosave) return;
     const timer = window.setTimeout(() => void persist(), 650);
     return () => window.clearTimeout(timer);
   });
