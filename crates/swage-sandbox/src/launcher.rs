@@ -68,6 +68,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
 
+use crate::egress::EgressService;
 use crate::ipc::{host::HostConnection, transport::IpcTransport};
 use crate::{SandboxConfig, ToolCallResult};
 
@@ -187,6 +188,17 @@ impl ToolPlacement {
         tool_uid: u32,
         config: &SandboxConfig,
     ) -> Result<RelaxedWorker, SandboxError> {
+        self.receive_worker(supervisor, tool_uid, config, None)
+            .await
+    }
+
+    async fn receive_worker(
+        &self,
+        supervisor: UnixStream,
+        tool_uid: u32,
+        config: &SandboxConfig,
+        proxy: Option<placement::PlacementProxy>,
+    ) -> Result<RelaxedWorker, SandboxError> {
         let setup = async {
             require_supervisor(&supervisor)?;
             let listener = StdUnixListener::from(descriptor::receive(&supervisor).await?);
@@ -200,11 +212,17 @@ impl ToolPlacement {
             }
             listener.set_nonblocking(true)?;
             let listener = UnixListener::from_std(listener)?;
+            let egress = if let Some(proxy) = proxy {
+                let descriptor = descriptor::receive(&supervisor).await?;
+                Some(proxy.serve(descriptor, &self.directory())?)
+            } else {
+                None
+            };
             let (stream, _) = listener.accept().await?;
             drop(listener);
-            self.worker_transport(stream, tool_uid)
+            Ok::<_, io::Error>((self.worker_transport(stream, tool_uid)?, egress))
         };
-        let transport = tokio::time::timeout(config.tool_call_timeout, setup)
+        let (transport, egress) = tokio::time::timeout(config.tool_call_timeout, setup)
             .await
             .map_err(|_| SandboxError::SpawnFailed {
                 message: "timed out waiting for the supervisor's tool worker".into(),
@@ -213,7 +231,9 @@ impl ToolPlacement {
                 message: error.to_string(),
             })?;
         let connection = HostConnection::new(transport, config);
-        RelaxedWorker::ready(connection, supervisor).await
+        let mut worker = RelaxedWorker::ready(connection, supervisor).await?;
+        worker.egress = egress;
+        Ok(worker)
     }
 
     /// Accept the worker side of this placement's private call channel.
@@ -241,6 +261,7 @@ impl ToolPlacement {
 pub struct RelaxedWorker {
     connection: HostConnection,
     supervisor: Option<UnixStream>,
+    egress: Option<EgressService>,
 }
 
 impl RelaxedWorker {
@@ -257,6 +278,7 @@ impl RelaxedWorker {
         Ok(Self {
             connection,
             supervisor: Some(supervisor),
+            egress: None,
         })
     }
 
@@ -270,6 +292,7 @@ impl RelaxedWorker {
         // releases its placement instead of reusing a worker with a pending
         // reply.
         let mut supervisor = self.supervisor.take().ok_or_else(supervisor_lease_lost)?;
+        let egress = self.egress.take();
         let mut control = [0; 1];
         let result = tokio::select! {
             biased;
@@ -277,6 +300,7 @@ impl RelaxedWorker {
             result = self.connection.send_tool_call(tool, arguments) => result?,
         };
         self.supervisor = Some(supervisor);
+        self.egress = egress;
         Ok(ToolCallResult {
             output: result.output,
             duration_ms: result.duration_ms,

@@ -173,16 +173,27 @@ impl<Network> RegisteredView<Network> {
 
         let user_map = format!("{}:{}:1", ids.operator_uid, ids.tool_uid);
         let group_map = format!("{}:{}:1", ids.operator_gid, ids.tool_gid);
+        let staging = root.join("run/swage/export");
+        fs::create_dir(&staging)?;
+        let mut projected = Vec::<&Path>::new();
         for (export, path, access) in &plan {
-            let target = root.join(path);
-            fs::create_dir_all(&target)?;
+            let target = if let Some(parent) = projected
+                .iter()
+                .rev()
+                .find(|parent| path.starts_with(parent))
+            {
+                pin_reserved_slot(&root, parent, path)?
+            } else {
+                fs::create_dir_all(root.join(path))?;
+                pin_directory(&root, path)?
+            };
             let options = match access {
                 LocationAccess::Read => "ro,nosuid,nodev",
                 LocationAccess::Write => "rw,nosuid,nodev",
             };
             mount(
                 &fd_path(&export.backing),
-                &target,
+                &staging,
                 &[
                     "--internal-only",
                     "--no-canonicalize",
@@ -200,22 +211,24 @@ impl<Network> RegisteredView<Network> {
                     options,
                 ],
             )?;
+            attach_at(&staging, &target)?;
+            detach(&staging)?;
+            projected.push(path);
         }
+        fs::remove_dir(&staging)?;
 
         let relative = worker_relative(&request.working_directory)?;
         let work = pin_directory(&root, relative)?;
-        let readonly = plan
-            .iter()
-            .any(|(_, path, access)| relative.starts_with(path) && *access == LocationAccess::Read);
-        let options = if readonly {
-            "ro,nosuid,nodev"
-        } else {
-            "rw,nosuid,nodev"
-        };
+        if let Some(directory) = &request.settings.tool_output_directory {
+            let output = worker_relative(directory)?;
+            pin_directory(&root, output)?;
+        }
+        // The complete tree and its mount flags travel together. In
+        // particular a read-only child must cover the same slot at /work.
         mount(
             &fd_path(&work),
             &root.join("work"),
-            &["--no-canonicalize", "--bind", "-o", options],
+            &["--no-canonicalize", "--rbind"],
         )?;
         let net = view.directory.join("net");
         File::create_new(&net)?;
@@ -261,6 +274,41 @@ fn detach(path: &Path) -> io::Result<()> {
     }
 }
 
+fn attach_at(source: &Path, destination: &File) -> io::Result<()> {
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    // SAFETY: source is NUL terminated. open_tree returns a new descriptor.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: open_tree transferred ownership on success.
+    let tree = unsafe { File::from_raw_fd(fd as libc::c_int) };
+    // SAFETY: both descriptors remain open. Empty paths select their pinned
+    // mount and directory respectively.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            destination.as_raw_fd(),
+            c"".as_ptr(),
+            libc::MOVE_MOUNT_F_EMPTY_PATH | libc::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn plan<'a>(
     request: &PlacementRequest,
     exports: &'a [RegisteredExport],
@@ -268,7 +316,7 @@ fn plan<'a>(
     if !matches!(request.worker, PlacementWorker::Tool) {
         return Err(refused("this view serves only tool IPC workers"));
     }
-    let mut grants = BTreeMap::new();
+    let mut grants = BTreeMap::<PathBuf, (&RegisteredExport, LocationAccess, u64)>::new();
     for grant in &request.grants {
         let path = worker_relative(&grant.path)?;
         if path.as_os_str().is_empty()
@@ -290,6 +338,13 @@ fn plan<'a>(
             ));
         }
         let identity = verify_identity(&export.visible, &export.backing)?;
+        if grants.iter().any(|(other, (_, _, device))| {
+            *device == identity.dev() && (path.starts_with(other) || other.starts_with(path))
+        }) {
+            return Err(refused(
+                "overlapping grants on one volume require a mixed filesystem view",
+            ));
+        }
         if grants.values().any(|(_, other_access, other_device)| {
             *other_device == identity.dev() && *other_access != grant.access
         }) {
@@ -310,17 +365,15 @@ fn plan<'a>(
             "the working directory is outside the registered grants",
         ));
     }
-    // The registered-export backend can represent independent mounts only.
-    // A mixed parent and child need a single mediator to enforce both levels
-    // and protect names in the underlying writable directory.
-    for (index, path) in grants.keys().enumerate() {
-        if grants
-            .keys()
-            .skip(index + 1)
-            .any(|child| child.starts_with(path))
-        {
+    if let Some(directory) = &request.settings.tool_output_directory {
+        let relative = worker_relative(directory)?;
+        let access = grants
+            .iter()
+            .rev()
+            .find_map(|(root, (_, access, _))| relative.starts_with(root).then_some(*access));
+        if access != Some(LocationAccess::Write) {
             return Err(refused(
-                "overlapping location grants require a mixed filesystem view",
+                "the tool output directory requires a writable grant",
             ));
         }
     }
@@ -369,6 +422,10 @@ fn pin_directory(root: &Path, relative: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(root)?;
+    pin_beneath(&root, relative)
+}
+
+fn pin_beneath(root: &File, relative: &Path) -> io::Result<File> {
     let path = CString::new(relative.as_os_str().as_bytes())?;
     // SAFETY: all integer fields of open_how accept zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
@@ -389,6 +446,26 @@ fn pin_directory(root: &Path, relative: &Path) -> io::Result<File> {
     }
     // SAFETY: successful openat2 returned ownership of this fd.
     Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+fn pin_reserved_slot(root: &Path, parent: &Path, slot: &Path) -> io::Result<File> {
+    let suffix = slot.strip_prefix(parent).map_err(io::Error::other)?;
+    let mut current = pin_directory(root, parent)?;
+    for component in suffix.components() {
+        let metadata = current.metadata()?;
+        let writable_by_tools = metadata.mode() & 0o022 != 0;
+        if metadata.uid() != 0 || (writable_by_tools && metadata.mode() & 0o1000 == 0) {
+            return Err(refused("the nested export requires a protected mount slot"));
+        }
+        current = pin_beneath(&current, Path::new(component.as_os_str()))?;
+    }
+    let metadata = current.metadata()?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(refused(
+            "the nested export's mount slot must belong to root",
+        ));
+    }
+    Ok(current)
 }
 
 fn validate_namespace(namespace: &File) -> io::Result<()> {
@@ -473,6 +550,10 @@ mod tests {
             working_directory: directory.to_path_buf(),
             grants,
             network: SandboxNetwork::None,
+            settings: swage_protocol::sandbox::worker::WorkerSettings::from_turn(
+                &Default::default(),
+                None,
+            ),
         }
     }
 
@@ -554,6 +635,7 @@ mod tests {
         let project = fixture.path().join("project");
         let runtime = fixture.path().join("runtime");
         let protected = project.join("operator");
+        let reference = project.join("reference");
         fs::create_dir(&runtime).unwrap();
         fs::create_dir(&project).unwrap();
         mount(Path::new("tmpfs"), &project, &["-t", "tmpfs"]).unwrap();
@@ -561,6 +643,7 @@ mod tests {
         fs::set_permissions(&project, fs::Permissions::from_mode(0o3770)).unwrap();
         fs::create_dir(&protected).unwrap();
         fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir(&reference).unwrap();
         let file = project.join("draft");
         fs::write(&file, "workspace").unwrap();
         chown(&file, Some(1000), Some(1000)).unwrap();
@@ -570,6 +653,9 @@ mod tests {
         mount(&project, &backing, &["--bind"]).unwrap();
         mount(Path::new("tmpfs"), &protected, &["-t", "tmpfs"]).unwrap();
         fs::write(protected.join("fixture"), "separate volume").unwrap();
+        mount(Path::new("tmpfs"), &reference, &["-t", "tmpfs"]).unwrap();
+        fs::write(reference.join("draft"), "reference").unwrap();
+        chown(reference.join("draft"), Some(1000), Some(1000)).unwrap();
 
         let ids = WorkerIdMap {
             operator_uid: 1000,
@@ -577,12 +663,15 @@ mod tests {
             tool_uid: 62001,
             tool_gid: 62001,
         };
-        let exports = [RegisteredExport::new(
-            project.clone(),
-            File::open(&backing).unwrap(),
-            LocationAccess::Write,
-        )
-        .unwrap()];
+        let exports = [
+            RegisteredExport::new(
+                project.clone(),
+                File::open(&backing).unwrap(),
+                LocationAccess::Write,
+            )
+            .unwrap(),
+            export(&reference, LocationAccess::Read),
+        ];
         let namespace = private_loopback().unwrap();
         for access in [LocationAccess::Read, LocationAccess::Write] {
             let directory = fixture.path().join("placement");
@@ -615,6 +704,43 @@ mod tests {
             assert!(!directory.exists());
             assert!(protected.join("fixture").is_file());
         }
+        let directory = fixture.path().join("placement");
+        let mut mixed = request(
+            &project,
+            vec![
+                grant(&project, LocationAccess::Write),
+                grant(&reference, LocationAccess::Read),
+            ],
+        );
+        mixed.settings.tool_output_directory = Some(reference.clone());
+        assert!(plan(&mixed, &exports).is_err());
+        mixed.settings.tool_output_directory = Some(project.clone());
+        let view = RegisteredView::prepare_in(
+            directory.clone(),
+            &mixed,
+            &exports,
+            &runtime,
+            &ids,
+            &namespace,
+            (),
+        )
+        .unwrap();
+        let work = directory.join("root/work");
+        let absolute = directory
+            .join("root")
+            .join(reference.strip_prefix("/").unwrap());
+        for alias in [work.join("reference"), absolute] {
+            let reader = File::open(&alias).unwrap();
+            assert_eq!(
+                fs::read_to_string(alias.join("draft")).unwrap(),
+                "reference"
+            );
+            let error = write_as_tool(&reader, ids.tool_uid, ids.tool_gid).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EROFS));
+        }
+        write_as_tool(&File::open(work).unwrap(), ids.tool_uid, ids.tool_gid).unwrap();
+        drop(view);
+        assert!(!directory.exists());
         drop(exports);
         detach(&backing).unwrap();
         detach(&project).unwrap();

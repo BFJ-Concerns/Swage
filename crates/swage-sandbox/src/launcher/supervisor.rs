@@ -1,5 +1,6 @@
 //! Server side of the private placement handoff.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::TcpListener;
@@ -9,8 +10,10 @@ use std::sync::Arc;
 
 use swage_protocol::client::settings::SandboxNetwork;
 use swage_protocol::sandbox::placement::{PlacementReply, PlacementRequest};
+use swage_protocol::sandbox::worker::PrivateBridge;
 use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
 
 use super::ToolPlacement;
 use super::descriptor;
@@ -35,6 +38,49 @@ pub struct RegisteredToolWorker {
 }
 
 impl RegisteredToolWorker {
+    /// Serve both supervisor endpoints for one installed gateway generation.
+    /// When the process exits, close its leases before returning.
+    pub async fn serve_generation(
+        self: Arc<Self>,
+        gateway: Arc<GatewayGeneration>,
+        origin: Arc<TcpListener>,
+        origins: UnixListener,
+        placements: UnixListener,
+    ) -> io::Result<()> {
+        let exit = tokio::io::unix::AsyncFd::new(gateway.process.try_clone()?)?;
+        let mut calls = JoinSet::new();
+        let result = loop {
+            tokio::select! {
+                status = exit.readable() => break status.map(|_| ()),
+                peer = origins.accept() => {
+                    let (peer, _) = match peer {
+                        Ok(peer) => peer,
+                        Err(error) => break Err(error),
+                    };
+                    let gateway = Arc::clone(&gateway);
+                    let origin = Arc::clone(&origin);
+                    calls.spawn(async move { gateway.offer_origin(&peer, &origin).await });
+                }
+                peer = placements.accept() => {
+                    let (peer, _) = match peer {
+                        Ok(peer) => peer,
+                        Err(error) => break Err(error),
+                    };
+                    let gateway = Arc::clone(&gateway);
+                    let tools = Arc::clone(&self);
+                    calls.spawn(async move { tools.serve(peer, &gateway).await });
+                }
+                Some(result) = calls.join_next() => {
+                    if !matches!(result, Ok(Ok(()))) {
+                        tracing::debug!(?result, "supervisor request ended without a placement");
+                    }
+                }
+            }
+        };
+        calls.shutdown().await;
+        result
+    }
+
     /// Authenticate the generation before preparing any of its resources.
     pub async fn serve(
         self: Arc<Self>,
@@ -59,10 +105,11 @@ impl RegisteredToolWorker {
         let placement = ToolPlacement::new(uuid::Uuid::new_v4());
         let tool_uid = self.ids.tool_uid;
         let tool_gid = self.ids.tool_gid;
-        let (placement, view) = tokio::task::spawn_blocking(move || {
+        let (placement, view, startup) = tokio::task::spawn_blocking(move || {
+            let startup = request.worker_startup();
             let namespace = network::private_loopback()?;
             let network = match request.network {
-                SandboxNetwork::None => None,
+                SandboxNetwork::None | SandboxNetwork::Proxy => None,
                 SandboxNetwork::Open => Some(
                     self.open_network
                         .as_ref()
@@ -71,12 +118,6 @@ impl RegisteredToolWorker {
                         })?
                         .place(&namespace)?,
                 ),
-                SandboxNetwork::Proxy => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "the tool proxy bridge has no supervised placement",
-                    ));
-                }
             };
             let view = RegisteredView::prepare(
                 &placement,
@@ -87,10 +128,10 @@ impl RegisteredToolWorker {
                 &namespace,
                 network,
             )?;
-            Ok::<_, io::Error>((placement, view))
+            Ok::<_, io::Error>((placement, view, startup))
         })
         .await??;
-        start_tool_unit(placement, tool_uid, tool_gid, view).await
+        start_tool_unit(placement, tool_uid, tool_gid, startup, view).await
     }
 }
 
@@ -152,6 +193,7 @@ pub struct PreparedPlacement<Resources> {
     pub placement: ToolPlacement,
     pub tool_uid: u32,
     pub listener: UnixListener,
+    pub bridges: BTreeMap<PrivateBridge, UnixListener>,
     pub resources: Resources,
 }
 
@@ -166,7 +208,8 @@ where
     Prepare: Future<Output = io::Result<PreparedPlacement<Resources>>>,
 {
     gateway.verify(&stream)?;
-    let request = read_frame(&mut stream).await?;
+    let request: PlacementRequest = read_frame(&mut stream).await?;
+    let expected_bridges = request.worker_startup().bridges;
     let mut unexpected = [0; 1];
     let prepared = tokio::select! {
         biased;
@@ -178,6 +221,7 @@ where
         placement,
         tool_uid,
         listener,
+        bridges,
         resources,
     } = match prepared {
         Ok(placement) => placement,
@@ -191,6 +235,15 @@ where
             .await;
         }
     };
+    if !bridges.keys().copied().eq(expected_bridges) {
+        return write_frame(
+            &mut stream,
+            &PlacementReply::Refused {
+                reason: "the worker's private bridges could not be prepared".into(),
+            },
+        )
+        .await;
+    }
     write_frame(
         &mut stream,
         &PlacementReply::Placed {
@@ -201,6 +254,9 @@ where
     .await?;
     descriptor::send(&stream, &listener).await?;
     drop(listener);
+    for listener in bridges.into_values() {
+        descriptor::send(&stream, &listener).await?;
+    }
     let status = expect_close(stream.read(&mut unexpected).await);
     drop(resources);
     status
@@ -248,6 +304,10 @@ mod tests {
             working_directory: "/srv/project".into(),
             grants: vec![],
             network: SandboxNetwork::None,
+            settings: swage_protocol::sandbox::worker::WorkerSettings::from_turn(
+                &Default::default(),
+                None,
+            ),
         }
     }
 
@@ -326,6 +386,7 @@ mod tests {
                     placement,
                     tool_uid: 62001,
                     listener,
+                    bridges: BTreeMap::new(),
                     resources,
                 })
             })
@@ -343,5 +404,49 @@ mod tests {
         drop(client);
         task.await.unwrap().unwrap();
         assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_placement_sends_the_call_listener_before_the_egress_listener() {
+        use std::os::unix::net::UnixListener as StdListener;
+
+        let generation = self_generation();
+        let directory = tempfile::tempdir().unwrap();
+        let call_path = directory.path().join("worker.sock");
+        let bridge = PrivateBridge::EgressProxy;
+        let egress_path = directory.path().join(bridge.socket_name());
+        let listener = UnixListener::bind(&call_path).unwrap();
+        let egress = UnixListener::bind(&egress_path).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            serve_placement(server, &generation, |request| async move {
+                assert_eq!(request.settings.max_output_bytes, 17);
+                Ok(PreparedPlacement {
+                    placement: ToolPlacement::new(uuid::Uuid::new_v4()),
+                    tool_uid: 62001,
+                    listener,
+                    bridges: BTreeMap::from([(bridge, egress)]),
+                    resources: (),
+                })
+            })
+            .await
+        });
+        let mut request = request();
+        request.network = SandboxNetwork::Proxy;
+        request.settings.max_output_bytes = 17;
+        write_frame(&mut client, &request).await.unwrap();
+        assert!(matches!(
+            read_frame::<PlacementReply>(&mut client).await.unwrap(),
+            PlacementReply::Placed { .. }
+        ));
+        for path in [call_path, egress_path] {
+            let listener = StdListener::from(descriptor::receive(&client).await.unwrap());
+            assert_eq!(
+                listener.local_addr().unwrap().as_pathname(),
+                Some(path.as_path())
+            );
+        }
+        drop(client);
+        task.await.unwrap().unwrap();
     }
 }

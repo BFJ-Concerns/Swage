@@ -1,11 +1,13 @@
 //! The installed systemd tool worker and its call endpoint.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
+use std::path::Path;
 use std::process::Stdio;
 
+use swage_protocol::sandbox::worker::WorkerStartup;
 use tokio::net::UnixListener;
 
 use super::{PreparedPlacement, ToolPlacement};
@@ -14,7 +16,6 @@ use super::{PreparedPlacement, ToolPlacement};
 /// network cleanup, after the worker and every child have stopped.
 pub struct ToolUnit<View> {
     unit: String,
-    socket: PathBuf,
     view: Option<View>,
 }
 
@@ -32,12 +33,6 @@ impl<View> Drop for ToolUnit<View> {
             }
             return;
         }
-
-        if let Err(error) = fs::remove_file(&self.socket)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, "could not remove the worker socket");
-        }
     }
 }
 
@@ -47,6 +42,7 @@ pub async fn start_tool_unit<View: Send + 'static>(
     placement: ToolPlacement,
     tool_uid: u32,
     tool_gid: u32,
+    startup: WorkerStartup,
     view: View,
 ) -> io::Result<PreparedPlacement<ToolUnit<View>>> {
     // SAFETY: geteuid takes no arguments.
@@ -65,18 +61,26 @@ pub async fn start_tool_unit<View: Send + 'static>(
         ));
     }
 
-    let socket = directory.join("worker.sock");
-    let listener = UnixListener::bind(&socket)?;
-    let resources = ToolUnit {
-        unit: placement.relaxed_worker_unit(),
-        socket,
-        view: Some(view),
-    };
-    fs::set_permissions(&resources.socket, fs::Permissions::from_mode(0o600))?;
-    chown(&resources.socket, Some(tool_uid), Some(tool_gid))?;
+    let record = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(directory.join("startup.json"))?;
+    serde_json::to_writer(record, &startup).map_err(io::Error::other)?;
+    let listener = bind_worker_socket(&directory.join("worker.sock"), tool_uid, tool_gid)?;
+    let mut bridges = BTreeMap::new();
+    for bridge in startup.bridges {
+        let listener =
+            bind_worker_socket(&directory.join(bridge.socket_name()), tool_uid, tool_gid)?;
+        bridges.insert(bridge, listener);
+    }
     // The task owns cleanup until start has settled. Cancellation can drop
     // its result, but cannot send stop before the start job was submitted.
     tokio::task::spawn_blocking(move || {
+        let resources = ToolUnit {
+            unit: placement.relaxed_worker_unit(),
+            view: Some(view),
+        };
         let status = std::process::Command::new("/usr/bin/systemctl")
             .args(["--system", "--quiet", "start", &resources.unit])
             .stdin(Stdio::null())
@@ -91,8 +95,16 @@ pub async fn start_tool_unit<View: Send + 'static>(
             placement,
             tool_uid,
             listener,
+            bridges,
             resources,
         })
     })
     .await?
+}
+
+fn bind_worker_socket(path: &Path, uid: u32, gid: u32) -> io::Result<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    chown(path, Some(uid), Some(gid))?;
+    Ok(listener)
 }

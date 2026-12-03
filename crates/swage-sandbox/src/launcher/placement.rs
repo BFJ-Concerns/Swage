@@ -1,26 +1,43 @@
 //! Placement requests over the installation's private supervisor socket.
 
 use std::io;
+use std::net::IpAddr;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
 use swage_core::SandboxError;
+use swage_protocol::client::settings::SandboxNetwork;
 use swage_protocol::sandbox::placement::{MAX_FRAME_BYTES, PlacementReply, PlacementRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::{RelaxedWorker, ToolPlacement, require_supervisor};
-use crate::SandboxConfig;
+use crate::egress::EgressService;
+use crate::{EgressSetup, SandboxConfig};
 
 /// The gateway's connection to the installation's placement service.
 #[derive(Debug, Clone)]
 pub struct PlacementClient {
     socket: PathBuf,
+    control_aliases: Arc<[IpAddr]>,
+}
+
+pub(super) struct PlacementProxy {
+    setup: EgressSetup,
+    excluded: Arc<[IpAddr]>,
+}
+
+impl PlacementProxy {
+    pub(super) fn serve(self, descriptor: OwnedFd, directory: &Path) -> io::Result<EgressService> {
+        EgressService::for_placement(descriptor, directory, self.setup, self.excluded)
+    }
 }
 
 impl PlacementClient {
-    pub fn new(socket: &Path) -> io::Result<Self> {
+    pub fn new(socket: &Path, control_aliases: Arc<[IpAddr]>) -> io::Result<Self> {
         if !socket.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -29,7 +46,15 @@ impl PlacementClient {
         }
         Ok(Self {
             socket: socket.to_path_buf(),
+            control_aliases,
         })
+    }
+
+    /// Check the launch endpoint before accepting requests at the paired
+    /// origin. It has no authority until its OS peer has been verified.
+    pub async fn verify(&self) -> io::Result<()> {
+        let supervisor = UnixStream::connect(&self.socket).await?;
+        require_supervisor(&supervisor)
     }
 
     /// Acquire the view and worker as one lease. Each acquire opens a fresh
@@ -38,6 +63,7 @@ impl PlacementClient {
         &self,
         request: &PlacementRequest,
         config: &SandboxConfig,
+        egress: Option<EgressSetup>,
     ) -> Result<RelaxedWorker, SandboxError> {
         use swage_protocol::sandbox::placement::PlacementWorker;
 
@@ -46,6 +72,18 @@ impl PlacementClient {
                 message: "this transport serves tool IPC workers".into(),
             });
         }
+        let proxy = match (request.network, egress) {
+            (SandboxNetwork::Proxy, Some(setup)) => Some(PlacementProxy {
+                setup,
+                excluded: Arc::clone(&self.control_aliases),
+            }),
+            (SandboxNetwork::Proxy, None) => {
+                return Err(SandboxError::Unavailable {
+                    message: "a proxy placement requires the turn's egress policy".into(),
+                });
+            }
+            _ => None,
+        };
         let prepare = async {
             let mut supervisor = UnixStream::connect(&self.socket).await?;
             require_supervisor(&supervisor)?;
@@ -67,7 +105,7 @@ impl PlacementClient {
                 tool_uid,
             } => {
                 ToolPlacement::new(placement_id)
-                    .receive_relaxed_worker(supervisor, tool_uid, config)
+                    .receive_worker(supervisor, tool_uid, config, proxy)
                     .await
             }
             PlacementReply::Refused { reason } => Err(SandboxError::Unavailable {
@@ -124,6 +162,10 @@ mod tests {
                 access: LocationAccess::Write,
             }],
             network: SandboxNetwork::Open,
+            settings: swage_protocol::sandbox::worker::WorkerSettings::from_turn(
+                &Default::default(),
+                None,
+            ),
         };
         write_frame(&mut gateway, &request).await.unwrap();
         gateway.write_u8(b'L').await.unwrap();
