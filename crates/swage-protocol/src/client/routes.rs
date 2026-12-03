@@ -13,6 +13,11 @@ use std::borrow::Cow;
 
 use schemars::JsonSchema;
 
+use crate::hosting::{
+    CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
+    SecretResponse, SecretValidationResponse,
+};
+
 use super::{
     access::{AccessStatusResponse, PairClientRequest, PairClientResponse, PairingCodeResponse},
     channel::{
@@ -29,7 +34,7 @@ use super::{
     host::HostSandboxResponse,
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
-        MemoryPageResponse,
+        MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
     },
     page_token::PageTokenResponse,
     plugin::{
@@ -61,13 +66,14 @@ use super::{
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
-        WorkflowRunDetailResponse,
+        WorkflowRunDetailResponse, WorkflowRunListQuery, WorkflowRunListResponse,
     },
 };
 
 /// Where the gateway's page reads its page token ([`super::page_token`]).
 pub const CONVERSATION_TURNS_PATH: &str = "/api/conversations/{id}/turns";
 pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
+pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
 pub const WORKFLOW_RUN_CANCEL_PATH: &str = "/api/workflow-runs/{id}/cancel";
@@ -160,9 +166,11 @@ pub struct Parameter {
 /// One value appended to a route query string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryParameter {
-    pub name: &'static str,
+    pub name: String,
     pub kind: ParameterType,
     pub required: bool,
+    /// A null client argument is omitted from the URL.
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +195,45 @@ impl Route {
 
 fn schema<T: JsonSchema>() -> Option<Cow<'static, str>> {
     Some(T::schema_name())
+}
+
+/// Project a flat query object to URL parameters. A missing optional
+/// property is omitted from the URL, whose values are always strings.
+fn query_parameters<T: JsonSchema>() -> Vec<QueryParameter> {
+    let schema = schemars::schema_for!(T).to_value();
+    let properties = schema["properties"]
+        .as_object()
+        .expect("query schema must describe object properties");
+    let required = schema["required"].as_array();
+    let mut parameters: Vec<_> = properties
+        .iter()
+        .map(|(name, property)| {
+            let value_type = &property["type"];
+            let (scalar_type, nullable) = match value_type.as_array().map(Vec::as_slice) {
+                Some([kind, null]) if null == "null" => (kind.as_str(), true),
+                Some([null, kind]) if null == "null" => (kind.as_str(), true),
+                _ => (value_type.as_str(), false),
+            };
+            let kind = match (scalar_type, property["format"].as_str()) {
+                (Some("string"), Some("uuid")) => ParameterType::Uuid,
+                (Some("string"), None) => ParameterType::String,
+                (Some("boolean"), None) => ParameterType::Boolean,
+                _ => panic!("unsupported query parameter {name}: {property}"),
+            };
+            QueryParameter {
+                name: name.clone(),
+                kind,
+                nullable,
+                required: required.is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .any(|field| field.as_str() == Some(name.as_str()))
+                }),
+            }
+        })
+        .collect();
+    parameters.sort_by_key(|parameter| !parameter.required);
+    parameters
 }
 
 /// Every route on the client surface, in registration order.
@@ -396,14 +443,16 @@ pub fn routes() -> Vec<Route> {
             path_parameters: vec![],
             query_parameters: vec![
                 QueryParameter {
-                    name: "topic_id",
+                    name: "topic_id".into(),
                     kind: ParameterType::Uuid,
                     required: false,
+                    nullable: true,
                 },
                 QueryParameter {
-                    name: "archived",
+                    name: "archived".into(),
                     kind: ParameterType::Boolean,
                     required: false,
+                    nullable: false,
                 },
             ],
             summary: "The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead.",
@@ -479,19 +528,22 @@ pub fn routes() -> Vec<Route> {
             }],
             query_parameters: vec![
                 QueryParameter {
-                    name: "thread_id",
+                    name: "thread_id".into(),
                     kind: ParameterType::Uuid,
                     required: false,
+                    nullable: true,
                 },
                 QueryParameter {
-                    name: "state",
+                    name: "state".into(),
                     kind: ParameterType::String,
                     required: false,
+                    nullable: true,
                 },
                 QueryParameter {
-                    name: "agent_id",
+                    name: "agent_id".into(),
                     kind: ParameterType::String,
                     required: false,
+                    nullable: true,
                 },
             ],
             summary: "List turns in a conversation thread, optionally filtered by state or agent.",
@@ -611,6 +663,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_workflow_runs",
+            method: Method::Get,
+            path: WORKFLOW_RUN_LIST_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: query_parameters::<WorkflowRunListQuery>(),
+            summary: "List workflow runs for a topic, optionally filtered by task.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowRunListResponse>(),
+            },
+        },
+        Route {
             operation_id: "get_workflow_run",
             method: Method::Get,
             path: WORKFLOW_RUN_PATH,
@@ -701,11 +770,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/memory/pages",
             path_parameters: vec![],
-            query_parameters: vec![QueryParameter {
-                name: "topic_id",
-                kind: ParameterType::Uuid,
-                required: false,
-            }],
+            query_parameters: query_parameters::<MemoryScopeQuery>(),
             summary: "List every memory page of one scope — general memory, or a topic's.",
             request_optional: false,
 
@@ -720,18 +785,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/memory/page",
             path_parameters: vec![],
-            query_parameters: vec![
-                QueryParameter {
-                    name: "reference",
-                    kind: ParameterType::String,
-                    required: true,
-                },
-                QueryParameter {
-                    name: "topic_id",
-                    kind: ParameterType::Uuid,
-                    required: false,
-                },
-            ],
+            query_parameters: query_parameters::<MemoryPageQuery>(),
             summary: "Read one memory page, whole, by the reference the index spells.",
             request_optional: false,
 
@@ -1077,9 +1131,10 @@ pub fn routes() -> Vec<Route> {
             path: "/api/surface-library",
             path_parameters: vec![],
             query_parameters: vec![QueryParameter {
-                name: "tag",
+                name: "tag".into(),
                 kind: ParameterType::String,
                 required: false,
+                nullable: false,
             }],
             summary: "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it.",
             request_optional: false,
@@ -1393,7 +1448,120 @@ pub fn routes() -> Vec<Route> {
             request: None,
             response: Response {
                 status: 200,
-                body: schema::<crate::hosting::SecretListResponse>(),
+                body: schema::<SecretListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "create_secret",
+            method: Method::Post,
+            path: "/api/secrets",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Create a governed secret.",
+            request_optional: false,
+            request: schema::<CreateSecretRequest>(),
+            response: Response {
+                status: 201,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "generate_secret",
+            method: Method::Post,
+            path: "/api/secrets/generate",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Generate a managed secret and reveal its value once.",
+            request_optional: false,
+            request: schema::<GenerateSecretRequest>(),
+            response: Response {
+                status: 201,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_secret",
+            method: Method::Get,
+            path: "/api/secrets/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read a governed secret without revealing its value.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "rotate_secret",
+            method: Method::Post,
+            path: "/api/secrets/{id}/rotate",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Rotate a governed secret.",
+            request_optional: false,
+            request: schema::<RotateSecretRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "revoke_secret",
+            method: Method::Post,
+            path: "/api/secrets/{id}/revoke",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Revoke a governed secret.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "restore_secret",
+            method: Method::Post,
+            path: "/api/secrets/{id}/restore",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Restore a revoked secret.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "validate_secret",
+            method: Method::Post,
+            path: "/api/secrets/{id}/validate",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Resolve and validate a governed secret.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SecretValidationResponse>(),
             },
         },
         Route {
@@ -1660,9 +1828,10 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::String,
             }],
             query_parameters: vec![QueryParameter {
-                name: "q",
+                name: "q".into(),
                 kind: ParameterType::String,
                 required: false,
+                nullable: false,
             }],
             summary: "Discover models for a configured provider.",
             request_optional: false,
@@ -1682,9 +1851,10 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::String,
             }],
             query_parameters: vec![QueryParameter {
-                name: "q",
+                name: "q".into(),
                 kind: ParameterType::String,
                 required: false,
+                nullable: false,
             }],
             summary: "Discover models for draft provider settings.",
             request_optional: false,

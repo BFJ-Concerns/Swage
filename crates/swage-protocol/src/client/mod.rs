@@ -48,6 +48,10 @@ use schemars::JsonSchema;
 #[allow(dead_code)]
 pub struct ClientSurface {
     secret_list: crate::hosting::SecretListResponse,
+    create_secret_request: crate::hosting::CreateSecretRequest,
+    rotate_secret_request: crate::hosting::RotateSecretRequest,
+    generate_secret_request: crate::hosting::GenerateSecretRequest,
+    secret_validation: crate::hosting::SecretValidationResponse,
     api_error: error::ApiErrorBody,
     client_event: websocket::ClientEvent,
     server_event: websocket::ServerEvent,
@@ -60,6 +64,8 @@ pub struct ClientSurface {
     create_topic_request: topic::CreateTopicRequest,
     create_surface_request: surface::CreateSurfaceRequest,
     rename_surface_request: surface::RenameSurfaceRequest,
+    memory_scope_query: memory::MemoryScopeQuery,
+    memory_page_query: memory::MemoryPageQuery,
     memory_page_list: memory::MemoryPageListResponse,
     memory_page: memory::MemoryPageResponse,
     memory_instruction_request: memory::MemoryInstructionRequest,
@@ -168,6 +174,7 @@ pub struct ClientSurface {
     post_workflow_run_event_response: workflow::PostWorkflowRunEventResponse,
     workflow_decision_event_payload: workflow::WorkflowDecisionEventPayload,
     workflow_run_detail: workflow::WorkflowRunDetailResponse,
+    workflow_run_list_query: workflow::WorkflowRunListQuery,
     workflow_run_list: workflow::WorkflowRunListResponse,
     workflow_run_ending_notice: workflow::WorkflowRunEndingNotice,
     answer_workflow_run_hold_response: workflow::AnswerWorkflowRunHoldResponse,

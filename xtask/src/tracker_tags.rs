@@ -2,15 +2,18 @@ use std::{collections::HashSet, process::Command};
 
 use crate::Result;
 
-const ALLOWED_WORDS: &[&[u8]] = &[
-    b"0xff", // Rust byte literal in arrays
-    b"89ab", // UUID variant character class
-    b"utf8", // Encoding name
-    // Existing syntax and labels in tracked files.
-    b"char", b"conv", b"from", b"held", b"high", b"hitl", b"hold", b"host", b"href", b"json",
-    b"land", b"link", b"main", b"name", b"null", b"open", b"page", b"path", b"plan", b"role",
-    b"root", b"rule", b"test", b"text", b"tool", b"unit", b"user", b"wght", b"yyyy",
-];
+// Identifiers removed from the public tree by 2d03cc3a. A new entry
+// needs evidence that it refers to the retired tracker.
+const RETIRED_TRACKER_IDS: &str = "
+064z 0bzx 0je2 0k1z 0oq4 1qwx 1vp7 2rz3 3ans 3c77 3gqi 3iw7 3wjo 4skf 50k7
+5cpd 6gak 6qgr 6wzo 6y28 74ms 796p 7p2t 7qwi 7sh7 7uig 81oq 8uce 8xkg 95rd
+95z3 97s4 9di0 9i98 9ney a2kp a4p4 acrt bb0o bfuq bm2t bxdp byi8 c79w cg5i
+cl9v cqn0 cv6y d90q dc5n dxct dzjr e2er e32t e65s e84f f1jd f6u5 f9b7 faup
+fgci fi3q gsos i59a ice8 ivea jd4i jo39 k2zw kfs2 lcwh lync m780 mkqq n509
+n548 nnpz ogpt oym1 p7fr q1lq qgiy qwes r93r rqzr rrak sazd seyr sfb5 tddj
+ths2 tz3w u3jo u9c0 uicc ut1s uxdk uydk vd37 viuf wme0 wnyz x05a x9nz xeeo
+xfkw xswh xya3 ybvv ycn1 yfh2 ymlp yts4 yvld z4ov zo0l
+";
 
 pub(crate) fn check_tracker_tags() -> Result<()> {
     let ignored = Command::new("git")
@@ -41,7 +44,7 @@ pub(crate) fn check_tracker_tags() -> Result<()> {
             "--no-textconv",
             "-nzoIE",
             "-e",
-            r"\[[a-z0-9]{4}\]",
+            r"\[[^][]*\]",
             "--",
         ])
         .output()?;
@@ -53,6 +56,10 @@ pub(crate) fn check_tracker_tags() -> Result<()> {
         .into());
     }
 
+    let ids: HashSet<_> = RETIRED_TRACKER_IDS
+        .split_ascii_whitespace()
+        .map(str::as_bytes)
+        .collect();
     let mut violations = Vec::new();
     // With -z and -o, Git writes one path\0line\0match\n record per match.
     let mut records = matches.stdout.as_slice();
@@ -61,11 +68,8 @@ pub(crate) fn check_tracker_tags() -> Result<()> {
         let line = take_field(&mut records, 0)?;
         let matched = take_field(&mut records, b'\n')?;
 
-        let word = &matched[1..matched.len() - 1];
-        if word.iter().any(u8::is_ascii_lowercase)
-            && !ALLOWED_WORDS.contains(&word)
-            && !ignored.contains(path)
-        {
+        let mut members = matched[1..matched.len() - 1].split(|&byte| matches!(byte, b',' | b'/'));
+        if !ignored.contains(path) && members.any(|member| ids.contains(member.trim_ascii())) {
             violations.push(format!(
                 "{}:{} {}",
                 String::from_utf8_lossy(path),

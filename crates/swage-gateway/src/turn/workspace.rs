@@ -30,7 +30,7 @@ pub(crate) struct ResolvedWorkerDirectory {
 /// Inspect the topic's workspace attachments and derive which permission
 /// grants are in force. Storage failures degrade to "no grants" so that a
 /// transient lookup error never silently widens the policy.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn summarise_trusted_workspace_permissions(
     storage: &Arc<dyn swage_storage::store::Storage>,
     topic_id: Uuid,

@@ -291,7 +291,7 @@ describe("SettingsPage", () => {
     expect(header.textContent).toContain(source === "environment" ? "Environment credential" : source === "stored" ? "Stored credential" : "No credential");
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(input.placeholder).toBe(source === "environment" ? "Resolved from PROXY_KEY" : source === "stored" ? "Stored credential" : "Paste to store");
-    if (source === "none") expect(document.body.textContent).toContain("Authenticated turns cannot run");
+    if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
   });
 
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {

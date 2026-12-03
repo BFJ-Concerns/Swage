@@ -1280,13 +1280,14 @@ async fn gate_skip_verdict_records_the_run_without_waking_the_main_model() {
 
     // The gate saw the task, the criteria, and asked with the resolved
     // provider-facing model id.
-    let requests = completion_requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].model.as_deref(), Some("gate-small-model"));
-    let prompt = requests[0].messages[0].text_content();
-    assert!(prompt.contains("Summarise overnight alerts."));
-    assert!(prompt.contains("Run only when there are unreviewed alerts."));
-    drop(requests);
+    {
+        let requests = completion_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model.as_deref(), Some("gate-small-model"));
+        let prompt = requests[0].messages[0].text_content();
+        assert!(prompt.contains("Summarise overnight alerts."));
+        assert!(prompt.contains("Run only when there are unreviewed alerts."));
+    }
 
     // The decision is auditable: an explicit gate event plus the state
     // transition the SQL trigger recorded.
