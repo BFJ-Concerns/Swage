@@ -137,6 +137,11 @@ impl InvocationLifetime {
         }
     }
 
+    /// Stop a caller-owned invocation if its caller drops the execution future.
+    pub fn cancel_on_drop(&self) -> tokio_util::sync::DropGuard {
+        self.stop.clone().drop_guard()
+    }
+
     /// A child for an execution engine or wait that accepts a cancellation token.
     pub fn execution_token(&self) -> CancellationToken {
         self.stop.child_token()

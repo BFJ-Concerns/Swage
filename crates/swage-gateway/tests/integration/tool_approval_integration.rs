@@ -369,10 +369,10 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     use swage_core::ApprovalTimeoutPolicy;
 
     let mut config = ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![RequireApprovalEntry::Simple(tool_name.to_string())];
-    config.hitl.timeout = Some(timeout_secs);
-    config.hitl.timeout_policy = policy
+    config.runtime.hitl.timeout = Some(timeout_secs);
+    config.runtime.hitl.timeout_policy = policy
         .parse::<ApprovalTimeoutPolicy>()
         .expect("invalid timeout policy");
     config
@@ -394,7 +394,7 @@ fn config_with_judge(judge_model: &str) -> ResolvedConfig {
             ..Default::default()
         },
     );
-    config.judge.model = judge_model.to_owned();
+    config.runtime.judge.model = judge_model.to_owned();
     config
 }
 
@@ -781,8 +781,14 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
     let mut config = ResolvedConfig::default();
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
-    config.communication.context_transfer.mode = swage_config::ContextTransferMode::Explicit;
-    config.communication.context_transfer.allowed_fields.clear();
+    config.runtime.communication.context_transfer.mode =
+        swage_config::ContextTransferMode::Explicit;
+    config
+        .runtime
+        .communication
+        .context_transfer
+        .allowed_fields
+        .clear();
     let (router, addr, storage) = start_test_server_with_tools(
         provider,
         config,
@@ -1634,7 +1640,7 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
     // Only the out-of-workspace location gate is under test here.
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config.clone(), native_file_tools()).await;
     let (_, conversation) = http(&router, "POST", "/api/conversations").await;
@@ -2145,7 +2151,7 @@ async fn reaching_tool_justification(name: &str) {
     let mut config = config_with_judge("judge-model");
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     let mut tools = native_file_tools();
     tools.push(Arc::new(swage_gateway::tool::file_edit::FileEditTool));
     let (router, addr, storage) = start_test_server_with_tools(provider, config, tools).await;
@@ -2266,7 +2272,7 @@ async fn attended_repeated_reads(confident: bool) {
     let mut config = config_with_judge("judge-model");
     config.sandbox.enabled = false;
     config.sandbox.allow_degraded_execution = true;
-    config.tools.permissions.require_approval.clear();
+    config.runtime.tools.permissions.require_approval.clear();
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config, native_file_tools()).await;
     let (_, conv) = http(&router, "POST", "/api/conversations").await;
@@ -2405,7 +2411,7 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
         config.sandbox.allow_degraded_execution = true;
         // Exercise location approvals, without per-tool write approval masking
         // the projection's own write refusal.
-        config.tools.permissions.require_approval.clear();
+        config.runtime.tools.permissions.require_approval.clear();
         let (router, addr, storage) = start_test_server_with_tools_at(
             MockProvider::new(responses),
             config,

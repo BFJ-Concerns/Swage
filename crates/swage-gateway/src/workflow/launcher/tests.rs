@@ -140,9 +140,12 @@ async fn workflow_launches_carry_task_bounds_and_fail_closed_when_the_task_disap
         requests: std::sync::Mutex::new(Vec::new()),
     });
     let config = swage_config::ResolvedConfig {
-        tools: swage_config::ToolConfig {
-            permissions: swage_config::ToolPermissionConfig {
-                allow: vec!["shell".into()],
+        runtime: swage_protocol::client::runtime_settings::RuntimeSettings {
+            tools: swage_config::ToolConfig {
+                permissions: swage_config::ToolPermissionConfig {
+                    allow: vec!["shell".into()],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..Default::default()
@@ -275,9 +278,12 @@ async fn workflow_launches_preserve_call_scoped_tools_through_nested_runs() {
         requests: std::sync::Mutex::new(Vec::new()),
     });
     let config = swage_config::ResolvedConfig {
-        tools: swage_config::ToolConfig {
-            permissions: swage_config::ToolPermissionConfig {
-                allow: vec!["workflow_run".into(), "shell".into()],
+        runtime: swage_protocol::client::runtime_settings::RuntimeSettings {
+            tools: swage_config::ToolConfig {
+                permissions: swage_config::ToolPermissionConfig {
+                    allow: vec!["workflow_run".into(), "shell".into()],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..Default::default()

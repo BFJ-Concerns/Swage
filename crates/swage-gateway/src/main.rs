@@ -164,6 +164,13 @@ async fn main() {
             },
             _ => (None, None),
         };
+        let (port, host) = match swage_gateway::cli::install::with_saved_defaults(port, host) {
+            Ok(bind) => bind,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+        };
         swage_gateway::startup::run_gateway(port, host).await;
         return;
     }

@@ -18,32 +18,33 @@ const SECRET_TABLES: &[&str] = &["secrets", "managed_secret_values"];
 
 /// Install the masking functions and triggers on `conn`.
 pub(super) fn install(conn: &Connection, values: &RegisteredSecretValues) -> rusqlite::Result<()> {
-    let mask = values.clone();
-    conn.create_scalar_function("swage_mask", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
-        if let ValueRef::Text(bytes) = ctx.get_raw(0) {
-            let mut text = String::from_utf8_lossy(bytes).into_owned();
-            mask.mask(&mut text);
-            return Ok(Value::Text(text));
-        }
-        ctx.get::<Value>(0)
-    })?;
-    let holds = values.clone();
-    conn.create_scalar_function(
-        "swage_holds_secret",
-        1,
-        FunctionFlags::SQLITE_UTF8,
-        move |ctx| {
-            Ok(match ctx.get_raw(0) {
-                ValueRef::Text(bytes) => holds.holds_any(&String::from_utf8_lossy(bytes)),
-                _ => false,
-            })
-        },
-    )?;
+    for (name, mask_text) in [
+        ("swage_mask", mask_record as fn(&mut String, &[String])),
+        (
+            "swage_mask_context_snapshot",
+            super::context_snapshot::redaction::mask,
+        ),
+    ] {
+        let values = values.clone();
+        conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            if let ValueRef::Text(bytes) = ctx.get_raw(0) {
+                let mut text = String::from_utf8_lossy(bytes).into_owned();
+                mask_text(&mut text, &values.current());
+                return Ok(Value::Text(text));
+            }
+            ctx.get::<Value>(0)
+        })?;
+    }
 
     for (table, column) in text_columns(conn)?
         .into_iter()
         .filter(|(_, column)| !swage_core::secret_masking::is_key_field(column))
     {
+        let mask = match (table.as_str(), column.as_str()) {
+            // A context report crosses the client wire as a typed object.
+            ("context_snapshots", "report_json") => "swage_mask_context_snapshot",
+            _ => "swage_mask",
+        };
         // The body names its table unqualified: some SQLite releases (3.46.1
         // among them) refuse a qualified name there, and with no temp table of
         // that name it resolves to the main table the trigger is on.
@@ -52,15 +53,19 @@ pub(super) fn install(conn: &Connection, values: &RegisteredSecretValues) -> rus
             conn.execute_batch(&format!(
                 "CREATE TEMP TRIGGER \"swage_mask_{table}_{column}_{name}\"
                  AFTER {event} ON main.\"{table}\"
-                 WHEN swage_holds_secret(NEW.\"{column}\")
+                 WHEN NEW.\"{column}\" IS NOT {mask}(NEW.\"{column}\")
                  BEGIN
-                     UPDATE \"{table}\" SET \"{column}\" = swage_mask(\"{column}\")
+                     UPDATE \"{table}\" SET \"{column}\" = {mask}(\"{column}\")
                      WHERE rowid = NEW.rowid;
                  END;"
             ))?;
         }
     }
     Ok(())
+}
+
+fn mask_record(text: &mut String, values: &[String]) {
+    swage_core::secret_masking::mask_record_text(text, values);
 }
 
 /// Whether `candidate` is held in one of the store's own key columns — an

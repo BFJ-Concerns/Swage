@@ -1,0 +1,157 @@
+//! How a field participates in the Global, Topic, Agent configuration cascade.
+
+use super::{SettingsFieldKind, SettingsProblem};
+use std::collections::{BTreeMap, HashMap};
+
+/// A present field in a file can itself be sparse, as with a nested table.
+/// `merge` combines two file layers before defaults are applied.
+pub trait SettingsField: Sized {
+    const KIND: SettingsFieldKind;
+    type Layer;
+
+    fn into_layer(self) -> Self::Layer;
+    fn merge(_base: Self::Layer, child: Self::Layer) -> Self::Layer {
+        child
+    }
+    fn resolve(layer: Self::Layer, base: Self) -> Self;
+
+    fn child_problems(&self) -> Vec<SettingsProblem> {
+        Vec::new()
+    }
+}
+
+pub fn overlay_field<T: SettingsField>(
+    base: Option<T::Layer>,
+    child: Option<T::Layer>,
+) -> Option<T::Layer> {
+    match (base, child) {
+        (Some(base), Some(child)) => Some(T::merge(base, child)),
+        (base, child) => child.or(base),
+    }
+}
+
+/// Omission inherits. In a format that admits null, a present null reaches
+/// the field type, so a nullable field can clear its inherited value.
+pub fn present_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// A range or choice constrains the supplied value of a nullable scalar.
+pub trait SettingsScalar {
+    type Value;
+    const NULLABLE: bool = false;
+    fn present(&self) -> Option<&Self::Value>;
+}
+
+/// JSON Schema's enum constrains null as well as strings.
+pub fn choice_values<T: SettingsScalar>(choices: &[&'static str]) -> Vec<Option<&'static str>> {
+    let mut values: Vec<_> = choices.iter().copied().map(Some).collect();
+    if T::NULLABLE {
+        values.push(None);
+    }
+    values
+}
+
+macro_rules! scalar_fields {
+    ($($ty:ty => $kind:ident),+ $(,)?) => {$(
+        impl SettingsField for $ty {
+            const KIND: SettingsFieldKind = SettingsFieldKind::$kind;
+            type Layer = Self;
+            fn into_layer(self) -> Self { self }
+            fn resolve(layer: Self, _: Self) -> Self { layer }
+        }
+
+        impl SettingsScalar for $ty {
+            type Value = Self;
+            fn present(&self) -> Option<&Self> { Some(self) }
+        }
+    )+};
+}
+
+scalar_fields! {
+    u16 => Integer, u32 => Integer, u64 => Integer, usize => Integer,
+    i32 => Integer, i64 => Integer, f64 => Float, bool => Boolean, String => String,
+}
+
+impl<T: SettingsScalar> SettingsScalar for Option<T> {
+    type Value = T::Value;
+    const NULLABLE: bool = true;
+    fn present(&self) -> Option<&Self::Value> {
+        self.as_ref().and_then(T::present)
+    }
+}
+
+impl<T: SettingsField + Default> SettingsField for Option<T> {
+    const KIND: SettingsFieldKind = T::KIND;
+    type Layer = Option<T::Layer>;
+
+    fn into_layer(self) -> Self::Layer {
+        self.map(T::into_layer)
+    }
+    fn merge(base: Self::Layer, child: Self::Layer) -> Self::Layer {
+        // An explicitly cleared value masks the parent. Two present tables overlay.
+        child.map(|child| match base {
+            Some(base) => T::merge(base, child),
+            None => child,
+        })
+    }
+    fn resolve(layer: Self::Layer, base: Self) -> Self {
+        layer.map(|layer| T::resolve(layer, base.unwrap_or_default()))
+    }
+    fn child_problems(&self) -> Vec<SettingsProblem> {
+        self.as_ref().map(T::child_problems).unwrap_or_default()
+    }
+}
+
+impl<T> SettingsField for Vec<T> {
+    const KIND: SettingsFieldKind = SettingsFieldKind::Array;
+    type Layer = Self;
+    fn into_layer(self) -> Self {
+        self
+    }
+    fn resolve(layer: Self, _: Self) -> Self {
+        layer
+    }
+}
+
+// Each named entry replaces the entry with that name as a unit. An omitted
+// name survives. The value type supplies additionalProperties in JSON Schema.
+macro_rules! named_fields {
+    ($map:ident) => {
+        impl<T: SettingsField + Default> SettingsField for $map<String, T> {
+            const KIND: SettingsFieldKind = SettingsFieldKind::Table;
+            type Layer = $map<String, T::Layer>;
+            fn into_layer(self) -> Self::Layer {
+                self.into_iter()
+                    .map(|(name, value)| (name, value.into_layer()))
+                    .collect()
+            }
+            fn merge(mut base: Self::Layer, child: Self::Layer) -> Self::Layer {
+                base.extend(child);
+                base
+            }
+            fn resolve(layer: Self::Layer, mut defaults: Self) -> Self {
+                layer
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let base = defaults.remove(&name).unwrap_or_default();
+                        (name, T::resolve(value, base))
+                    })
+                    .collect()
+            }
+            fn child_problems(&self) -> Vec<SettingsProblem> {
+                self.iter()
+                    .flat_map(|(name, value)| {
+                        value.child_problems().into_iter().map(|p| p.under(name))
+                    })
+                    .collect()
+            }
+        }
+    };
+}
+named_fields!(BTreeMap);
+named_fields!(HashMap);

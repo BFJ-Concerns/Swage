@@ -540,15 +540,13 @@ turn boundary is `SandboxDisabled`. The audit trail records each change to
 the security checks once, as a `configuration_change` event for
 `security_settings` with the readings before and after as `prior_state` and
 `new_state`: from a Security save (`action` `save_security_settings`), or,
-for a `config.toml` edited by hand, from the first turn or reply action that
-builds its tools after the edit applies (`action` `read_security_settings_file`, `source`
-`config_file`; `turn::dispatcher::record_build_audit` calls
-`security_settings::record_relaxations_set_in_files`). That comparison
-covers the install, the turn's topic when it is not the general topic, and
-the turn's agent (except the reserved workflow identity). The install is
-compared on its checks in force, which take a hand edit only at gateway
-restart; a topic or agent file is compared on its own overrides, read at
-every turn. Each is compared with its last record, or, with none, with the
+for a `config.toml` edited by hand, when the gateway starts with the
+install's edit or when the first turn or reply action builds its tools
+under a topic's or agent's edit (`action` `read_security_settings_file`,
+`source` `config_file`). Startup compares the install's checks in force
+before serving requests. The tool build also compares those checks, the
+non-general topic's overrides and the agent's overrides (except for the
+reserved workflow identity). An unchanged restart adds no event. Each is compared with its last record, or, with none, with the
 shipped defaults (install) or no overrides (topic, agent). A scope whose
 settings do not parse is skipped with a warning and compared once they do.
 Restoring a check is recorded the same way as relaxing it. No turn adds an
@@ -563,8 +561,10 @@ sandboxed git. Each gets the variables `constructed_environment`
 (`swage-sandbox/src/environment.rs`) names: path, home, locale, terminal,
 tool caches and git configuration selectors; the operator's SSH agent and
 proxy variables (a sandboxed command is given the agent by its policy, and
-the proxy only on the host's network); for the operator's own programs, also their session bus, runtime
-directory and GnuPG home; and the names in the install's
+the proxy only on the host's network); for a process on the host — the
+operator's own programs, and any command or worker with the sandbox off —
+also their session bus, runtime directory and GnuPG home
+(`CommandPlacement::Host`); and the names in the install's
 `sandbox.environment_passthrough`, read when the gateway starts. A topic's
 or an agent's `config.toml` that sets that list fails to load. Nothing filters
 that list: a provider key or the secret store's key named in
@@ -578,21 +578,76 @@ To turn sandboxing off for a topic, add this to its `config.toml`:
 enabled = false
 ```
 
-If `sandbox.enabled` is true and setup fails, for example because `bwrap`
-is missing, recovery depends on the turn's attendance.
+Whether the machine can sandbox is found once per process, at startup
+(`swage-gateway/src/host_sandbox.rs`, probe in
+`swage_sandbox::probe_host`): bubblewrap on `PATH`, and able to start a
+sandbox with the namespaces and mounts a turn's sandbox uses. Turns read
+that finding rather than probe again. A start whose finding differs from
+the last recorded one adds a `host_sandbox_probed` audit event. `GET
+/api/host/sandbox` (`HostSandboxResponse`) carries the finding and whether
+the install's own settings ask for the sandbox; `swage gateway start` and
+`status` print it, and the web UI shows it with a button that saves the
+install's `sandbox_enabled = false` through the security settings route.
 
-- **Attended turns** (interactive client connected) — the turn pauses with an
-  approval prompt asking whether to proceed unsandboxed. The client may
-  approve (the turn retries with degraded execution), reject (the turn is
-  marked Failed), or the prompt may time out or be interrupted.
-- **Unattended or delegated turns** — the turn is blocked and marked Failed.
-  The degradation is recorded in the audit trail via an
-  `execution_isolation_degraded` event.
+When `enabled` is true and the machine cannot sandbox, or a turn's sandbox
+fails to start, the recovery path depends on the turn's attendance:
+
+- **Attended turns** (interactive client connected) — the turn pauses with
+  the `unsandboxed` question, naming what stops the sandbox and the ways out
+  (make bubblewrap work and restart, or turn the sandbox off for the
+  install). An approval is offered for the session and remembered there as
+  a `SessionAnswers` cover of the `unsandboxed` subject: later attended
+  turns in the session whose sandbox cannot start build the fallback
+  without asking, and a turn whose sandbox starts still runs in it. Only
+  the attended path reads the remembered answer, so it never lets an
+  unattended or delegated build degrade. A refusal is not remembered,
+  and the next turn asks again. The client may approve (the turn runs
+  degraded) or reject (the turn is marked Failed, its failure saying the
+  person declined); a question whose timer runs out is marked Expired and
+  follows its timeout policy — `reject` fails the turn with a failure saying
+  the question expired unanswered, `interrupt` interrupts it; a cancelled
+  turn is cancelled.
+- **Unattended turns** — the turn is blocked and marked Failed, its
+  failure naming the same problem and ways out.
+- **Delegations** — the child's build
+  (`build_gateway_dispatcher_for_unattended_execution`) runs before any
+  child turn exists, so a refused build rejects the delegation itself: an
+  internal delegation returns the error to the sender's `delegate` call,
+  and an external delegate message is marked failed. No child turn is
+  created or marked.
+
+Three outcomes are recorded differently. A refused setup records
+`sandbox_setup_failed` (`record_sandbox_setup_failure`) and nothing ran. A
+successful degraded build — the fallback permitted by approval or by
+`allow_degraded_execution` — records `execution_isolation_degraded`
+before its tools run; on an attended turn whose setup failed first, both
+are recorded. Each build's records go to its `BuildAuditOwner`, which is
+not always the session the build executes in: for a turn, its own session
+and turn; for a delegated child, which executes with no session, the
+sender's session and turn, with the child's `agent_id` in the metadata;
+for an external delegate message sent without a sender turn, the message
+itself (`agent_message` entity, no session).
 
 `allow_degraded_execution = true` also opts in to unsandboxed execution
-without the approval prompt when sandbox setup fails at runtime, for both
-attended and unattended turns. The degradation is recorded in the audit
-trail regardless of how it was authorised.
+without the question, for both attended and unattended turns. Like
+`enabled`, a topic's or agent's layer can set it, and the turn follows its
+resolved value. The degradation is recorded in the audit trail regardless
+of how it was authorised.
+
+`python_execute` is registered wherever `tools.python_execute.enabled` is
+true. Its worker takes the boundary the turn's commands run under
+(`WorkerBoundary`): inside bubblewrap under the turn's policy; in the
+permitted fallback, through the governor (`swage_sandbox::governed_command`)
+that the shell and plugin processes also start under; and plainly on the
+host only where the turn's sandbox is switched off. The governor applies the
+policy's writable paths as Landlock rules, restricting the access rights
+the running kernel's Landlock ABI supports (`swage_sandbox::landlock`); on a kernel without it, `LandlockRuleset::apply` returns
+`Unavailable` and the command runs with no file confinement, which an
+approval to run without the sandbox accepts. The fallback has no mount
+layer, so masked paths stay readable (the degraded record's `unmasked:`
+list). Where no Python runtime resolves or the worker pool cannot start,
+the registered tool refuses each call with the reason
+(`PythonExecuteTool::unavailable`).
 
 ### Requests beyond the grants
 

@@ -584,10 +584,20 @@ async fn host_call_against(
             .unwrap();
     }
 
-    let reply = crate::plugin::slot::complete_via_provider(
+    let lifetime = state
+        .plugin_invocations
+        .begin("note-taker", Some(session_id))
+        .unwrap();
+    let reply = crate::plugin::completion::complete(
         &state,
-        "note-taker",
-        Some(session_id),
+        &lifetime,
+        &crate::plugin::completion::CompletionCaller {
+            kind: "slot",
+            name: "succession".into(),
+            turn_id: None,
+            parent_call_id: None,
+        },
+        state.active_provider(),
         json!({ "messages": [{ "role": "user", "content": "Summarise the notes." }] }),
     )
     .await

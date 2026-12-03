@@ -8,6 +8,6 @@ pub mod worker_pool;
 pub mod worker_protocol;
 
 pub use worker_host::{
-    NestedToolHost, PythonExecutionResult, PythonWorkerError, PythonWorkerRuntime,
+    NestedToolHost, PythonExecutionResult, PythonWorkerError, PythonWorkerRuntime, WorkerBoundary,
 };
 pub use worker_pool::{WorkerLease, WorkerPool};

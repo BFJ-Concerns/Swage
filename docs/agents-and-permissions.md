@@ -576,9 +576,13 @@ and npm locations; the git configuration selectors; your SSH agent, so
 `git push` over SSH works with the sandbox on or off; and, where it reaches
 the host's network, the proxy variables. Any other variable the gateway was
 started with, the secret store's key and provider keys included, stays with
-the gateway unless you name it in `environment_passthrough`. The programs of yours the gateway runs on a sandboxed
-command's behalf — your git credential helpers and signing program — also
-get your session bus, runtime directory and GnuPG home. The
+the gateway unless you name it in `environment_passthrough`. A command run
+with the sandbox off, and each program of yours
+the gateway runs on a sandboxed command's behalf — your git credential
+helpers and signing program — also gets your session bus, runtime directory
+and GnuPG home, so a credential helper that keeps its token in your desktop
+keyring, or a commit signed through your GnuPG agent, works as it does in
+your own shell. The
 driven browser gets the same environment as a command. To give all of them
 another variable, name it in `environment_passthrough`, in the install's
 `config.toml`; the list is read once, when the gateway starts, and a
@@ -601,12 +605,11 @@ The audit trail records each change to the security checks — the sandbox,
 its network, the approval list and the access gate — once, as a
 `configuration_change` event holding the settings before and after and
 saying which way each check moved (relaxed, restored, and so on). A change
-saved under **Settings → Security** is recorded when it is saved. A
-`config.toml` you edit by hand — the install's, a topic's or an agent's — is
-recorded by the first turn that runs after the edit applies: at once for a
-topic's or an agent's file, and after the gateway restarts for the
-install's, since that is when the gateway reads it again. The turns
-store their boundary separately. A turn whose dispatcher settles with
+saved under **Settings → Security** is recorded when it is saved.
+The gateway records an edit to the install's `config.toml` when it
+restarts with the changed settings. An edit to a topic's or agent's file
+is recorded on the first tool build that uses it. The turns store their
+boundary separately. A turn whose dispatcher settles with
 sandboxing disabled has `execution_isolation = sandbox_disabled` in its
 turn record. It does not add a new `configuration_change` audit event just
 by running under that setting.
@@ -618,22 +621,55 @@ To turn sandboxing off for a topic, add this to its `config.toml`:
 enabled = false
 ```
 
-If sandbox setup fails, for example because `bwrap` is missing, recovery
-depends on whether the turn is attended.
+### A machine that cannot sandbox
 
-- **Attended turns** (interactive client connected) receive an approval
-  prompt asking whether to proceed without sandbox isolation. If you reject
-  the request, the turn is **Failed**. A timeout under the `reject` policy
-  also leaves it **Failed**. A timeout under the `interrupt` policy leaves
-  it **Interrupted**.
-- **Unattended or delegated turns** are blocked and marked Failed immediately.
-  There is no approval prompt because no interactive client is available to
-  answer it.
+The gateway checks once, when it starts, whether this machine can run the
+sandbox: bubblewrap on the gateway's `PATH`, and able to start a sandbox
+here. Where it cannot, the gateway's log, `swage gateway start`,
+`swage gateway status` and a notice across the web UI say what stops it and
+give the two ways out:
 
-Setting `allow_degraded_execution` to `true` also bypasses the approval
-prompt for runtime sandbox failures, for both attended and unattended turns.
-Degraded execution is always recorded in the audit trail regardless of how
-it was authorised.
+- **Make the sandbox work** — install bubblewrap, or let it start a
+  sandbox on this machine, and restart the gateway.
+- **Run this install without the sandbox** — the notice's *Run without the
+  sandbox* button, *Sandbox: Off* for the install in Settings → Security, or
+  `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
+  recorded as a security relaxation, and Settings → Security turns it back on.
+
+Until one is taken, an attended conversation asks before a turn runs
+without sandbox isolation. Allowing it lets that turn run, and lets the
+conversation's later attended turns run without the sandbox, without asking
+again, whenever theirs cannot start; a turn whose sandbox does start still
+runs in it. The approval never reaches unattended work. A refusal leaves
+the turn **Failed** and the next message asks again. An unanswered
+question is recorded as expired. The `reject` timeout policy leaves the
+turn **Failed**, and the `interrupt` policy leaves it **Interrupted**. An unattended turn fails, naming what stops
+the sandbox and the ways out. A delegation whose sandbox cannot start is
+refused before the delegated agent runs at all: the delegating turn gets
+the refusal back as the delegation's error, and no delegated turn exists.
+Setting `allow_degraded_execution` to `true` runs such turns without the
+question, for attended, unattended and delegated turns alike. A topic's or
+agent's own configuration can set either setting differently from the
+install's, and the turn follows its own.
+
+The audit trail tells these apart. A sandbox that failed to start is
+recorded as a failed setup, whether or not anything then ran; a turn that
+runs without the sandbox it was meant to have is recorded as degraded,
+however it was allowed. A delegation's records belong to the conversation
+and turn that delegated, so they appear when you look at that
+conversation.
+
+`python_execute` is offered on every machine, and a program runs where the
+turn's commands do. Without the sandbox, the shell and Python run on the
+host, held by Landlock to what the turn may write, as far as the running
+kernel's Landlock supports; on a kernel without Landlock they run with
+nothing confining what they write. Either way, nothing hides the files the sandbox would have masked.
+Only with the sandbox turned off do both run on the host with no such
+rules. Where Python itself cannot run, as when no Python runtime is found,
+the tool refuses each call with the reason.
+
+On a machine that can sandbox, a turn whose sandbox still fails to start is
+handled the same way: an attended turn asks, an unattended one fails.
 
 ## Approval flow
 

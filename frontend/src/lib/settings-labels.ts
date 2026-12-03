@@ -1,25 +1,22 @@
 // Labels displayed by Settings and configuration history.
+import { runtimeControls } from "./runtime-settings";
+
 const API_KEY_LABEL = "API key";
 
 export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
-  "attachments.accepted_schemes": "Image reference schemes",
+  ...Object.fromEntries(runtimeControls.map(({ path, schema }) => [path, schema.title])),
   "default_model": "Default model",
-  "memory.curator_idle_minutes": "Memory curation",
-  "sessions.archive_after_days": "Session archiving",
-  "tool_runtime.search": "Web search",
-  "tool_runtime.search.provider_type": "Provider type (required)",
-  "tool_runtime.search.base_url": "Base URL (required)",
+  "tools.search": "Web search",
+  "tools.search.provider_type": "Provider type (required)",
+  "tools.search.base_url": "Base URL (required)",
   "sandbox.enabled": "Sandbox",
   "sandbox.network": "Sandbox network",
-  "judge.model": "Judge model",
   "hitl": "Approval defaults",
   "context": "Context assembly",
-  "tool_permissions.allow": "Tool allow rules",
-  "tool_permissions.deny": "Tool deny rules",
-  "tool_permissions.bundles": "Tool bundles",
-  "tool_permissions.require_approval": "Approval-gated tools",
-  "voice.transcription_model": "Transcription model",
-  "voice.speech_model": "Speech model",
+  "tools.allow": "Tool allow rules",
+  "tools.deny": "Tool deny rules",
+  "tools.bundles": "Tool bundles",
+  "tools.require_approval": "Approval-gated tools",
   "providers.*.base_url": "Base URL",
   "providers.*.adapter": "Adapter",
   "providers.*.api_key": API_KEY_LABEL,
@@ -32,4 +29,5 @@ export const SETTINGS_LABELS: Readonly<Record<string, string>> = {
   "generation_presets.*.max_tokens": "Max tokens",
   "generation_presets.*.temperature": "Temperature",
   "generation_presets.*.stop_sequences": "Stop sequences",
+  "generation_presets.*.metadata": "Metadata",
 };

@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use swage_config::QuestionTimers;
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
     conversation::ToolOutcome,
@@ -26,6 +27,7 @@ pub(crate) struct ReplyAction {
     pub thread_id: Uuid,
     pub reply_turn_id: Option<Uuid>,
     pub place: QuestionPlace,
+    label: String,
     pub(super) lifetime: crate::plugin::invocation::InvocationLifetime,
     /// The session's question timers and policies, for the questions the
     /// action asks.
@@ -47,6 +49,7 @@ impl ReplyAction {
     pub(super) fn new(
         lifetime: crate::plugin::invocation::InvocationLifetime,
         reply: &swage_storage::Message,
+        label: &str,
         place: QuestionPlace,
         hitl: swage_config::HitlConfig,
     ) -> Self {
@@ -58,6 +61,7 @@ impl ReplyAction {
             thread_id: reply.thread_id,
             reply_turn_id: reply.turn_id,
             place,
+            label: label.to_owned(),
             lifetime,
             hitl,
             calls: Mutex::default(),
@@ -514,7 +518,7 @@ impl ReplyAction {
                 offered,
                 tool_name: question.tool_name,
                 tool_arguments: question.tool_arguments,
-                prompt: question.prompt,
+                prompt: format!("{} — {}", self.label, question.prompt),
                 context: json!({ "plugin": self.lifetime.plugin }),
                 timer: question.timer,
                 open: None,
