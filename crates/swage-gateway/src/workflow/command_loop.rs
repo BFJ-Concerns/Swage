@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::agent_call::{
     AgentCallRouteError, classify_agent_call_failure, complete_agent_entry,
-    resolve_agent_budget_route, validate_agent_call,
+    resolve_agent_admission, validate_agent_call,
 };
 use super::budget::{
     RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
@@ -31,7 +31,8 @@ use super::budget::{
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
-    complete_workflow_call_entry, find_composed_workflow, missing_composed_workflow,
+    admit_child_workflow, complete_workflow_call_entry, find_composed_workflow,
+    missing_composed_workflow,
 };
 use super::effect::complete_effect_entry;
 use super::handover::FailedAgentCallRef;
@@ -50,7 +51,6 @@ use super::parking::RunParking;
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
 };
-use super::start::check_workflow_arguments;
 use super::wake_gate::complete_gate_entry;
 use super::worker_placement::{
     classify_agent_placement_error, complete_worker_placement_listing, provision_worker_command,
@@ -562,38 +562,47 @@ async fn run_host_commands_inner(
                 let recheck_admission = existing_call
                     .is_some_and(|entry| entry.kind == "agent_call" && entry.status == "started")
                     && request.worker.is_none();
-                let (budget_route, captured_model) = if settled_call
+                let (budget_route, captured_model, call_admission) = if settled_call
                     || (recorded_route.is_some() && !recheck_admission)
                 {
-                    (recorded_route, recorded_model)
+                    (recorded_route.clone(), recorded_model, None)
                 } else {
-                    let pinned = if recorded_model.is_some() {
-                        recorded_model.clone()
-                    } else if request.session.is_none() {
-                        match state.storage.get_workflow_run(run_id).await {
-                            Ok(run) => run.and_then(|run| match request.model.as_ref() {
-                                Some(key)
-                                    if run.models.roles.values().any(|bound| bound == key)
-                                        || run.models.inherited.as_ref() == Some(key) =>
-                                {
-                                    Some(key.clone())
-                                }
-                                Some(_) => None,
-                                None => run.models.inherited,
-                            }),
-                            Err(error) => {
-                                let _ =
-                                    reply.send(Err(WorkflowHostError::Message(error.to_string())));
-                                continue;
-                            }
+                    let run_models = match state.storage.get_workflow_run(run_id).await {
+                        Ok(run) => run.map(|run| run.models).unwrap_or_default(),
+                        Err(error) => {
+                            let _ = reply.send(Err(WorkflowHostError::Message(error.to_string())));
+                            continue;
                         }
-                    } else {
-                        None
                     };
-                    match resolve_agent_budget_route(&state, topic_id, &request, pinned.as_deref())
-                        .await
+                    let pinned = recorded_model.or_else(|| {
+                        if request.session.is_some() {
+                            return None;
+                        }
+                        match request.model.as_ref() {
+                            Some(key)
+                                if run_models.roles.values().any(|bound| bound == key)
+                                    || run_models.inherited.as_ref() == Some(key) =>
+                            {
+                                Some(key.clone())
+                            }
+                            Some(_) => None,
+                            None => run_models.inherited,
+                        }
+                    });
+                    match resolve_agent_admission(
+                        &state,
+                        topic_id,
+                        run_models.catalogue_scope.as_ref(),
+                        &request,
+                        pinned.as_deref(),
+                    )
+                    .await
                     {
-                        Ok((route, key)) => (recorded_route.or(route), recorded_model.or(key)),
+                        Ok(admitted) => (
+                            admitted.route.clone(),
+                            admitted.primary_model.clone(),
+                            Some(admitted),
+                        ),
                         Err(AgentCallRouteError::Refused(error))
                             if existing_call.is_none_or(|entry| entry.kind == "agent_call") =>
                         {
@@ -630,6 +639,28 @@ async fn run_host_commands_inner(
                         }
                     }
                 };
+                let route_changed = recheck_admission
+                    && !budget.per_route.is_empty()
+                    && budget_route != recorded_route;
+                if let Some(entry) = existing_call.filter(|_| route_changed)
+                    && let Some(route) = budget_route.as_deref()
+                {
+                    let admission = RouteAdmission {
+                        budget: Arc::new(budget.clone()),
+                        accounting: Arc::clone(&token_budget),
+                    };
+                    if let Err(error) = admission.admit(route).await {
+                        let reason = format!("{error} for provider '{route}'");
+                        let result = settle_agent_call_refusal(&state, entry, &reason).await;
+                        let result = result.map_or_else(Err, |_| {
+                            agent_calls.fetch_sub(1, Ordering::SeqCst);
+                            seq.fetch_add(1, Ordering::SeqCst);
+                            Err(reason)
+                        });
+                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                        continue;
+                    }
+                }
                 let route_limit = budget_route
                     .as_ref()
                     .and_then(|route| budget.per_route.get(route).cloned());
@@ -773,7 +804,8 @@ async fn run_host_commands_inner(
                 {
                     let mut accounting = token_budget.lock().await;
                     let ledger = accounting.ledger_mut(route);
-                    route_call_uses_closing_partition = if existing_call.is_some() {
+                    route_call_uses_closing_partition = if existing_call.is_some() && !route_changed
+                    {
                         route_was_winding_down_before(&replay, current_seq, route)
                     } else {
                         ledger.closing_limit.is_some()
@@ -1097,6 +1129,7 @@ async fn run_host_commands_inner(
                                     resolved_working_directory,
                                     cancellation,
                                     &route_admission,
+                                    call_admission,
                                     captured_model.as_deref(),
                                 ))
                                 .await,
@@ -1131,6 +1164,7 @@ async fn run_host_commands_inner(
                                         resolved_working_directory,
                                         cancellation,
                                         &route_admission,
+                                        call_admission,
                                         captured_model.as_deref(),
                                     ))
                                     .await,
@@ -1283,13 +1317,13 @@ async fn run_host_commands_inner(
                         .await
                     {
                         Ok(Some(script)) => {
-                            check_workflow_arguments(script.argument_schema.as_ref(), &request.args)
-                                .map(|()| script)
-                                .map_err(|error| {
-                                    format!("WorkflowArgumentsError: {:?}: {error}", request.name)
-                                })
+                            admit_child_workflow(&state, run_id, topic_id, &request, script).await
                         }
-                        Ok(None) => Err(missing_composed_workflow(&request.name)),
+                        Ok(None) => Ok(Err(missing_composed_workflow(&request.name))),
+                        Err(error) => Err(error),
+                    };
+                    let admission = match admission {
+                        Ok(admission) => admission,
                         Err(error) => {
                             let _ = reply.send(Err(error));
                             continue;
@@ -1305,8 +1339,8 @@ async fn run_host_commands_inner(
                         idempotency_key: None,
                         target_kind: None,
                     };
-                    // A parent can catch a lookup or argument refusal and issue another
-                    // call. Reserve the refusal's position before returning the error.
+                    // A caught admission refusal occupies the same position on replay.
+                    // Only an admitted child gets an intent the gateway can restart.
                     let saved = match admission {
                         Ok(script) => state
                             .create_workflow_journal_intent(intent)

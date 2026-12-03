@@ -158,10 +158,10 @@ fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
     let bytes = object.as_bytes();
     let mut index = 1;
     while index < bytes.len() {
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace)
-            || bytes.get(index) == Some(&b',')
-        {
+        index += skip_whitespace_and_comments(&object[index..]);
+        if bytes.get(index) == Some(&b',') {
             index += 1;
+            continue;
         }
         let (key, after_key) = if bytes.get(index) == Some(&b'"') {
             json_string_at(object, index)?
@@ -178,26 +178,18 @@ fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
             }
             (object[key_start..index].to_owned(), index)
         };
-        index = after_key;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
+        index = after_key + skip_whitespace_and_comments(&object[after_key..]);
         if bytes.get(index) != Some(&b':') {
             return None;
         }
         index += 1;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
+        index += skip_whitespace_and_comments(&object[index..]);
         let value_start = index;
-        let mut value_end = skip_meta_value(object, index);
-        if bytes.get(value_end.saturating_sub(1)) == Some(&b',') {
-            value_end -= 1;
-        }
+        let (value_end, next_field) = skip_meta_value(object, index);
         if key == field {
             return Some((value_start, value_end));
         }
-        index = value_end;
+        index = next_field;
     }
     None
 }
@@ -238,11 +230,16 @@ fn json_string_at(source: &str, start: usize) -> Option<(String, usize)> {
 /// Advance through one metadata value without mistaking nested commas for a
 /// following field. Metadata only saves string fields, but unrelated object,
 /// array, and scalar fields must not hide later `name` or `description` data.
-fn skip_meta_value(source: &str, start: usize) -> usize {
+fn skip_meta_value(source: &str, start: usize) -> (usize, usize) {
     let bytes = source.as_bytes();
     let mut index = start;
+    let mut end = start;
     let mut depth = 0usize;
-    while let Some(byte) = bytes.get(index) {
+    while index < bytes.len() {
+        index += skip_whitespace_and_comments(&source[index..]);
+        let Some(byte) = bytes.get(index) else {
+            break;
+        };
         match *byte {
             b'"' | b'\'' | b'`' => {
                 let quote = *byte;
@@ -257,17 +254,18 @@ fn skip_meta_value(source: &str, start: usize) -> usize {
                         index += 1;
                     }
                 }
+                end = index;
                 continue;
             }
             b'{' | b'[' | b'(' => depth += 1,
             b'}' | b']' | b')' if depth > 0 => depth -= 1,
-            b'}' if depth == 0 => return index,
-            b',' if depth == 0 => return index + 1,
+            b'}' | b',' if depth == 0 => return (end, index + 1),
             _ => {}
         }
-        index += 1;
+        index += source[index..].chars().next().unwrap().len_utf8();
+        end = index;
     }
-    index
+    (end, index)
 }
 
 /// Splits optional portable `meta` and `defaults` headers off a script

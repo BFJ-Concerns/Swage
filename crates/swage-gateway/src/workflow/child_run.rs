@@ -5,14 +5,14 @@
 //! return value is the parent's journalled result.
 
 use serde_json::Value;
-use swage_storage::NewWorkflowRun;
+use swage_storage::{NewWorkflowRun, WorkflowRunModels};
 use swage_workflow::{WorkflowCallRequest, engine_version};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::engine_supervision::launch_existing_run;
 use super::resolution::{EffectiveWorkflow, discover_skills_for_topic, resolve_workflow_by_name};
-use super::start::source_hash;
+use super::start::{check_workflow_arguments, source_hash};
 
 use crate::state::AppState;
 
@@ -28,7 +28,7 @@ pub(super) async fn complete_workflow_call_entry(
     parent_seq: u64,
     request: WorkflowCallRequest,
     cancellation: CancellationToken,
-    resolved_script: Option<EffectiveWorkflow>,
+    admission: Option<AdmittedChildWorkflow>,
 ) -> Result<Value, String> {
     let parent = state
         .storage
@@ -92,28 +92,43 @@ pub(super) async fn complete_workflow_call_entry(
             _ => child,
         },
         None => {
-            let script = match resolved_script {
-                Some(script) => script,
-                None => find_composed_workflow(state, parent_run_id, topic_id, &request)
-                    .await?
-                    .ok_or_else(|| missing_composed_workflow(&request.name))?,
+            let AdmittedChildWorkflow { script, models } = match admission {
+                Some(admitted) => admitted,
+                None => {
+                    let admission =
+                        match find_composed_workflow(state, parent_run_id, topic_id, &request)
+                            .await?
+                        {
+                            Some(script) => {
+                                admit_child_workflow(
+                                    state,
+                                    parent_run_id,
+                                    topic_id,
+                                    &request,
+                                    script,
+                                )
+                                .await?
+                            }
+                            None => Err(missing_composed_workflow(&request.name)),
+                        };
+                    match admission {
+                        Ok(admitted) => admitted,
+                        Err(refusal) => {
+                            state
+                                .storage
+                                .fail_workflow_journal_entry(entry_id, &refusal)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            return Err(refusal);
+                        }
+                    }
+                }
             };
             let inline_identity = script.inline_identity();
             let parent_budget = parent
                 .as_ref()
                 .map(|parent| parent.budget.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let models = super::staffing::capture_models(
-                state,
-                topic_id,
-                &script.source,
-                &request.args,
-                parent
-                    .as_ref()
-                    .and_then(|parent| parent.models.inherited.clone()),
-            )
-            .await
-            .map_err(|error| format!("WorkflowArgumentsError: {}", error.message()))?;
             let record = state
                 .storage
                 .create_workflow_run(NewWorkflowRun {
@@ -213,6 +228,49 @@ pub(super) async fn complete_workflow_call_entry(
             other,
             record.error_message.unwrap_or_default()
         )),
+    }
+}
+
+pub(super) struct AdmittedChildWorkflow {
+    script: EffectiveWorkflow,
+    models: WorkflowRunModels,
+}
+
+/// Validate a child before recording it as work the gateway can start.
+pub(super) async fn admit_child_workflow(
+    state: &AppState,
+    parent_run_id: Uuid,
+    topic_id: Uuid,
+    request: &WorkflowCallRequest,
+    script: EffectiveWorkflow,
+) -> Result<Result<AdmittedChildWorkflow, String>, String> {
+    let refusal = |error| format!("WorkflowArgumentsError: {:?}: {error}", request.name);
+    if let Err(error) = check_workflow_arguments(script.argument_schema.as_ref(), &request.args) {
+        return Ok(Err(refusal(error)));
+    }
+    let model_context = state
+        .storage
+        .get_workflow_run(parent_run_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|parent| WorkflowRunModels {
+            inherited: parent.models.inherited,
+            catalogue_scope: parent.models.catalogue_scope,
+            roles: Default::default(),
+        })
+        .unwrap_or_default();
+    match super::staffing::capture_models(
+        state,
+        topic_id,
+        &script.source,
+        &request.args,
+        model_context,
+    )
+    .await
+    {
+        Ok(models) => Ok(Ok(AdmittedChildWorkflow { script, models })),
+        Err(error) if error.status().is_server_error() => Err(error.message().to_owned()),
+        Err(error) => Ok(Err(refusal(error.message().to_owned()))),
     }
 }
 

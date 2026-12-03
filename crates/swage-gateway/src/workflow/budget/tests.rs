@@ -25,7 +25,7 @@ use super::{
 use crate::error::{Json, Path};
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
-use crate::workflow::agent_call::resolve_agent_budget_route;
+use crate::workflow::agent_call::resolve_agent_admission;
 use crate::workflow::command_loop::{
     PARK_TIMER_THRESHOLD_MS, run_host_commands, run_host_commands_with_budget,
 };
@@ -2778,15 +2778,16 @@ protocol = "openai"
     }))
     .expect("route budget");
     assert_eq!(
-        resolve_agent_budget_route(
+        resolve_agent_admission(
             &state,
             topic.id,
+            None,
             &route_test_request("topic default", None),
             None
         )
         .await
         .expect("resolve scoped route")
-        .0,
+        .route,
         Some("topic-route".into())
     );
     let Json(started) = start_inline_run(
@@ -3484,6 +3485,16 @@ async fn journal_routed_agent_call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
+    assert_recovered_route("alpha-route", 4, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_reads_the_allowance_of_the_replacement_provider() {
+    assert_recovered_route("beta-route", 4, false).await;
+    assert_recovered_route("beta-route", 10, true).await;
+}
+
+async fn assert_recovered_route(serving_route: &str, limit: u64, dispatch: bool) {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let run_id = empty_journal_run(&storage, topic.id).await;
@@ -3495,13 +3506,13 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         run_id,
         1,
         &completed_request,
-        "alpha-route",
+        serving_route,
         Some(4),
     )
     .await;
     let budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
         "max_concurrent_agent_calls": 2,
-        "per_route": {"alpha-route": {"max_total_tokens": 4}}
+        "per_route": {serving_route: {"max_total_tokens": limit}}
     }))
     .expect("budget");
     let replay = storage
@@ -3521,7 +3532,7 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        route_test_config("alpha", "alpha-route"),
+        route_test_config("alpha", serving_route),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -3538,7 +3549,7 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         replay,
         Arc::new(AtomicU32::new(2)),
         Arc::new(AtomicU64::new(0)),
-        accounting,
+        Arc::clone(&accounting),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -3553,10 +3564,7 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         reply,
     })
     .expect("resumed command");
-    receive
-        .await
-        .expect("resumed reply")
-        .expect("the already-admitted call re-executes");
+    let result = receive.await.expect("resumed reply");
     drop(tx);
     task.await.expect("host task");
 
@@ -3564,8 +3572,26 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         .list_workflow_journal(run_id)
         .await
         .expect("replayed journal");
-    assert_eq!(replayed[0].status, "completed");
-    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+    let mut accounting = accounting.lock().await;
+    if dispatch {
+        assert_eq!(
+            result.unwrap().provider_route.as_deref(),
+            Some(serving_route)
+        );
+        assert_eq!(accounting.ledger_mut(serving_route).spent, 5);
+        assert_eq!(replayed[0].status, "completed");
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "BudgetExceededError: token limit reached for provider 'beta-route'"
+        );
+        assert_eq!(replayed[0].status, "failed");
+        assert_eq!(accounting.ledger_mut(serving_route).spent, 4);
+    }
+    assert_eq!(
+        provider.requests.lock().expect("requests").len(),
+        usize::from(dispatch)
+    );
 }
 
 /// Emits a fixed usage reading for every call, so a test can spend a

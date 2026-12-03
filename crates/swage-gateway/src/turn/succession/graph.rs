@@ -310,6 +310,7 @@ impl SummaryExecutor<'_> {
                     name,
                     input,
                     Some(turn.session_id),
+                    Some(turn.topic_id),
                     self.visit.catalogue_key(),
                 )
                 .await
@@ -345,7 +346,12 @@ impl SlotExecutor for SummaryExecutor<'_> {
         call: StepInvocation<'_>,
         mut input: Self::Input,
     ) -> Result<Self::Input, Self::Error> {
-        let value = succession::summary_request_record(&input);
+        let mut value = succession::summary_request_record(&input);
+        let input_model = match &call.step.filler {
+            StepFiller::Workflow { .. } => self.visit.catalogue_key().map(str::to_owned),
+            _ => input.model.clone(),
+        };
+        value["model"] = json!(input_model);
         self.transform(
             call,
             value,
@@ -359,7 +365,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 }
                 // The transform supplies messages. The turn retains its selected
                 // provider route and generation limits.
-                if output.model != input.model
+                if output.model != input_model
                     || output.max_tokens != input.max_tokens
                     || output.temperature != input.temperature
                 {

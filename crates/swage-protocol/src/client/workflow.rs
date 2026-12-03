@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -431,6 +432,18 @@ pub struct WorkflowRunTerminalAccount {
     pub cancellation: Option<WorkflowRunCancellation>,
 }
 
+/// Catalogue keys recorded when the workflow was admitted.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WorkflowRunModelBindings {
+    pub roles: BTreeMap<String, String>,
+    pub inherited: Option<String>,
+    /// The calling topic supplying the catalogue for a graph-invoked run.
+    pub catalogue_topic_id: Option<Uuid>,
+    /// The calling agent whose catalogue layers apply to a graph-invoked run.
+    pub catalogue_agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRun {
@@ -453,6 +466,7 @@ pub struct WorkflowRun {
     pub state: WorkflowRunState,
     #[ts(type = "unknown")]
     pub args: Value,
+    pub models: WorkflowRunModelBindings,
     pub budget: WorkflowBudget,
     #[ts(optional, type = "unknown")]
     pub final_output: Option<Value>,

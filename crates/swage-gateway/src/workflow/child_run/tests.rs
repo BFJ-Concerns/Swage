@@ -431,9 +431,18 @@ async fn a_caught_missing_child_refusal_replays_after_installation() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_child_role_refusal_replays_after_model_installation() {
+    Box::pin(assert_child_refusal_replays_after_change(
+        ChildRefusal::Model,
+    ))
+    .await;
+}
+
 enum ChildRefusal {
     Arguments,
     Missing,
+    Model,
 }
 
 async fn assert_child_refusal_replays_after_change(refusal: ChildRefusal) {
@@ -442,31 +451,42 @@ async fn assert_child_refusal_replays_after_change(refusal: ChildRefusal) {
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic);
     let strict_source = r#"export const meta = {"name": "primary", "argumentSchema": {"type": "object", "required": ["target"]}};
 return "newly admitted";"#;
-    let (primary_id, error_name, error_detail) = match refusal {
-        ChildRefusal::Arguments => {
-            let (primary, _) = storage
-                .create_workflow_script(NewWorkflowScript {
-                    topic_id: topic,
-                    name: "primary".into(),
-                    description: String::new(),
-                    source: strict_source.into(),
-                    delivery_grant: None,
-                    captured_sources_grant: Default::default(),
-                    authoring_session_id: None,
-                })
-                .await
-                .expect("primary child");
-            (
-                Some(primary.id),
-                "WorkflowArgumentsError",
-                "\"target\" is a required property",
-            )
-        }
+    let role_source = r#"export const meta = {modelRoles: {"reviewer": {"defaultModel": "review"}},
+argumentSchema: {"type": "object"}};
+return workerModel("reviewer");"#;
+    let (primary_source, error_name, error_detail) = match refusal {
+        ChildRefusal::Arguments => (
+            Some(strict_source),
+            "WorkflowArgumentsError",
+            "\"target\" is a required property",
+        ),
         ChildRefusal::Missing => (
             None,
             "WorkflowReferenceError",
             "workflow script \"primary\" was not found",
         ),
+        ChildRefusal::Model => (
+            Some(role_source),
+            "WorkflowArgumentsError",
+            "unknown model 'review'",
+        ),
+    };
+    let primary_id = if let Some(source) = primary_source {
+        let (primary, _) = storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic,
+                name: "primary".into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: None,
+            })
+            .await
+            .expect("primary child");
+        Some(primary.id)
+    } else {
+        None
     };
     storage
         .create_workflow_script(NewWorkflowScript {
@@ -523,34 +543,51 @@ return "newly admitted";"#;
         .await
         .expect("record the gateway restart");
     let (restarted, provider) = scripted_state(&storage, vec![scripted_text_output("resumed")]);
-    let api = WorkflowTestApi::start(restarted.clone()).await;
-    let client = reqwest::Client::new();
-    let update = match primary_id {
-        Some(id) => client
-            .put(format!("http://{}/api/workflow-scripts/{id}", api.address))
-            .json(&UpdateWorkflowScriptRequest {
-                source: Some(strict_source.replace(r#", "required": ["target"]"#, "")),
+    if matches!(refusal, ChildRefusal::Model) {
+        let mut config = restarted.active_config();
+        config.models.entries.insert(
+            "review".into(),
+            swage_config::ModelEndpointConfig {
+                model_id: "review-wire".into(),
                 ..Default::default()
-            }),
-        None => client
-            .post(format!(
-                "http://{}/api/topics/{topic}/workflow-scripts",
-                api.address
-            ))
-            .json(&CreateWorkflowScriptRequest {
-                name: "primary".into(),
-                description: String::new(),
-                source: "return 'newly admitted';".into(),
-                delivery_grant: None,
-                captured_sources_grant: None,
-            }),
-    };
-    update
-        .send()
-        .await
-        .expect("make the primary child available over HTTP")
-        .error_for_status()
-        .expect("the definition change succeeds");
+            },
+        );
+        restarted.replace_runtime(
+            config,
+            restarted.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+    }
+    let api = WorkflowTestApi::start(restarted.clone()).await;
+    if !matches!(refusal, ChildRefusal::Model) {
+        let client = reqwest::Client::new();
+        let update = match primary_id {
+            Some(id) => client
+                .put(format!("http://{}/api/workflow-scripts/{id}", api.address))
+                .json(&UpdateWorkflowScriptRequest {
+                    source: Some(strict_source.replace(r#", "required": ["target"]"#, "")),
+                    ..Default::default()
+                }),
+            None => client
+                .post(format!(
+                    "http://{}/api/topics/{topic}/workflow-scripts",
+                    api.address
+                ))
+                .json(&CreateWorkflowScriptRequest {
+                    name: "primary".into(),
+                    description: String::new(),
+                    source: "return 'newly admitted';".into(),
+                    delivery_grant: None,
+                    captured_sources_grant: None,
+                }),
+        };
+        update
+            .send()
+            .await
+            .expect("make the primary child available over HTTP")
+            .error_for_status()
+            .expect("the definition change succeeds");
+    }
 
     assert_eq!(resume_owed_workflow_runs(&restarted).await, 1);
     wait_for_terminal(&restarted, started.id).await;
@@ -613,7 +650,13 @@ return "newly admitted";"#;
     wait_for_terminal(&restarted, fresh.id).await;
     assert_eq!(
         api.detail(fresh.id).await.run.final_output,
-        Some(serde_json::json!("newly admitted")),
+        Some(serde_json::json!(
+            if matches!(refusal, ChildRefusal::Model) {
+                "review"
+            } else {
+                "newly admitted"
+            }
+        )),
         "the available child accepts a fresh invocation with the same arguments"
     );
 }

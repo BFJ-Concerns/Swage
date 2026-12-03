@@ -2038,6 +2038,20 @@ async fn successful_agent_calls_journal_the_effective_catalogue_model() {
         ],
         "each call must complete on its primary model without a fallback"
     );
+    for (call, expected_source) in
+        calls
+            .iter()
+            .zip(["request", "configured_default", "configured_default"])
+    {
+        let turn_id =
+            serde_json::from_value(call.result.as_ref().unwrap()["turn_id"].clone()).unwrap();
+        let snapshot: Value =
+            serde_json::from_str(&storage.get_snapshot(turn_id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            snapshot["provider_visible"]["effective_model"]["source"],
+            expected_source
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

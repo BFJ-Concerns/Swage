@@ -12182,6 +12182,9 @@
           },
           "type": "array"
         },
+        "models": {
+          "$ref": "#/$defs/WorkflowRunModelBindings"
+        },
         "script_id": {
           "format": "uuid",
           "type": [
@@ -12254,6 +12257,7 @@
         "source_hash",
         "state",
         "args",
+        "models",
         "budget",
         "interruptions",
         "created_at"
@@ -12810,6 +12814,42 @@
       ],
       "type": "object"
     },
+    "WorkflowRunModelBindings": {
+      "description": "Catalogue keys recorded when the workflow was admitted.",
+      "properties": {
+        "catalogue_agent_id": {
+          "description": "The calling agent whose catalogue layers apply to a graph-invoked run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "catalogue_topic_id": {
+          "description": "The calling topic supplying the catalogue for a graph-invoked run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inherited": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roles": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "roles"
+      ],
+      "type": "object"
+    },
     "WorkflowRunStartResult": {
       "description": "A run's observed state when its start request returns.",
       "properties": {
@@ -12876,6 +12916,9 @@
             "$ref": "#/$defs/WorkflowRunInterruption"
           },
           "type": "array"
+        },
+        "models": {
+          "$ref": "#/$defs/WorkflowRunModelBindings"
         },
         "script_id": {
           "format": "uuid",
@@ -12966,6 +13009,7 @@
         "source_hash",
         "state",
         "args",
+        "models",
         "budget",
         "interruptions",
         "created_at",

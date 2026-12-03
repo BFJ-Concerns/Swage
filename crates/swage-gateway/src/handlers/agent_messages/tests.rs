@@ -1142,7 +1142,8 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
         TurnGraphAccount, TurnSlot,
     };
     use swage_storage::store::{
-        AgentMessageStore, AuditStore, ContextSnapshotStore, ThreadStore, ToolCallStore, TurnStore,
+        AgentDefinitionStore, AgentMessageStore, AuditStore, ContextSnapshotStore, ThreadStore,
+        ToolCallStore, TurnStore,
     };
 
     const LOCATION: &str = "tools.inspect_marker";
@@ -1150,6 +1151,21 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "child".into(),
+            topic_id: Some(topic.id),
+            display_name: "Child".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
     let (provider, captured) = CapturingMultiRoundProvider::new(vec![
         vec![
             StreamChunk::ToolUse {

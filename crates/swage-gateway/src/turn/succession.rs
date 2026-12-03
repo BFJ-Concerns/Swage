@@ -110,6 +110,7 @@ pub(crate) enum Summariser {
     Workflow {
         name: String,
         state: Box<AppState>,
+        topic_id: Option<Uuid>,
         /// The session the run is dispatched for, so the run's record names
         /// the turn it served.
         session_id: Option<Uuid>,
@@ -187,6 +188,7 @@ impl Summariser {
             Self::Workflow {
                 name,
                 state,
+                topic_id,
                 session_id,
             } => {
                 let mut input = succession::summary_request_record(&completion);
@@ -196,7 +198,8 @@ impl Summariser {
                     .retain(|name, _| matches!(name.as_str(), "messages" | "model"));
                 input["model"] = serde_json::json!(model_key);
                 let output =
-                    run_summary_workflow(state, name, input, *session_id, model_key).await?;
+                    run_summary_workflow(state, name, input, *session_id, *topic_id, model_key)
+                        .await?;
                 summary_text(output)
             }
         }
@@ -208,6 +211,7 @@ async fn run_summary_workflow(
     name: &str,
     input: serde_json::Value,
     session_id: Option<Uuid>,
+    topic_id: Option<Uuid>,
     model_key: Option<&str>,
 ) -> Result<serde_json::Value, SuccessionError> {
     Box::pin(crate::workflow::run_saved_workflow_for_slot(
@@ -216,6 +220,7 @@ async fn run_summary_workflow(
         input,
         std::time::Duration::from_secs(120),
         session_id,
+        topic_id,
         model_key.map(str::to_owned),
     ))
     .await

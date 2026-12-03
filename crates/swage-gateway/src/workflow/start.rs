@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowRun,
 };
-use swage_storage::{NewWorkflowRun, WorkflowRunWorkerPlacement};
+use swage_storage::{
+    NewWorkflowRun, WorkflowCatalogueScope, WorkflowRunModels, WorkflowRunWorkerPlacement,
+};
 use swage_workflow::engine_version;
 use uuid::Uuid;
 
@@ -64,6 +66,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     args: Value,
     wait: std::time::Duration,
     session_id: Option<Uuid>,
+    catalogue_topic_id: Option<Uuid>,
     inherited_model: Option<String>,
 ) -> Result<Value, String> {
     let general = state
@@ -82,6 +85,24 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let workflow = resolve_workflow_by_id(&state, script.id, None)
         .await?
         .ok_or_else(|| format!("workflow '{name}' could not be resolved"))?;
+    let catalogue_scope = match catalogue_topic_id {
+        Some(topic_id) => Some(WorkflowCatalogueScope {
+            topic_id,
+            agent_id: match session_id {
+                Some(id) => Some(
+                    state
+                        .storage
+                        .get_session(id)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| format!("calling session {id} no longer exists"))?
+                        .agent_id,
+                ),
+                None => None,
+            },
+        }),
+        None => None,
+    };
     let run = start_run(
         state.clone(),
         workflow.topic_id,
@@ -99,7 +120,11 @@ pub(crate) async fn run_saved_workflow_for_slot(
         Vec::new(),
         None,
         None,
-        inherited_model,
+        Some(WorkflowRunModels {
+            catalogue_scope,
+            inherited: inherited_model,
+            ..Default::default()
+        }),
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -160,7 +185,7 @@ pub(super) async fn start_run(
     dispatch_bound_task_definition_ids: Vec<String>,
     workflow_call_tools: Option<Vec<String>>,
     inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
-    inherited_model: Option<String>,
+    model_context: Option<WorkflowRunModels>,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
     check_workflow_arguments(argument_schema.as_ref(), &args).map_err(ApiError::validation)?;
@@ -171,8 +196,14 @@ pub(super) async fn start_run(
             "workflow run limit reached (maximum 4 active runs)".into(),
         ));
     }
-    let models =
-        super::staffing::capture_models(&state, topic_id, &source, &args, inherited_model).await?;
+    let models = super::staffing::capture_models(
+        &state,
+        topic_id,
+        &source,
+        &args,
+        model_context.unwrap_or_default(),
+    )
+    .await?;
     let record = state
         .storage
         .create_workflow_run(NewWorkflowRun {

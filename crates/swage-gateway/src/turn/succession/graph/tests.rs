@@ -24,8 +24,8 @@ use swage_protocol::client::{
 };
 use swage_provider::LlmProvider;
 use swage_storage::{
-    AgentMessageStore, AuditStore, ContextSnapshotStore, MessageStore, SessionStore, ThreadStore,
-    TopicStore, TurnStore,
+    AgentDefinitionStore, AgentMessageStore, AuditStore, ContextSnapshotStore, MessageStore,
+    SessionStore, ThreadStore, TopicStore, TurnStore,
     model::{AppendMessage, MessageOrigin, NewThread},
 };
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -419,6 +419,21 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     .await;
     assert_eq!(restored["activation"], "active");
 
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "child".into(),
+            topic_id: Some(topic.id),
+            display_name: "Child".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
     let message = request(
         &router,
         "POST",
@@ -479,4 +494,157 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
                 .contains(pending)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_succession_workflows_receive_the_callers_catalogue_key() {
+    use swage_storage::WorkflowStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Done.".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]]);
+    let key = "chosen";
+    let mut config = ResolvedConfig::default();
+    config.models.default = key.into();
+    config.set_default_model_id("upstream-id".into());
+    config.sandbox.enabled = false;
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    state.turn_graph.load().await.unwrap();
+    let router = crate::server::build_router(state.clone());
+    request(
+        &router,
+        "POST",
+        &format!("/api/topics/{}/workflow-scripts", topic.id),
+        json!({
+            "name": "saved-summary",
+            "description": "Summarise the conversation.",
+            "source": r#"
+                export const meta = {
+                    modelRoles: {"summary":{"defaultModel":"missing", "overrideFrom":"/model"}}
+                };
+                return {summary: "Summary by " + workerModel("summary")};
+            "#,
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    request(
+        &router,
+        "POST",
+        &format!("/api/topics/{}/workflow-scripts", topic.id),
+        json!({
+            "name": "prepare-summary",
+            "description": "Prepare the messages for the summary.",
+            "source": r#"
+                export const meta = {
+                    modelRoles: {"summary":{"defaultModel":"missing", "overrideFrom":"/model"}}
+                };
+                workerModel("summary");
+                return args;
+            "#,
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = if step.slot == TurnSlot::Succession {
+            StepFiller::Workflow {
+                name: "saved-summary".into(),
+            }
+        } else {
+            StepFiller::Builtin
+        };
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::Succession)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        serde_json::from_value(json!({
+            "id": "prepare_summary", "slot": "succession", "position": "before",
+            "filler": {"kind": "workflow", "name": "prepare-summary"}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        propose(&router, &graph).await.activation,
+        RevisionActivation::Active
+    );
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .append_message(AppendMessage {
+            thread_id: thread.id,
+            attachments: vec![],
+            turn_id: None,
+            role: Role::User,
+            origin: MessageOrigin::User,
+            delivered: false,
+            content: "older conversation ".repeat(3_500),
+            agent_id: session.agent_id,
+        })
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    crate::turn::process_turn(
+        &state,
+        session.id,
+        None,
+        crate::turn::TurnInput::from("Continue."),
+        tx,
+        Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
+            true,
+        ))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let runs = storage.list_workflow_runs(topic.id).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in runs {
+        assert_eq!(run.state, "completed");
+        assert_eq!(run.args["model"], key);
+        assert_eq!(run.models.inherited.as_deref(), Some(key));
+        assert_eq!(run.models.roles["summary"], key);
+    }
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|message| message.text_content().contains("Summary by chosen"))
+    );
 }

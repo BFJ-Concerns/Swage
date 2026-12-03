@@ -187,8 +187,38 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
             wait_for_run_state(&storage, id, "completed"),
         )
     };
-    let Json(first) = start(make_state("installed-first")).await.expect("start");
+    let first_state = make_state("installed-first");
+    let api = crate::workflow::test_support::WorkflowTestApi::start(first_state.clone()).await;
+    let Json(first) = start(first_state).await.expect("start");
     let first = completed(first.id).await.expect("complete");
+    let detail = api.detail(first.id).await;
+    assert_eq!(detail.run.models.roles["installed"], "installed-first");
+    assert!(
+        detail.journal.is_empty()
+            || detail.journal.iter().all(|entry| entry.kind
+                != swage_protocol::client::workflow::WorkflowJournalEntryKind::AgentCall)
+    );
+    let audit: serde_json::Value = reqwest::get(format!(
+        "http://{}/api/operator/audit-events?event_kind=started",
+        api.address
+    ))
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let started_event = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["entity_id"] == first.id.to_string())
+        .unwrap();
+    assert_eq!(
+        started_event["metadata"]["models"]["roles"]["installed"],
+        "installed-first"
+    );
     assert_eq!(
         first.args,
         json!({"model":"requested-alias", "workerModels":"caller value"})
@@ -246,7 +276,12 @@ async fn inline_launch_refuses_unavailable_role_before_the_first_call() {
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
-                export const meta = { modelRoles: {"reviewer":{"defaultModel":"missing-review-model"}} };
+                export const meta = {
+                    description: "A draft with a reviewer" /* } */,
+                    // Required before the draft runs.
+                    /* model roles follow */ modelRoles /* choices */ : {"reviewer":{"defaultModel":"missing-review-model"}}
+                };
+                log("before the first call");
                 await agent('write a draft');
                 return await agent('review it', {model: workerModel('reviewer')});
             "#
@@ -267,43 +302,105 @@ async fn inline_launch_refuses_unavailable_role_before_the_first_call() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use swage_config::{ModelEndpointConfig, ResolvedConfig};
-    use swage_core::StreamChunk;
     use swage_storage::SessionStore;
 
-    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
-    let topic = storage.general_scope().await.expect("topic");
-    let mut config = ResolvedConfig::default();
-    config.set_default_model_id("install-wire".into());
-    config.models.entries.insert(
-        "reserve:reserve-wire".into(),
-        ModelEndpointConfig {
-            model_id: "reserve-wire".into(),
-            provider_id: config.providers.default.clone(),
-            ..Default::default()
-        },
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let captured = requests.clone();
+    let endpoint = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            captured.lock().unwrap().push(body);
+            async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    concat!(
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"summary\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                )
+            }
+        }),
     );
-    let (provider, _) = crate::turn::tests::CapturingMultiRoundProvider::new(vec![
-        vec![
-            StreamChunk::Delta {
-                content: "summary".into()
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint_task = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let config_root = tempfile::tempdir().unwrap();
+    let scoped_dir = config_root.path().join("topics/research");
+    std::fs::create_dir_all(&scoped_dir).unwrap();
+    std::fs::write(
+        scoped_dir.join("config.toml"),
+        format!(
+            r#"
+[providers.entries.scoped]
+protocol = "openai"
+base_url = "http://{address}/v1"
+
+[models.entries."reserve:reserve-wire"]
+model_id = "scoped-wire"
+provider_id = "scoped"
+
+[models.entries.topic-only]
+model_id = "topic-only-wire"
+provider_id = "scoped"
+"#
+        ),
+    )
+    .unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("general");
+    let caller = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Research".into(),
+            slug: "research".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let calling_session = storage
+        .create_session(swage_storage::fixtures::new_session(caller.id))
+        .await
+        .unwrap();
+    let agent_dir = scoped_dir.join("agents").join(&calling_session.agent_id);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("config.toml"),
+        r#"
+[models.entries.agent-only]
+model_id = "agent-only-wire"
+provider_id = "scoped"
+"#,
+    )
+    .unwrap();
+    let mut config = ResolvedConfig::default();
+    config.providers.default = "general".into();
+    config.models.default = "installation".into();
+    for (key, model_id) in [
+        ("installation", "install-wire"),
+        ("reserve:reserve-wire", "general-wire"),
+    ] {
+        config.models.entries.insert(
+            key.into(),
+            ModelEndpointConfig {
+                model_id: model_id.into(),
+                provider_id: "general".into(),
+                ..Default::default()
             },
-            StreamChunk::Done {
-                finish_reason: None
-            },
-        ];
-        4
-    ]);
-    let state = AppState::for_test(
+        );
+    }
+    let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),
-        Arc::new(provider),
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
         crate::test_support::with_mock_provider_entries(config),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
+        config_root.path().to_path_buf(),
     );
     let _script = storage
         .create_workflow_script(NewWorkflowScript {
@@ -328,46 +425,88 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
         })
         .await
         .expect("workflow");
-    let key = "reserve:reserve-wire";
-    let args = json!({"model":key});
-    let output = super::run_saved_workflow_for_slot(
-        state,
-        "turn-summary",
-        args.clone(),
-        std::time::Duration::from_secs(5),
-        None,
-        Some(key.into()),
-    )
-    .await
-    .expect("saved slot workflow");
-    assert_eq!(output, json!({"summary":"summary"}));
-    let run = storage
-        .list_workflow_runs(topic.id)
-        .await
-        .unwrap()
-        .remove(0);
-    assert_eq!(run.args, args);
-    assert_eq!(run.models.roles["summary"], key);
-    let journal = storage.list_workflow_journal(run.id).await.unwrap();
-    let calls: Vec<_> = journal
-        .into_iter()
-        .filter(|entry| entry.kind == "agent_call")
-        .collect();
-    assert_eq!(calls.len(), 4);
-    for call in &calls[..3] {
-        assert_eq!(call.request["catalogue_model"], key);
+    for key in ["reserve:reserve-wire", "topic-only", "agent-only"] {
+        let args = json!({"model":key});
+        let output = super::run_saved_workflow_for_slot(
+            state.clone(),
+            "turn-summary",
+            args.clone(),
+            std::time::Duration::from_secs(45),
+            Some(calling_session.id),
+            Some(caller.id),
+            Some(key.into()),
+        )
+        .await;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let seen = requests.lock().unwrap().len();
+                let runs = storage.list_workflow_runs(topic.id).await.unwrap();
+                let run = runs.iter().find(|run| run.args == args);
+                let journal = match run {
+                    Some(run) => storage.list_workflow_journal(run.id).await.unwrap(),
+                    None => Vec::new(),
+                };
+                panic!(
+                    "saved slot workflow {key}: {error}; endpoint requests: {seen}; journal: {:?}",
+                    journal
+                        .iter()
+                        .map(|entry| (&entry.kind, &entry.status, &entry.error_message))
+                        .collect::<Vec<_>>()
+                );
+            }
+        };
+        assert_eq!(output, json!({"summary":"summary"}));
+        let run = storage
+            .list_workflow_runs(topic.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|run| run.args == args)
+            .unwrap();
+        let scope = run.models.catalogue_scope.as_ref().unwrap();
+        assert_eq!(scope.topic_id, caller.id);
+        assert_eq!(
+            scope.agent_id.as_deref(),
+            Some(calling_session.agent_id.as_str())
+        );
+        assert_eq!(run.models.roles["summary"], key);
+        let journal = storage.list_workflow_journal(run.id).await.unwrap();
+        let calls: Vec<_> = journal
+            .into_iter()
+            .filter(|entry| entry.kind == "agent_call")
+            .collect();
+        assert_eq!(calls.len(), 4);
+        for call in &calls {
+            assert_eq!(call.request["catalogue_model"], key);
+            let result = call.result.as_ref().unwrap();
+            assert_eq!(result["served_model"], key);
+            assert_eq!(result["provider_route"], "scoped");
+        }
+        let worker_id = calls[2].result.as_ref().unwrap()["session_id"].clone();
+        assert_eq!(calls[3].result.as_ref().unwrap()["session_id"], worker_id);
+        let worker = storage
+            .get_session(serde_json::from_value(worker_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker.selected_model_id.as_deref(), Some(key));
+        assert_eq!(worker.topic_id, topic.id);
     }
-    for call in &calls {
-        assert_eq!(call.result.as_ref().unwrap()["served_model"], key);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 12);
+    for (requests, expected_model) in
+        requests
+            .chunks_exact(4)
+            .zip(["scoped-wire", "topic-only-wire", "agent-only-wire"])
+    {
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["model"] == expected_model)
+        );
     }
-    let worker_id = calls[2].result.as_ref().unwrap()["session_id"].clone();
-    assert_eq!(calls[3].result.as_ref().unwrap()["session_id"], worker_id);
-    let worker = storage
-        .get_session(serde_json::from_value(worker_id).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(worker.selected_model_id.as_deref(), Some(key));
+    endpoint_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

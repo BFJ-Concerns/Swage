@@ -547,6 +547,35 @@ pub(crate) async fn load_agent_config(
     }
 }
 
+/// Model settings shared by workflow admission and the turn it dispatches.
+pub(crate) struct WorkflowModelCatalogue {
+    models: swage_config::ModelCatalogConfig,
+    providers: swage_config::ProviderCatalogConfig,
+    generation: swage_config::model::GenerationConfig,
+}
+
+impl WorkflowModelCatalogue {
+    pub(crate) fn capture(config: &swage_config::ResolvedConfig) -> Self {
+        Self {
+            models: config.models.clone(),
+            providers: config.providers.clone(),
+            generation: config.generation.clone(),
+        }
+    }
+
+    pub(crate) fn apply(self, config: &mut swage_config::ResolvedConfig) {
+        config.models = self.models;
+        config.providers = self.providers;
+        config.generation = self.generation;
+    }
+}
+
+pub(crate) struct WorkflowTurnModel {
+    pub(crate) catalogue: WorkflowModelCatalogue,
+    pub(crate) key: Option<String>,
+    pub(crate) source: &'static str,
+}
+
 /// Resolve the configuration a turn runs under: the running configuration —
 /// the global layer as loaded at startup and replaced by settings saves —
 /// with the session's topic and agent layers read now and overlaid on it.

@@ -79,7 +79,7 @@ pub(super) async fn launch_existing_run(
             entity_id: record.id.to_string(),
             event_kind: "started".into(),
             summary: "Workflow run started".into(),
-            metadata: serde_json::json!({"topic_id":record.topic_id}),
+            metadata: serde_json::json!({"topic_id": topic_id, "models": &started.models}),
         })
         .await
         .map_err(internal)?;
