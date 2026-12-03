@@ -90,7 +90,7 @@ pub struct BrowserObservation {
     pub refs: RefTable,
 }
 
-/// A top-level navigation held before its request is sent, while the
+/// A document request held before it is sent, while the
 /// running call decides its site. Answering lets that very request go on —
 /// a form's POST with its body included — or fails it.
 #[derive(Debug)]
@@ -167,6 +167,7 @@ impl Drop for SiteHold {
 #[derive(Debug, Default)]
 struct SiteGate {
     stopped: Option<StoppedNavigation>,
+    acting: bool,
     held: usize,
     released: u64,
 }
@@ -181,9 +182,9 @@ struct StoppedNavigation {
 }
 
 impl StoppedNavigation {
-    fn into_error(self) -> ToolError {
+    fn into_error(self, tool: &str) -> ToolError {
         ToolError::ExecutionFailed {
-            name: "browser_navigate".to_string(),
+            name: tool.to_string(),
             message: self.refusal.unwrap_or_else(|| {
                 format!(
                     "the page went on to {}, which this session has not allowed",
@@ -194,7 +195,17 @@ impl StoppedNavigation {
     }
 }
 
-/// The task holding a page's top-level requests, ended with its page.
+/// Keeps child-frame document requests under the action's site policy
+/// until the action finishes or is cancelled, including forms targeting an iframe.
+struct ActingOnPage(Arc<std::sync::Mutex<SiteGate>>);
+
+impl Drop for ActingOnPage {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).acting = false;
+    }
+}
+
+/// The task holding a page's document requests, ended with its page.
 struct SiteWatch(JoinHandle<()>);
 
 impl Drop for SiteWatch {
@@ -340,6 +351,8 @@ impl BrowserHost {
         &self,
         session_id: &str,
         sites: SiteDecisions,
+        tool: &str,
+        kind: BrowserActionKind,
         action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
     ) -> Result<Option<R>, ToolError> {
         let reservation = self.lifecycle.lock().await.sessions.existing(session_id);
@@ -350,6 +363,23 @@ impl BrowserHost {
             .run(async |slot| match slot.as_mut() {
                 Some(page) => {
                     let _hold = self.install_site_decisions(session_id, sites);
+                    let url = current_url(&page.page).await?;
+                    let hop = Hop {
+                        gate: Arc::clone(&page.sites),
+                        session_id: session_id.to_owned(),
+                        authorities: Arc::clone(&self.sites),
+                        configured: self.config.allow_hosts.clone(),
+                    };
+                    if let Some(stopped) = hop.decide(&url).await {
+                        page.refs.clear();
+                        return Err(stopped.into_error(tool));
+                    }
+                    let _acting = matches!(kind, BrowserActionKind::Action).then(|| {
+                        let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                        gate.stopped = None;
+                        gate.acting = true;
+                        ActingOnPage(Arc::clone(&page.sites))
+                    });
                     action(page).await.map(Some)
                 }
                 None => Ok(None),
@@ -540,11 +570,7 @@ impl BrowserHost {
                         .await?,
                     ),
                 };
-                let released = {
-                    let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                    gate.stopped = None;
-                    gate.released
-                };
+                page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped = None;
                 let went = page
                     .page
                     .goto(NavigateParams::new(parsed.as_str()))
@@ -559,13 +585,9 @@ impl BrowserHost {
                     .take();
                 if let Some(stopped) = stopped {
                     page.refs.clear();
-                    return Err(stopped.into_error());
+                    return Err(stopped.into_error("browser_navigate"));
                 }
-                // A navigation that waited on a person can outlast the command's
-                // own wait; once let go on, it loads regardless.
-                if page.released_since(released) == 0 {
-                    went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
-                }
+                went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
                 page.refs.clear();
                 page.masked_backend_nodes.clear();
                 page.masked_selectors.clear();
@@ -575,9 +597,22 @@ impl BrowserHost {
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<BrowserObservation, ToolError> {
-        self.with_existing_page(session_id, SiteDecisions::Keep, async |page| {
-            self.observe_locked(page, BrowserActionKind::Read).await
-        })
+        self.snapshot_with_sites(session_id, SiteDecisions::Keep)
+            .await
+    }
+
+    pub(crate) async fn snapshot_with_sites(
+        &self,
+        session_id: &str,
+        sites: SiteDecisions,
+    ) -> Result<BrowserObservation, ToolError> {
+        self.with_existing_page(
+            session_id,
+            sites,
+            "browser_snapshot",
+            BrowserActionKind::Read,
+            async |page| self.observe_locked(page, BrowserActionKind::Read).await,
+        )
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
             name: "browser_snapshot".to_string(),
@@ -600,7 +635,7 @@ impl BrowserHost {
         reference: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, async |page| {
+        self.with_existing_page(session_id, sites, "browser_click", BrowserActionKind::Action, async |page| {
             self.act_on_ref(page, reference, "browser_click", false, |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
@@ -649,7 +684,7 @@ impl BrowserHost {
         submit: bool,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, async |page| {
+        self.with_existing_page(session_id, sites, "browser_type", BrowserActionKind::Action, async |page| {
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -721,7 +756,7 @@ impl BrowserHost {
         value: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, async |page| {
+        self.with_existing_page(session_id, sites, "browser_select", BrowserActionKind::Action, async |page| {
             let quoted_value = serde_json::to_string(value).expect("value serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -786,7 +821,7 @@ impl BrowserHost {
         reference: Option<&str>,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, async |page| {
+        self.with_existing_page(session_id, sites, "browser_scroll", BrowserActionKind::Action, async |page| {
             let url_before = current_url(&page.page).await.ok();
             let target = if let Some(reference) = reference {
                 let entry =
@@ -832,7 +867,7 @@ impl BrowserHost {
                 None
             };
             page.settle().await;
-            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let observation = self.observe_action(page, "browser_scroll").await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
                 url_after: observation.url.clone(),
@@ -862,20 +897,26 @@ impl BrowserHost {
         if tool_name == "browser_type" {
             return Ok(None);
         }
-        self.with_existing_page(session_id, SiteDecisions::Keep, async |page| {
-            page.page
-                .screenshot(
-                    CaptureScreenshotParams::builder()
-                        .format(CaptureScreenshotFormat::Jpeg)
-                        .quality(60)
-                        .build(),
-                )
-                .await
-                .map_err(browser_error(
-                    "browser",
-                    "failed to capture browser screenshot",
-                ))
-        })
+        self.with_existing_page(
+            session_id,
+            SiteDecisions::Keep,
+            tool_name,
+            BrowserActionKind::Read,
+            async |page| {
+                page.page
+                    .screenshot(
+                        CaptureScreenshotParams::builder()
+                            .format(CaptureScreenshotFormat::Jpeg)
+                            .quality(60)
+                            .build(),
+                    )
+                    .await
+                    .map_err(browser_error(
+                        "browser",
+                        "failed to capture browser screenshot",
+                    ))
+            },
+        )
         .await
     }
 
@@ -911,7 +952,7 @@ impl BrowserHost {
                 page.mask_ref_target(&target).await;
             }
             page.settle().await;
-            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let observation = self.observe_action(page, tool_name).await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
                 url_after: observation.url.clone(),
@@ -922,18 +963,24 @@ impl BrowserHost {
             return Ok((observation, audit));
         }
         let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
-        page.page
+        let result = page.page
             .execute(build_call(object_id))
             .await
             .map_err(browser_error(
                 tool_name,
                 "that element is no longer on the page — call browser_snapshot for the current state",
             ))?;
+        if let Some(exception) = result.result.exception_details {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: format!("the page could not complete the action: {}", exception.text),
+            });
+        }
         if mask_target_after_action {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+        let observation = self.observe_action(page, tool_name).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
             url_after: observation.url.clone(),
@@ -974,7 +1021,7 @@ impl BrowserHost {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+        let observation = self.observe_action(page, tool_name).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
             url_after: observation.url.clone(),
@@ -983,6 +1030,24 @@ impl BrowserHost {
             navigated: url_before.as_deref() != Some(observation.url.as_str()),
         };
         Ok(Some((observation, audit)))
+    }
+
+    async fn observe_action(
+        &self,
+        page: &mut PageSession,
+        tool: &str,
+    ) -> Result<BrowserObservation, ToolError> {
+        let stopped = page
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+            .take();
+        if let Some(stopped) = stopped {
+            page.refs.clear();
+            return Err(stopped.into_error(tool));
+        }
+        self.observe_locked(page, BrowserActionKind::Action).await
     }
 
     async fn observe_locked(
@@ -1166,7 +1231,8 @@ async fn watch_sites(
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let stopped = if top_level {
+                let acting = hop.gate.lock().unwrap_or_else(|e| e.into_inner()).acting;
+                let stopped = if top_level || acting {
                     hop.decide(&event.request.url).await
                 } else {
                     None
@@ -1200,7 +1266,7 @@ async fn watch_sites(
     })))
 }
 
-/// What a page's navigation watch decides each top-level request by.
+/// The policy for a page's document requests and its current document.
 struct Hop {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
@@ -1218,7 +1284,7 @@ enum HopAuthority {
 }
 
 impl Hop {
-    /// Whether a top-level request to `url` may go on: `None` where it may,
+    /// Whether access to `url` may go on: `None` where it may,
     /// the stopped navigation where it may not.
     async fn decide(&self, url: &str) -> Option<StoppedNavigation> {
         let parsed = Url::parse(url).ok()?;
@@ -1339,16 +1405,6 @@ impl PageSession {
             masked_selectors: HashSet::new(),
             snapshot_seq: 0,
         })
-    }
-
-    /// How many held navigations have gone on since the gate stood at
-    /// `since`.
-    fn released_since(&self, since: u64) -> u64 {
-        self.sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .released
-            - since
     }
 
     /// Wait for the page after an action: the usual settle, and longer

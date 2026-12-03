@@ -128,6 +128,14 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/child-form",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Child form</title><main><iframe title="Result" name="result"></iframe><form method="post" target="result" action="http://localhost:{port}/landing"><button type="submit">Send to frame</button></form></main>"#
+                    ))
+                }),
+            )
+            .route(
                 "/landing",
                 get({
                     let land = land.clone();
@@ -243,13 +251,28 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
         .await
         .expect("the form's own site is configured");
     let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
-    let (after, _) = host.click("cross-site", &send).await.expect("click send");
+    let error = host
+        .click("cross-site", &send)
+        .await
+        .expect_err("a blocked submission fails the click");
     assert_eq!(
         asked.lock().unwrap().len(),
         1,
         "the submission was asked about"
     );
-    assert!(after.output.contains("localhost"), "{}", after.output);
+    assert!(error.to_string().contains("localhost"), "{error}");
+    assert_eq!(fixture.landed(), 0);
+    let form = host
+        .navigate("cross-site", &fixture.url("/child-form"))
+        .await
+        .expect("open the form that posts into a child frame");
+    let send =
+        extract_ref_for_name(&form.output, "Send to frame").expect("child-frame submit button");
+    let error = host
+        .click("cross-site", &send)
+        .await
+        .expect_err("an action cannot submit to a blocked child-frame destination");
+    assert!(error.to_string().contains("localhost"), "{error}");
     assert_eq!(fixture.landed(), 0);
     host.shutdown().await;
 

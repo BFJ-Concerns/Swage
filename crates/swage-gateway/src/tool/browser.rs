@@ -259,7 +259,10 @@ impl Tool for BrowserSnapshotTool {
     }
 
     async fn execute(&self, _params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let observation = self.host.snapshot(ctx.session_id()).await?;
+        let observation = with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
+            self.host.snapshot_with_sites(ctx.session_id(), sites).await
+        })
+        .await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
     }
 }
