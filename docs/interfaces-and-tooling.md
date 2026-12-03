@@ -1586,7 +1586,8 @@ be saved in the general scope. Omitting `succession` removes that graph step.
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
 - Branches must have unique IDs. Each branch points to the live succession
   step and contains exactly one succession step that follows the same
-  filler rules. Its step ID must be unique across the graph.
+  filler rules. Its step ID must be unique across the graph. A succession
+  body with before or after steps cannot have a shadow.
 
 **Settings → Turn graph** shows the active revision and revision history.
 The API offers these operations:

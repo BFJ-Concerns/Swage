@@ -424,6 +424,16 @@ impl TurnGraphService {
                     from.slot.as_str()
                 ));
             }
+            if graph
+                .steps
+                .iter()
+                .any(|step| step.slot == from.slot && step.position != StepPosition::Body)
+            {
+                return Err(format!(
+                    "branch '{}' cannot shadow '{}' while it has before or after steps",
+                    branch.id, branch.from
+                ));
+            }
             let Some(step) = branch.steps.first().filter(|_| branch.steps.len() == 1) else {
                 return Err(format!(
                     "branch '{}' must carry exactly one step, the shadow of '{}'",

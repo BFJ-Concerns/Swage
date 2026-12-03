@@ -18,7 +18,9 @@ use swage_core::{
 };
 use swage_protocol::client::{
     settings::CompactionThresholdConfig,
-    turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnGraphRevision, TurnSlot},
+    turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnGraphRevision, TurnSlot,
+    },
 };
 use swage_provider::LlmProvider;
 use swage_storage::{
@@ -316,6 +318,29 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     let refused = propose(&router, &refused).await;
     assert_eq!(refused.activation, RevisionActivation::Failed);
     assert!(refused.failure.unwrap().contains("missing_handler"));
+    // A shadow can compare a bare succession body. Added steps would change
+    // the inputs or outputs the live and shadow paths compare.
+    for position in [StepPosition::Before, StepPosition::After] {
+        let mut shadowed = graph.clone();
+        shadowed.steps.retain(|step| {
+            step.slot != TurnSlot::Succession
+                || matches!(step.position, StepPosition::Body)
+                || step.position == position
+        });
+        shadowed.branches = serde_json::from_value(json!([{
+            "id": "comparison",
+            "from": "succession",
+            "steps": [{ "id": "shadow", "slot": "succession", "filler": { "kind": "builtin" } }]
+        }]))
+        .unwrap();
+        let refused = propose(&router, &shadowed).await;
+        assert_eq!(
+            refused.activation,
+            RevisionActivation::Failed,
+            "{refused:?}"
+        );
+        assert!(refused.failure.unwrap().contains("before or after steps"));
+    }
     let listed = request(
         &router,
         "GET",
