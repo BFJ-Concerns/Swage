@@ -368,9 +368,10 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     use swage_config::model::RequireApprovalEntry;
     use swage_core::ApprovalTimeoutPolicy;
 
-    let mut config = ResolvedConfig::default();
-    config.runtime.tools.permissions.require_approval =
-        vec![RequireApprovalEntry::Simple(tool_name.to_string())];
+    let mut config =
+        crate::support::sandboxed_config_with_approvals(vec![RequireApprovalEntry::Simple(
+            tool_name.to_string(),
+        )]);
     config.runtime.hitl.timeout = Some(timeout_secs);
     config.runtime.hitl.timeout_policy = policy
         .parse::<ApprovalTimeoutPolicy>()
