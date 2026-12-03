@@ -2201,6 +2201,40 @@ describe("App", () => {
     id: "request-1", thread_id: rootThread, role: "user" as const, origin: "user" as const,
     content: "Recover the whole turn", timestamp: "2026-04-07T12:00:01Z", turn_id: "turn-1",
   };
+  it("drops a vetoed queue drain on reconnect and keeps a message that arrives during the read", async () => {
+    const initial = reconnectDetail({ queued: [queuedInput("Vetoed request")] });
+    await openForReconnect(initial);
+    const drained = {
+      id: "drained-request", thread_id: rootThread, turn_id: "vetoed-turn",
+      role: "user" as const, origin: "user", content: "Vetoed request", timestamp: "2026-04-07T12:00:05Z",
+      turn_state: "pending", tool_calls: [],
+    } satisfies import("../lib/protocol/MessageView").MessageView;
+    websocketHarness.fireEvent({
+      type: "queued_message_sent", session_id: reconnectId, queued_id: "Vetoed request", message: drained,
+    });
+    await vi.waitFor(() => expect(requestText(drained.content)).toBeDefined());
+
+    const refusal = {
+      ...drained, id: "veto-notice", origin: "platform" as const, turn_state: "failed" as const,
+      content: "Your message was refused before it reached the agent.",
+    };
+    const read = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(read.promise);
+    reconnectConversation();
+
+    const later = {
+      ...refusal, id: "later-notice", turn_id: "later-turn", timestamp: "2026-04-07T12:00:06Z",
+      content: "A new notice arrived during the read.",
+    };
+    websocketHarness.fireEvent({ type: "message_appended", session_id: reconnectId, message: later });
+    read.resolve(reconnectDetail({ messages: [refusal] }));
+
+    const transcript = document.querySelector(".message-display")!;
+    await vi.waitFor(() => expect(transcript.textContent).toContain(refusal.content));
+    expect(requestText(drained.content)).toBeUndefined();
+    expect(transcript.textContent).toContain(later.content);
+  });
+
   const recoveredTool = {
     call_id: "call-1", tool: "recorded_tool", arguments: {}, result: "Recorded effect",
     status: "success", duration_ms: 2, truncated: false, total_bytes: null,

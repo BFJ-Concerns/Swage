@@ -248,6 +248,7 @@ export function createConversationStore(): ConversationStore & {
     recorded: MessageView[],
     current: MessageView[],
     before: MessageView[],
+    recordedBefore: ReadonlySet<string>,
     confirmedClients: Set<string>,
   ): MessageView[] {
     const recordedPositions = new Map(recorded.map((message, index) => [message.id, index] as const));
@@ -269,11 +270,15 @@ export function createConversationStore(): ConversationStore & {
         }
         continue;
       }
-      if (row.id === undefined && row.client_id) {
+      if (row.id !== undefined) {
+        // A complete read can omit a request the gateway removed while
+        // the socket was away. Keep rows first seen during the read.
+        if (recordedBefore.has(row.id)) continue;
+      } else if (row.client_id) {
         if (confirmedClients.has(row.client_id)) continue;
-      } else if (row.id === undefined && (
-        previous.has(row) || (row.role === "assistant" && row.turn_id && replies.has(row.turn_id))
-      )) continue;
+      } else if (previous.has(row) || (row.role === "assistant" && row.turn_id && replies.has(row.turn_id))) {
+        continue;
+      }
       localRows.push(row);
     }
     for (const row of localRows) {
@@ -349,11 +354,14 @@ export function createConversationStore(): ConversationStore & {
     }
     const confirmedClients = new Set((queued ?? []).flatMap((input) => input.client_id ? [input.client_id] : []));
     const inView = get(activeThreadIdStore) === branchId;
-    const initialMessages = before ?? (initial?.id === id && initialThread === branchId ? initial.messages : []);
+    const messagesAtReadStart = initial?.id === id && initialThread === branchId ? initial.messages : [];
+    const recordedBefore = new Set(messagesAtReadStart.flatMap((row) => row.id === undefined ? [] : [row.id]));
     activeConversationStore.set({
       ...(inView ? record : current),
       queued,
-      messages: inView ? reconcileMessages(record.messages, current.messages, initialMessages, confirmedClients) : current.messages,
+      messages: inView
+        ? reconcileMessages(record.messages, current.messages, before ?? messagesAtReadStart, recordedBefore, confirmedClients)
+        : current.messages,
     });
     return record;
   }
