@@ -44,7 +44,7 @@ pub(crate) fn check_tracker_tags() -> Result<()> {
             "--no-textconv",
             "-nzoIE",
             "-e",
-            r"\[[a-z0-9]{4}(([[:blank:]]*,[[:blank:]]*|/)[a-z0-9]{4})*\]",
+            r"\[[^][]*\]",
             "--",
         ])
         .output()?;
@@ -56,7 +56,10 @@ pub(crate) fn check_tracker_tags() -> Result<()> {
         .into());
     }
 
-    let ids: HashSet<_> = RETIRED_TRACKER_IDS.split_ascii_whitespace().collect();
+    let ids: HashSet<_> = RETIRED_TRACKER_IDS
+        .split_ascii_whitespace()
+        .map(str::as_bytes)
+        .collect();
     let mut violations = Vec::new();
     // With -z and -o, Git writes one path\0line\0match\n record per match.
     let mut records = matches.stdout.as_slice();
@@ -65,14 +68,13 @@ pub(crate) fn check_tracker_tags() -> Result<()> {
         let line = take_field(&mut records, 0)?;
         let matched = take_field(&mut records, b'\n')?;
 
-        let matched = std::str::from_utf8(matched)?;
-        let mut words = matched[1..matched.len() - 1].split([',', '/']);
-        if !ignored.contains(path) && words.any(|word| ids.contains(word.trim())) {
+        let mut members = matched[1..matched.len() - 1].split(|&byte| matches!(byte, b',' | b'/'));
+        if !ignored.contains(path) && members.any(|member| ids.contains(member.trim_ascii())) {
             violations.push(format!(
                 "{}:{} {}",
                 String::from_utf8_lossy(path),
                 String::from_utf8_lossy(line),
-                matched,
+                String::from_utf8_lossy(matched),
             ));
         }
     }
