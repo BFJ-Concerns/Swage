@@ -130,16 +130,38 @@ pub async fn recover_orphaned_turns(
     router: &MessageRouter,
 ) -> Result<usize, StorageError> {
     recover_orphaned_turns_with_lifetime(storage, topic_store, router, |_, _| {
-        Ok(swage_config::CommunicationConfig::default().message_ttl_secs)
+        swage_config::CommunicationConfig::default().message_ttl_secs
     })
     .await
 }
 
-pub(crate) async fn recover_orphaned_turns_with_lifetime(
+pub(crate) async fn recover_orphaned_turns_at_startup(
+    state: &AppState,
+) -> Result<usize, StorageError> {
+    let install_lifetime = state.active_config().runtime.communication.message_ttl_secs;
+    recover_orphaned_turns_with_lifetime(
+        state.storage.as_ref(),
+        state.topic_store.as_ref(),
+        &state.message_router(),
+        |scope, agent| match crate::turn::load_session_config(state, scope, agent) {
+            Ok(config) => config.runtime.communication.message_ttl_secs,
+            Err(error) => {
+                tracing::warn!(
+                    %error, ?scope, agent, install_lifetime,
+                    "using the install message lifetime for a recovered delegation result"
+                );
+                install_lifetime
+            }
+        },
+    )
+    .await
+}
+
+async fn recover_orphaned_turns_with_lifetime(
     storage: &dyn Storage,
     topic_store: &dyn TopicStore,
     router: &MessageRouter,
-    lifetime: impl Fn(&swage_core::ScopeLocation, &str) -> Result<u64, StorageError>,
+    lifetime: impl Fn(&swage_core::ScopeLocation, &str) -> u64,
 ) -> Result<usize, StorageError> {
     let mut recovered_turns = 0;
     let mut seen_turn_ids = HashSet::new();
@@ -251,7 +273,7 @@ async fn resume_delegating_parent(
     router: &MessageRouter,
     session: &Session,
     parent: &Turn,
-    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> Result<u64, StorageError>,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
 ) -> Result<(), StorageError> {
     for child in storage.list_child_turns(parent.id).await? {
         let Some(delegate) = storage
@@ -330,7 +352,7 @@ async fn resume_delegating_parent(
         router
             .send_message(NewAgentMessage {
                 topic_id: delegate.topic_id,
-                lifetime_secs: lifetime(&scope, &child.agent_id)?,
+                lifetime_secs: lifetime(&scope, &child.agent_id),
                 sender_agent_id: child.agent_id,
                 recipient_agent_id: parent.agent_id.clone(),
                 kind: MessageKind::Result,
@@ -1148,6 +1170,88 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_delegation_results_with_an_invalid_child_config() {
+        use swage_storage::store::{AgentMessageStore, TurnQueueStore};
+
+        let root = tempfile::tempdir().expect("configuration root");
+        let storage = make_storage(0, 1, 0).await;
+        let topic = storage.general_scope().await.expect("general scope");
+        let session = storage
+            .list_by_topic(topic.id)
+            .await
+            .expect("sessions")
+            .remove(0);
+        let thread = storage
+            .list_by_session(session.id)
+            .await
+            .expect("threads")
+            .remove(0);
+        let parent = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("turns")
+            .remove(0);
+        let mut delegates = Vec::new();
+        for (agent, settings, expected_lifetime) in [
+            ("broken", "invalid TOML =", 3600),
+            ("valid", "[communication]\nmessage_ttl_secs = 73\n", 73),
+        ] {
+            let dir = topic.location().agent_dir(root.path(), agent);
+            std::fs::create_dir_all(&dir).expect("agent directory");
+            std::fs::write(dir.join("config.toml"), settings).expect("agent configuration");
+            let (_, delegate) =
+                delegated_child(&storage, topic.id, &parent, agent, TurnState::Processing).await;
+            delegates.push((delegate.id, expected_lifetime));
+        }
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.communication.message_ttl_secs = 3600;
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+
+        recover_orphaned_turns_at_startup(&state)
+            .await
+            .expect("startup recovery");
+        recover_orphaned_turns_at_startup(&state)
+            .await
+            .expect("repeated startup recovery");
+
+        for (delegate, expected_lifetime) in delegates {
+            let messages = storage
+                .list_by_correlation(delegate)
+                .await
+                .expect("correlated messages");
+            let results: Vec<_> = messages
+                .iter()
+                .filter(|msg| msg.kind == MessageKind::Result)
+                .collect();
+            assert_eq!(results.len(), 1);
+            let result = results[0];
+            assert_eq!(
+                result.expires_at_ms,
+                Some(result.created_at.timestamp_millis() + expected_lifetime * 1000),
+            );
+            assert!(
+                result.payload["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("gateway restart"))
+            );
+        }
+        let queued = storage
+            .list_queued_turn_inputs(session.id)
+            .await
+            .expect("continuation queue");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].thread_id, thread.id);
     }
 
     /// A child of `parent` on its own session: its delegate message, then

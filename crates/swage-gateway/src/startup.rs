@@ -259,18 +259,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     }
 
     // Step 8b: Recover orphaned turns from a previous unclean shutdown.
-    match crate::shutdown::recover_orphaned_turns_with_lifetime(
-        &*state.storage,
-        &*state.topic_store,
-        &state.message_router(),
-        |scope, agent| {
-            crate::turn::load_session_config(&state, scope, agent)
-                .map(|config| config.runtime.communication.message_ttl_secs)
-                .map_err(|error| swage_core::StorageError::QueryFailed(error.to_string()))
-        },
-    )
-    .await
-    {
+    match crate::shutdown::recover_orphaned_turns_at_startup(&state).await {
         Ok(0) => {}
         Ok(n) => info!("Recovered {n} orphaned turn(s) from a previous shutdown"),
         Err(e) => {
