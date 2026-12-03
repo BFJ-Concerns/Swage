@@ -402,12 +402,13 @@ async fn run_ephemeral_agent_call_with_admission(
             .default_model()
             .map(|_| call_config.models.default.clone()),
     };
-    let inherited_workflow_call_tools = state
+    let (inherited_workflow_call_tools, inherited_model) = state
         .storage
         .get_workflow_run(run_id)
         .await
         .map_err(|error| error.to_string())?
-        .and_then(|run| run.workflow_call_tools);
+        .map(|run| (run.workflow_call_tools, run.models.inherited))
+        .unwrap_or_default();
     let effective_call_tools = match (
         inherited_workflow_call_tools.as_ref(),
         request.tools.as_ref(),
@@ -652,7 +653,9 @@ async fn run_ephemeral_agent_call_with_admission(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            if let Some(model) = primary_model.as_deref().filter(|_| request.model.is_some()) {
+            if let Some(model) = primary_model.as_deref().filter(|model| {
+                request.model.is_some() || inherited_model.as_deref() == Some(*model)
+            }) {
                 state
                     .storage
                     .set_session_selected_model(session.id, Some(model.to_string()))

@@ -272,10 +272,12 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
     use serde_json::json;
     use swage_config::{ModelEndpointConfig, ResolvedConfig};
     use swage_core::StreamChunk;
+    use swage_storage::SessionStore;
 
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let mut config = ResolvedConfig::default();
+    config.set_default_model_id("install-wire".into());
     config.models.entries.insert(
         "reserve:reserve-wire".into(),
         ModelEndpointConfig {
@@ -293,7 +295,7 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
                 finish_reason: None
             },
         ];
-        3
+        4
     ]);
     let state = AppState::for_test(
         storage.clone(),
@@ -315,7 +317,9 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
                 };
                 await agent('use the caller choice', {model: args.model});
                 await agent('use the role', {model: workerModel('summary')});
-                return {summary: await agent('use the inherited model')};
+                const worker = agentStart('use the inherited model');
+                await worker.result;
+                return {summary: await agent('continue the worker', {session: worker.session})};
             "#
             .into(),
             delivery_grant: None,
@@ -349,9 +353,19 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
         .into_iter()
         .filter(|entry| entry.kind == "agent_call")
         .collect();
-    assert_eq!(calls.len(), 3);
-    for call in calls {
+    assert_eq!(calls.len(), 4);
+    for call in &calls[..3] {
         assert_eq!(call.request["catalogue_model"], key);
-        assert_eq!(call.result.unwrap()["served_model"], key);
     }
+    for call in &calls {
+        assert_eq!(call.result.as_ref().unwrap()["served_model"], key);
+    }
+    let worker_id = calls[2].result.as_ref().unwrap()["session_id"].clone();
+    assert_eq!(calls[3].result.as_ref().unwrap()["session_id"], worker_id);
+    let worker = storage
+        .get_session(serde_json::from_value(worker_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(worker.selected_model_id.as_deref(), Some(key));
 }
