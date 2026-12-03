@@ -536,7 +536,8 @@ pub(super) async fn fallback_test_state_with_tools(
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let mut config = fallback_test_config();
-    config.tools.permissions.allow = tools.iter().map(|tool| tool.name().to_string()).collect();
+    config.runtime.tools.permissions.allow =
+        tools.iter().map(|tool| tool.name().to_string()).collect();
     let provider = Arc::new(ScriptedRecordingProvider {
         outputs: std::sync::Mutex::new(outputs.into()),
         requests: std::sync::Mutex::new(Vec::new()),

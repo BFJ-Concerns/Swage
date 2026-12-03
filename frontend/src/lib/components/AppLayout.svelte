@@ -17,6 +17,7 @@
   import { untrack } from "svelte";
   import ConversationChannel from "./ConversationChannel.svelte";
   import ConversationList from "./ConversationList.svelte";
+  import HostSandboxNotice from "./HostSandboxNotice.svelte";
   import OperatorDashboard from "./OperatorDashboard.svelte";
   import SurfacesPane from "./SurfacesPane.svelte";
   import SurfaceLibrary from "./SurfaceLibrary.svelte";
@@ -273,6 +274,7 @@
 </script>
 
 <div class="app-layout">
+<HostSandboxNotice />
 {#if inScope || settingsMode}
   <header class="topbar">
     <button type="button" class="sessions-btn" onclick={() => onOpenSessions?.()}>All sessions</button>

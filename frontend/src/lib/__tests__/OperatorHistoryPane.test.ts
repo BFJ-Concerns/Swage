@@ -201,8 +201,8 @@ describe("OperatorHistoryPane", () => {
     },
     {
       name: "array change",
-      prior: { tool_permissions: { allow: ["file_read"], deny: ["shell"] } },
-      next: { tool_permissions: { allow: ["file_read", "file_write"], deny: ["shell"] } },
+      prior: { tools: { allow: ["file_read"], deny: ["shell"] } },
+      next: { tools: { allow: ["file_read", "file_write"], deny: ["shell"] } },
       rows: [["Tool allow rules", '["file_read"]', '["file_read","file_write"]']],
     },
     {
@@ -287,8 +287,8 @@ describe("OperatorHistoryPane", () => {
       configuration_changes: [{
         id: "unchanged", resource_kind: "settings", resource_id: "global",
         action: "save_settings", source: "operator_http", session_id: null,
-        prior_state: { voice: { speech_model: null, transcription_model: "whisper-1" }, tool_permissions: { allow: ["file_read"] } },
-        new_state: { tool_permissions: { allow: ["file_read"] }, voice: { transcription_model: "whisper-1", speech_model: null } },
+        prior_state: { voice: { speech_model: null, transcription_model: "whisper-1" }, tools: { allow: ["file_read"] } },
+        new_state: { tools: { allow: ["file_read"] }, voice: { transcription_model: "whisper-1", speech_model: null } },
         recorded_at: "2026-10-04T10:00:00Z",
       }],
       variant_selections: [], assembly_reports: [],

@@ -29,7 +29,7 @@ pub async fn archive_inactive_sessions(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>, GatewayError> {
-    let days = state.active_config().sessions.archive_after_days;
+    let days = state.active_config().runtime.sessions.archive_after_days;
     // A delay past the bound archives nothing rather than panicking the
     // maintenance loop; validation keeps configured values well inside it.
     let Some(delay) = i64::try_from(days).ok().and_then(Duration::try_days) else {
@@ -113,7 +113,7 @@ mod tests {
     fn make_state(archive_after_days: u64) -> (AppState, Arc<SqliteStorage>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let mut config = swage_config::ResolvedConfig::default();
-        config.sessions.archive_after_days = archive_after_days;
+        config.runtime.sessions.archive_after_days = archive_after_days;
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,

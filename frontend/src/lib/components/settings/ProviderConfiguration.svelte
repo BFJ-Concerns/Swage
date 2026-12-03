@@ -1,6 +1,5 @@
 <script lang="ts">
   import { SETTINGS_LABELS } from "../../settings-labels";
-  import { untrack } from "svelte";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { DiscoveredModel, ModelSettings, ProviderSettings } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
@@ -11,9 +10,9 @@
 
   interface Props {
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
-    adapters: readonly ProviderAdapterChoice[];
+    adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded"; onretryadapters: () => void;
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
-    models: [string, ModelSettings][]; defaultModel: string; saved: boolean;
+    models: [string, ModelSettings][]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     selected: boolean; query: string; discoveredModels: DiscoveredModel[]; addedModelIds: Set<string>; isPersisting: boolean;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
@@ -22,28 +21,22 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, onretryadapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
-  let baseUrlDraft = $state("");
-  let lastBaseUrl: string | undefined;
-  const baseUrlError = $derived(baseUrlDraft.trim() ? providerBaseUrlError(baseUrlDraft) : null);
-
-  $effect(() => {
-    const value = provider.base_url ?? "";
-    untrack(() => {
-      if (value !== lastBaseUrl) {
-        baseUrlDraft = value;
-        lastBaseUrl = value;
-      }
-    });
-  });
+  // A base URL the page refuses is held as a draft (by the page, so the save
+  // state counts it); the provider keeps its last accepted URL until then.
+  const baseUrlText = $derived(baseUrlDraft ?? provider.base_url ?? "");
+  const baseUrlError = $derived(baseUrlText.trim() ? providerBaseUrlError(baseUrlText) : null);
 
   function editBaseUrl(event: Event): void {
-    baseUrlDraft = (event.currentTarget as HTMLInputElement).value;
-    const value = baseUrlDraft.trim();
-    if (value && providerBaseUrlError(value)) return;
-    lastBaseUrl = value;
+    const text = (event.currentTarget as HTMLInputElement).value;
+    const value = text.trim();
+    if (value && providerBaseUrlError(value)) {
+      baseUrlDraft = text;
+      return;
+    }
+    baseUrlDraft = undefined;
     provider.base_url = value || null;
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
@@ -80,13 +73,14 @@
       {#if provider.protocol === "plugin"}
         <div class="field"><div class="key"><label for={`provider-${id}-adapter`}>{SETTINGS_LABELS["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div><div class="val">
           <select id={`provider-${id}-adapter`} class="text" value={provider.adapter ?? ""} onchange={(event) => provider.adapter = event.currentTarget.value}>
-            {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter} — not installed</option>{/if}
+            {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter}{adapterListing === "loaded" ? " — not installed" : ""}</option>{/if}
             {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
           </select>
+          {#if adapterListing === "failed"}<p role="status">Could not list installed plugins, so other adapters cannot be offered until they load. <button type="button" class="opt" onclick={onretryadapters}>Retry</button></p>{/if}
         </div></div>
       {/if}
       {#if provider.protocol !== "codex"}
-        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${SETTINGS_LABELS["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlDraft} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
+        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${SETTINGS_LABELS["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlText} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
         <div class="field"><div class="key">Governed credential<small>Choose an existing governed provider credential.</small></div><div class="val">
           <select class="text" aria-label={`Governed credential for ${displayName}`} value={provider.api_key_secret_ref ?? ""} onchange={selectSecret}>
             <option value="">No governed credential selected</option>
@@ -132,9 +126,7 @@
   .provider-collapse:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .chevron { font-family: var(--font-mono); font-size: 14px; line-height: 1; color: var(--ink-soft); transition: transform 120ms ease; }
   .provider-head-text { min-width: 0; }
-  .credential-status { font-family: var(--font-mono); font-weight: 500; font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; padding: 3px 8px; border: 1px solid var(--ink-soft); color: var(--ink-soft); }
   .provider-collapse .credential-status { justify-self: end; }
-  .credential-status.set { border-color: var(--ink); color: var(--ink); background: color-mix(in srgb, var(--success) 14%, transparent); }
   .provider-remove { flex-shrink: 0; align-self: center; background: transparent; border: 1px solid transparent; color: var(--ink-soft); font-size: 16px; line-height: 1; padding: 4px 8px; cursor: pointer; opacity: 0.6; transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease; }
   .provider-remove:hover, .provider-remove:focus-visible { opacity: 1; color: var(--error); border-color: var(--rule-soft); }
   .provider-remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -145,6 +137,5 @@
   .provider-meta-line span { display: inline-flex; align-items: center; gap: 14px; }
   .provider-meta-line span + span::before { content: "·"; color: var(--rule-soft); }
   .provider-meta-line .meta-protocol { color: var(--ink); letter-spacing: 0.06em; text-transform: uppercase; }
-  .field-error { margin: 0; font-family: var(--font-mono); font-size: var(--font-label-sm); color: var(--error); }
   .key-val { align-items: center; }
 </style>

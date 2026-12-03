@@ -381,7 +381,7 @@ async fn live_listener_turns_set_and_update_the_values_used_by_composition() {
     environment.set_swage_home(swage_home.path());
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let mut config = swage_config::ResolvedConfig::default();
-    config.context.assembly = "briefing".into();
+    config.runtime.context.assembly = "briefing".into();
     config.instructions = "Task: {{task}}; owner: {{owner}}".into();
     let state = AppState::new_with_config_root(
         storage.clone() as Arc<dyn Storage>,

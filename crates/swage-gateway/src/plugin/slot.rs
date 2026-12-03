@@ -35,8 +35,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-use super::completion::complete_on_provider;
 pub use super::completion::complete_via_provider;
+use super::completion::{SUMMARY_CAPTURE, complete_on_provider};
 
 /// A slot's host that keeps each completion it answers, for the step to
 /// record as its own calls.
@@ -66,8 +66,8 @@ impl PluginHost for CompletionRecorder {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| self.model.clone());
-        let recorded_request = request.clone();
-        let completion = self.inner.complete(request);
+        let capture = Arc::new(succession::SummaryCapture::default());
+        let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
         let reply = match self.attribution {
             Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, completion).await,
             None => completion.await,
@@ -78,8 +78,8 @@ impl PluginHost for CompletionRecorder {
                 call: SuccessionCall {
                     stage: SuccessionStage::Summary,
                     model: model.unwrap_or_default(),
-                    input_tokens: 0,
-                    output_tokens: 0,
+                    input_tokens: None,
+                    output_tokens: None,
                     cost: None,
                     report: None,
                     failure_reason: Some(error.message.clone()),
@@ -90,7 +90,7 @@ impl PluginHost for CompletionRecorder {
                 fails_pass: None,
             },
         };
-        recorded.call.request = Some(recorded_request);
+        capture.apply(&mut recorded.call);
         self.completions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -117,7 +117,6 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
             .get(key)
             .and_then(Value::as_u64)
             .and_then(|count| u32::try_from(count).ok())
-            .unwrap_or(0)
     };
     let content = reply.get("content").and_then(Value::as_str);
     let finish_reason = reply
@@ -1188,18 +1187,12 @@ mod tests {
             vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
-                input_tokens: 3,
-                output_tokens: 2,
+                input_tokens: Some(3),
+                output_tokens: Some(2),
                 cost: Some(0.5),
                 report: None,
                 failure_reason: None,
-                request: Some(json!({
-                    "messages": [
-                        { "role": "system", "content": "Summarise." },
-                        { "role": "user", "content": "one" },
-                    ],
-                    "model": "m",
-                })),
+                request: None,
                 response: Some("the gist".into()),
                 provider_stop_reason: None,
             }],
@@ -1272,7 +1265,7 @@ mod tests {
             assert_eq!(calls[0].failure_reason.as_deref(), Some(recorded.as_str()));
             assert_eq!(calls[0].provider_stop_reason.as_deref(), stop_reason);
             assert_eq!(calls[0].response.as_deref(), Some("the gist"));
-            assert_eq!(calls[0].request.as_ref().unwrap()["model"], "m");
+            assert!(calls[0].request.is_none());
         }
     }
 
@@ -1754,7 +1747,7 @@ mod tests {
         let kernel = || {
             swage_context::assembly::default_assembly_with_variables(
                 &elements,
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 &tokeniser,
                 &variables,
             )
@@ -1765,7 +1758,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect("composes");
@@ -1803,7 +1796,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect_err("refused");
@@ -1829,7 +1822,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
             .expect_err("refused");
@@ -1857,7 +1850,7 @@ mod tests {
                 &variables,
                 &tokeniser,
                 "default",
-                &swage_config::ResolvedConfig::default().context,
+                &swage_config::ResolvedConfig::default().runtime.context,
                 || unreachable!(),
             )
             .expect_err("declines");

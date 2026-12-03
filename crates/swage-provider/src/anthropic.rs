@@ -15,7 +15,10 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
-use crate::provider::{LlmProvider, ProviderConfig, spawn_stream_forwarder, stream_ended_early};
+use crate::provider::{
+    CallObservation, CallReport, LlmProvider, ProviderConfig, spawn_stream_forwarder,
+    stream_ended_early,
+};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -330,6 +333,7 @@ pub(crate) struct AnthropicMessage {
 /// Successful response body from POST /v1/messages.
 #[derive(Deserialize)]
 struct MessagesResponse {
+    model: Option<String>,
     content: Vec<ContentBlock>,
     usage: ApiUsage,
     /// Reason the model stopped — "end_turn", "tool_use", "max_tokens", or similar.
@@ -1269,16 +1273,34 @@ impl AnthropicProvider {
     }
 
     /// POST a messages request, keeping any output limit its refusal states.
-    async fn post_messages<R: serde::de::DeserializeOwned>(
+    async fn post_messages(
         &self,
-        client: &HttpClient,
         caller: Option<u32>,
-        body: MessagesRequest,
-    ) -> Result<R, ProviderError> {
-        let result = client.post_json(ANTHROPIC_MESSAGES_PATH, &body).await;
-        if let Err(error) = &result {
-            self.stated_output_limits
-                .learn_from_refusal(caller, &body, error);
+        temperature: Option<f64>,
+        body: &MessagesRequest,
+        report: &CallReport<'_>,
+    ) -> Result<MessagesResponse, ProviderError> {
+        report(CallObservation::RequestSent {
+            model: body.model.clone(),
+            request: Self::request_document(body, temperature, false),
+        });
+        let result: Result<MessagesResponse, _> = self
+            .make_http_client(false)
+            .post_json(ANTHROPIC_MESSAGES_PATH, body)
+            .await;
+        match &result {
+            Ok(response) => {
+                if let Some(model) = &response.model {
+                    report(CallObservation::ResponseModel(model.clone()));
+                }
+                report(CallObservation::Usage(TokenUsage {
+                    input_tokens: response.usage.read_tokens(),
+                    output_tokens: response.usage.output_tokens,
+                }));
+            }
+            Err(error) => self
+                .stated_output_limits
+                .learn_from_refusal(caller, body, error),
         }
         result
     }
@@ -1294,6 +1316,38 @@ impl AnthropicProvider {
             system: body.system,
             tools: body.tools,
         }
+    }
+    fn request_document(
+        body: &MessagesRequest,
+        temperature: Option<f64>,
+        stream: bool,
+    ) -> serde_json::Value {
+        let mut divergences: Vec<(&str, String)> = ANTHROPIC_REQUEST_DIVERGENCES
+            .iter()
+            .map(|&(category, account)| (category, account.to_owned()))
+            .collect();
+        if let (Some(requested), None) = (temperature, body.temperature) {
+            let reason = if body
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.kind != "disabled")
+            {
+                "the API refuses a sampling temperature while thinking is on"
+            } else {
+                "the model is not one the API takes a sampling temperature for"
+            };
+            divergences.push((
+                "swage_supplied",
+                format!("temperature {requested} was asked for and is not sent: {reason}"),
+            ));
+        }
+        serde_json::json!({
+            "provider": "anthropic",
+            "protocol": "messages",
+            "divergences": divergences,
+            "stream": stream,
+            "body": body,
+        })
     }
 }
 
@@ -1320,33 +1374,11 @@ impl LlmProvider for AnthropicProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> serde_json::Value {
-        let body = self.build_request_for_completion(request, stream);
-        let mut divergences: Vec<(&str, String)> = ANTHROPIC_REQUEST_DIVERGENCES
-            .iter()
-            .map(|&(category, account)| (category, account.to_owned()))
-            .collect();
-        if let (Some(requested), None) = (request.temperature, body.temperature) {
-            let reason = if body
-                .thinking
-                .as_ref()
-                .is_some_and(|thinking| thinking.kind != "disabled")
-            {
-                "the API refuses a sampling temperature while thinking is on"
-            } else {
-                "the model is not one the API takes a sampling temperature for"
-            };
-            divergences.push((
-                "swage_supplied",
-                format!("temperature {requested} was asked for and is not sent: {reason}"),
-            ));
-        }
-        serde_json::json!({
-            "provider": "anthropic",
-            "protocol": "messages",
-            "divergences": divergences,
-            "stream": stream,
-            "body": body,
-        })
+        Self::request_document(
+            &self.build_request_for_completion(request, stream),
+            request.temperature,
+            stream,
+        )
     }
 
     fn provider_request_destination(
@@ -1372,10 +1404,17 @@ impl LlmProvider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
         let body = self.build_request_for_completion(&request, false);
-        let client = self.make_http_client(false);
-        let response: MessagesResponse = self
-            .post_messages(&client, request.max_tokens, body)
+        let response = self
+            .post_messages(request.max_tokens, request.temperature, &body, report)
             .await?;
 
         // Collect all text blocks; ignore tool_use blocks (none expected here).
@@ -1397,7 +1436,7 @@ impl LlmProvider for AnthropicProvider {
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             provider_stop_reason: None,
             cost: None,
-            model: None,
+            model: response.model,
         })
     }
 
@@ -1405,10 +1444,17 @@ impl LlmProvider for AnthropicProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
         let body = self.build_request_for_tool_completion(&request, false);
-        let client = self.make_http_client(false);
-        let response: MessagesResponse = self
-            .post_messages(&client, request.max_tokens, body)
+        let response = self
+            .post_messages(request.max_tokens, request.temperature, &body, report)
             .await?;
 
         let mut content = String::new();
@@ -1437,7 +1483,7 @@ impl LlmProvider for AnthropicProvider {
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             cost: None,
             tool_calls,
-            model: None,
+            model: response.model,
         })
     }
 

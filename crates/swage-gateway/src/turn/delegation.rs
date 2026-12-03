@@ -1,5 +1,5 @@
 use super::{
-    AgentError, AppState, Arc, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
+    AgentError, AppState, Arc, BuildAuditOwner, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
     DelegationExecutor, DelegationHandler, DispatchContextComposition, GatewayDispatcherRequest,
     NewAgentMessage, ResolvedToolRoot, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
@@ -941,6 +941,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
                         ))
                     })?
+                    .runtime
                     .sessions
                     .max_delegation_depth,
             };
@@ -1261,7 +1262,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             });
         }
         target_agent_config.approval_prompts_enabled = false;
-        let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+        let target_context_transfer_config = target_resolved
+            .runtime
+            .communication
+            .context_transfer
+            .clone();
 
         // Delegated child agents execute within the gateway runtime, but their
         // internal tool activity is not surfaced on the parent conversation's
@@ -1293,6 +1298,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 call_hook: None,
             },
             "delegated turn",
+            // The child executes without a session; its build's audit belongs
+            // to the sender's.
+            BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await
         .map_err(|error| {

@@ -234,10 +234,7 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
 /// operator's session, never the gateway's own.
 fn operator_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    swage_sandbox::construct_environment(
-        &mut command,
-        swage_sandbox::CommandPlacement::OperatorProgram,
-    );
+    swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
     command
 }
 

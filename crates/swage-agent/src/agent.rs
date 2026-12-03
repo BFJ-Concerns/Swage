@@ -2737,7 +2737,9 @@ impl Agent {
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
-                                provider_stop_reason = None;
+                                if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    provider_stop_reason = None;
+                                }
                                 Some(record.clone())
                             } else {
                                 None
@@ -4011,6 +4013,7 @@ impl Agent {
         asker_timeout: Option<std::time::Duration>,
         asker_policy: Option<swage_core::ApprovalTimeoutPolicy>,
     ) -> Option<swage_core::QuestionTimer> {
+        use swage_config::QuestionTimers;
         let timers = &self.config.question_timers;
         let after = asker_timeout.or(timers.timer_for(kind).map(|timer| timer.after))?;
         Some(swage_core::QuestionTimer {
