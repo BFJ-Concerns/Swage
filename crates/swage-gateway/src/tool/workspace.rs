@@ -128,6 +128,44 @@ impl Drop for PendingToolOutput {
 }
 
 #[cfg(unix)]
+pub(crate) fn create_relative_directories(
+    base: &std::fs::File,
+    path: &Path,
+) -> io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut dir = base.try_clone()?;
+    for component in path.components() {
+        let Component::Normal(component) = component else {
+            return Err(io::Error::other("expected a relative directory component"));
+        };
+        let component = CString::new(component.as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: the descriptor and NUL-terminated name remain valid for both calls.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), component.as_ptr(), 0o700) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                component.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the successful openat returned a new descriptor.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
 fn create_output_file(
     base: &Path,
     relative: &Path,
@@ -161,30 +199,12 @@ fn create_output_file(
         // SAFETY: fd is a successful openat result, owned exclusively here.
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
-    fn directory_at(dir: &std::fs::File, path: &Path) -> io::Result<std::fs::File> {
-        let mut dir = dir.try_clone()?;
-        for component in path.components() {
-            let Component::Normal(component) = component else {
-                return Err(io::Error::other("Invalid tool-output path component"));
-            };
-            let component = name(component)?;
-            // SAFETY: the descriptor and name are valid for this call.
-            if unsafe { libc::mkdirat(dir.as_raw_fd(), component.as_ptr(), 0o700) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
-            }
-            dir = open_at(&dir, &component, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        }
-        Ok(dir)
-    }
 
     let base = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(base)?;
-    let root = directory_at(&base, Path::new(TOOL_OUTPUT_ROOT))?;
+    let root = create_relative_directories(&base, Path::new(TOOL_OUTPUT_ROOT))?;
     let temporary =
         CString::new(format!(".gitignore-{}", uuid::Uuid::new_v4())).expect("UUID has no NUL");
     let mut ignore = open_at(
@@ -216,7 +236,7 @@ fn create_output_file(
         }
     }
     installed?;
-    let parent = directory_at(
+    let parent = create_relative_directories(
         &root,
         relative
             .parent()

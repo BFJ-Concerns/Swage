@@ -77,7 +77,7 @@ pub(super) struct PolicySource {
     pub(super) turn_id: Option<Uuid>,
     /// The turn's git credential bridge, which every policy derived for the
     /// turn points git at.
-    pub(super) credentials: Arc<crate::git_credential::CredentialServer>,
+    pub(super) credentials: Option<Arc<crate::git_credential::CredentialServer>>,
 }
 
 impl PolicySource {
@@ -155,6 +155,37 @@ impl PolicySource {
         Ok(policy)
     }
 
+    #[cfg(target_os = "linux")]
+    async fn verified_worktree(&self) -> std::io::Result<Option<crate::worktree::WorktreeBinding>> {
+        let Some(policy) = &self.state.operator_policy else {
+            return Ok(None);
+        };
+        let placement = if self.worker_placement.is_some() {
+            self.worker_placement.clone()
+        } else if let Some(id) = self.session_id {
+            let session = self
+                .state
+                .storage
+                .get_session(id)
+                .await
+                .map_err(std::io::Error::other)?
+                .ok_or_else(|| std::io::Error::other("worktree session is missing"))?;
+            policy.database.session_worker_directory(&session)?
+        } else {
+            None
+        };
+        let Some(super::WorkerDirectoryAuthority::Worktree { owner, seq }) =
+            placement.and_then(|placement| placement.special_authority)
+        else {
+            return Ok(None);
+        };
+        let binding = policy
+            .database
+            .worktree(owner, seq)?
+            .ok_or_else(|| std::io::Error::other("worktree grant is missing"))?;
+        Ok(Some(binding))
+    }
+
     /// What the turn's commands may reach as the record stands: the one
     /// derivation, made when the turn's dispatcher is built and again after
     /// every change.
@@ -185,6 +216,13 @@ impl PolicySource {
         &self,
         reach: swage_sandbox::SandboxConfig,
     ) -> Result<TurnPolicy, swage_core::SandboxError> {
+        let Some(credentials) = &self.credentials else {
+            return Ok(TurnPolicy {
+                sandbox: reach.clone(),
+                reach,
+                _signer: None,
+            });
+        };
         // The operator's commit signing, forwarded to the host: present when
         // the operator signs, as the workspace's git configuration says; a
         // configuration that signs nothing leaves sandboxed git signing
@@ -205,7 +243,7 @@ impl PolicySource {
             None => None,
         };
         let mut sandbox = reach.clone();
-        self.credentials.configure(&mut sandbox)?;
+        credentials.configure(&mut sandbox)?;
         if let Some(signer) = &signer {
             signer.configure(&mut sandbox)?;
         }
@@ -283,6 +321,7 @@ pub(crate) struct WorkerPlacement {
     request: swage_protocol::sandbox::placement::PlacementRequest,
     client: swage_sandbox::launcher::PlacementClient,
     egress: Option<swage_sandbox::EgressSetup>,
+    git: Option<swage_sandbox::launcher::GitBridge>,
 }
 
 #[cfg(target_os = "linux")]
@@ -305,7 +344,7 @@ impl swage_sandbox::launcher::managed::ProcessPlacement for WorkerPlacement {
         let mut request = self.request.clone();
         request.worker = program;
         self.client
-            .acquire_process(&request, self.egress.clone())
+            .acquire_process(&request, self.egress.clone(), self.git.clone())
             .await
     }
 }
@@ -399,23 +438,89 @@ impl TurnSandbox {
                 message: "the installation has no placement supervisor".into(),
             }
         })?;
-        let request = self.placement_request(call).await?;
-        let recording_turn = if request.network == swage_config::SandboxNetwork::Proxy {
-            self.source.turn_id
-        } else {
-            None
-        };
-        let boundary = serde_json::to_string(&(&request, recording_turn)).map_err(|error| {
-            swage_core::SandboxError::SpawnFailed {
-                message: error.to_string(),
-            }
-        })?;
+        let mut request = self.placement_request(call).await?;
+        let (git_grant, git) = self.attach_git(&mut request, call).await?;
+        let recording_turn =
+            if git.is_some() || request.network == swage_config::SandboxNetwork::Proxy {
+                self.source.turn_id
+            } else {
+                None
+            };
+        let boundary =
+            serde_json::to_string(&(&request, recording_turn, git_grant)).map_err(|error| {
+                swage_core::SandboxError::SpawnFailed {
+                    message: error.to_string(),
+                }
+            })?;
         Ok(WorkerPlacement {
             boundary,
             request,
             client,
             egress: self.egress.clone(),
+            git,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn attach_git(
+        &self,
+        request: &mut swage_protocol::sandbox::placement::PlacementRequest,
+        call: &dyn swage_tool::context::ToolContext,
+    ) -> Result<(Option<Uuid>, Option<swage_sandbox::launcher::GitBridge>), swage_core::SandboxError>
+    {
+        use swage_protocol::client::question::LocationAccess;
+        let (Some(policy), Some(topic)) =
+            (&self.source.state.operator_policy, self.source.topic_id)
+        else {
+            return Ok((None, None));
+        };
+        if !self.source.config.permission_preset.allows_changes()
+            || !request.grants.iter().any(|grant| {
+                grant.access == LocationAccess::Write
+                    && request.working_directory.starts_with(&grant.path)
+            })
+        {
+            return Ok((None, None));
+        }
+        let failure = |error: std::io::Error| swage_core::SandboxError::Unavailable {
+            message: format!("cannot prepare the authorised Git placement: {error}"),
+        };
+        let worktree = self.source.verified_worktree().await.map_err(failure)?;
+        let (grant, root, repository) = if let Some(binding) = worktree {
+            policy
+                .database
+                .with_writable_workspace_grant(topic, binding.grant, &binding.root, || Ok(()))
+                .map_err(failure)?;
+            (binding.grant, binding.root, binding.repo)
+        } else {
+            let Some((grant, root, true)) = policy
+                .database
+                .workspace_grant_for(topic, &request.working_directory)
+                .map_err(failure)?
+            else {
+                return Ok((None, None));
+            };
+            (grant, root, request.working_directory.clone())
+        };
+        let profile = policy
+            .store
+            .git_profile(&repository)
+            .await
+            .map_err(failure)?;
+        request.git = Some(profile.worker.clone());
+        let service = crate::operator_policy::git::GitAdmission {
+            policy: policy.clone(),
+            storage: self.source.state.storage.clone(),
+            session: self
+                .source
+                .session_id
+                .or_else(|| Uuid::parse_str(call.session_id()).ok()),
+            turn: self.source.turn_id,
+            topic,
+            grant,
+            root,
+        };
+        Ok((Some(grant), Some(service.bridge(profile))))
     }
 
     #[cfg(target_os = "linux")]
@@ -441,13 +546,37 @@ impl TurnSandbox {
                         .map(|path| (path.clone(), LocationAccess::Read)),
                 ),
         );
-        super::dispatcher::build_tool_placement(
+        let mut request = super::dispatcher::build_tool_placement(
             &self.source.agent_config,
             &workspace,
             &roots,
             &self.source.config,
             self.live.is_some(),
-        )
+        )?;
+        if let Some(binding) = self.source.verified_worktree().await.map_err(|error| {
+            swage_core::SandboxError::Unavailable {
+                message: error.to_string(),
+            }
+        })? {
+            let write = request.grants.iter().any(|grant| {
+                grant.access == LocationAccess::Write
+                    && request.working_directory.starts_with(&grant.path)
+            });
+            let metadata = binding.repo.join(".git");
+            if metadata.canonicalize().ok().as_ref() == Some(&metadata) && metadata.is_dir() {
+                request
+                    .grants
+                    .push(swage_protocol::sandbox::placement::PlacementGrant {
+                        path: metadata,
+                        access: if write {
+                            LocationAccess::Write
+                        } else {
+                            LocationAccess::Read
+                        },
+                    });
+            }
+        }
+        Ok(request)
     }
 
     #[cfg(target_os = "linux")]
@@ -472,8 +601,12 @@ impl TurnSandbox {
             .current()
             .await
             .map_err(|error| refused(error.to_string()))?;
-        let request = self
+        let mut request = self
             .placement_request(ctx)
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let (_, git) = self
+            .attach_git(&mut request, ctx)
             .await
             .map_err(|error| refused(error.to_string()))?;
         let timeout = std::time::Duration::from_secs(request.settings.shell_timeout_secs);
@@ -483,7 +616,7 @@ impl TurnSandbox {
             .build()
             .map_err(|error| refused(error.to_string()))?;
         let mut worker = client
-            .acquire_tool(&request, &config, self.egress.clone())
+            .acquire_tool(&request, &config, self.egress.clone(), git)
             .await
             .map_err(|error| refused(error.to_string()))?;
         ctx.mark_execution_started();
@@ -888,7 +1021,7 @@ mod tests {
                 active_workspace_attachment_id: None,
                 session_id: Some(session.id),
                 turn_id: Some(turn.id),
-                credentials,
+                credentials: Some(credentials),
             },
             None,
         )
@@ -990,7 +1123,7 @@ mod tests {
                     active_workspace_attachment_id: None,
                     session_id: None,
                     turn_id: None,
-                    credentials,
+                    credentials: Some(credentials),
                 },
                 None,
             )
@@ -1067,7 +1200,7 @@ mod tests {
                 active_workspace_attachment_id: None,
                 session_id: None,
                 turn_id: None,
-                credentials,
+                credentials: Some(credentials),
             },
             None,
         )

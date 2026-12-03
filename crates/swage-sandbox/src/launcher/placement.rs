@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::managed::ManagedProcess;
-use super::{RelaxedWorker, ToolPlacement, require_supervisor};
+use super::{GitBridge, RelaxedWorker, ToolPlacement, require_supervisor};
 use crate::egress::EgressService;
 use crate::{EgressSetup, SandboxConfig};
 
@@ -68,12 +68,16 @@ impl PlacementClient {
         request: &PlacementRequest,
         config: &SandboxConfig,
         egress: Option<EgressSetup>,
+        git: Option<GitBridge>,
     ) -> Result<RelaxedWorker, SandboxError> {
         if !matches!(request.worker, PlacementWorker::Tool) {
             return Err(SandboxError::Unavailable {
                 message: "this transport serves tool IPC workers".into(),
             });
         }
+        require_git_handoff(request, &git).map_err(|error| SandboxError::SpawnFailed {
+            message: error.to_string(),
+        })?;
         let (placement, supervisor, tool_uid, worker_pid, proxy) = self
             .request(request, egress)
             .await
@@ -81,7 +85,7 @@ impl PlacementClient {
                 message: error.to_string(),
             })?;
         placement
-            .receive_worker(supervisor, tool_uid, Some(worker_pid), config, proxy)
+            .receive_worker(supervisor, tool_uid, Some(worker_pid), config, (proxy, git))
             .await
     }
 
@@ -91,6 +95,7 @@ impl PlacementClient {
         &self,
         request: &PlacementRequest,
         egress: Option<EgressSetup>,
+        git: Option<GitBridge>,
     ) -> io::Result<ManagedProcess> {
         if matches!(request.worker, PlacementWorker::Tool) {
             return Err(io::Error::new(
@@ -98,11 +103,17 @@ impl PlacementClient {
                 "a runtime process is required",
             ));
         }
+        require_git_handoff(request, &git)?;
         let acquire = async {
             let (placement, supervisor, tool_uid, worker_pid, proxy) =
                 self.request(request, egress).await?;
-            let (calls, proxy) = placement.take_worker(&supervisor, proxy).await?;
-            placement.managed_process(supervisor, calls, tool_uid, worker_pid, proxy)
+            let (calls, proxy, git) = placement
+                .take_worker(&supervisor, tool_uid, (proxy, git))
+                .await?;
+            let mut process =
+                placement.managed_process(supervisor, calls, tool_uid, worker_pid, proxy)?;
+            process.lease.retain_git(git);
+            Ok(process)
         };
         tokio::time::timeout(Duration::from_secs(30), acquire)
             .await
@@ -162,6 +173,15 @@ impl PlacementClient {
     }
 }
 
+fn require_git_handoff(request: &PlacementRequest, git: &Option<GitBridge>) -> io::Result<()> {
+    if request.git.is_some() != git.is_some() {
+        return Err(io::Error::other(
+            "the Git listener requires a lease-owned broker",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
     let length = stream.read_u32().await?;
     if length > MAX_FRAME_BYTES || length == 0 {
@@ -202,6 +222,7 @@ mod tests {
     async fn the_placement_frame_leaves_the_next_byte_for_the_descriptor_receiver() {
         let (mut gateway, mut supervisor) = UnixStream::pair().unwrap();
         let request = PlacementRequest {
+            git: None,
             worker: PlacementWorker::Tool,
             working_directory: "/srv/project".into(),
             grants: vec![PlacementGrant {

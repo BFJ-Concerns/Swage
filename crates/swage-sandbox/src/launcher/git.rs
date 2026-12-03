@@ -1,6 +1,8 @@
 //! The Git listener belongs to the placement whose control stream carries it.
 
 use std::io;
+use std::sync::Arc;
+use uuid::Uuid;
 
 use swage_protocol::sandbox::worker::PrivateBridge;
 use tokio::net::{UnixListener, UnixStream};
@@ -23,3 +25,8 @@ impl ToolPlacement {
         )
     }
 }
+
+/// The gateway starts its broker only after the supervisor has identified and
+/// handed over this lease's listener. Its owner lives with the call transport.
+pub type GitBridge = Arc<dyn Fn(Uuid, u32, UnixListener) -> io::Result<GitService> + Send + Sync>;
+pub type GitService = Box<dyn Send + Sync>;

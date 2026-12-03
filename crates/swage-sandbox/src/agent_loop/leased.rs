@@ -28,6 +28,15 @@ pub async fn run_leased_tool_worker(
                 let socket = bridge.worker_path();
                 egress = Some(bridge_at(socket).map_err(failed)?);
             }
+            PrivateBridge::Git => {
+                if !std::fs::symlink_metadata(bridge.worker_path())
+                    .map_err(failed)?
+                    .file_type()
+                    .is_socket()
+                {
+                    return Err(failed(io::Error::other("expected a private Git socket")));
+                }
+            }
         }
     }
     let tools = build_tools(&startup.settings, egress);

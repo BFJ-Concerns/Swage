@@ -51,6 +51,15 @@ pub(super) fn initialise_directory(
     placement: Option<&ResolvedWorkerDirectory>,
 ) -> io::Result<()> {
     if let Some(placement) = placement {
+        if placement.special_authority.is_some() {
+            validate_worker_write(connection, session.topic_id, placement)?;
+            sqlite(connection.execute(
+                "INSERT INTO session_directories(session, kind, special)
+                 VALUES (?1, 'special_worker', ?2)",
+                params![session.id.to_string(), super::encode(placement)?],
+            ))?;
+            return Ok(());
+        }
         let grant = placement.workspace_grant.ok_or_else(unbound)?;
         let relative = placement
             .path
@@ -312,24 +321,58 @@ impl AuthorityDatabase {
         topic: Uuid,
         placement: &ResolvedWorkerDirectory,
     ) -> io::Result<bool> {
-        let grant = placement.workspace_grant.ok_or_else(unbound)?;
+        validate_worker_write(&*self.connection()?, topic, placement)
+    }
+
+    pub(crate) fn remembered_worker_grant(
+        &self,
+        place: &swage_protocol::client::question::QuestionPlace,
+        candidate: &Path,
+    ) -> io::Result<Option<(Uuid, PathBuf, bool)>> {
+        use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+        Ok(self
+            .answers()?
+            .into_iter()
+            .filter_map(|entry| {
+                if !entry.answer.remembered_for.includes(place) {
+                    return None;
+                }
+                match entry.answer.subject {
+                    QuestionSubject::Location { path, access } if candidate.starts_with(&path) => {
+                        Some((
+                            entry.id,
+                            PathBuf::from(path),
+                            access == LocationAccess::Write,
+                        ))
+                    }
+                    _ => None,
+                }
+            })
+            .max_by_key(|(_, path, can_write)| (*can_write, path.components().count())))
+    }
+
+    pub(crate) fn with_writable_workspace_grant<T>(
+        &self,
+        topic: Uuid,
+        grant: Uuid,
+        root: &Path,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
         let connection = self.connection()?;
-        let can_write: bool = sqlite(
-            connection
-                .query_row(
-                    "SELECT can_write FROM workspace_grants
-             WHERE topic = ?1 AND grant_id = ?2 AND root = ?3 AND (can_read OR can_write)",
-                    params![
-                        topic.to_string(),
-                        grant.to_string(),
-                        placement.authority_path.to_str().ok_or_else(unbound)?
-                    ],
-                    |row| row.get(0),
-                )
-                .optional(),
-        )?
-        .ok_or_else(unbound)?;
-        Ok(can_write && placement.can_write)
+        let authorised = sqlite(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_grants
+             WHERE topic = ?1 AND grant_id = ?2 AND root = ?3 AND can_write)",
+            params![
+                topic.to_string(),
+                grant.to_string(),
+                root.to_str().ok_or_else(unbound)?
+            ],
+            |row| row.get::<_, bool>(0),
+        ))?;
+        if !authorised {
+            return Err(unbound());
+        }
+        action()
     }
 
     pub(crate) fn workspace_grant_for(
@@ -376,7 +419,7 @@ impl AuthorityDatabase {
         let connection = self.connection()?;
         let mut statement = sqlite(connection.prepare(
             "SELECT d.kind, g.root, d.relative_directory, d.dispatch_context,
-                    d.max_write AND g.can_write, d.source_grant
+                    d.max_write AND g.can_write, d.source_grant, d.special
              FROM session_authority s JOIN session_directories d USING (session)
              LEFT JOIN workspace_grants g ON g.grant_id = d.source_grant AND g.topic = s.topic
                                           AND (g.can_read OR g.can_write)
@@ -390,6 +433,13 @@ impl AuthorityDatabase {
         let row = sqlite(rows.next())?.ok_or_else(unbound)?;
         match sqlite(row.get::<_, String>(0))?.as_str() {
             "topic" => Ok(None),
+            "special_worker" => {
+                let mut placement: ResolvedWorkerDirectory =
+                    super::decode(&sqlite(row.get::<_, String>(6))?)?;
+                placement.can_write =
+                    validate_worker_write(&connection, session.topic_id, &placement)?;
+                Ok(Some(placement))
+            }
             "workspace_worker" => {
                 // A revoked grant leaves a binding whose joined root is NULL.
                 let root =
@@ -413,9 +463,116 @@ impl AuthorityDatabase {
                     authority_context_id: Uuid::parse_str(&sqlite(row.get::<_, String>(3))?)
                         .map_err(io::Error::other)?,
                     can_write: sqlite(row.get(4))?,
+                    special_authority: None,
                 }))
             }
             _ => Err(unbound()),
         }
     }
+}
+
+pub(super) fn validate_worker_write(
+    connection: &Connection,
+    topic: Uuid,
+    placement: &ResolvedWorkerDirectory,
+) -> io::Result<bool> {
+    use crate::turn::WorkerDirectoryAuthority;
+    use swage_protocol::client::question::{LocationAccess, QuestionSubject, RememberedAnswer};
+
+    let checked_path = |root: &Path| {
+        root.is_absolute()
+            && placement.path.strip_prefix(root).is_ok_and(|path| {
+                path.components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            })
+    };
+    let can_write = match &placement.special_authority {
+        Some(WorkerDirectoryAuthority::ManagedScratch) => {
+            if !checked_path(&placement.authority_path)
+                || placement
+                    .authority_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    != Some(placement.authority_context_id.to_string().as_str())
+            {
+                return Err(unbound());
+            }
+            true
+        }
+        Some(WorkerDirectoryAuthority::Remembered { answer, place }) => {
+            if !checked_path(&placement.authority_path)
+                || place.topic_id.is_some_and(|id| id != topic)
+            {
+                return Err(unbound());
+            }
+            let record = sqlite(
+                connection
+                    .query_row(
+                        "SELECT answer FROM retained_answers WHERE id = ?1",
+                        [answer.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional(),
+            )?
+            .ok_or_else(unbound)?;
+            let record: RememberedAnswer = super::decode(&record)?;
+            match record.subject {
+                QuestionSubject::Location { path, access }
+                    if record.remembered_for.includes(place)
+                        && Path::new(&path) == placement.authority_path =>
+                {
+                    access == LocationAccess::Write
+                }
+                _ => return Err(unbound()),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some(WorkerDirectoryAuthority::Worktree { owner, seq }) => {
+            let binding =
+                super::worktrees::worktree(connection, *owner, *seq)?.ok_or_else(unbound)?;
+            if binding.topic != topic
+                || binding.root != placement.authority_path
+                || Some(binding.grant) != placement.workspace_grant
+                || !checked_path(&binding.path())
+            {
+                return Err(unbound());
+            }
+            workspace_write(connection, topic, binding.grant, &binding.root)?
+        }
+        None => {
+            if !checked_path(&placement.authority_path) {
+                return Err(unbound());
+            }
+            workspace_write(
+                connection,
+                topic,
+                placement.workspace_grant.ok_or_else(unbound)?,
+                &placement.authority_path,
+            )?
+        }
+    };
+    Ok(can_write && placement.can_write)
+}
+
+fn workspace_write(
+    connection: &Connection,
+    topic: Uuid,
+    grant: Uuid,
+    root: &Path,
+) -> io::Result<bool> {
+    sqlite(
+        connection
+            .query_row(
+                "SELECT can_write FROM workspace_grants
+         WHERE topic = ?1 AND grant_id = ?2 AND root = ?3 AND (can_read OR can_write)",
+                params![
+                    topic.to_string(),
+                    grant.to_string(),
+                    root.to_str().ok_or_else(unbound)?
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+    )?
+    .ok_or_else(unbound)
 }

@@ -316,6 +316,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     state.telegram = telegram;
     #[cfg(target_os = "linux")]
     {
+        if let (Some(client), Some(policy)) = (&placement_client, &operator_policy) {
+            state
+                .worktree_host
+                .configure_leases(client.clone(), policy.clone());
+        }
         state.placement_client = placement_client;
         state.operator_policy = operator_policy;
     }

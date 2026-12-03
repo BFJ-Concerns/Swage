@@ -722,6 +722,7 @@ mod tests {
 
     fn request(directory: &Path, grants: Vec<PlacementGrant>) -> PlacementRequest {
         PlacementRequest {
+            git: None,
             worker: PlacementWorker::Tool,
             working_directory: directory.to_path_buf(),
             grants,

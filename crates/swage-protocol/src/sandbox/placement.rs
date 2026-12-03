@@ -44,21 +44,27 @@ pub struct PlacementRequest {
     /// Open provides outbound connectivity inside the private namespace.
     pub network: SandboxNetwork,
     pub settings: WorkerSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<super::git::WorkerGitConfig>,
 }
 
 impl PlacementRequest {
     /// The record the supervisor installs read-only in this worker's view.
     pub fn worker_startup(&self) -> WorkerStartup {
-        let bridges = match self.network {
+        let mut bridges = match self.network {
             SandboxNetwork::Proxy => BTreeSet::from([PrivateBridge::EgressProxy]),
             SandboxNetwork::Open | SandboxNetwork::None => BTreeSet::new(),
         };
+        if self.git.is_some() {
+            bridges.insert(PrivateBridge::Git);
+        }
         WorkerStartup {
             program: self.worker.clone(),
             settings: self.settings.clone(),
             working_directory: self.working_directory.clone(),
             grants: self.grants.clone(),
             bridges,
+            git: self.git.clone(),
         }
     }
 }

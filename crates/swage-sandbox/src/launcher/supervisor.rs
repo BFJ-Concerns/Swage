@@ -359,6 +359,7 @@ mod tests {
 
     fn request() -> PlacementRequest {
         PlacementRequest {
+            git: None,
             worker: PlacementWorker::Tool,
             working_directory: "/srv/project".into(),
             grants: vec![],
@@ -469,7 +470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_proxy_placement_sends_the_call_listener_before_the_egress_listener() {
+    async fn a_proxy_git_placement_sends_call_egress_and_git_in_order() {
         use std::os::unix::net::UnixListener as StdListener;
 
         let generation = self_generation();
@@ -477,6 +478,8 @@ mod tests {
         let call_path = directory.path().join("worker.sock");
         let bridge = PrivateBridge::EgressProxy;
         let egress_path = directory.path().join(bridge.socket_name());
+        let git_path = directory.path().join(PrivateBridge::Git.socket_name());
+        let git = UnixListener::bind(&git_path).unwrap();
         let listener = UnixListener::bind(&call_path).unwrap();
         let egress = UnixListener::bind(&egress_path).unwrap();
         let (mut client, server) = UnixStream::pair().unwrap();
@@ -488,7 +491,7 @@ mod tests {
                     tool_uid: 62001,
                     worker_pid: NonZeroU32::MIN,
                     listener,
-                    bridges: BTreeMap::from([(bridge, egress)]),
+                    bridges: BTreeMap::from([(bridge, egress), (PrivateBridge::Git, git)]),
                     resources: (),
                     process: None,
                 })
@@ -498,12 +501,13 @@ mod tests {
         let mut request = request();
         request.network = SandboxNetwork::Proxy;
         request.settings.max_output_bytes = 17;
+        request.git = Some(Default::default());
         write_frame(&mut client, &request).await.unwrap();
         assert!(matches!(
             read_frame::<PlacementReply>(&mut client).await.unwrap(),
             PlacementReply::Placed { .. }
         ));
-        for path in [call_path, egress_path] {
+        for path in [call_path, egress_path, git_path] {
             let listener = StdListener::from(descriptor::receive(&client).await.unwrap());
             assert_eq!(
                 listener.local_addr().unwrap().as_pathname(),

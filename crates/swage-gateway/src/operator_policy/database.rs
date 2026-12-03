@@ -23,6 +23,9 @@ use super::OperatorPolicyStore;
 
 mod directories;
 mod issued_questions;
+mod workflow;
+#[cfg(target_os = "linux")]
+mod worktrees;
 
 pub(crate) use issued_questions::IssuedQuestions;
 

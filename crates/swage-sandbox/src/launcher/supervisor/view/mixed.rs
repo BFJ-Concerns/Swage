@@ -441,6 +441,7 @@ mod tests {
             managed: vec![managed],
         };
         let request = PlacementRequest {
+            git: None,
             worker: PlacementWorker::Tool,
             working_directory: visible.clone(),
             grants: vec![

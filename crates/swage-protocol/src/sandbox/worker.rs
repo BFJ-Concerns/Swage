@@ -42,6 +42,8 @@ pub struct WorkerStartup {
     pub grants: Vec<PlacementGrant>,
     /// Descriptor order after the call listener on the placement connection.
     pub bridges: BTreeSet<PrivateBridge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<super::git::WorkerGitConfig>,
 }
 
 impl WorkerStartup {
@@ -57,6 +59,7 @@ impl WorkerStartup {
 #[serde(rename_all = "snake_case")]
 pub enum PrivateBridge {
     EgressProxy,
+    Git,
 }
 
 impl PrivateBridge {
@@ -64,6 +67,7 @@ impl PrivateBridge {
     pub fn socket_name(self) -> &'static str {
         match self {
             Self::EgressProxy => "egress.sock",
+            Self::Git => super::git::SOCKET_NAME,
         }
     }
 

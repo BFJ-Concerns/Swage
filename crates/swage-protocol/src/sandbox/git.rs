@@ -43,3 +43,21 @@ pub enum GitReply {
     Credential(GitCredentialResponse),
     Sign(GitSignResponse),
 }
+
+/// Public Git settings installed read-only alongside the worker adapters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerGitConfig {
+    pub author_name: Option<String>,
+    pub author_email: Option<String>,
+    pub signing: Option<WorkerSigningConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSigningConfig {
+    pub format: String,
+    pub key: Option<String>,
+    pub sign_commits: bool,
+    pub sign_tags: bool,
+}

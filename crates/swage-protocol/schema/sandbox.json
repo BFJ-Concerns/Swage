@@ -513,6 +513,16 @@
       "additionalProperties": false,
       "description": "A turn's effective reach. The supervisor owns the identity, exclusions,\nworker entry points, mount destinations and network configuration.",
       "properties": {
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerGitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "grants": {
           "items": {
             "$ref": "#/$defs/PlacementGrant"
@@ -606,7 +616,8 @@
     "PrivateBridge": {
       "description": "A service exposed at a fixed socket in this placement only.",
       "enum": [
-        "egress_proxy"
+        "egress_proxy",
+        "git"
       ],
       "type": "string"
     },
@@ -760,6 +771,35 @@
       ],
       "type": "object"
     },
+    "WorkerGitConfig": {
+      "additionalProperties": false,
+      "description": "Public Git settings installed read-only alongside the worker adapters.",
+      "properties": {
+        "author_email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "author_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerSigningConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
     "WorkerSettings": {
       "additionalProperties": false,
       "description": "Settings copied from the resolved turn before acquiring its worker.",
@@ -788,6 +828,32 @@
       ],
       "type": "object"
     },
+    "WorkerSigningConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sign_commits": {
+          "type": "boolean"
+        },
+        "sign_tags": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "format",
+        "sign_commits",
+        "sign_tags"
+      ],
+      "type": "object"
+    },
     "WorkerStartup": {
       "additionalProperties": false,
       "description": "The worker reads this record before constructing its tools or sending Ready.",
@@ -799,6 +865,16 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerGitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "grants": {
           "description": "The locations projected at their absolute paths in the worker view.",

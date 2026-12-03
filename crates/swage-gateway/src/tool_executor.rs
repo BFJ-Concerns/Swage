@@ -52,7 +52,7 @@ pub struct PythonExecution {
     /// record their parent call with the action.
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
     // Keep the private IPC service alive through nested calls and workers.
-    pub credentials: Arc<crate::git_credential::CredentialServer>,
+    pub credentials: Option<Arc<crate::git_credential::CredentialServer>>,
 }
 
 /// Who owns the effect and its child calls. The host supplies this at

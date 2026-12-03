@@ -25,6 +25,12 @@ use super::OperatorPolicyStore;
 /// setting can select a non-default executable for that function.
 pub(crate) enum HostProgram {
     Chromium,
+    #[cfg(target_os = "linux")]
+    Git,
+    #[cfg(target_os = "linux")]
+    SshKeygen,
+    #[cfg(target_os = "linux")]
+    Gpg,
 }
 
 impl OperatorPolicyStore {
@@ -33,6 +39,12 @@ impl OperatorPolicyStore {
             .read_layer(&SettingsScope::Install)?
             .unwrap_or_default();
         let (role, selection) = match program {
+            #[cfg(target_os = "linux")]
+            HostProgram::Git => ("git", None),
+            #[cfg(target_os = "linux")]
+            HostProgram::SshKeygen => ("ssh-keygen", None),
+            #[cfg(target_os = "linux")]
+            HostProgram::Gpg => ("gpg", None),
             HostProgram::Chromium => (
                 "chromium",
                 install

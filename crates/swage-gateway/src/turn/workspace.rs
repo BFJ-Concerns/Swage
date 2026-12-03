@@ -24,13 +24,28 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ResolvedWorkerDirectory {
     pub(crate) path: PathBuf,
     pub(crate) can_write: bool,
     pub(crate) authority_path: PathBuf,
     pub(crate) authority_context_id: Uuid,
     pub(crate) workspace_grant: Option<Uuid>,
+    pub(crate) special_authority: Option<WorkerDirectoryAuthority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum WorkerDirectoryAuthority {
+    ManagedScratch,
+    Remembered {
+        answer: Uuid,
+        place: swage_protocol::client::question::QuestionPlace,
+    },
+    #[cfg(target_os = "linux")]
+    Worktree {
+        owner: Uuid,
+        seq: u64,
+    },
 }
 
 /// Inspect the topic's workspace attachments and derive which permission
@@ -231,6 +246,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
                 authority_path: placement.authority_path.clone(),
                 authority_context_id: placement.authority_context_id,
                 workspace_grant: placement.workspace_grant,
+                special_authority: placement.special_authority.clone(),
             });
         }
         return Err(format!(
@@ -256,7 +272,44 @@ pub(crate) async fn resolve_authorised_worker_directory(
             authority_path: root,
             authority_context_id: context_id,
             workspace_grant: Some(grant),
+            special_authority: None,
         });
+    }
+
+    if let Some(operator) = &state.operator_policy {
+        if policy.active_workspace.is_none()
+            && candidate.starts_with(&workspace_root)
+            && workspace_root.canonicalize().ok().as_ref() == Some(&workspace_root)
+        {
+            return Ok(ResolvedWorkerDirectory {
+                authority_path: workspace_root,
+                path: candidate,
+                can_write: true,
+                authority_context_id: context_id,
+                workspace_grant: None,
+                special_authority: Some(WorkerDirectoryAuthority::ManagedScratch),
+            });
+        }
+        if let Some(session) = session_id {
+            let place = crate::question::question_place(state, session)
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some((answer, root, can_write)) = operator
+                .database
+                .remembered_worker_grant(&place, &candidate)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(ResolvedWorkerDirectory {
+                    authority_path: root,
+                    path: candidate,
+                    can_write,
+                    authority_context_id: context_id,
+                    workspace_grant: None,
+                    special_authority: Some(WorkerDirectoryAuthority::Remembered { answer, place }),
+                });
+            }
+        }
+        return Err("worker cwd is outside its protected workspace and location grants".into());
     }
 
     if let Some(grant) = policy
@@ -271,6 +324,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
             can_write: grant.can_write,
             authority_context_id: context_id,
             workspace_grant: None,
+            special_authority: None,
         });
     }
     if policy.active_workspace.is_none() && within(&workspace_root) {
@@ -280,6 +334,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
             can_write: true,
             authority_context_id: context_id,
             workspace_grant: None,
+            special_authority: None,
         });
     }
 
@@ -296,6 +351,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
                 .any(|(_, access)| *access == LocationAccess::Write),
             authority_context_id: context_id,
             workspace_grant: None,
+            special_authority: None,
         });
     }
 
@@ -387,6 +443,7 @@ pub(crate) async fn reauthorise_session_worker_placement(
         authority_path: authorised.path,
         authority_context_id,
         workspace_grant: None,
+        special_authority: None,
     }))
 }
 

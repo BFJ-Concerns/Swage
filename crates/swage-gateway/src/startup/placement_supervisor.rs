@@ -226,6 +226,7 @@ impl Installation {
             .with_extension("policy");
         self.provision_private_directory(&slot)?;
         self.provision_chromium(&slot)?;
+        self.provision_git(&slot)?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -258,6 +259,30 @@ impl Installation {
         }
         for (slot, entry) in programs {
             symlink(entry, chromium.join(slot))?;
+        }
+        Ok(())
+    }
+
+    fn provision_git(&self, policy: &Path) -> io::Result<()> {
+        for role in ["git", "ssh-keygen", "gpg"] {
+            let catalogue = policy.join("host-programs").join(role);
+            self.provision_private_directory(&catalogue)?;
+            let slot = catalogue.join("default");
+            match fs::symlink_metadata(&slot) {
+                Ok(metadata) if metadata.file_type().is_symlink() => fs::remove_file(&slot)?,
+                Ok(_) => return Err(refused("host Git catalogue contains an invalid slot")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let entry = Path::new("/usr/bin").join(role);
+            if role == "git" || entry.exists() {
+                symlink(self.verify_host_executable(&entry)?, slot)?;
+            }
+        }
+        let git = policy.join("git");
+        self.provision_private_directory(&git)?;
+        for child in ["empty", "home", "placements", "workspaces"] {
+            self.provision_private_directory(&git.join(child))?;
         }
         Ok(())
     }

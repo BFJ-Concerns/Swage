@@ -55,7 +55,9 @@
 //! Python and plugin workers take their own call transports into the same
 //! placement. Only the supervisor may provision a view or start system units.
 
+mod git;
 pub mod managed;
+pub use git::GitBridge;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -205,7 +207,7 @@ impl ToolPlacement {
         tool_uid: u32,
         config: &SandboxConfig,
     ) -> Result<RelaxedWorker, SandboxError> {
-        self.receive_worker(supervisor, tool_uid, None, config, None)
+        self.receive_worker(supervisor, tool_uid, None, config, (None, None))
             .await
     }
 
@@ -215,11 +217,11 @@ impl ToolPlacement {
         tool_uid: u32,
         worker_pid: Option<std::num::NonZeroU32>,
         config: &SandboxConfig,
-        proxy: Option<placement::PlacementProxy>,
+        bridges: (Option<placement::PlacementProxy>, Option<GitBridge>),
     ) -> Result<RelaxedWorker, SandboxError> {
-        let (calls, egress) = tokio::time::timeout(
+        let (calls, egress, git) = tokio::time::timeout(
             config.tool_call_timeout,
-            self.take_worker(&supervisor, proxy),
+            self.take_worker(&supervisor, tool_uid, bridges),
         )
         .await
         .map_err(|_| SandboxError::SpawnFailed {
@@ -241,14 +243,16 @@ impl ToolPlacement {
         let connection = HostConnection::new(IpcTransport::new(calls), config);
         let mut worker = RelaxedWorker::ready(connection, supervisor).await?;
         worker.egress = egress;
+        worker.git = git;
         Ok(worker)
     }
 
     async fn take_worker(
         &self,
         supervisor: &UnixStream,
-        proxy: Option<placement::PlacementProxy>,
-    ) -> io::Result<(UnixStream, Option<EgressService>)> {
+        tool_uid: u32,
+        (proxy, git): (Option<placement::PlacementProxy>, Option<GitBridge>),
+    ) -> io::Result<(UnixStream, Option<EgressService>, Option<git::GitService>)> {
         require_supervisor(supervisor)?;
         let listener = StdUnixListener::from(descriptor::receive(supervisor).await?);
         if listener.local_addr()?.as_pathname()
@@ -267,8 +271,16 @@ impl ToolPlacement {
         } else {
             None
         };
+        let git = match git {
+            Some(start) => Some(start(
+                self.id(),
+                tool_uid,
+                self.receive_git_listener(supervisor).await?,
+            )?),
+            None => None,
+        };
         let (stream, _) = listener.accept().await?;
-        Ok((stream, egress))
+        Ok((stream, egress, git))
     }
 
     /// Accept the worker side of this placement's private call channel.
@@ -306,6 +318,7 @@ pub struct RelaxedWorker {
     connection: HostConnection,
     supervisor: Option<UnixStream>,
     egress: Option<EgressService>,
+    git: Option<git::GitService>,
 }
 
 impl RelaxedWorker {
@@ -323,6 +336,7 @@ impl RelaxedWorker {
             connection,
             supervisor: Some(supervisor),
             egress: None,
+            git: None,
         })
     }
 
@@ -337,6 +351,7 @@ impl RelaxedWorker {
         // reply.
         let mut supervisor = self.supervisor.take().ok_or_else(supervisor_lease_lost)?;
         let egress = self.egress.take();
+        let git = self.git.take();
         let mut control = [0; 1];
         let result = tokio::select! {
             biased;
@@ -345,6 +360,7 @@ impl RelaxedWorker {
         };
         self.supervisor = Some(supervisor);
         self.egress = egress;
+        self.git = git;
         Ok(ToolCallResult {
             output: result.output,
             duration_ms: result.duration_ms,

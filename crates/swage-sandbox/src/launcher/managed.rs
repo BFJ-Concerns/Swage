@@ -60,6 +60,7 @@ impl ToolPlacement {
                 report: report.take(u64::from(MAX_FRAME_BYTES) + 1),
                 bytes: Vec::new(),
                 _egress: egress,
+                _git: None,
             },
         })
     }
@@ -74,9 +75,14 @@ pub struct ProcessLease {
     report: Take<OwnedReadHalf>,
     bytes: Vec<u8>,
     _egress: Option<EgressService>,
+    _git: Option<super::git::GitService>,
 }
 
 impl ProcessLease {
+    pub(super) fn retain_git(&mut self, service: Option<super::git::GitService>) {
+        self._git = service;
+    }
+
     pub fn placement_id(&self) -> Uuid {
         self.placement_id
     }
@@ -130,6 +136,7 @@ mod tests {
             report: report.take(u64::from(MAX_FRAME_BYTES) + 1),
             bytes: Vec::new(),
             _egress: None,
+            _git: None,
         };
         let monitor = tokio::spawn(async move {
             assert_eq!(supervisor.read(&mut [0; 1]).await.unwrap(), 0);

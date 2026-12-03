@@ -166,7 +166,7 @@ impl SigningConfig {
 
     /// The key as the record names it: its fingerprint, or why there is
     /// none.
-    fn key_identity(&self) -> String {
+    pub(crate) fn key_identity(&self) -> String {
         match &self.material {
             Ok(SigningKey::Ssh(material)) => material.fingerprint(),
             Ok(SigningKey::Openpgp(key)) => format!("openpgp:{}", key.key),
@@ -582,6 +582,21 @@ const SIGNING_TIMEOUT: Duration = Duration::from_secs(15);
 /// operator's signer must sign with it — `ssh-keygen` with the private file
 /// beside the public one or the operator's agent, or their `gpg`.
 async fn sign(signing: &SigningConfig, request: &GitSignRequest) -> GitSignResponse {
+    sign_with(
+        signing,
+        request,
+        |program| Ok(operator_command(program)),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn sign_with(
+    signing: &SigningConfig,
+    request: &GitSignRequest,
+    command: impl FnOnce(&str) -> std::io::Result<tokio::process::Command>,
+    scratch_root: Option<&Path>,
+) -> GitSignResponse {
     let refuse = |refusal: String| GitSignResponse {
         signature: None,
         status: None,
@@ -617,13 +632,17 @@ async fn sign(signing: &SigningConfig, request: &GitSignRequest) -> GitSignRespo
                 Ok(payload) => payload,
                 Err(refusal) => return refuse(refusal),
             };
-            let scratch = match Scratch::create() {
+            let scratch = match Scratch::create(scratch_root) {
                 Ok(scratch) => scratch,
                 Err(error) => {
                     return refuse(format!("the host could not stage the payload: {error}"));
                 }
             };
-            match sign_in(&scratch.0, material, namespace, &payload).await {
+            let command = match command("ssh-keygen") {
+                Ok(command) => command,
+                Err(error) => return refuse(error.to_string()),
+            };
+            match sign_in(&scratch.0, material, namespace, &payload, command).await {
                 Ok(signature) => GitSignResponse {
                     signature: Some(signature),
                     status: None,
@@ -648,7 +667,11 @@ async fn sign(signing: &SigningConfig, request: &GitSignRequest) -> GitSignRespo
                 Ok(payload) => payload,
                 Err(refusal) => return refuse(refusal),
             };
-            match sign_openpgp(key, &payload).await {
+            let command = match command(&key.program) {
+                Ok(command) => command,
+                Err(error) => return refuse(error.to_string()),
+            };
+            match sign_openpgp(key, &payload, command).await {
                 Ok((signature, status)) => GitSignResponse {
                     signature: Some(signature),
                     status: Some(status),
@@ -667,8 +690,14 @@ async fn sign(signing: &SigningConfig, request: &GitSignRequest) -> GitSignRespo
 /// Sign with the operator's own OpenPGP program, as their git on the host
 /// would call it. Git reads the status lines for the signature's creation;
 /// a signer that wrote none did not sign.
-async fn sign_openpgp(key: &OpenPgpKey, payload: &[u8]) -> Result<(String, String), String> {
-    let mut child = operator_command(&key.program)
+async fn sign_openpgp(
+    key: &OpenPgpKey,
+    payload: &[u8],
+    mut command: tokio::process::Command,
+) -> Result<(String, String), String> {
+    use std::os::unix::process::CommandExt;
+    command.as_std_mut().process_group(0);
+    let mut child = command
         .args(["--status-fd=2", "-bsau", &key.key])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -676,6 +705,8 @@ async fn sign_openpgp(key: &OpenPgpKey, payload: &[u8]) -> Result<(String, Strin
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("{} could not run on the host: {error}", key.program))?;
+    let mut group =
+        crate::tool::shell::ShellProcessGroup::new(&child).map_err(|error| error.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(payload)
@@ -686,6 +717,7 @@ async fn sign_openpgp(key: &OpenPgpKey, payload: &[u8]) -> Result<(String, Strin
         .wait_with_output()
         .await
         .map_err(|error| format!("{} did not finish: {error}", key.program))?;
+    group.disarm();
     let status = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() || !status.contains("[GNUPG:] SIG_CREATED ") {
         let said: Vec<&str> = status
@@ -706,9 +738,11 @@ async fn sign_openpgp(key: &OpenPgpKey, payload: &[u8]) -> Result<(String, Strin
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn create() -> std::io::Result<Self> {
+    fn create(root: Option<&Path>) -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let path = std::env::temp_dir().join(format!("swage-sign-{}", uuid::Uuid::new_v4()));
+        let path = root
+            .map_or_else(std::env::temp_dir, Path::to_path_buf)
+            .join(format!("swage-sign-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -725,6 +759,7 @@ async fn sign_in(
     material: &KeyMaterial,
     namespace: &str,
     payload: &[u8],
+    mut command: tokio::process::Command,
 ) -> Result<String, String> {
     let payload_path = scratch.join("payload");
     tokio::fs::write(&payload_path, payload)
@@ -744,14 +779,24 @@ async fn sign_in(
     };
     // The signing is the host's for exactly as long as the exchange is:
     // a signing abandoned by its timeout takes ssh-keygen with it.
-    let output = operator_command("ssh-keygen")
+    use std::os::unix::process::CommandExt;
+    command.as_std_mut().process_group(0);
+    let child = command
         .args(["-Y", "sign", "-n", namespace, "-f"])
         .arg(&key_path)
         .arg(&payload_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .map_err(|error| format!("ssh-keygen could not run on the host: {error}"))?;
+    let mut group =
+        crate::tool::shell::ShellProcessGroup::new(&child).map_err(|error| error.to_string())?;
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|error| format!("ssh-keygen did not finish: {error}"))?;
+    group.disarm();
     if !output.status.success() {
         return Err(format!(
             "the host could not sign with {}: {}",
@@ -789,6 +834,24 @@ pub async fn request_signature(
     })
     .await
     .map_err(std::io::Error::other)?
+}
+
+async fn worker_signature(request: &GitSignRequest) -> std::io::Result<GitSignResponse> {
+    #[cfg(target_os = "linux")]
+    if crate::operator_policy::git::worker_socket().exists() {
+        use swage_protocol::sandbox::git::{GitReply, GitRequest};
+        return match crate::operator_policy::git::worker_exchange(&GitRequest::Sign(
+            request.clone(),
+        ))
+        .await?
+        {
+            GitReply::Sign(response) => Ok(response),
+            GitReply::Credential(_) => Err(std::io::Error::other("unexpected Git broker reply")),
+        };
+    }
+    let socket = std::env::var_os(SOCKET_ENV)
+        .ok_or_else(|| std::io::Error::other("git signing socket is unavailable"))?;
+    request_signature(Path::new(&socket), request).await
 }
 
 /// Whether a command line is git calling its signing program: `ssh-keygen`'s
@@ -852,16 +915,11 @@ pub async fn run_signer(args: &[std::ffi::OsString]) -> std::io::Result<i32> {
     };
     let public_key = std::fs::read_to_string(&key_file)?;
     let payload = std::fs::read(&file)?;
-    let socket = std::env::var_os(SOCKET_ENV)
-        .ok_or_else(|| std::io::Error::other("git signing socket is unavailable"))?;
-    let response = request_signature(
-        Path::new(&socket),
-        &GitSignRequest::Ssh {
-            namespace,
-            public_key: public_key.trim().to_owned(),
-            payload: base64::engine::general_purpose::STANDARD.encode(&payload),
-        },
-    )
+    let response = worker_signature(&GitSignRequest::Ssh {
+        namespace,
+        public_key: public_key.trim().to_owned(),
+        payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+    })
     .await?;
     match response.signature {
         Some(signature) => {
@@ -897,15 +955,10 @@ async fn run_gpg_signer(args: &[std::ffi::OsString], text: &[String]) -> std::io
     };
     let mut payload = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin(), &mut payload)?;
-    let socket = std::env::var_os(SOCKET_ENV)
-        .ok_or_else(|| std::io::Error::other("git signing socket is unavailable"))?;
-    let response = request_signature(
-        Path::new(&socket),
-        &GitSignRequest::Openpgp {
-            key: key.clone(),
-            payload: base64::engine::general_purpose::STANDARD.encode(&payload),
-        },
-    )
+    let response = worker_signature(&GitSignRequest::Openpgp {
+        key: key.clone(),
+        payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+    })
     .await?;
     let Some(signature) = response.signature else {
         eprintln!(

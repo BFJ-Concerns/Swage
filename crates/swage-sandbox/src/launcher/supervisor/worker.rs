@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
@@ -177,6 +177,14 @@ pub async fn start_tool_unit<View: Send + 'static>(
         .mode(0o444)
         .open(directory.join("startup.json"))?;
     serde_json::to_writer(record, &startup).map_err(io::Error::other)?;
+    if let Some(settings) = &startup.git {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(directory.join("gitconfig"))?;
+        file.write_all(worker_git_config(settings)?.as_bytes())?;
+    }
     let listener = bind_worker_socket(&directory.join("worker.sock"), tool_uid, tool_gid)?;
     let mut bridges = BTreeMap::new();
     for bridge in startup.bridges {
@@ -217,6 +225,36 @@ pub async fn start_tool_unit<View: Send + 'static>(
         })
     })
     .await?
+}
+
+fn worker_git_config(config: &swage_protocol::sandbox::git::WorkerGitConfig) -> io::Result<String> {
+    let mut text = String::from(
+        "[credential]\n  helper = \n  helper = !/usr/bin/swage git-credential\n  useHttpPath = true\n",
+    );
+    text.push_str("[user]\n");
+    let mut option = |key: &str, value: Option<&str>| -> io::Result<()> {
+        if let Some(value) = value {
+            if value.contains(['\n', '\r', '\0']) {
+                return Err(io::Error::other("invalid worker Git setting"));
+            }
+            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+            text.push_str(&format!("  {key} = \"{value}\"\n"));
+        }
+        Ok(())
+    };
+    option("name", config.author_name.as_deref())?;
+    option("email", config.author_email.as_deref())?;
+    if let Some(signing) = &config.signing {
+        option("signingKey", signing.key.as_deref())?;
+        if !matches!(signing.format.as_str(), "ssh" | "openpgp") {
+            return Err(io::Error::other("unsupported worker Git signing format"));
+        }
+        text.push_str(&format!(
+            "[commit]\n  gpgSign = {}\n[tag]\n  gpgSign = {}\n[gpg]\n  format = {}\n             [gpg \"ssh\"]\n  program = /usr/bin/swage\n[gpg \"openpgp\"]\n  program = /usr/bin/swage\n",
+            signing.sign_commits, signing.sign_tags, signing.format,
+        ));
+    }
+    Ok(text)
 }
 
 fn bind_worker_socket(path: &Path, uid: u32, gid: u32) -> io::Result<UnixListener> {

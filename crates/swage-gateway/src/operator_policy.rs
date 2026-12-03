@@ -56,6 +56,8 @@ use swage_protocol::client::security_settings::SettingsScope;
 use crate::access_gate::operator::OperatorAuthority;
 
 mod database;
+#[cfg(target_os = "linux")]
+pub(crate) mod git;
 pub(crate) mod host_program;
 mod layers;
 
@@ -216,7 +218,7 @@ mod tests {
     use super::*;
     use crate::access_gate::operator::OperatorPairing;
 
-    fn fixture() -> (tempfile::TempDir, OperatorPairings, PathBuf, PathBuf) {
+    pub(super) fn fixture() -> (tempfile::TempDir, OperatorPairings, PathBuf, PathBuf) {
         let installation = tempfile::tempdir().unwrap();
         let root = installation.path().join("instance");
         std::fs::create_dir(&root).unwrap();
@@ -478,6 +480,7 @@ mod tests {
             authority_path: root,
             authority_context_id: Uuid::new_v4(),
             workspace_grant: Some(grant),
+            special_authority: None,
         };
         policy
             .database

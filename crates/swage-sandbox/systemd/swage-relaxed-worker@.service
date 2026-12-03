@@ -25,6 +25,8 @@ WorkingDirectory=/work
 BindReadOnlyPaths=/run/swage-launch/%i/worker.sock:/run/swage/worker.sock
 BindReadOnlyPaths=/run/swage-launch/%i/startup.json:/run/swage/startup.json
 BindReadOnlyPaths=-/run/swage-launch/%i/egress.sock:/run/swage/egress.sock
+BindReadOnlyPaths=-/run/swage-launch/%i/git.sock:/run/swage/git.sock
+BindReadOnlyPaths=-/run/swage-launch/%i/gitconfig:/home/tool/.gitconfig
 BindReadOnlyPaths=-/run/swage-launch/%i/package:/run/swage/plugin
 ExecStart=/usr/bin/env -i HOME=/home/tool PATH=/usr/bin:/bin /usr/bin/swage --leased-tool-worker
 StandardInput=null

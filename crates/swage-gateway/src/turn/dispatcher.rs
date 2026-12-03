@@ -817,6 +817,7 @@ pub(super) fn build_tool_placement(
         })
         .collect();
     Ok(PlacementRequest {
+        git: None,
         worker: PlacementWorker::Tool,
         working_directory: paths.directory,
         grants,
@@ -1592,12 +1593,16 @@ pub(crate) async fn build_gateway_dispatcher(
             &agent_config.agent_id,
         )
     });
-    let credentials = crate::git_credential::CredentialServer::start(
-        state.storage.clone(),
-        session_id,
-        turn_id,
-        Some(agent_config.working_directory.clone()),
-    )?;
+    let credentials = if state.operator_policy.is_some() {
+        None
+    } else {
+        Some(crate::git_credential::CredentialServer::start(
+            state.storage.clone(),
+            session_id,
+            turn_id,
+            Some(agent_config.working_directory.clone()),
+        )?)
+    };
     // The turn's sandbox, and the policy its commands run under: derived
     // from the record here and again whenever the record's grants change,
     // so each tool call runs under the policy a turn starting at that call
@@ -1616,7 +1621,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 active_workspace_attachment_id,
                 session_id,
                 turn_id,
-                credentials: Arc::clone(&credentials),
+                credentials: credentials.clone(),
             },
             egress.clone(),
         ))
@@ -1770,7 +1775,7 @@ struct DispatcherEnvironment {
     process_placement: Arc<crate::plugin::process::ProcessPlacement>,
     inner_strategy: Option<Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>>,
     python_boundary: crate::tool_executor::PythonBoundary,
-    credentials: Arc<crate::git_credential::CredentialServer>,
+    credentials: Option<Arc<crate::git_credential::CredentialServer>>,
     python_egress: Option<swage_sandbox::EgressSetup>,
 }
 
@@ -1866,7 +1871,7 @@ impl DispatcherEnvironment {
             boundary: self.python_boundary.clone(),
             egress: self.python_egress.clone(),
             dispatcher: Arc::new(nested_dispatcher),
-            credentials: Arc::clone(&self.credentials),
+            credentials: self.credentials.clone(),
         };
 
         let session_dispatcher = Arc::new(
@@ -2820,7 +2825,7 @@ mod tests {
             active_workspace_attachment_id: None,
             session_id: None,
             turn_id: None,
-            credentials,
+            credentials: Some(credentials),
         }
     }
 

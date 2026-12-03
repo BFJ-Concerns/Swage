@@ -220,6 +220,7 @@ pub(super) async fn reauthorise_named_child_placement(
         authority_path: authority.path,
         authority_context_id,
         workspace_grant: authority.workspace_grant,
+        special_authority: authority.special_authority,
     }))
 }
 
@@ -1355,7 +1356,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                         path: self
                             .state
                             .worktree_host
-                            .provision(owner_id, 0, &repo.path)
+                            .provision_worker(owner_id, 0, topic_id, &repo)
                             .await
                             .map_err(AgentError::InvalidConfig)?
                             .path,
@@ -1363,6 +1364,15 @@ impl DelegationHandler for GatewayDelegationHandler {
                         authority_path: repo.authority_path,
                         authority_context_id: repo.authority_context_id,
                         workspace_grant: repo.workspace_grant,
+                        #[cfg(target_os = "linux")]
+                        special_authority: self.state.operator_policy.as_ref().map(|_| {
+                            super::WorkerDirectoryAuthority::Worktree {
+                                owner: owner_id,
+                                seq: 0,
+                            }
+                        }),
+                        #[cfg(not(target_os = "linux"))]
+                        special_authority: None,
                     })
                 }
             }
