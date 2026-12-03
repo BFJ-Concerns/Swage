@@ -173,9 +173,26 @@ pub enum ServerEvent {
     QueuedMessageSent {
         session_id: Uuid,
         queued_id: Uuid,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        client_id: Option<Uuid>,
         message: super::conversation::MessageView,
+    },
+    /// The saved request and its turn state. The view adopts it when the
+    /// turn ends or when inbound hooks rewrite a queued request. Match by
+    /// the originating client ID if present, or by the saved message ID.
+    RequestRecorded {
+        session_id: Uuid,
+        message: super::conversation::MessageView,
+    },
+    /// Messages the conversation no longer holds — queued input an inbound
+    /// hook vetoed, which is not kept — so the views showing them drop them.
+    MessagesRemoved {
+        session_id: Uuid,
+        message_ids: Vec<Uuid>,
+    },
+    /// The gateway assigned a turn to this submitted request.
+    TurnStarted {
+        turn_id: Uuid,
+        thread_id: Uuid,
+        client_id: Uuid,
     },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.
@@ -300,10 +317,23 @@ pub enum ServerEvent {
     WorkflowRunCompleted {
         event: super::workflow::WorkflowRunCompletedEvent,
     },
-    /// An error occurred during or before turn processing.
+    /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
-    /// A pending turn was successfully cancelled.
-    Cancelled {},
+    /// The identified turn ended on this error. Its recorded requests name
+    /// the same turn, including requests announced after a view reconnects.
+    TurnFailed {
+        turn_id: Uuid,
+        code: String,
+        message: String,
+    },
+    /// The identified turn was interrupted.
+    TurnInterrupted {
+        turn_id: Uuid,
+        code: String,
+        message: String,
+    },
+    /// The identified turn was cancelled.
+    Cancelled { turn_id: Uuid },
     /// The server is shutting down. Clients should clean up and disconnect.
     ///
     /// Always delivered regardless of subscription state — a client that

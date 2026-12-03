@@ -112,11 +112,10 @@ async fn start_ptc_test_server_with_permissions(
     // Create the PythonExecuteTool with access to sub-tools and storage.
     let runtime =
         swage_python::PythonWorkerRuntime::new(swage_config::model::PythonExecuteToolConfig {
-            require_sandbox: false,
             ..swage_config::model::PythonExecuteToolConfig::default()
         })
         .expect("Python worker runtime must be available for PTC integration tests");
-    let pool = swage_python::WorkerPool::new(Arc::new(runtime))
+    let pool = swage_python::WorkerPool::new(Arc::new(runtime), true)
         .expect("worker pool should initialise for PTC integration tests");
     let ptc_tool = swage_gateway::tool::python_execute::PythonExecuteTool::new(
         Arc::clone(pool.runtime()),
@@ -140,7 +139,6 @@ async fn start_ptc_test_server_with_permissions(
         .map(|tool_name| swage_config::model::RequireApprovalEntry::Simple(tool_name.to_owned()))
         .collect();
     config.sandbox.enabled = false;
-    config.tools.python_execute.require_sandbox = false;
     config.tools.permissions.deny = deny;
 
     let default_topic = storage

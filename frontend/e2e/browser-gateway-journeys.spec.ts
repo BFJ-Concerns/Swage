@@ -445,6 +445,8 @@ test("branches from a running request without inheriting its activity", async ({
   const branchRecord = await (await page.request.get(`/api/threads/${branch}`)).json();
   const rootRequest = rootRecord.messages.find((message: { role: string }) => message.role === "user");
   const branchRequest = branchRecord.messages.find((message: { role: string }) => message.role === "user");
+  expect(rootRequest.turn_id).toEqual(expect.any(String));
+  expect(branchRequest.turn_id).toBeUndefined();
   expect(rootRequest.client_id).toEqual(expect.any(String));
   expect(branchRequest.client_id).toBe(rootRequest.client_id);
   expect(branchRequest.id).not.toBe(rootRequest.id);

@@ -269,6 +269,11 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .expect("list queue");
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
+    assert!(!queued[0].attended, "REST attendance must survive queuing");
+    assert!(
+        queued[0].unattended_only,
+        "REST inputs cannot join an attended turn"
+    );
 }
 
 #[tokio::test]
@@ -756,11 +761,7 @@ async fn cancel_conversation_turn_stops_the_running_turn_without_a_socket() {
     );
     let session_id = Uuid::new_v4();
     let token = tokio_util::sync::CancellationToken::new();
-    state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, token.clone());
+    state.occupy_session(session_id, token.clone()).await;
 
     let resp = build_router(state)
         .oneshot(

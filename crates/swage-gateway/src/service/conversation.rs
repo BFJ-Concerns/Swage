@@ -28,11 +28,11 @@ const BRANCH_PREVIEW_CHARS: usize = 80;
 /// It needs no agent-definition row, so selector validation always admits it.
 const DEFAULT_AGENT_ID: &str = "gateway";
 
-/// The wire view of a stored message: every field the record holds, the
-/// attachments parsed against the contract (a value outside it is refused as
-/// corruption), the turn state and tool calls the caller resolved. Every
-/// projection and every live announcement maps through here, so the view a
-/// client receives live is byte-for-byte the view it would load.
+/// Conversation reads and live announcements use the same wire projection.
+/// A transcript-only row keeps its recorded role and author. Replay eligibility
+/// belongs to the model history rebuild and stays off the wire.
+/// Attachments are parsed against the wire contract. The caller resolves the
+/// turn state and tool calls.
 pub(crate) fn message_view(
     message: swage_storage::model::Message,
     turn_state: Option<WireTurnState>,
@@ -63,11 +63,25 @@ pub(crate) async fn recorded_message_view(
     let Some(turn_id) = message.turn_id else {
         return message_view(message, None, Vec::new());
     };
-    let turns = storage.get_turn(turn_id).await?.into_iter().collect();
+    let turns = storage.get_turn(turn_id).await?;
     let messages = storage.list_messages_by_thread(message.thread_id).await?;
     TurnAccounts::load(storage, turns, &messages)
         .await?
         .view(message)
+}
+
+/// Project the rows of a settled turn together so its live ending and a
+/// conversation read place the explanation and tool calls on the same rows.
+pub(crate) async fn recorded_turn_message_views(
+    storage: &dyn Storage,
+    turn: swage_storage::Turn,
+    messages: Vec<swage_storage::Message>,
+) -> Result<Vec<MessageView>, GatewayError> {
+    let accounts = TurnAccounts::load(storage, std::iter::once(turn), &messages).await?;
+    messages
+        .into_iter()
+        .map(|message| accounts.view(message))
+        .collect()
 }
 
 /// The per-turn account a conversation view attaches to one message: the
@@ -89,7 +103,7 @@ struct TurnAccounts {
 impl TurnAccounts {
     async fn load(
         storage: &dyn swage_storage::Storage,
-        turns: Vec<swage_storage::model::Turn>,
+        turns: impl IntoIterator<Item = swage_storage::model::Turn>,
         messages: &[swage_storage::model::Message],
     ) -> Result<Self, GatewayError> {
         let mut accounts = Self::default();

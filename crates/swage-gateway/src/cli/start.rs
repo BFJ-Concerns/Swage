@@ -88,7 +88,7 @@ pub(super) async fn run_with_environment(
     // Step 2: Foreground mode — run the gateway inline, blocking until shutdown.
     if args.foreground {
         if let Some(environment) = environment {
-            return run_foreground_gateway(effective_port, effective_host.as_deref(), environment);
+            return run_foreground_gateway(args.port, args.host.as_deref(), environment);
         }
         crate::startup::run_gateway(effective_port, effective_host).await;
         return Ok(());
@@ -97,9 +97,13 @@ pub(super) async fn run_with_environment(
     // Step 3: Background mode — spawn a detached child process.
     let log_path = gateway_log_path(args.log_file.as_deref(), environment);
     let log_offset = std::fs::metadata(&log_path).map_or(0, |metadata| metadata.len());
+    // The child is given only the bind this command named; it reads the
+    // saved defaults itself (`install::with_saved_defaults`), so a restart
+    // that reads its command line back keeps an explicit bind and follows a
+    // default saved since.
     let mut child = spawn_background_gateway(
-        effective_port,
-        effective_host.as_deref(),
+        args.port,
+        args.host.as_deref(),
         args.log_file.as_deref(),
         environment,
     )?;
@@ -119,6 +123,17 @@ pub(super) async fn run_with_environment(
         "Detached output: {}",
         gateway_log_path(args.log_file.as_deref(), environment).display()
     );
+    // What the gateway found about this machine's sandbox, while it can
+    // still be acted on: the person starting it is the one to choose.
+    if let Some(notice) = GatewayClient::new(&address)
+        .host_sandbox()
+        .await
+        .ok()
+        .as_ref()
+        .and_then(crate::host_sandbox::notice)
+    {
+        eprintln!("{notice}");
+    }
     Ok(())
 }
 
@@ -287,9 +302,10 @@ pub(crate) fn gateway_log_path(
 
 /// Builds the argument list for spawning the binary in server mode.
 ///
-/// Always starts with `--server-mode gateway start`, followed by any provided
-/// overrides, so the spawned process reuses the same `StartArgs` parser as the
-/// foreground CLI path.
+/// Always starts with `--server-mode gateway start`, followed by the bind the
+/// person named, so the spawned process reuses the same `StartArgs` parser as
+/// the foreground CLI path. Saved defaults are never written here: the
+/// command line carries only what was explicit.
 ///
 /// This is a pure function — extracted so tests can verify the args without
 /// actually spawning a process.

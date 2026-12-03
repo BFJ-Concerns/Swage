@@ -13,9 +13,21 @@ CREATE TABLE turn_queue (
     delivery_targets TEXT NOT NULL DEFAULT '[]',
     schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
     attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
+    unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
     client_id   TEXT,
     requested_model TEXT,
     UNIQUE (session_id, seq)
+);
+
+-- message_id remains the request's identity after a veto deletes its message.
+CREATE TABLE turn_input_accounts (
+    message_id     TEXT PRIMARY KEY NOT NULL,
+    batch_turn_id  TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,
+    source         TEXT NOT NULL,
+    turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused')),
+    UNIQUE (batch_turn_id, seq)
 );
 
 CREATE TABLE turn_queue_channel_messages (
@@ -205,6 +217,7 @@ CREATE TABLE turns (
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    client_id          TEXT,
     cost_microcents INTEGER,
     structured_output TEXT,
     parent_turn_id TEXT,
@@ -305,6 +318,7 @@ CREATE TABLE messages (
     -- than typed or addressed to it. The history rebuild frames delivered
     -- rows for the model; views show the content as stored either way.
     delivered    INTEGER NOT NULL DEFAULT 0,
+    transcript_only INTEGER NOT NULL DEFAULT 0 CHECK (transcript_only IN (0, 1)),
     content      TEXT    NOT NULL,
     -- Content parts submitted beside the text, as a JSON array of the
     -- client wire's tagged attachment values; '[]' for text-only rows.
@@ -761,7 +775,6 @@ CREATE TABLE attachments (
     mime_type         TEXT NOT NULL,
     content_bytes     BLOB NOT NULL,
     byte_count        INTEGER NOT NULL,
-    ingested_markdown TEXT,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -829,20 +842,6 @@ CREATE UNIQUE INDEX idx_workspace_attachments_one_default_per_topic
 
 CREATE INDEX idx_sessions_active_workspace_attachment_id
         ON sessions(active_workspace_attachment_id);
-
-CREATE TRIGGER trg_messages_role_valid_insert
-        BEFORE INSERT ON messages
-        WHEN NEW.role NOT IN ('system', 'user', 'assistant', 'tool')
-    BEGIN
-        SELECT RAISE(ABORT, 'messages.role must be one of system, user, assistant, tool');
-    END;
-
-CREATE TRIGGER trg_messages_role_valid_update
-        BEFORE UPDATE OF role ON messages
-        WHEN NEW.role NOT IN ('system', 'user', 'assistant', 'tool')
-    BEGIN
-        SELECT RAISE(ABORT, 'messages.role must be one of system, user, assistant, tool');
-    END;
 
 CREATE TABLE source_observations (
     id                TEXT NOT NULL PRIMARY KEY,

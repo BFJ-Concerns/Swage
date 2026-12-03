@@ -18,7 +18,6 @@ export function emptySettings(): SettingsResponse {
         max_workers: 1,
         runtime_policy: "bundled_then_system",
         runtime_path: null,
-        require_sandbox: true,
       },
       max_output_bytes: 100_000,
       search: null,

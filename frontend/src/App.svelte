@@ -160,7 +160,9 @@
     )) {
       // Settle the live controls immediately. A second read includes the
       // recorded ending and retires any read that began while it was running.
-      const turnId = event.type === "turn_complete" || event.type === "output_schema_failed" ? event.turn_id : undefined;
+      const turnId = event.type === "turn_complete" || event.type === "output_schema_failed" ||
+        event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted"
+        ? event.turn_id : undefined;
       const active = conversationStore.activeConversation;
       recovery.ending = {
         accepts: (record) => recordedEnding(record.messages, turnId),

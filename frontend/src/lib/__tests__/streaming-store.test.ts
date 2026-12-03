@@ -95,6 +95,7 @@ describe("reconnect reconciliation", () => {
     } });
     store.startTurn("Request before the socket dropped");
     const generation = store.activeTurnGeneration;
+    store.handleServerEvent({ type: "context_assembled", turn_id: "recovered-turn", report: {} as never });
     store.handleServerEvent({ type: "token", content: "partial" });
     store.reconcileAfterReconnect(generation);
     expect(store.isStreaming).toBe(false);
@@ -120,6 +121,7 @@ describe("reconnect reconciliation", () => {
 
     store.startTurn("Continue the recovered turn");
     const recoveredTurnGeneration = store.activeTurnGeneration;
+    store.handleServerEvent({ type: "context_assembled", turn_id: "recovered-turn", report: {} as never });
     store.handleServerEvent({ type: "token", content: "live content" });
 
     store.reconcileAfterReconnect(recoveredTurnGeneration);
@@ -134,7 +136,9 @@ describe("reconnect reconciliation", () => {
       timestamp: "2026-10-04T19:00:00Z", turn_state: "completed", turn_id: "previous",
     }];
     const appendOptimisticUserMessage = vi.fn();
+    const connection = createMockConnectionStore();
     const store = createStreamingStore({
+      connectionStore: connection,
       conversationStore: {
         get activeConversation() { return { id: "conv-1", messages }; },
         appendOptimisticUserMessage,
@@ -248,6 +252,7 @@ describe("startTurn", () => {
     const store = createStreamingStore({ conversationStore: conv, connectionStore: conn });
 
     store.startTurn("first");
+    store.handleServerEvent({ type: "turn_started", turn_id: "t-1", thread_id: "root-1", client_id: conn.sendMessage.mock.lastCall![5] });
     store.handleServerEvent({ type: "token", content: "streaming…" });
     const liveGeneration = store.activeTurnGeneration;
 
@@ -386,12 +391,48 @@ describe("startTurn", () => {
     );
   });
 
+  it("routes a replayed direct turn to its branch from a fresh store", () => {
+    const conv = createMockConversationStore();
+    const store = createStreamingStore({ conversationStore: conv });
+    const start: ServerEvent = {
+      type: "turn_started", turn_id: "branch-turn", thread_id: "branch-1", client_id: "earlier-send",
+    };
+
+    store.handleServerEvent(start);
+    expect(store.streamFor!("test-conversation").threadId).toBe("branch-1");
+    expect(store.isStreaming).toBe(true);
+    store.handleServerEvent({ type: "token", content: "Branch reply" });
+    store.handleServerEvent(start);
+    store.handleServerEvent({ type: "turn_complete", turn_id: "branch-turn" });
+
+    expect(conv.appendAssistantMessage).toHaveBeenCalledWith(expect.objectContaining({
+      turn_id: "branch-turn", thread_id: "branch-1", content: "Branch reply",
+    }), "test-conversation");
+  });
+
+  it("keeps a newly created conversation's stream on its root while its transcript loads", () => {
+    const conversation = createMockConversationStore();
+    const connection = createMockConnectionStore();
+    const store = createStreamingStore({ conversationStore: conversation, connectionStore: connection });
+    store.startTurn("First message");
+    store.handleServerEvent({
+      type: "turn_started", turn_id: "first-turn", thread_id: "server-root",
+      client_id: connection.sendMessage.mock.lastCall![5],
+    });
+    store.handleServerEvent({ type: "token", content: "First reply" });
+    const stream = store.streamFor!("test-conversation");
+    expect(stream.threadId).toBeNull();
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.streamedContent).toBe("First reply");
+  });
+
   it("delivers a reply to the thread its turn was sent on, not the thread now in view", () => {
     const conv = { ...createMockConversationStore(), activeThreadId: "branch-1" as string | null };
     const conn = createMockConnectionStore();
     const store = createStreamingStore({ conversationStore: conv, connectionStore: conn });
 
     store.startTurn("On the branch");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-b", thread_id: "branch-1", client_id: conn.sendMessage.mock.lastCall![5] });
     // The person switches back to the root while the turn runs.
     conv.activeThreadId = null;
     store.handleServerEvent({ type: "token", content: "reply" });
@@ -516,10 +557,12 @@ describe("turn_complete", () => {
     });
 
     store.startTurn("Question for A");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-a", thread_id: "main-a", client_id: connection.sendMessage.mock.lastCall![5] });
     store.handleServerEvent({ type: "token", content: "A first" }, "conv-a");
 
     activeConversation = { id: "conv-b", messages: [] };
     store.startTurn("Question for B");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-b", thread_id: "main-b", client_id: connection.sendMessage.mock.lastCall![5] });
     store.handleServerEvent({ type: "token", content: "B reply" }, "conv-b");
 
     expect(store.streamFor?.("conv-a").isStreaming).toBe(true);
@@ -840,7 +883,7 @@ describe("cancelled events", () => {
     store.startTurn("question");
     store.handleServerEvent({ type: "token", content: "partial" });
 
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(store.isStreaming).toBe(false);
   });
@@ -848,7 +891,7 @@ describe("cancelled events", () => {
   it("does not set turnError on cancel", () => {
     const store = createStreamingStore();
     store.startTurn("question");
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(store.turnError).toBeNull();
   });
@@ -859,7 +902,7 @@ describe("cancelled events", () => {
 
     store.startTurn("question");
     store.handleServerEvent({ type: "token", content: "begun answer" });
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     const assistantMessages = conv
       .getMessages()
@@ -874,7 +917,7 @@ describe("cancelled events", () => {
     const store = createStreamingStore({ conversationStore: conv });
 
     store.startTurn("question");
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     const assistantMessages = conv
       .getMessages()
@@ -1178,7 +1221,7 @@ describe("cancelled preserves activeToolCalls", () => {
       tool: "read_file",
       arguments: {},
     });
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(store.activeToolCalls).toHaveLength(1);
     expect(store.activeToolCalls[0].call_id).toBe("c1");
@@ -1298,10 +1341,11 @@ describe("output_schema_failed events", () => {
     });
   });
 
-  it("keeps the tool calls beside the failed reply", () => {
+  it("keeps the schema failure and tool calls on the reply after the next send", () => {
     const conv = createMockConversationStore();
     const store = createStreamingStore({ conversationStore: conv });
 
+    const failureMessage = "Structured output validation failed after 2 attempts: no JSON found in response";
     store.startTurn("question");
     store.handleServerEvent({ type: "token", content: "partial" });
     store.handleServerEvent({ type: "tool_start", call_id: "echo-1", tool: "echo", arguments: {} });
@@ -1310,11 +1354,15 @@ describe("output_schema_failed events", () => {
       status: "success", result: "echoed", duration_ms: 1, truncated: false,
     });
     store.handleServerEvent({
-      type: "output_schema_failed", failure_message: "Structured output validation failed after 3 attempts: /answer: is required",
+      type: "output_schema_failed", failure_message: failureMessage,
       turn_id: "t-1",
       attempts: 2,
-      errors: [{ path: "", message: "response was not valid JSON" }],
+      errors: [{ path: "", message: "no JSON found in response" }],
     });
+
+    expect(store.activeToolCalls).toEqual([]);
+    store.startTurn("next question");
+    expect(store.turnError).toBeNull();
 
     const assistantMessages = conv
       .getMessages()
@@ -1324,9 +1372,9 @@ describe("output_schema_failed events", () => {
       turn_id: "t-1",
       turn_state: "failed",
       content: "partial",
+      failure_message: failureMessage,
       tool_calls: [{ call_id: "echo-1", status: "success", result: "echoed" }],
     });
-    expect(store.activeToolCalls).toEqual([]);
   });
 });
 
@@ -1647,6 +1695,7 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
     expect(settleUnansweredRequest).toHaveBeenCalledWith({
       turn_state: "failed",
       tool_calls: [],
+      client_id: expect.any(String),
       failure_message: "Not connected",
       thread_id: null,
     }, "test-conversation");
@@ -1701,7 +1750,7 @@ describe("opened delegated view settlement", () => {
 });
 
 describe("approval card", () => {
-  const question = (approval_id: string, tool: string): ServerEvent => ({
+  const question = (approval_id: string, tool: string): Extract<ServerEvent, { type: "approval_required" }> => ({
     type: "approval_required", approval_id, turn_id: "turn", agent_id: "gateway",
     subject: { kind: "tool_call", tool }, offered: ["once"], tool_name: tool,
     prompt: `Approval required to execute tool: ${tool}`, timeout_policy: "reject",
@@ -1718,7 +1767,7 @@ describe("approval card", () => {
     expect(store.pendingApproval).toBeNull();
   });
 
-  const actionQuestion = (approval_id: string, message_id: string): ServerEvent => ({
+  const actionQuestion = (approval_id: string, message_id: string): Extract<ServerEvent, { type: "approval_required" }> => ({
     type: "approval_required", approval_id,
     reply_action: { invocation_id: `${approval_id}-action`, message_id },
     agent_id: "gateway", subject: { kind: "location", path: "/outside", access: "write" },
@@ -1741,8 +1790,9 @@ describe("approval card", () => {
     const store = createStreamingStore();
     store.handleServerEvent(actionQuestion("notes", "reply"));
     store.handleServerEvent(question("turn-question", "shell"));
-    store.handleServerEvent({ type: "cancelled" });
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn" });
     expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.turnAwaitingAnswer).toBe(false);
   });
 
   it("holds the running turn only for its own question", () => {
@@ -1758,9 +1808,10 @@ describe("approval card", () => {
   });
 
   it.each([
-    ["a reply action's question leaves", actionQuestion("notes", "reply"), true],
-    ["the turn's own question confirms", question("turn-question", "shell"), false],
-  ])("%s a send unconfirmed", (_, asked, unconfirmed) => {
+    ["a reply action's question leaves the send unconfirmed", actionQuestion("notes", "reply"), false],
+    ["an unrelated turn question leaves the send unconfirmed", question("other-question", "shell"), false],
+    ["a turn receipt confirms the send while its question waits", question("turn-question", "shell"), true],
+  ])("%s", (_, asked, received) => {
     const messages: MessageView[] = [{
       role: "assistant", content: "Earlier reply", timestamp: "2026-12-02T08:00:00Z",
       turn_state: "completed", turn_id: "earlier-turn",
@@ -1772,10 +1823,19 @@ describe("approval card", () => {
     } });
     store.startTurn("A request the socket may have lost");
     const generation = store.activeTurnGeneration;
+    if (received) {
+      store.handleServerEvent({
+        type: "turn_started", turn_id: "turn", thread_id: "root",
+        client_id: appendOptimisticUserMessage.mock.calls[0][0].client_id,
+      }, "conv-1");
+    }
     store.handleServerEvent(asked, "conv-1");
     store.reconcileAfterReconnect(generation, "conv-1", messages, [], true);
     const flagged = appendOptimisticUserMessage.mock.calls.some(([message]) => Boolean(message.failure_message));
-    expect(flagged).toBe(unconfirmed);
+    expect(flagged).toBe(!received);
+    if (received || ("reply_action" in asked)) {
+      expect(store.pendingApproval?.approval_id).toBe(asked.approval_id);
+    }
   });
 
   it("replaces the questions shown with the gateway's offer when a connection opens", () => {

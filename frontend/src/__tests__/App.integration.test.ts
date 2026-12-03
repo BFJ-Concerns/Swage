@@ -102,6 +102,19 @@ const websocketHarness = vi.hoisted(() => {
         : clients[0]
       )?.fireEvent(event);
     },
+    acknowledgeTurn(turnId: string, conversationId?: string) {
+      const client = conversationId ? clientsByConversation.get(conversationId) : clients[0];
+      const sent = client?.send.mock.calls.findLast(([event]) => event.type === "send_message")?.[0];
+      if (sent?.type !== "send_message" || !sent.client_id) {
+        throw new Error("No client request to acknowledge");
+      }
+      client?.fireEvent({
+        type: "turn_started",
+        client_id: sent.client_id,
+        turn_id: turnId,
+        thread_id: sent.thread_id ?? "root-thread",
+      });
+    },
     fireStatus(status: ConnectionStatus, conversationId?: string) {
       (conversationId
         ? clientsByConversation.get(conversationId)
@@ -234,7 +247,6 @@ function makeSettings(
         max_workers: 1,
         runtime_policy: "bundled_then_system",
         runtime_path: null,
-        require_sandbox: true,
       },
       max_output_bytes: 100_000,
       search: null,
@@ -1759,6 +1771,7 @@ describe("App", () => {
     );
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
+    websocketHarness.acknowledgeTurn("turn-123");
     websocketHarness.fireEvent({ type: "token", content: "Streamed " });
     websocketHarness.fireEvent({ type: "token", content: "reply." });
     await settleUi();
@@ -1824,6 +1837,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("turn-a", "conv-a");
     websocketHarness.fireEvent({ type: "token", content: "Reply for A" });
     await settleUi();
 
@@ -1873,6 +1887,7 @@ describe("App", () => {
     });
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
+    websocketHarness.acknowledgeTurn("turn-b", "conv-b");
     websocketHarness.fireEvent(
       { type: "token", content: "Reply for B" },
       "conv-b",
@@ -2193,11 +2208,12 @@ describe("App", () => {
 
   it.each([
     { state: "completed", event: { type: "turn_complete", turn_id: "turn-1" } },
-    { state: "cancelled", event: { type: "cancelled" } },
-    { state: "failed", event: { type: "error", code: "agent_error", message: "Provider failed" } },
+    { state: "cancelled", event: { type: "cancelled", turn_id: "turn-1" } },
+    { state: "failed", event: { type: "turn_failed", turn_id: "turn-1", code: "agent_error", message: "Provider failed" } },
   ] as const)("recovers the recorded $state turn after a socket misses part of it", async ({ state, event }) => {
     await openForReconnect();
     const clientId = submitReconnectMessage(recoveredRequest.content);
+    websocketHarness.acknowledgeTurn("turn-1");
     websocketHarness.fireEvent({ type: "token", content: "Visible before disconnect" });
 
     const processing = Promise.withResolvers<ConversationDetail>();
@@ -2246,7 +2262,7 @@ describe("App", () => {
   };
   const branchDetail = {
     id: branchThread, session_id: reconnectId, agent_id: "gateway", state: "idle",
-    messages: [{ ...recoveredRequest, content: "Branch history", thread_id: branchThread, turn_state: "completed" as const }],
+    messages: [{ ...recoveredRequest, id: "branch-request", content: "Branch history", thread_id: branchThread, turn_state: "completed" as const }],
   };
 
   async function switchReconnectThread(threadId: string, expected: string) {
@@ -2286,6 +2302,7 @@ describe("App", () => {
     vi.mocked(conversationsApi.getThread).mockResolvedValue(branchDetail);
     await openForReconnect();
     const clientId = submitReconnectMessage(recoveredRequest.content);
+    websocketHarness.acknowledgeTurn("turn-1");
     websocketHarness.fireEvent({ type: "token", content: "Root fragment" });
     await switchReconnectThread(branchThread, "Branch history");
 
@@ -2320,6 +2337,7 @@ describe("App", () => {
   it("recovers an older turn when the replacement socket first announces its queued successor", async () => {
     await openForReconnect();
     const clientId = submitReconnectMessage(recoveredRequest.content);
+    websocketHarness.acknowledgeTurn("turn-1");
     websocketHarness.fireEvent({ type: "token", content: "Older reply fragment" });
 
     const processing = Promise.withResolvers<ConversationDetail>();
@@ -2356,6 +2374,7 @@ describe("App", () => {
     try {
       await openForReconnect();
       const clientId = submitReconnectMessage(recoveredRequest.content);
+      websocketHarness.acknowledgeTurn("turn-1");
       websocketHarness.fireEvent({ type: "token", content: "Only the visible part" });
       vi.mocked(conversationsApi.getConversation).mockRejectedValue(new Error("Connection interrupted"));
       reconnectConversation();
@@ -2440,6 +2459,7 @@ describe("App", () => {
         },
       ],
     });
+    websocketHarness.acknowledgeTurn(turnId);
     websocketHarness.fireEvent({ type: "token", content: "First half. " });
     await settleUi();
     expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("First half.");
@@ -2505,6 +2525,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("older-turn");
     websocketHarness.fireEvent({
       type: "token",
       content: "Older live content",
@@ -2527,6 +2548,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("newer-turn");
     websocketHarness.fireEvent({ type: "token", content: "New live content" });
     await settleUi();
 
@@ -2629,6 +2651,7 @@ describe("App", () => {
       content: "Send with the newly saved model",
       selected_model_id: "local/new-model",
     });
+    websocketHarness.acknowledgeTurn("first-model-turn");
     websocketHarness.fireEvent({
       type: "turn_complete",
       turn_id: "first-model-turn",

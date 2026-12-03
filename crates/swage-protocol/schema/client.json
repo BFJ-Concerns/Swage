@@ -2628,6 +2628,57 @@
         }
       ]
     },
+    "HostSandboxProblem": {
+      "description": "Why this machine cannot run the per-turn sandbox.",
+      "oneOf": [
+        {
+          "const": "missing",
+          "description": "Bubblewrap is not on the gateway's `PATH`.",
+          "type": "string"
+        },
+        {
+          "const": "cannot_start",
+          "description": "Bubblewrap is installed but cannot start a sandbox here, as when the\nkernel refuses it the namespaces it needs.",
+          "type": "string"
+        }
+      ]
+    },
+    "HostSandboxResponse": {
+      "description": "Whether turns on this install can run in the sandbox, as the gateway\nfound when it started, and whether the install asks for it. A machine\nthat cannot sandbox leaves two ways out: make bubblewrap work and restart\nthe gateway, or turn the sandbox off for the install, a recorded\nrelaxation. Until one is taken, an attended turn asks before it runs\nwithout isolation, and an approval lets the session's later attended\nturns whose sandbox cannot start run so without asking; an unattended or\ndelegated turn fails —\nunless `allow_degraded_execution` lets turns run so without asking. A\ntopic or agent may set either differently for itself.",
+      "properties": {
+        "allow_degraded_execution": {
+          "description": "Whether the install's configuration lets a turn whose sandbox cannot\nstart run without it, without asking anyone\n(`sandbox.allow_degraded_execution`).",
+          "type": "boolean"
+        },
+        "detail": {
+          "description": "Bubblewrap's or the system's own account of the problem.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostSandboxProblem"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What stops the sandbox here; absent where it starts."
+        },
+        "sandbox_enabled": {
+          "description": "Whether the install's own settings run turns in the sandbox. A topic\nor an agent may still turn it off for itself.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sandbox_enabled",
+        "allow_degraded_execution"
+      ],
+      "type": "object"
+    },
     "InstallPluginRequest": {
       "description": "Install a plugin package from a directory on the gateway's host. A\npackage already installed under its name becomes a new revision.",
       "properties": {
@@ -4730,9 +4781,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "require_sandbox": {
-          "type": "boolean"
-        },
         "runtime_path": {
           "type": [
             "string",
@@ -4765,8 +4813,7 @@
         "idle_ttl_secs",
         "warm_target",
         "max_workers",
-        "runtime_policy",
-        "require_sandbox"
+        "runtime_policy"
       ],
       "type": "object"
     },
@@ -6822,13 +6869,6 @@
         {
           "description": "A queued input has become a recorded message. Its queue id and\noriginating client id let the view replace either pending copy.",
           "properties": {
-            "client_id": {
-              "format": "uuid",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "message": {
               "$ref": "#/$defs/MessageView"
             },
@@ -6850,6 +6890,82 @@
             "session_id",
             "queued_id",
             "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The saved request and its turn state. The view adopts it when the\nturn ends or when inbound hooks rewrite a queued request. Match by\nthe originating client ID if present, or by the saved message ID.",
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageView"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "request_recorded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+          "properties": {
+            "message_ids": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "messages_removed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "message_ids"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway assigned a turn to this submitted request.",
+          "properties": {
+            "client_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "thread_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "thread_id",
+            "client_id"
           ],
           "type": "object"
         },
@@ -7254,7 +7370,7 @@
           "type": "object"
         },
         {
-          "description": "An error occurred during or before turn processing.",
+          "description": "A request or connection error. Carries no turn settlement.",
           "properties": {
             "code": {
               "type": "string"
@@ -7275,15 +7391,72 @@
           "type": "object"
         },
         {
-          "description": "A pending turn was successfully cancelled.",
+          "description": "The identified turn ended on this error. Its recorded requests name\nthe same turn, including requests announced after a view reconnects.",
           "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The identified turn was interrupted.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_interrupted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The identified turn was cancelled.",
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
             "type": {
               "const": "cancelled",
               "type": "string"
             }
           },
           "required": [
-            "type"
+            "type",
+            "turn_id"
           ],
           "type": "object"
         },
@@ -12856,6 +13029,9 @@
     "effort_capability": {
       "$ref": "#/$defs/EffortCapability"
     },
+    "host_sandbox": {
+      "$ref": "#/$defs/HostSandboxResponse"
+    },
     "install_plugin_request": {
       "$ref": "#/$defs/InstallPluginRequest"
     },
@@ -13218,6 +13394,7 @@
     "security_settings",
     "remembered_answers",
     "access_status",
+    "host_sandbox",
     "pairing_code",
     "pair_client_request",
     "pair_client_response",

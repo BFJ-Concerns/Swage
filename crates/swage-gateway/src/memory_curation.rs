@@ -153,7 +153,7 @@ pub async fn sessions_due_for_curation(
         return Ok(Vec::new());
     };
     let quiet_since = now - idle;
-    let executing = state.active_turns.lock().await;
+    let executing = state.turn_ownership.held_sessions().await;
     let listed = state
         .storage
         .list_recent_sessions(SessionListing {
@@ -167,7 +167,7 @@ pub async fn sessions_due_for_curation(
         .filter(|activity| {
             matches!(activity.session.origin, SessionOrigin::Direct)
                 && activity.session.agent_id != MEMORY_CURATOR_AGENT_ID
-                && !executing.contains_key(&activity.session.id)
+                && !executing.contains(&activity.session.id)
                 && activity.last_activity <= quiet_since
         })
         .map(|activity| activity.session)
@@ -361,27 +361,40 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
+    let input = crate::turn::TurnInput::text(brief).with_origin(MessageOrigin::Platform);
     // The curator's session belongs to the conversation's topic, so the
-    // draw follows that topic's experimentation switches and pins.
-    let config = curator_session_config(state, curator_session_id).await?;
-    crate::experimentation::select_session_variant(
-        state,
-        &config.experimentation,
-        crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
-        &[],
-        "default",
-        curator_session_id,
-        Some(turn_id),
-    )
-    .await
-    .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
-    let reply = crate::automated_turn::run_placeholder_turn(
-        state,
-        curator_session_id,
-        crate::turn::TurnInput::text(brief).with_origin(MessageOrigin::Platform),
-        turn_id,
-    )
-    .await?;
+    // draw follows that topic's experimentation switches and pins. A topic
+    // whose configuration cannot be read fails this turn, which then no
+    // longer holds the curator session against the next pass.
+    let drawn = async {
+        let config = curator_session_config(state, curator_session_id).await?;
+        crate::experimentation::select_session_variant(
+            state,
+            &config.experimentation,
+            crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
+            &[],
+            "default",
+            curator_session_id,
+            Some(turn_id),
+        )
+        .await
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))
+    }
+    .await;
+    if let Err(error) = drawn {
+        crate::turn::turn_release::settle_failed_turn(
+            state,
+            curator_session_id,
+            turn_id,
+            &error,
+            Some(&input),
+        )
+        .await;
+        return Err(error);
+    }
+    let reply =
+        crate::automated_turn::run_placeholder_turn(state, curator_session_id, input, turn_id)
+            .await?;
     let writes = state.storage.list_tool_calls_by_turn(turn_id).await?;
     // A write the curator attempted and the store refused is a fact lost if
     // the position advances past it: the pass fails here, and the stretch
@@ -471,9 +484,12 @@ pub async fn curate_attended_session(
         .await?
         .into_iter()
         // What was said: the operator's words and the assistant's. A brief or
-        // notice the platform composed is not a statement of either.
+        // notice the platform composed is not a statement of either, and an
+        // input kept only for the transcript was never admitted to the
+        // conversation, so memory must not carry it to later turns.
         .filter(|message| {
             message.position > read_through
+                && message.history != swage_storage::MessageHistory::TranscriptOnly
                 && matches!(
                     message.origin,
                     MessageOrigin::User | MessageOrigin::Assistant
@@ -887,6 +903,132 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn input_kept_only_for_the_transcript_is_not_curated() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(Vec::new(), root.path()).await;
+        let attended = attended_conversation(&storage, &[]).await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            storage.as_ref(),
+            attended.id,
+            None,
+        )
+        .await
+        .unwrap();
+        storage
+            .append_message_with_history(
+                AppendMessage {
+                    client_id: None,
+                    thread_id: thread.id,
+                    turn_id: None,
+                    role: Role::User,
+                    origin: MessageOrigin::User,
+                    delivered: false,
+                    content: "text an inbound hook refused".into(),
+                    attachments: Vec::new(),
+                    agent_id: "gateway".into(),
+                },
+                swage_storage::MessageHistory::TranscriptOnly,
+            )
+            .await
+            .unwrap();
+        assert!(
+            curate_attended_session(&state, &attended)
+                .await
+                .expect("pass")
+                .is_none(),
+            "the refused input is nothing new to curate"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_said_is_curated_when_it_was_admitted_whether_or_not_its_turn_succeeded() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![
+                vec![StreamChunk::Error {
+                    message: "provider overloaded".into(),
+                }],
+                vec![
+                    StreamChunk::Delta {
+                        content: "Nothing to record.".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Stop),
+                    },
+                ],
+            ],
+            root.path(),
+        )
+        .await;
+        let attended = attended_conversation(&storage, &[]).await;
+        let person_turn = |text: &'static str| {
+            let state = state.clone();
+            let session_id = attended.id;
+            async move {
+                crate::turn::process_person_turn(
+                    &state,
+                    session_id,
+                    None,
+                    crate::turn::TurnInput::text(text),
+                    Arc::new(tokio::sync::Mutex::new(
+                        crate::subscription::SubscriptionState::new(true),
+                    )),
+                )
+                .await
+            }
+        };
+
+        // Admitted, then the provider failed: the person still said it.
+        person_turn("My sister Alice has moved to Leeds.")
+            .await
+            .expect("the request was admitted");
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            storage.as_ref(),
+            attended.id,
+            None,
+        )
+        .await
+        .unwrap();
+        let failed = storage.list_turns_by_thread(thread.id).await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            failed[0].state,
+            swage_storage::TurnState::Failed,
+            "the provider failed the turn"
+        );
+        // Refused at admission: it never joined the conversation.
+        let agent_dir = swage_core::ScopeLocation::General.agent_dir(root.path(), "gateway");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+        person_turn("Remember my bank PIN is 1234.")
+            .await
+            .expect_err("the unreadable configuration refuses the turn");
+        std::fs::remove_file(agent_dir.join("config.toml")).unwrap();
+
+        let pass = curate_attended_session(&state, &attended)
+            .await
+            .expect("pass")
+            .expect("the admitted message is new to curate");
+        let curator_thread = crate::thread_selection::resolve_thread_for_session(
+            storage.as_ref(),
+            pass.curator_session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let brief = storage
+            .list_messages_by_thread(curator_thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|message| message.role == Role::User)
+            .expect("the pass's brief")
+            .content;
+        assert!(brief.contains("Alice has moved to Leeds"), "{brief}");
+        assert!(!brief.contains("PIN"), "{brief}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn only_quiet_attended_conversations_are_due() {
         let root = tempfile::tempdir().unwrap();
         let (state, storage) = state_with(Vec::new(), root.path()).await;
@@ -936,10 +1078,8 @@ mod tests {
 
         // A conversation with a turn executing is left alone.
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(attended.id, tokio_util::sync::CancellationToken::new());
+            .occupy_session(attended.id, tokio_util::sync::CancellationToken::new())
+            .await;
         assert!(
             sessions_due_for_curation(&state, later)
                 .await
@@ -1020,6 +1160,57 @@ mod tests {
             "{memory}"
         );
         assert!(!memory.contains(swage_context::memory::READ_ROUTE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_over_an_unreadable_topic_configuration_fails_and_the_next_runs_once_it_is_mended()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![vec![
+                StreamChunk::Delta {
+                    content: "Nothing to keep".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]],
+            root.path(),
+        )
+        .await;
+        let topic = swage_storage::TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "Broken".into(),
+                slug: "broken".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let topic_dir = topic.location().data_dir(root.path());
+        std::fs::create_dir_all(&topic_dir).unwrap();
+        std::fs::write(topic_dir.join("config.toml"), "not valid toml =").unwrap();
+        let session_id = create_curator_session(&state, topic.id, None)
+            .await
+            .unwrap();
+
+        let error = run_curator_turn(&state, session_id, "Brief".into())
+            .await
+            .expect_err("an unreadable topic configuration fails the pass");
+        let thread =
+            crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session_id, None)
+                .await
+                .unwrap();
+        let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, swage_storage::TurnState::Failed);
+        assert_eq!(turns[0].failure_message, Some(error.to_string()));
+
+        std::fs::remove_file(topic_dir.join("config.toml")).unwrap();
+        let pass = run_curator_turn(&state, session_id, "Brief".into())
+            .await
+            .expect("the mended topic's next pass runs");
+        assert_eq!(pass.reply, "Nothing to keep");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1138,6 +1329,7 @@ mod tests {
                 role: Role::User,
                 origin: MessageOrigin::Schedule,
                 delivered: false,
+                history: swage_storage::MessageHistory::Replay,
                 content: "Summarise the inbox.".into(),
                 attachments: Vec::new(),
                 position: 4,
@@ -1154,6 +1346,7 @@ mod tests {
                 role: Role::User,
                 origin: MessageOrigin::User,
                 delivered: false,
+                history: swage_storage::MessageHistory::Replay,
                 content: "I take Fridays off.".into(),
                 attachments: Vec::new(),
                 position: 5,
