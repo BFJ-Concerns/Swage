@@ -18,10 +18,10 @@ version: string, revision: number, provides: PluginProvides,
  */
 grants: Array<string>, secrets: Array<PluginSecret>,
 /**
- * The function this plugin is a variant of, when it declares one — a
- * slot's, as `slot.<slot>`, makes it a candidate at that step's draw.
+ * Shared function locations declared by this revision. Each location has
+ * its own session choice. An empty list denotes no shared functions.
  */
-variant_of?: string | null,
+variant_of: Array<string>,
 /**
  * The active revision's provenance.
  */

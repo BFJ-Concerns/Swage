@@ -1302,8 +1302,21 @@ graph under its `context` grant, and `succession-summariser`, which fills
 the succession step: it sends the step's request to the model under its
 `model` grant and answers the model's summary.
 
-A plugin that declares `variant_of = "slot.<slot>"` is a candidate for that
-step wherever it is enabled: at the step, the gateway draws between the
+A package lists its shared functions in the top-level `variant_of` array.
+This manifest fragment makes the package a candidate for both slots. A
+session can select it for either slot independently.
+
+```toml
+variant_of = ["slot.context_program", "slot.succession"]
+
+[[provides.slots]]
+name = "context_program"
+
+[[provides.slots]]
+name = "succession"
+```
+
+At each step where the plugin is enabled, the gateway draws between the
 revision's named filler and the candidates through the experimentation
 seam at location `slot.<slot>`, so a topic's `config.toml` can pin an
 installed variant over the shipped part —

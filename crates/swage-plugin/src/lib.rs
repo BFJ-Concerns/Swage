@@ -4,7 +4,7 @@
 //! A plugin is a package — a directory holding a `plugin.toml` manifest and
 //! the script or process command it names. The manifest declares what the
 //! plugin provides (its tools), the host grants it needs, the secrets it
-//! holds and the function it is a variant of; [`manifest`] parses and
+//! holds and the functions it shares; [`manifest`] parses and
 //! validates it. [`package`] reads a package from a directory and copies it
 //! into an install root under its name and revision. A plugin runs one of
 //! two ways, and the host API is the only door for both: [`runtime`] runs a

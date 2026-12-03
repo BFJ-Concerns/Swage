@@ -286,7 +286,7 @@ impl PluginService {
             .filter(|plugin| {
                 plugin.execution.is_ok()
                     && plugin.enabled_for(topic_id)
-                    && plugin.manifest.variant_of.as_deref() == Some(function)
+                    && plugin.manifest.shares_location(function)
             })
             .map(|plugin| plugin.manifest.name.clone())
             .collect()

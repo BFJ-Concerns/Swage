@@ -28879,7 +28879,7 @@ async fn an_installed_variant_of_a_slot_shadows_the_named_filler_through_the_dra
         .unwrap();
         root
     };
-    for (name, variant_of) in [("base", ""), ("alt", "variant_of = \"slot.succession\"")] {
+    for (name, variant_of) in [("base", ""), ("alt", "variant_of = [\"slot.succession\"]")] {
         state
             .plugins
             .install(&write(name, variant_of), &[], None)
@@ -29003,7 +29003,7 @@ async fn an_installed_variant_of_a_slot_shadows_the_named_filler_through_the_dra
     state
         .plugins
         .install(
-            &write("alt2", "variant_of = \"slot.succession\""),
+            &write("alt2", "variant_of = [\"slot.succession\"]"),
             &[],
             None,
         )
@@ -29174,7 +29174,7 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
     let alternate = root.path().join("alternate");
     std::fs::create_dir_all(&alternate).unwrap();
     std::fs::write(alternate.join("plugin.toml"),
-        "name = \"alternate-context\"\nversion = \"1\"\ndescription = \"Composes context.\"\nscript = \"plugin.js\"\ngrants = [\"context\"]\nvariant_of = \"slot.context_program\"\n[[provides.slots]]\nname = \"context_program\"\n").unwrap();
+        "name = \"alternate-context\"\nversion = \"1\"\ndescription = \"Composes context.\"\nscript = \"plugin.js\"\ngrants = [\"context\"]\nvariant_of = [\"slot.context_program\"]\n[[provides.slots]]\nname = \"context_program\"\n").unwrap();
     std::fs::write(
         alternate.join("plugin.js"),
         include_str!("../../../../shipped/plugins/context-program/plugin.js"),

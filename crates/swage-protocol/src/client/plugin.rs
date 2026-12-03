@@ -230,9 +230,9 @@ pub struct PluginSummary {
     /// The host grants the plugin asks for.
     pub grants: Vec<String>,
     pub secrets: Vec<PluginSecret>,
-    /// The function this plugin is a variant of, when it declares one — a
-    /// slot's, as `slot.<slot>`, makes it a candidate at that step's draw.
-    pub variant_of: Option<String>,
+    /// Shared function locations declared by this revision. Each location has
+    /// its own session choice. An empty list denotes no shared functions.
+    pub variant_of: Vec<String>,
     /// The active revision's provenance.
     pub provenance: PluginProvenance,
     /// Every recorded revision, oldest first.

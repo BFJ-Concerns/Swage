@@ -865,7 +865,7 @@ pub struct SlotDraw {
 
 /// The plugin that fills `slot` this turn: the revision's named filler, or
 /// an installed variant of the slot's function drawn in its place. A plugin
-/// declaring `variant_of = "slot.<slot>"` is a candidate wherever it is
+/// declaring `variant_of = ["slot.<slot>"]` is a candidate wherever it is
 /// enabled; the draw runs through the experimentation seam at location
 /// `slot.<slot>` with the named filler as the default, so a topic's
 /// configuration pins a variant over the shipped part, experimentation off

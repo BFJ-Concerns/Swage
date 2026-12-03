@@ -4349,11 +4349,11 @@
           "type": "array"
         },
         "variant_of": {
-          "description": "The function this plugin is a variant of, when it declares one — a\nslot's, as `slot.<slot>`, makes it a candidate at that step's draw.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Shared function locations declared by this revision. Each location has\nits own session choice. An empty list denotes no shared functions.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "version": {
           "description": "The active revision's version.",
@@ -4368,6 +4368,7 @@
         "provides",
         "grants",
         "secrets",
+        "variant_of",
         "provenance",
         "revisions",
         "enabled_for_install",

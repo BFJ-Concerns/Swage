@@ -15,7 +15,7 @@ function plugin(name: string, overrides: Partial<PluginSummary> = {}): PluginSum
     provides: { tools: [{ name: `${name}_tool`, description: `Run ${name}.` }], slots: [], hooks: [] },
     grants: ["tools"],
     secrets: [],
-    variant_of: null,
+    variant_of: [],
     provenance: "installed",
     revisions: [{ revision: 1, version: "1.0.0", installed_from: "/src/plugin", provenance: "installed", installed_at: "2026-10-16T17:00:00Z", active: true }],
     enabled_for_install: false,
@@ -57,7 +57,7 @@ describe("PluginsPanel", () => {
   it("lists plugins with what each provides and where it is enabled", async () => {
     const echo = plugin("echo", {
       secrets: [{ name: "api_key", description: "The upstream key." }],
-      variant_of: "tools.echo",
+      variant_of: ["tools.echo_tool"],
       enabled_for_install: true,
       service: { state: "terminated", reason: "heap_limit" },
     });
@@ -78,7 +78,7 @@ describe("PluginsPanel", () => {
     expect(detail?.textContent).toContain("echo_tool");
     expect(detail?.textContent).toContain("tools");
     expect(detail?.textContent).toContain("api_key");
-    expect(detail?.textContent).toContain("tools.echo");
+    expect(detail?.textContent).toContain("tools.echo_tool");
     expect(detail?.textContent).toContain("Terminated: heap_limit");
     expect(detail?.textContent).toContain("A script in its own isolate");
     expect(detail?.textContent).toContain("revision 1");

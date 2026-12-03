@@ -151,7 +151,7 @@ describe("listReplyControls", () => {
       provides: { tools: [], reply_controls: [{ name: "act", label: `Act with ${name}`, text_label: null }] },
       grants: [],
       secrets: [],
-      variant_of: null,
+      variant_of: [],
       provenance: "installed",
       revisions: [],
       enabled_for_install: true,
