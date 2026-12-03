@@ -725,6 +725,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,

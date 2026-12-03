@@ -114,6 +114,27 @@ pub struct PluginSettingsSectionValues {
     pub values: BTreeMap<String, PluginSettingValue>,
 }
 
+/// A reply control offered to a conversation, with an opaque binding to its serving revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct OfferedReplyControl {
+    pub function: String,
+    pub binding: Uuid,
+    pub control: PluginReplyControl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ReplyControlOffers {
+    pub controls: Vec<OfferedReplyControl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct InvokeOfferedReplyControlRequest {
+    pub binding: Uuid,
+    pub text: Option<String>,
+}
+
 /// Submit the named control on the addressed conversation message. The
 /// gateway resolves the assistant reply, effective settings and host context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -231,7 +252,8 @@ pub struct PluginSummary {
     pub grants: Vec<String>,
     pub secrets: Vec<PluginSecret>,
     /// The function this plugin is a variant of, when it declares one — a
-    /// slot's, as `slot.<slot>`, makes it a candidate at that step's draw.
+    /// slot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as
+    /// `providers.<name>`, or a reply control's as `reply_controls.<name>`.
     pub variant_of: Option<String>,
     /// The active revision's provenance.
     pub provenance: PluginProvenance,

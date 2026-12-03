@@ -554,24 +554,28 @@ async fn coordinate_turn(
     let active_graph = state.turn_graph.active();
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
-    let mut turn_hooks = TurnHookAccount::default();
-    let mut hooks_at = |point: swage_protocol::client::turn_graph::HookPoint| {
-        let hooks = crate::plugin::slot::hooks_for_turn(
+    let hooks_at = |point| {
+        crate::plugin::slot::hooks_for_turn(
             state,
-            &active_graph.graph,
+            &active_graph,
             point,
             &slot_context,
             Some(topic_id),
-        );
+            &config.experimentation,
+            Some(prepared_turn_id),
+        )
+    };
+    use swage_protocol::client::turn_graph::HookPoint;
+    let mut turn_hooks = TurnHookAccount::default();
+    let mut note = |hooks: crate::plugin::slot::TurnHooks| {
         turn_hooks.attached.extend(hooks.serving);
         turn_hooks.skipped.extend(hooks.skipped);
         hooks.attached
     };
-    let inbound_plugin_hooks =
-        hooks_at(swage_protocol::client::turn_graph::HookPoint::MessageInbound);
-    let turn_start_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::TurnStart);
-    let call_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::ToolCall);
-    let turn_end_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::TurnEnd);
+    let inbound_plugin_hooks = note(Box::pin(hooks_at(HookPoint::MessageInbound)).await);
+    let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
+    let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
+    let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
     let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
@@ -919,14 +923,24 @@ async fn coordinate_turn(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
+    let tool_surface = dispatcher::session_tool_surface(
+        state,
+        &config,
+        &agent_config.agent_id,
+        session.metadata.as_ref(),
+        Some(topic_id),
+        Some(session_id),
+        Some(prepared_turn_id),
+    )
+    .await;
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,
         &agent_config,
-        session.metadata.as_ref(),
+        &tool_surface.registry,
+        tool_surface.device.as_ref(),
         &remembered_answers,
-    )
-    .await;
+    );
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
         offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
     );
@@ -1264,6 +1278,7 @@ async fn coordinate_turn(
     let dispatcher_build = match settle_turn_dispatcher(
         state,
         DispatcherSettlement {
+            tool_surface,
             config: &config,
             agent_config: &agent_config,
             session_metadata: session.metadata.as_ref(),
@@ -1906,7 +1921,6 @@ mod output_scratch_regressions {
             &config,
             storage.clone(),
             None,
-            vec![],
             false,
         );
         let state = AppState::new_with_config_root(

@@ -322,36 +322,37 @@ describe("SettingsPage", () => {
   it("adds a provider served by the installed plugin adapter chosen for it", async () => {
     vi.mocked(pluginsApi.listPlugins).mockResolvedValue([
       pluginWithProviders("catalogue-provider", ["catalogue"]),
-      pluginWithProviders("ledger-provider", ["ledger", "archive"]),
+      { ...pluginWithProviders("ledger-provider", ["ledger", "archive"]), variant_of: "providers.archive" },
+      { ...pluginWithProviders("archive-alternate", ["archive"]), variant_of: "providers.archive" },
     ]);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     buttonContaining("Add provider").click(); await flushUi();
     buttonContaining("Plugin adapter").click(); await flushUi();
     const adapter = document.querySelector<HTMLSelectElement>("#compatible-adapter")!;
-    expect([...adapter.options].map((option) => option.value)).toEqual(["", "catalogue-provider/catalogue", "ledger-provider/ledger", "ledger-provider/archive"]);
+    expect([...adapter.options].map((option) => option.value)).toEqual(["", "catalogue-provider/catalogue", "ledger-provider/ledger", "providers.archive"]);
     type(document.querySelector<HTMLInputElement>("#compatible-base-url")!, "http://127.0.0.1:9000/v1");
     buttonContaining("Connect").click(); await flushUi();
     expect(document.querySelector("#compatible-base-url-error")?.textContent).toBe("Choose the adapter that translates this endpoint's requests.");
-    choose(adapter, "ledger-provider/archive");
+    choose(adapter, "providers.archive");
     type(document.querySelector<HTMLInputElement>("#compatible-name")!, "Archive endpoint");
     await flushUi();
     buttonContaining("Connect").click(); await flushUi();
 
     expect(document.querySelector(".provider-head h2")?.textContent).toBe("Archive endpoint");
     expect(document.querySelector(".meta-protocol")?.textContent).toBe("Plugin adapter");
-    expect(document.querySelector<HTMLSelectElement>("#provider-archive-endpoint-adapter")?.value).toBe("ledger-provider/archive");
+    expect(document.querySelector<HTMLSelectElement>("#provider-archive-endpoint-adapter")?.value).toBe("providers.archive");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers["archive-endpoint"]).toMatchObject({
       display_name: "Archive endpoint",
       protocol: "plugin",
-      adapter: "ledger-provider/archive",
+      adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     });
     buttonNamed("Refresh").click(); await flushUi();
     expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("archive-endpoint", "", expect.objectContaining({
       protocol: "plugin",
-      adapter: "ledger-provider/archive",
+      adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     }));
   });

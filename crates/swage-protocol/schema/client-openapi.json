@@ -2870,12 +2870,21 @@
         "x-settings-save-route": "general"
       },
       "HookAttachment": {
-        "description": "A plugin's hook attached at a point.",
+        "description": "One position in the ordered hook chain at a point.",
         "properties": {
+          "function": {
+            "description": "A function name unique at this point, matching `[a-z][a-z0-9_]*`.\nOmit it to attach the named plugin directly.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
-            "$ref": "#/components/schemas/HookMode"
+            "$ref": "#/components/schemas/HookMode",
+            "description": "The most the selected hook may do at this position."
           },
           "plugin": {
+            "description": "The package to run for a direct attachment, or the default for a shared function.",
             "type": "string"
           },
           "point": {
@@ -2992,6 +3001,25 @@
         },
         "required": [
           "source_path"
+        ],
+        "type": "object"
+      },
+      "InvokeOfferedReplyControlRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "binding"
         ],
         "type": "object"
       },
@@ -3995,6 +4023,27 @@
         "x-settings-panel": "none",
         "x-settings-save-route": "general"
       },
+      "OfferedReplyControl": {
+        "description": "A reply control offered to a conversation, with an opaque binding to its serving revision.",
+        "properties": {
+          "binding": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "control": {
+            "$ref": "#/components/schemas/PluginReplyControl"
+          },
+          "function": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "function",
+          "binding",
+          "control"
+        ],
+        "type": "object"
+      },
       "OperatorSocketTicket": {
         "description": "One browser upgrade's offered subprotocol carrying operator proof.",
         "properties": {
@@ -4624,7 +4673,7 @@
             "type": "array"
           },
           "variant_of": {
-            "description": "The function this plugin is a variant of, when it declares one — a\nslot's, as `slot.<slot>`, makes it a candidate at that step's draw.",
+            "description": "The function this plugin is a variant of, when it declares one — a\nslot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as\n`providers.<name>`, or a reply control's as `reply_controls.<name>`.",
             "type": [
               "string",
               "null"
@@ -5100,7 +5149,7 @@
         "properties": {
           "adapter": {
             "default": null,
-            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "description": "A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.",
             "type": [
               "string",
               "null"
@@ -5966,6 +6015,20 @@
         ],
         "type": "object"
       },
+      "ReplyControlOffers": {
+        "properties": {
+          "controls": {
+            "items": {
+              "$ref": "#/components/schemas/OfferedReplyControl"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "controls"
+        ],
+        "type": "object"
+      },
       "ReplyControlResult": {
         "additionalProperties": false,
         "description": "Plain-text feedback from the control's handler after its action finishes.",
@@ -6180,7 +6243,7 @@
         "properties": {
           "adapter": {
             "default": null,
-            "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+            "description": "A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.",
             "type": [
               "string",
               "null"
@@ -13962,6 +14025,65 @@
         "summary": "Stop the conversation's running turn, whichever client holds its connection."
       }
     },
+    "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}": {
+      "post": {
+        "operationId": "invoke_offered_reply_control",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "control_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvokeOfferedReplyControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyControlResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Run an offered control on an assistant reply of the conversation."
+      }
+    },
     "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}": {
       "post": {
         "operationId": "invoke_reply_control",
@@ -14131,6 +14253,38 @@
           }
         },
         "summary": "Switch the preset a conversation runs under, or say what confirms the switch."
+      }
+    },
+    "/api/conversations/{id}/reply-controls": {
+      "get": {
+        "operationId": "list_reply_controls",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyControlOffers"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the reply controls offered to this conversation."
       }
     },
     "/api/conversations/{id}/turns": {
