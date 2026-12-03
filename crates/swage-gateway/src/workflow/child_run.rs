@@ -94,7 +94,9 @@ pub(super) async fn complete_workflow_call_entry(
         None => {
             let script = match resolved_script {
                 Some(script) => script,
-                None => resolve_composed_workflow(state, parent_run_id, topic_id, &request).await?,
+                None => find_composed_workflow(state, parent_run_id, topic_id, &request)
+                    .await?
+                    .ok_or_else(|| missing_composed_workflow(&request.name))?,
             };
             let inline_identity = script.inline_identity();
             let parent_budget = parent
@@ -202,12 +204,12 @@ pub(super) async fn complete_workflow_call_entry(
     }
 }
 
-pub(super) async fn resolve_composed_workflow(
+pub(super) async fn find_composed_workflow(
     state: &AppState,
     parent_run_id: Uuid,
     topic_id: Uuid,
     request: &WorkflowCallRequest,
-) -> Result<EffectiveWorkflow, String> {
+) -> Result<Option<EffectiveWorkflow>, String> {
     let parent = state
         .storage
         .get_workflow_run(parent_run_id)
@@ -218,15 +220,11 @@ pub(super) async fn resolve_composed_workflow(
         .and_then(|run| run.dispatch_bound_agent_ids.last())
         .map(String::as_str);
     let skills = discover_skills_for_topic(state, topic_id, agent_id).await?;
-    let script = resolve_workflow_by_name(state, topic_id, &request.name, &skills)
-        .await?
-        .ok_or_else(|| {
-            format!(
-                "WorkflowReferenceError: workflow script {:?} was not found",
-                request.name
-            )
-        })?;
-    Ok(script)
+    resolve_workflow_by_name(state, topic_id, &request.name, &skills).await
+}
+
+pub(super) fn missing_composed_workflow(name: &str) -> String {
+    format!("WorkflowReferenceError: workflow script {name:?} was not found")
 }
 
 #[cfg(test)]

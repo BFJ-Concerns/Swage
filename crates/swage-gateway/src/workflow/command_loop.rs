@@ -30,7 +30,9 @@ use super::budget::{
     route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
 };
 use super::captured_sources::complete_captured_sources;
-use super::child_run::{complete_workflow_call_entry, resolve_composed_workflow};
+use super::child_run::{
+    complete_workflow_call_entry, find_composed_workflow, missing_composed_workflow,
+};
 use super::effect::complete_effect_entry;
 use super::handover::FailedAgentCallRef;
 use super::held_worker::{
@@ -1239,18 +1241,26 @@ async fn run_host_commands_inner(
                 {
                     (entry.clone(), None)
                 } else {
-                    let script =
-                        match resolve_composed_workflow(&state, run_id, topic_id, &request).await {
-                            Ok(script) => script,
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
-                                continue;
-                            }
-                        };
                     if journal_entry_at(&replay, current_seq).is_some() {
                         let _ = reply.send(Err("NondeterministicReplayError".into()));
                         continue;
                     }
+                    let admission = match find_composed_workflow(&state, run_id, topic_id, &request)
+                        .await
+                    {
+                        Ok(Some(script)) => {
+                            check_workflow_arguments(script.argument_schema.as_ref(), &request.args)
+                                .map(|()| script)
+                                .map_err(|error| {
+                                    format!("WorkflowArgumentsError: {:?}: {error}", request.name)
+                                })
+                        }
+                        Ok(None) => Err(missing_composed_workflow(&request.name)),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    };
                     let intent = NewWorkflowJournalIntent {
                         run_id,
                         seq: current_seq,
@@ -1261,27 +1271,20 @@ async fn run_host_commands_inner(
                         idempotency_key: None,
                         target_kind: None,
                     };
-                    if let Err(error) =
-                        check_workflow_arguments(script.argument_schema.as_ref(), &request.args)
-                    {
-                        // The script can catch the refusal and issue another call.
-                        // Commit its position before replying, even though no child starts.
-                        let error = format!("WorkflowArgumentsError: {:?}: {error}", request.name);
-                        let result = match state
+                    // A parent can catch a lookup or argument refusal and issue another
+                    // call. Reserve the refusal's position before returning the error.
+                    let saved = match admission {
+                        Ok(script) => state
+                            .create_workflow_journal_intent(intent)
+                            .await
+                            .map(|entry| (entry, Some(script))),
+                        Err(error) => state
                             .create_failed_workflow_journal_entry(intent, &error)
                             .await
-                        {
-                            Ok(_) => {
-                                seq.fetch_add(1, Ordering::SeqCst);
-                                Err(error)
-                            }
-                            Err(error) => Err(error.to_string()),
-                        };
-                        let _ = reply.send(result);
-                        continue;
-                    }
-                    match state.create_workflow_journal_intent(intent).await {
-                        Ok(entry) => (entry, Some(script)),
+                            .map(|entry| (entry, None)),
+                    };
+                    match saved {
+                        Ok(call) => call,
                         Err(error) => {
                             let _ = reply.send(Err(error.to_string()));
                             continue;

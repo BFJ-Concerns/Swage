@@ -3,8 +3,9 @@ use std::sync::Arc;
 use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
-    StartInlineWorkflowRunRequest, StartWorkflowRunRequest, UpdateWorkflowScriptRequest,
-    WorkflowJournalEntryKind, WorkflowJournalEntryStatus, WorkflowRunState,
+    CreateWorkflowScriptRequest, StartInlineWorkflowRunRequest, StartWorkflowRunRequest,
+    UpdateWorkflowScriptRequest, WorkflowJournalEntryKind, WorkflowJournalEntryStatus,
+    WorkflowRunState,
 };
 use swage_storage::{NewWorkflowScript, SqliteStorage, Storage, TopicStore, WorkflowStore};
 
@@ -394,23 +395,57 @@ return { got: args.target };"#
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caught_child_argument_refusal_replays_after_schema_change() {
+    Box::pin(assert_child_refusal_replays_after_change(
+        ChildRefusal::Arguments,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_missing_child_refusal_replays_after_installation() {
+    Box::pin(assert_child_refusal_replays_after_change(
+        ChildRefusal::Missing,
+    ))
+    .await;
+}
+
+enum ChildRefusal {
+    Arguments,
+    Missing,
+}
+
+async fn assert_child_refusal_replays_after_change(refusal: ChildRefusal) {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic").id;
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic);
     let strict_source = r#"export const meta = {"name": "primary", "argumentSchema": {"type": "object", "required": ["target"]}};
 return "newly admitted";"#;
-    let (primary, _) = storage
-        .create_workflow_script(NewWorkflowScript {
-            topic_id: topic,
-            name: "primary".into(),
-            description: String::new(),
-            source: strict_source.into(),
-            delivery_grant: None,
-            captured_sources_grant: Default::default(),
-            authoring_session_id: None,
-        })
-        .await
-        .expect("primary child");
+    let (primary_id, error_name, error_detail) = match refusal {
+        ChildRefusal::Arguments => {
+            let (primary, _) = storage
+                .create_workflow_script(NewWorkflowScript {
+                    topic_id: topic,
+                    name: "primary".into(),
+                    description: String::new(),
+                    source: strict_source.into(),
+                    delivery_grant: None,
+                    captured_sources_grant: Default::default(),
+                    authoring_session_id: None,
+                })
+                .await
+                .expect("primary child");
+            (
+                Some(primary.id),
+                "WorkflowArgumentsError",
+                "\"target\" is a required property",
+            )
+        }
+        ChildRefusal::Missing => (
+            None,
+            "WorkflowReferenceError",
+            "workflow script \"primary\" was not found",
+        ),
+    };
     storage
         .create_workflow_script(NewWorkflowScript {
             topic_id: topic,
@@ -442,13 +477,13 @@ return "newly admitted";"#;
             try {
                 return await workflow("primary", args);
             } catch (error) {
-                if (error.name !== "WorkflowArgumentsError") throw error;
+                if (error.name !== "EXPECTED_ERROR") throw error;
                 const fallback = await workflow("fallback");
                 const answer = await agent("finish after the fallback");
                 return { refusal: error.message, fallback, answer };
             }
         "#
-        .into(),
+        .replace("EXPECTED_ERROR", error_name),
         args: serde_json::json!({}),
         budget: None,
     };
@@ -467,20 +502,33 @@ return "newly admitted";"#;
         .expect("record the gateway restart");
     let (restarted, provider) = scripted_state(&storage, vec![scripted_text_output("resumed")]);
     let api = WorkflowTestApi::start(restarted.clone()).await;
-    reqwest::Client::new()
-        .put(format!(
-            "http://{}/api/workflow-scripts/{}",
-            api.address, primary.id
-        ))
-        .json(&UpdateWorkflowScriptRequest {
-            source: Some(strict_source.replace(r#", "required": ["target"]"#, "")),
-            ..Default::default()
-        })
+    let client = reqwest::Client::new();
+    let update = match primary_id {
+        Some(id) => client
+            .put(format!("http://{}/api/workflow-scripts/{id}", api.address))
+            .json(&UpdateWorkflowScriptRequest {
+                source: Some(strict_source.replace(r#", "required": ["target"]"#, "")),
+                ..Default::default()
+            }),
+        None => client
+            .post(format!(
+                "http://{}/api/topics/{topic}/workflow-scripts",
+                api.address
+            ))
+            .json(&CreateWorkflowScriptRequest {
+                name: "primary".into(),
+                description: String::new(),
+                source: "return 'newly admitted';".into(),
+                delivery_grant: None,
+                captured_sources_grant: None,
+            }),
+    };
+    update
         .send()
         .await
-        .expect("update the primary child over HTTP")
+        .expect("make the primary child available over HTTP")
         .error_for_status()
-        .expect("schema change succeeds");
+        .expect("the definition change succeeds");
 
     assert_eq!(resume_owed_workflow_runs(&restarted).await, 1);
     wait_for_terminal(&restarted, started.id).await;
@@ -526,11 +574,11 @@ return "newly admitted";"#;
     assert_eq!(
         error,
         &format!(
-            "WorkflowArgumentsError: {}",
+            "{error_name}: {}",
             output["refusal"].as_str().expect("refusal")
         )
     );
-    assert!(error.contains("\"target\" is a required property"));
+    assert!(error.contains(error_detail), "{error}");
     assert!(
         storage
             .find_child_workflow_run(started.id, 0)
@@ -544,6 +592,6 @@ return "newly admitted";"#;
     assert_eq!(
         api.detail(fresh.id).await.run.final_output,
         Some(serde_json::json!("newly admitted")),
-        "the revised definition accepts a fresh invocation with the same arguments"
+        "the available child accepts a fresh invocation with the same arguments"
     );
 }

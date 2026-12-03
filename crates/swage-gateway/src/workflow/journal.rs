@@ -697,10 +697,9 @@ pub(super) fn journal_entry_at(
 
 /// The journal row that governs a call at `seq`, if this call has one.
 ///
-/// A rejected author error journals nothing and consumes no sequence number,
-/// so the row sitting at a call's slot may belong to a later command. Only a
-/// row of the call's own kind and arguments replays it; anything else means
-/// the call is fresh and must be validated again.
+/// A call rejected before journalling consumes no sequence number, so the row
+/// at its slot may belong to a later command. Only a row with the call's own
+/// kind and arguments can replay it.
 pub(super) fn recorded_call<'a>(
     replay: &'a [WorkflowJournalRecord],
     seq: u64,
