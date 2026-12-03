@@ -172,6 +172,10 @@ pub struct WorkflowRunStatusTool;
 
 #[async_trait]
 impl Tool for WorkflowRunStatusTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         WORKFLOW_RUN_STATUS_TOOL
     }

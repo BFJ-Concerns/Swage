@@ -260,6 +260,12 @@ pub struct GenerationPresetConfig {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub stop_sequences: Vec<String>,
+    /// Omission clears metadata. JSON null is a value in its own right.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::settings_section::present_field"
+    )]
     #[ts(optional, type = "unknown")]
     pub metadata: Option<serde_json::Value>,
 }
@@ -269,6 +275,27 @@ impl GenerationPresetConfig {
             && self.temperature.is_none()
             && self.stop_sequences.is_empty()
             && self.metadata.is_none()
+    }
+}
+
+#[cfg(test)]
+mod generation_preset_tests {
+    use super::GenerationPresetConfig;
+    use serde_json::json;
+
+    #[test]
+    fn metadata_omission_and_explicit_null_round_trip_separately() {
+        for (wire, expected) in [
+            (json!({}), None),
+            (json!({"metadata": null}), Some(json!(null))),
+        ] {
+            let preset: GenerationPresetConfig = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(preset.metadata, expected);
+            assert_eq!(
+                serde_json::to_value(preset).unwrap().get("metadata"),
+                wire.get("metadata")
+            );
+        }
     }
 }
 
@@ -399,8 +426,8 @@ pub use super::runtime_settings::{
 };
 pub use super::runtime_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PythonExecuteToolConfig,
-    PythonRuntimePolicy, SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig,
-    ToolPermissionUpdate, default_high_risk_tool_approvals, unsupported_search_provider_message,
+    PythonRuntimePolicy, SearchBackend, SearchProviderConfig, ToolPermissionConfig,
+    ToolPermissionUpdate,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

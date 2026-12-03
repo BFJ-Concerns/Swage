@@ -12,6 +12,7 @@
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
   import MessageInput from "./MessageInput.svelte";
+  import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
   import type { ConnectionStore } from "../stores/connection";
   import type { ConversationStore } from "../stores/conversations";
@@ -30,6 +31,7 @@
     displayPreferences?: DisplayPreferences;
     modelOptions?: string[];
     modelCatalogueReady?: boolean;
+    topicConfigurationError?: string | null;
     defaultModelId?: string | null;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     selectedAgentId: string;
@@ -45,6 +47,7 @@
     displayPreferences,
     modelOptions = [],
     modelCatalogueReady = false,
+    topicConfigurationError = null,
     defaultModelId = null,
     agentDefinitions = [],
     selectedAgentId = $bindable(),
@@ -156,6 +159,7 @@
     </select>
     {#if activeConversation}
       <span class="agent-label">Agent: <span aria-label="Session agent">{sessionAgentLabel}</span></span>
+      <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} />
     {/if}
     <div class="creation-controls" role="group" aria-label="New conversation">
       <button class="new-session" aria-label="New conversation" onclick={() => onNewConversation?.()}>+ New</button>
@@ -203,7 +207,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} {topicConfigurationError} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>
@@ -225,6 +229,7 @@
   }
 
   .session-bar {
+    position: relative;
     flex: none;
     display: flex;
     align-items: center;

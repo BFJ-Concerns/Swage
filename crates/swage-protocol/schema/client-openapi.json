@@ -1267,6 +1267,10 @@
             },
             "type": "array"
           },
+          "permission_preset": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "How much the session asks before it acts."
+          },
           "queued": {
             "description": "Messages accepted while a turn was running, waiting in arrival order\nto be the next turn's input. Empty when nothing waits.",
             "items": {
@@ -1298,6 +1302,7 @@
           "id",
           "agent_id",
           "agent_display_name",
+          "permission_preset",
           "created_at",
           "last_activity",
           "root_thread_id",
@@ -1341,6 +1346,10 @@
             "format": "date-time",
             "type": "string"
           },
+          "permission_preset": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "How much the session asks before it acts."
+          },
           "selected_model_id": {
             "type": [
               "string",
@@ -1360,6 +1369,7 @@
           "id",
           "agent_id",
           "agent_display_name",
+          "permission_preset",
           "created_at",
           "last_activity"
         ],
@@ -2232,6 +2242,14 @@
             "$ref": "#/components/schemas/AccessGateMode",
             "description": "How a binding beyond loopback gates requests; loopback is never gated."
           },
+          "permission_preset": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "The preset a new session in the scope starts under."
+          },
+          "questions_skipped": {
+            "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, while the grants still decide every\ncall.",
+            "type": "boolean"
+          },
           "require_approval": {
             "description": "The tools an attended session is asked about before they run.",
             "items": {
@@ -2251,7 +2269,9 @@
           "sandbox_enabled",
           "sandbox_network",
           "require_approval",
-          "access_gate"
+          "access_gate",
+          "permission_preset",
+          "questions_skipped"
         ],
         "type": "object"
       },
@@ -2735,7 +2755,9 @@
               "null"
             ]
           },
-          "metadata": true,
+          "metadata": {
+            "description": "Omission clears metadata. JSON null is a value in its own right."
+          },
           "stop_sequences": {
             "default": [],
             "items": {
@@ -2767,6 +2789,17 @@
               }
             ],
             "description": "The timer for a question about a location outside the granted ones."
+          },
+          "site": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The timer for a question about an unfamiliar site."
           },
           "timeout": {
             "default": null,
@@ -2807,6 +2840,17 @@
               }
             ],
             "description": "The timer for a question about a tool's call."
+          },
+          "unrestricted": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionTimerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The timer for switching to unrestricted."
           },
           "unsandboxed": {
             "anyOf": [
@@ -4142,6 +4186,81 @@
         ],
         "type": "object"
       },
+      "PermissionPreset": {
+        "description": "How much a session asks before it acts, and how it is confined.",
+        "oneOf": [
+          {
+            "const": "workspace",
+            "description": "Works inside its granted locations without asking, sandboxed; asks\nat the boundary.",
+            "type": "string"
+          },
+          {
+            "const": "read_only",
+            "description": "Reads, searches and browses; refuses to act, and asks nothing.",
+            "type": "string"
+          },
+          {
+            "const": "unrestricted",
+            "description": "Asks nothing and runs without the sandbox, within its grants.",
+            "type": "string"
+          }
+        ]
+      },
+      "PermissionPresetResponse": {
+        "description": "A session's preset, or the confirmation a switch is waiting on.",
+        "oneOf": [
+          {
+            "description": "The preset the session now runs under.",
+            "properties": {
+              "preset": {
+                "$ref": "#/components/schemas/PermissionPreset"
+              },
+              "status": {
+                "const": "current",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "preset"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The switch waits on the person's answer to the question `approval_id`,\nwith this subject and these scopes. It stays pending, for every\nclient, until the question is answered.",
+            "properties": {
+              "approval_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "offered": {
+                "items": {
+                  "$ref": "#/components/schemas/AnswerScope"
+                },
+                "type": "array"
+              },
+              "preset": {
+                "$ref": "#/components/schemas/PermissionPreset"
+              },
+              "status": {
+                "const": "confirmation_required",
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/components/schemas/QuestionSubject"
+              }
+            },
+            "required": [
+              "status",
+              "preset",
+              "approval_id",
+              "subject",
+              "offered"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PlaintextCredentialPolicy": {
         "description": "What a provider does with a request that would carry its credential over\nplain `http://` to an address that is not loopback: refuse every request,\nsend after one recorded warning, or send silently.",
         "enum": [
@@ -5317,6 +5436,19 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "Switching a session to the unrestricted preset, where it asks\nnothing and runs its commands without the sandbox.",
+            "properties": {
+              "kind": {
+                "const": "unrestricted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -6190,6 +6322,16 @@
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
           },
+          "permission_preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionPreset"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "require_approval": {
             "items": {
               "$ref": "#/components/schemas/RequireApprovalEntry"
@@ -6962,6 +7104,11 @@
             "const": "access_gate",
             "description": "The token a client must carry to reach a gateway bound beyond\nloopback. Install-wide: it admits a client before any topic is chosen.",
             "type": "string"
+          },
+          {
+            "const": "session_preset",
+            "description": "The preset a new session starts under: workspace asks at the\nboundary and runs sandboxed.",
+            "type": "string"
           }
         ]
       },
@@ -6979,6 +7126,16 @@
               }
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
+          },
+          "permission_preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionPreset"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "require_approval": {
             "items": {
@@ -8061,6 +8218,19 @@
                 },
                 "required": [
                   "reply_action"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A durable session decision that can be answered without a live waiter.",
+                "properties": {
+                  "session_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "session_id"
                 ],
                 "type": "object"
               }
@@ -9319,6 +9489,18 @@
         ],
         "type": "object"
       },
+      "SwitchPermissionPresetRequest": {
+        "description": "Switch a session's preset. A switch to unrestricted that no remembered\nanswer covers is not made here: the response names the question that\nconfirms it, answered like any other through `/api/approvals`, and the\nswitch is made when the person allows it.",
+        "properties": {
+          "preset": {
+            "$ref": "#/components/schemas/PermissionPreset"
+          }
+        },
+        "required": [
+          "preset"
+        ],
+        "type": "object"
+      },
       "SynthesiseSpeechRequest": {
         "properties": {
           "format": {
@@ -9718,6 +9900,13 @@
       "TopicResponse": {
         "description": "A topic the user can choose. The general scope — the scope of a session\nstarted without a topic — is never listed here: it is not a topic, and a\nsession in it carries no `topic_id` on the wire.",
         "properties": {
+          "configuration_error": {
+            "description": "Why the topic's configuration could not be resolved, if it was refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -14055,6 +14244,78 @@
           }
         },
         "summary": "Run a plugin's control on an assistant reply of the conversation."
+      }
+    },
+    "/api/conversations/{id}/permission-preset": {
+      "get": {
+        "operationId": "get_permission_preset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PermissionPresetResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the preset a conversation runs under."
+      },
+      "put": {
+        "operationId": "switch_permission_preset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwitchPermissionPresetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PermissionPresetResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Switch the preset a conversation runs under, or say what confirms the switch."
       }
     },
     "/api/conversations/{id}/reply-controls": {

@@ -265,6 +265,16 @@ pub(crate) async fn resolve_turn_admission_config(
         None => (config, false),
     };
 
+    // The turn runs under the session's own preset: the scope's default it
+    // started with, or the one the person switched it to.
+    let mut config = config;
+    config.permission_preset =
+        crate::permission_preset::settle(state.storage.as_ref(), session, config.permission_preset)
+            .await?;
+    // The unrestricted preset relaxes the sandbox for this session.
+    config.sandbox.enabled =
+        super::workspace::session_policy(&config, &state.config).requests_sandbox();
+
     Ok((config, task_defines_output_retries))
 }
 

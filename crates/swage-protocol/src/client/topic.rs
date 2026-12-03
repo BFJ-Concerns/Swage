@@ -45,6 +45,10 @@ pub struct TopicResponse {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub effective_default_model: Option<String>,
+    /// Why the topic's configuration could not be resolved, if it was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub configuration_error: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

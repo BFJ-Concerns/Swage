@@ -323,6 +323,52 @@ export const settingsControls = [
           "null"
         ]
       },
+      "site": {
+        "additionalProperties": false,
+        "description": "The timer for a question about an unfamiliar site.",
+        "properties": {
+          "timeout": {
+            "default": null,
+            "description": "Seconds this kind of question waits before its policy applies.",
+            "format": "uint64",
+            "minimum": 1,
+            "title": "Timeout",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
+          },
+          "timeout_policy": {
+            "default": null,
+            "description": "What a timer that runs out does to the turn, for this kind.",
+            "enum": [
+              "reject",
+              "interrupt",
+              null
+            ],
+            "title": "Timeout policy",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
+          }
+        },
+        "type": [
+          "object",
+          "null"
+        ]
+      },
       "timeout": {
         "default": null,
         "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",
@@ -359,6 +405,52 @@ export const settingsControls = [
       "tool_call": {
         "additionalProperties": false,
         "description": "The timer for a question about a tool's call.",
+        "properties": {
+          "timeout": {
+            "default": null,
+            "description": "Seconds this kind of question waits before its policy applies.",
+            "format": "uint64",
+            "minimum": 1,
+            "title": "Timeout",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ],
+            "x-unit": "seconds"
+          },
+          "timeout_policy": {
+            "default": null,
+            "description": "What a timer that runs out does to the turn, for this kind.",
+            "enum": [
+              "reject",
+              "interrupt",
+              null
+            ],
+            "title": "Timeout policy",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
+          }
+        },
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "unrestricted": {
+        "additionalProperties": false,
+        "description": "The timer for switching to unrestricted.",
         "properties": {
           "timeout": {
             "default": null,

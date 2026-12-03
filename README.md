@@ -210,14 +210,16 @@ ran unconfined by choice rather than degraded:
 enabled = false
 ```
 
-By default, `shell`, `file_edit`, `file_write` and `python_execute` ask for
-your approval before each call in a session you are attending. Browser
-clicks, typing, selections and scrolling do not ask for approval by default.
-Unattended turns pass tool and hook review automatically. A request beyond
-the turn's location grants needs approval from the request judge.
-[Agents and permissions](docs/agents-and-permissions.md#sandbox-isolation)
-covers what the sandbox confines, how approvals work and how to change which
-tools ask.
+Each session runs under a permission preset, switched from the conversation:
+**Workspace** (the default) works inside the sandbox and asks before
+reaching beyond the workspace, **Read-only** refuses every change, and
+**Unrestricted** asks nothing and runs without the sandbox. The default
+`require_approval` list is empty. Add tools to that list to review their
+calls in attended turns. Unattended turns pass tool and hook review
+automatically, and requests beyond their location grants go to the request
+judge.
+[Agents and permissions](docs/agents-and-permissions.md#permission-presets)
+covers the presets, what the sandbox confines, and how approvals work.
 
 ### Optional capabilities
 

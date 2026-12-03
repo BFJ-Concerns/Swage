@@ -301,42 +301,67 @@ turns.
 
 ## Tool permission model
 
-### Permission bypass
+### Permission presets
 
-If `dangerously_skip_permissions` is true in either the gateway's startup
-configuration or the resolved turn configuration, the dispatcher allows
-all tools and clears its deny and approval rules. Location and hook gates
-are bypassed only when the resolved turn configuration has the flag set.
-If a topic or agent sets it to false while it is true at gateway startup,
-the dispatcher remains open and location and hook gates follow the
-turn's normal rules.
+Every session runs under one of three presets. The grants still decide which
+tools a session may call; a preset decides how those granted calls are
+reviewed and confined.
+
+- **Workspace** (the default) runs commands inside the per-turn sandbox and
+  asks before the agent reaches a location outside its workspace or opens a
+  site the browser has not been allowed, including one a page redirects
+  to or a form submits to. The page's request proceeds once you allow it.
+  Where the sandbox is off, each call that can change something — a command,
+  Python, a file edit or a browser action — asks first.
+- **Read-only** refuses every call that would change something — file edits,
+  commands, browser actions — and any location outside the workspace or new
+  site. Calls that only read, browsing allowed sites included, still run.
+- **Unrestricted** asks nothing and runs commands without the sandbox. A
+  location or site it reaches without asking is still recorded in the audit
+  trail.
+
+A new session takes its scope's default: `permission_preset` in a topic's
+configuration over the install's, which can also be set under **Settings →
+Security**. The session keeps that preset when the default later changes.
+Switch a session from the **Preset** control in the conversation's session
+bar. A switch to unrestricted waits on a question, shown by the same card as
+every other question and to every client the conversation is open in, until
+you answer it; "don't ask again" is remembered like any other answer. Each
+switch, and each refusal, is recorded in the audit trail. After a switch, a
+browser page the session left open is held to the new preset: a site it
+opened under the old one is decided again, unless the browser's allowed
+sites or a remembered answer cover it.
+
+### Skipping questions
+
+Setting `dangerously_skip_permissions = true` in the session or gateway
+startup configuration answers every question — approvals, locations, sites
+and hooks — without asking. The grants still apply: the dispatcher keeps the
+agent's allow list, bundles and explicit denies, and a read-only session
+still refuses changes.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`), denies none, and
-requires approval for four tools: `shell`, `file_edit`, `file_write` and
-`python_execute`. In an attended session each call to one of these pauses
-until you approve or reject it. A Python program's own calls to these tools
-through the `swage` module run under the answer given for the `python_execute`
-call that runs it and do not ask again. Browser actions do not require approval by
-default. This default is defined in `ToolPermissionConfig::default()` and
-applies unless a config
-file replaces the approval list — a `require_approval` list in a global,
-topic or agent config file replaces the default list rather than adding to
-it, so `require_approval = []` turns the prompts off. An agent definition's
-permission overlay narrows grants only; an explicit `require_approval`
-field is refused before saving.
+A fresh configuration allows all tools (`allow: ["*"]`), denies none and
+requires approval for none: inside the workspace, the sandbox and the preset
+decide what runs. A `require_approval` list adds a review to a granted tool
+— an attended session pauses each call until you approve or reject it. A
+Python program's own calls through the `swage` module meet the same review:
+a call that needs one asks its own question, and where nobody can be asked
+it is refused. This
+default is defined in `ToolPermissionConfig::default()`; a `require_approval`
+list in a global, topic or agent config file replaces it rather than adding
+to it. An agent definition's permission overlay narrows grants only; an
+explicit `require_approval` field is refused before saving.
 
 ### Resolution order
 
-With [permission bypass](#permission-bypass) off, the dispatcher combines
-the turn's deny list with the gateway's startup deny list. To clear a
-startup denial, remove it from the configuration and restart the gateway.
-A Settings save or an override for a topic or agent is insufficient on its
-own. The dispatcher checks permissions in this order:
+The dispatcher combines the turn's deny list with the install's current
+deny list. Changes saved in Settings apply to new turns. The dispatcher
+checks permissions in this order:
 
-1. **Deny list.** If the tool appears in `deny`, the call is rejected
-   outright — deny always wins.
+1. **Deny list.** A tool name or glob pattern in `deny` rejects every
+   matching call.
 2. **Allow gate.** The tool must appear in `allow`, either by direct name,
    the `"*"` wildcard, or through a named bundle that expands to include it.
    If no match is found, the call is rejected.
@@ -399,11 +424,14 @@ Dispatch-bound intersection also handles approval requirements:
 
 ### Audit record
 
-After all bounds are applied, the gateway produces an
-`effective_tool_permissions_record`. It expands bundle labels in `allow`
-and `require_approval`. The `deny` list keeps its literal entries, which
-match tool names exactly. The record is attached to the delegated assembly report
-and emitted as part of the `ContextAssembled` event for audit and inspection.
+After applying all bounds, the gateway records the effective `allow`,
+`deny` and `require_approval` lists. It expands bundle labels in `allow` and
+`require_approval` and retains the names and patterns in `deny`. The
+`require_approval` list shows which calls the turn reviews under its
+session preset. It is empty under unrestricted or with questions skipped.
+In an unsandboxed workspace session it lists every tool that can change
+something. The gateway attaches the record to the delegated assembly
+report and emits it in the `ContextAssembled` event.
 It is not injected into the child's model context — enforcement is handled at
 the dispatch and permission seam (`check_permission`), not via prompt text.
 

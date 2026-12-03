@@ -15,6 +15,7 @@ pub mod material;
 pub mod memory;
 pub mod openapi;
 pub mod page_token;
+pub mod permission;
 pub mod plugin;
 pub mod provider_account;
 pub mod provider_signin;
@@ -134,6 +135,8 @@ pub struct ClientSurface {
     save_settings: settings::SaveSettingsRequest,
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
+    switch_permission_preset: permission::SwitchPermissionPresetRequest,
+    permission_preset: permission::PermissionPresetResponse,
     access_status: access::AccessStatusResponse,
     host_sandbox: host::HostSandboxResponse,
     pairing_code: access::PairingCodeResponse,

@@ -5,6 +5,7 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
   sandbox: "Sandbox",
   approval_prompts: "Approval prompts",
   access_gate: "Access gate",
+  session_preset: "Session preset",
 };
 export function relaxedBy(entry: Pick<RelaxedCheck, "relaxed_by">): string {
   switch (entry.relaxed_by.kind) {

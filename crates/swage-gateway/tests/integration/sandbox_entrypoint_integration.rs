@@ -448,6 +448,37 @@ async fn fallback_sandbox_real_binary_runs_workspace_tools() {
 }
 
 #[tokio::test]
+async fn fallback_sandbox_real_binary_honours_the_tool_output_limit() {
+    let mut env_guard = ProcessEnvGuard::new();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = SandboxConfig::builder()
+        .working_directory(temp_dir.path())
+        .write_path(temp_dir.path())
+        .tool_runtime(swage_config::ToolConfig {
+            max_output_bytes: 4,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let mut sandbox = FallbackSandbox::new(config, test_llm_handler());
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    sandbox.spawn_agent().await.unwrap();
+
+    let result = sandbox
+        .execute_tool("shell", json!({"command": "printf abcdefghijklmnop"}))
+        .await;
+    sandbox.shutdown().await.unwrap();
+    let result = result.unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    let output = result.output["output"].as_str().unwrap();
+    let (head, tail) = output
+        .split_once("\n[stdout cut here: 12 of 16 bytes left out]\n")
+        .expect(output);
+    assert_eq!(head.len() + tail.len(), 4);
+    assert_eq!(result.output["stdout_truncated"], true);
+}
+
+#[tokio::test]
 async fn fallback_sandbox_real_binary_rejects_oversized_ipc_payloads() {
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();

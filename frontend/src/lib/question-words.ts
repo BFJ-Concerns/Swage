@@ -14,7 +14,7 @@ const REACH: Record<Exclude<AnswerScope, "once">, string> = {
 
 /** The card's button for allowing `subject` with `scope`. */
 export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string {
-  if (scope === "once") return "Allow once";
+  if (scope === "once") return subject.kind === "unrestricted" ? "Switch" : "Allow once";
   const reach = REACH[scope];
   switch (subject.kind) {
     case "tool_call":
@@ -25,6 +25,8 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
       return `Allow ${subject.host} ${reach}`;
     case "unsandboxed":
       return `Run without the sandbox ${reach}`;
+    case "unrestricted":
+      return "Switch, and don't ask again";
   }
 }
 
@@ -39,21 +41,27 @@ export function allowedWords(subject: QuestionSubject): string {
       return `Use the browser on ${subject.host}`;
     case "unsandboxed":
       return "Run commands without the sandbox";
+    case "unrestricted":
+      return "Switch a session to unrestricted without confirming";
   }
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`
- *  names a topic by its id where the list knows it. */
+ *  and `sessionName` name a topic or a session by its id where the list
+ *  knows it. */
 export function rememberedForWords(
   rememberedFor: RememberedFor,
   topicName: (topicId: string) => string | undefined = () => undefined,
+  sessionName: (sessionId: string) => string | undefined = () => undefined,
 ): string {
   switch (rememberedFor.scope) {
-    case "session":
-      return "in one session";
+    case "session": {
+      const name = sessionName(rememberedFor.session_id);
+      return name ? `in the session “${name}”` : `in session ${rememberedFor.session_id}`;
+    }
     case "topic": {
       const name = topicName(rememberedFor.topic_id);
-      return name ? `in the topic ${name}` : "in one topic";
+      return name ? `in the topic ${name}` : `in topic ${rememberedFor.topic_id}`;
     }
     case "everywhere":
       return "everywhere";

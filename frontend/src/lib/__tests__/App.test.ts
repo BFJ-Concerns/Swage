@@ -377,7 +377,7 @@ describe("ambient channel control path", () => {
       expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
     });
 
-    vi.mocked(createConversation).mockResolvedValueOnce({
+    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -449,7 +449,7 @@ describe("ambient channel control path", () => {
     selector.value = "conv-2";
     selector.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ permission_preset: "workspace",  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -468,7 +468,7 @@ describe("ambient channel control path", () => {
     selector.value = "conv-2";
     selector.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -490,7 +490,7 @@ describe("ambient channel control path", () => {
     selector.value = "conv-2";
     selector.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");

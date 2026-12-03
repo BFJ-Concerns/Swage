@@ -84,7 +84,9 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
     let shell_timeout_secs = runtime.map_or(defaults.shell_timeout_secs, |settings| {
         settings.shell_timeout_secs
     });
-    let max_output_bytes = defaults.max_output_bytes;
+    let max_output_bytes = runtime.map_or(defaults.max_output_bytes, |settings| {
+        settings.max_output_bytes
+    });
 
     vec![
         Box::new(EchoTool),

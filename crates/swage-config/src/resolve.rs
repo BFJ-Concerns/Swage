@@ -546,11 +546,53 @@ api_key = "x"
             .expect_err("a value the layer introduces is still refused");
         let problem = &error.problems[0];
         assert_eq!(problem.file_path, agent_dir.join("config.toml"));
-        assert_eq!(
-            problem.field_path.as_deref(),
-            Some("tools.search.provider_type")
-        );
+        assert_eq!(problem.field_path.as_deref(), Some("tools"));
+        assert!(error.to_string().contains("search.provider_type"));
         assert_eq!(error.problems.len(), 1, "{error}");
+    }
+
+    #[test]
+    fn a_topic_can_select_a_model_and_provider_inherited_from_the_install() {
+        let tmp = TempDir::new().unwrap();
+        build_fixture(
+            tmp.path(),
+            Some(
+                r#"
+[providers]
+default = "install"
+[providers.entries.install]
+protocol = "openai"
+[models]
+default = "shared"
+[models.entries.shared]
+provider_id = "install"
+model_id = "shared"
+"#,
+            ),
+            "project",
+            Some(
+                r#"
+[providers]
+default = "install"
+[providers.entries.local]
+protocol = "openai"
+[models]
+default = "shared"
+[models.entries.extra]
+provider_id = "local"
+model_id = "extra"
+"#,
+            ),
+            "bot",
+            None,
+        );
+        let scope = ScopeLocation::topic("project");
+        let resolved = load_resolved_config_from(tmp.path(), &scope, "bot").unwrap();
+
+        assert_eq!(resolved.providers.default, "install");
+        assert_eq!(resolved.models.default, "shared");
+        assert_eq!(resolved.models.entries["extra"].provider_id, "local");
+        assert_eq!(resolved.models.entries["shared"].provider_id, "install");
     }
 
     #[test]
@@ -805,34 +847,46 @@ api_key = "x"
     #[test]
     fn a_scope_file_cannot_set_an_install_only_setting() {
         let passthrough = "[sandbox]\nenvironment_passthrough = [\"EXAMPLE_TOKEN\"]\n";
-        for (topic_toml, agent_toml, offending) in [
-            (Some(passthrough), None, "topics/proj/config.toml"),
-            (None, Some(passthrough), "agents/bot/config.toml"),
+        let access = "[server]\naccess = \"off\"\n";
+        for (field, config) in [
+            ("sandbox.environment_passthrough", passthrough),
+            ("server.access", access),
         ] {
-            let tmp = TempDir::new().unwrap();
-            build_fixture(tmp.path(), None, "proj", topic_toml, "bot", agent_toml);
-            let error = overlay_scope_layers(
-                ResolvedConfig::default(),
-                tmp.path(),
-                &ScopeLocation::topic("proj"),
-                "bot",
-            )
-            .expect_err("the setting is the install's alone");
-            assert!(
-                error.problems.iter().any(|problem| {
-                    problem.file_path.ends_with(offending)
-                        && problem.field_path.as_deref() == Some("sandbox.environment_passthrough")
-                }),
-                "the problem names the file and the setting: {error:?}"
-            );
+            for (topic_toml, agent_toml, offending) in [
+                (Some(config), None, "topics/proj/config.toml"),
+                (None, Some(config), "agents/bot/config.toml"),
+            ] {
+                let tmp = TempDir::new().unwrap();
+                build_fixture(tmp.path(), None, "proj", topic_toml, "bot", agent_toml);
+                let error = overlay_scope_layers(
+                    ResolvedConfig::default(),
+                    tmp.path(),
+                    &ScopeLocation::topic("proj"),
+                    "bot",
+                )
+                .expect_err("the setting is the install's alone");
+                assert!(
+                    error.problems.iter().any(|problem| {
+                        problem.file_path.ends_with(offending)
+                            && problem.field_path.as_deref() == Some(field)
+                    }),
+                    "the problem names the file and the setting: {error:?}"
+                );
+            }
         }
 
         let tmp = TempDir::new().unwrap();
-        build_fixture(tmp.path(), Some(passthrough), "proj", None, "bot", None);
-        let running = load_running_config_from(tmp.path()).expect("the install's file holds it");
+        let install = format!("{passthrough}\n{access}");
+        build_fixture(tmp.path(), Some(&install), "proj", None, "bot", None);
+        let running =
+            load_running_config_from(tmp.path()).expect("the install's file holds both settings");
         assert_eq!(
             running.sandbox.environment_passthrough,
             vec!["EXAMPLE_TOKEN"]
+        );
+        assert_eq!(
+            running.server.access,
+            swage_protocol::client::access::AccessGateMode::Off
         );
     }
 

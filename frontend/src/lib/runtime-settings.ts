@@ -69,7 +69,7 @@ export const runtimeControls = generalSections
   );
 
 /** The search backends the declaration accepts for `tools.search.provider_type`. */
-export const searchProviders: readonly string[] = settingsControls
+export const searchProviders = settingsControls
   .filter((control): control is Extract<typeof control, { section: "tools" }> => control.section === "tools")
   .flatMap(({ fields }) => fields.search.properties.provider_type.enum);
 

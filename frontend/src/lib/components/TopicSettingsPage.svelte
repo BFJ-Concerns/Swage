@@ -363,7 +363,7 @@
           </div>
           <div class="shell-row">
             <span class="shell-label">Default model</span>
-            <span class="shell-value">{topic.effective_default_model ?? "No model configured"}</span>
+            <span class="shell-value">{topic.configuration_error ? "Configuration error" : topic.effective_default_model ?? "No model configured"}</span>
           </div>
           <div class="shell-row">
             <span class="shell-label">Workspaces</span>

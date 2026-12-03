@@ -16,17 +16,6 @@ pub const DEFAULT_MESSAGE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default expiry check cadence: every 60 seconds.
 pub const DEFAULT_EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Expire pending messages older than `ttl`.
-///
-/// Delegates to `AgentMessageStore::expire_stale_messages`. Returns the count
-/// of messages transitioned to Failed.
-pub async fn expire_stale_messages(
-    storage: &Arc<dyn Storage>,
-    ttl: Duration,
-) -> Result<u64, swage_core::StorageError> {
-    storage.expire_stale_messages(ttl).await
-}
-
 /// Spawn a background task that periodically expires stale messages.
 ///
 /// Runs once immediately on spawn, then every `interval`. Errors are logged
@@ -35,16 +24,14 @@ pub async fn expire_stale_messages(
 /// Returns a `JoinHandle` that can be used to abort the task on shutdown.
 pub fn spawn_expiry_task(
     storage: Arc<dyn Storage>,
-    ttl: Duration,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_expiry_task_until_cancelled(storage, ttl, interval, CancellationToken::new())
+    spawn_expiry_task_until_cancelled(storage, interval, CancellationToken::new())
 }
 
 /// Spawn an expiry task that stops cooperatively when `shutdown` is cancelled.
 pub fn spawn_expiry_task_until_cancelled(
     storage: Arc<dyn Storage>,
-    ttl: Duration,
     interval: Duration,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
@@ -60,7 +47,7 @@ pub fn spawn_expiry_task_until_cancelled(
                 _ = ticker.tick() => {}
             }
 
-            match expire_stale_messages(&storage, ttl).await {
+            match storage.expire_due_messages().await {
                 Ok(0) => {} // Nothing to expire — common case, no log noise.
                 Ok(count) => {
                     tracing::info!(count, "expired stale agent messages");
@@ -86,6 +73,8 @@ mod tests {
 
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 0,
                 sender_agent_id: "a".into(),
                 recipient_agent_id: "b".into(),
                 kind: MessageKind::Delegate,
@@ -95,9 +84,7 @@ mod tests {
             .await
             .unwrap();
 
-        let count = expire_stale_messages(&storage, Duration::from_secs(0))
-            .await
-            .unwrap();
+        let count = storage.expire_due_messages().await.unwrap();
         assert_eq!(count, 1);
     }
 
@@ -107,6 +94,8 @@ mod tests {
 
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: DEFAULT_MESSAGE_TTL.as_secs(),
                 sender_agent_id: "a".into(),
                 recipient_agent_id: "b".into(),
                 kind: MessageKind::Delegate,
@@ -117,9 +106,7 @@ mod tests {
             .unwrap();
 
         // 24-hour TTL — message was just created, should not expire.
-        let count = expire_stale_messages(&storage, DEFAULT_MESSAGE_TTL)
-            .await
-            .unwrap();
+        let count = storage.expire_due_messages().await.unwrap();
         assert_eq!(count, 0);
     }
 }

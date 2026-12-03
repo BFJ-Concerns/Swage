@@ -41,6 +41,7 @@ import type { PageTokenResponse } from "./PageTokenResponse";
 import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
 import type { PairingCodeResponse } from "./PairingCodeResponse";
+import type { PermissionPresetResponse } from "./PermissionPresetResponse";
 import type { PluginEnablementRequest } from "./PluginEnablementRequest";
 import type { PluginListResponse } from "./PluginListResponse";
 import type { PluginSettingsSectionValues } from "./PluginSettingsSectionValues";
@@ -72,6 +73,7 @@ import type { StartProviderSignInResponse } from "./StartProviderSignInResponse"
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
 import type { SurfaceListResponse } from "./SurfaceListResponse";
 import type { SurfaceResponse } from "./SurfaceResponse";
+import type { SwitchPermissionPresetRequest } from "./SwitchPermissionPresetRequest";
 import type { TopicDefaultSurfaceRequest } from "./TopicDefaultSurfaceRequest";
 import type { TopicListResponse } from "./TopicListResponse";
 import type { TopicResponse } from "./TopicResponse";
@@ -229,6 +231,16 @@ export async function listConversationTurns(id: string, threadId?: string | null
   if (agentId != null) query.set("agent_id", agentId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<TurnListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/turns${suffix}`);
+}
+
+/** Read the preset a conversation runs under. */
+export async function getPermissionPreset(id: string): Promise<PermissionPresetResponse> {
+  return request<PermissionPresetResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/permission-preset`);
+}
+
+/** Switch the preset a conversation runs under, or say what confirms the switch. */
+export async function switchPermissionPreset(id: string, body: SwitchPermissionPresetRequest): Promise<PermissionPresetResponse> {
+  return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
 }
 
 /** List a conversation's branches: the sibling threads taken from earlier messages. */

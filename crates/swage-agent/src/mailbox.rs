@@ -183,6 +183,8 @@ mod tests {
         // Queue a Delegate — this should be Failed, not claimed as Delivered.
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Delegate,
@@ -195,6 +197,8 @@ mod tests {
         // Queue a Shutdown.
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Shutdown,
@@ -225,6 +229,8 @@ mod tests {
 
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Delegate,
@@ -251,6 +257,8 @@ mod tests {
         // Queue a Cancel with a correlation ID.
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Cancel,
@@ -264,6 +272,8 @@ mod tests {
         // Delivered, but its correlation ID should still be captured.
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Shutdown,
@@ -288,6 +298,8 @@ mod tests {
 
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sub-agent".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -311,6 +323,8 @@ mod tests {
 
         let result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sub-agent".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -321,6 +335,8 @@ mod tests {
             .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Shutdown,
@@ -343,6 +359,8 @@ mod tests {
 
         let result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "child".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -353,6 +371,8 @@ mod tests {
             .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Delegate,
@@ -380,6 +400,8 @@ mod tests {
 
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "child".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -390,6 +412,8 @@ mod tests {
             .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Shutdown,
@@ -415,6 +439,8 @@ mod tests {
 
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "sender".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Cancel,

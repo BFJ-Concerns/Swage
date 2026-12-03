@@ -245,6 +245,30 @@ impl ConversationService {
         Ok(Some(config))
     }
 
+    /// The preset `session` runs under, keeping its scope's default where it
+    /// has none yet.
+    async fn session_permission_preset(
+        &self,
+        session: &swage_storage::model::Session,
+    ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+        if let Some(preset) = session.permission_preset {
+            return Ok(preset);
+        }
+        let topic =
+            self.topic_store
+                .get(session.topic_id)
+                .await?
+                .ok_or(GatewayError::TopicNotFound {
+                    id: session.topic_id,
+                })?;
+        let default = self
+            .resolved_config(session.topic_id, &topic.location(), &session.agent_id)
+            .await?
+            .map(|config| config.permission_preset)
+            .unwrap_or_default();
+        crate::permission_preset::settle(self.storage.as_ref(), session, default).await
+    }
+
     async fn resolved_effort(
         &self,
         topic_id: Uuid,
@@ -338,6 +362,7 @@ impl ConversationService {
         self.open_default_surfaces(session.id).await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
+        let permission_preset = self.session_permission_preset(&session).await?;
         Ok(ConversationResponse {
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -349,6 +374,7 @@ impl ConversationService {
             )
             .await?,
             selected_model_id: session.selected_model_id,
+            permission_preset,
             created_at: session.created_at,
             last_activity: session.updated_at,
         })
@@ -436,6 +462,7 @@ impl ConversationService {
             .iter()
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
+        let permission_preset = self.session_permission_preset(&session).await?;
         Ok(ConversationDetail {
             queued,
             id: session.id,
@@ -448,6 +475,7 @@ impl ConversationService {
             )
             .await?,
             selected_model_id: session.selected_model_id,
+            permission_preset,
             created_at: session.created_at,
             last_activity: session.updated_at,
             root_thread_id: root_thread.id,
@@ -609,6 +637,7 @@ impl ConversationService {
         }
         super::announce_session_updated(&self.broadcast, session.id);
 
+        let permission_preset = self.session_permission_preset(&session).await?;
         Ok(ConversationResponse {
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -620,6 +649,7 @@ impl ConversationService {
             )
             .await?,
             selected_model_id: session.selected_model_id,
+            permission_preset,
             created_at: session.created_at,
             last_activity: session.updated_at,
         })

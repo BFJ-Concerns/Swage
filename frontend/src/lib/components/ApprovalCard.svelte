@@ -7,6 +7,9 @@
   the card shows exactly those: one allowing answer per offered scope, and
   the refusal. Which scopes a kind of question offers is decided where the
   question is defined (`swage-protocol`, client/question.rs), never here.
+
+  A question a session owns rather than a turn — confirming a switch of the
+  session's preset — is shown and answered by the same card.
 -->
 <script lang="ts">
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
@@ -16,7 +19,8 @@
   import QuestionArguments from "./QuestionArguments.svelte";
 
   interface Props {
-    approval: PendingApproval;
+    approval: Pick<PendingApproval, "subject" | "offered" | "prompt" | "tool_name" | "tool_arguments">
+      & Partial<PendingApproval>;
   }
 
   let { approval }: Props = $props();
@@ -25,15 +29,11 @@
   let error = $state<string | null>(null);
 
   async function allow(scope: AnswerScope): Promise<void> {
-    await decide(scope, () =>
-      approvePendingAction(approval.approval_id, "approval card", scope),
-    );
+    await decide(scope, () => approvePendingAction(approval.approval_id!, "approval card", scope));
   }
 
   async function deny(): Promise<void> {
-    await decide("deny", () =>
-      rejectPendingAction(approval.approval_id, "denied by the user"),
-    );
+    await decide("deny", () => rejectPendingAction(approval.approval_id!, "denied by the user"));
   }
 
   async function decide(
