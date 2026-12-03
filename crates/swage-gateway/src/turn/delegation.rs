@@ -1,5 +1,5 @@
 use super::{
-    AgentError, AppState, Arc, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
+    AgentError, AppState, Arc, BuildAuditOwner, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
     DelegationExecutor, DelegationHandler, DispatchContextComposition, GatewayDispatcherRequest,
     NewAgentMessage, ResolvedToolRoot, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
@@ -1299,6 +1299,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 call_hook: None,
             },
             "delegated turn",
+            // The child executes without a session; its build's audit belongs
+            // to the sender's.
+            BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await
         .map_err(|error| {

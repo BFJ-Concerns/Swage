@@ -72,7 +72,7 @@ impl crate::tool::Tool for EchoShell {
 async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::Fixture {
     let mut config = swage_config::ResolvedConfig::default();
     config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -169,7 +169,7 @@ async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
     assert!(!error.to_string().contains("another thread's"));
 }
 
-/// `python_execute` without a sandbox. The tool is built before the
+/// `python_execute` on the host, as under a switched-off sandbox. The tool is built before the
 /// fixture's store exists; a reply action's children are recorded in the
 /// action's account, not in this store.
 fn python_tool() -> Arc<dyn crate::tool::Tool> {
@@ -180,12 +180,11 @@ fn python_tool() -> Arc<dyn crate::tool::Tool> {
 fn python_tool_within(timeout_secs: u64) -> Arc<dyn crate::tool::Tool> {
     let runtime =
         swage_python::PythonWorkerRuntime::new(swage_config::model::PythonExecuteToolConfig {
-            require_sandbox: false,
             timeout_secs,
             ..swage_config::model::PythonExecuteToolConfig::default()
         })
         .expect("Python worker runtime");
-    let pool = swage_python::WorkerPool::new(Arc::new(runtime)).expect("worker pool");
+    let pool = swage_python::WorkerPool::new(Arc::new(runtime), true).expect("worker pool");
     Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
         Arc::clone(pool.runtime()),
         Arc::clone(&pool),
@@ -607,7 +606,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
 
     let mut config = swage_config::ResolvedConfig::default();
     config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -729,7 +728,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
 async fn a_python_question_waits_beyond_the_program_time_limit() {
     let mut config = swage_config::ResolvedConfig::default();
     config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -907,7 +906,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
 async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
     let mut config = swage_config::ResolvedConfig::default();
     config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     config.hitl.timeout = Some(1);
     config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let fixture = fixture_with_package(

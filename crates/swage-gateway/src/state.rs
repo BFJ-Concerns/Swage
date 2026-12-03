@@ -174,6 +174,10 @@ pub struct AppState {
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
+    /// Whether this machine can run the per-turn sandbox, probed once per
+    /// process on first read — at startup in a running gateway
+    /// (crate::host_sandbox).
+    pub host_sandbox_finding: Arc<std::sync::OnceLock<crate::host_sandbox::HostSandbox>>,
     /// What the gateway's own page presents on each WebSocket it opens,
     /// made anew for this run (crate::page_token).
     pub page_token: Arc<crate::page_token::PageToken>,
@@ -382,6 +386,7 @@ impl AppState {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
+            host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
@@ -497,6 +502,12 @@ impl AppState {
                 listeners.remove(&session_id);
             }
         }
+    }
+
+    /// What this machine's sandbox probe found, probing on first read.
+    pub fn host_sandbox(&self) -> &crate::host_sandbox::HostSandbox {
+        self.host_sandbox_finding
+            .get_or_init(crate::host_sandbox::HostSandbox::probe)
     }
 
     pub fn active_config(&self) -> ResolvedConfig {

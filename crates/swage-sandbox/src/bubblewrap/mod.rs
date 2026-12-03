@@ -6,5 +6,5 @@
 mod command;
 mod sandbox;
 
-pub use command::{build_bwrap_command_for, find_bwrap, policy_command};
+pub use command::{build_bwrap_command_for, find_bwrap, policy_command, probe_host};
 pub use sandbox::BubblewrapSandbox;

@@ -2641,6 +2641,57 @@
           }
         ]
       },
+      "HostSandboxProblem": {
+        "description": "Why this machine cannot run the per-turn sandbox.",
+        "oneOf": [
+          {
+            "const": "missing",
+            "description": "Bubblewrap is not on the gateway's `PATH`.",
+            "type": "string"
+          },
+          {
+            "const": "cannot_start",
+            "description": "Bubblewrap is installed but cannot start a sandbox here, as when the\nkernel refuses it the namespaces it needs.",
+            "type": "string"
+          }
+        ]
+      },
+      "HostSandboxResponse": {
+        "description": "Whether turns on this install can run in the sandbox, as the gateway\nfound when it started, and whether the install asks for it. A machine\nthat cannot sandbox leaves two ways out: make bubblewrap work and restart\nthe gateway, or turn the sandbox off for the install, a recorded\nrelaxation. Until one is taken, an attended turn asks before it runs\nwithout isolation, and an approval lets the session's later attended\nturns whose sandbox cannot start run so without asking; an unattended or\ndelegated turn fails —\nunless `allow_degraded_execution` lets turns run so without asking. A\ntopic or agent may set either differently for itself.",
+        "properties": {
+          "allow_degraded_execution": {
+            "description": "Whether the install's configuration lets a turn whose sandbox cannot\nstart run without it, without asking anyone\n(`sandbox.allow_degraded_execution`).",
+            "type": "boolean"
+          },
+          "detail": {
+            "description": "Bubblewrap's or the system's own account of the problem.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostSandboxProblem"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What stops the sandbox here; absent where it starts."
+          },
+          "sandbox_enabled": {
+            "description": "Whether the install's own settings run turns in the sandbox. A topic\nor an agent may still turn it off for itself.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sandbox_enabled",
+          "allow_degraded_execution"
+        ],
+        "type": "object"
+      },
       "InstallPluginRequest": {
         "description": "Install a plugin package from a directory on the gateway's host. A\npackage already installed under its name becomes a new revision.",
         "properties": {
@@ -4743,9 +4794,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "require_sandbox": {
-            "type": "boolean"
-          },
           "runtime_path": {
             "type": [
               "string",
@@ -4778,8 +4826,7 @@
           "idle_ttl_secs",
           "warm_target",
           "max_workers",
-          "runtime_policy",
-          "require_sandbox"
+          "runtime_policy"
         ],
         "type": "object"
       },
@@ -13280,6 +13327,28 @@
           }
         },
         "summary": "Read one hosted document by name."
+      }
+    },
+    "/api/host/sandbox": {
+      "get": {
+        "operationId": "host_sandbox",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostSandboxResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it."
       }
     },
     "/api/memory/instructions": {

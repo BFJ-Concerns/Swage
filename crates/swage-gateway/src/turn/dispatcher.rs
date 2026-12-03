@@ -138,14 +138,18 @@ pub(super) enum SandboxBackend {
     TestHarness,
 }
 
+/// On a machine that cannot sandbox, a turn runs without the sandbox only
+/// where the configuration permits it; otherwise it is refused with what
+/// stops the sandbox here, which is what a person must act on.
 fn require_degraded_execution_opt_in(
     config: &swage_config::ResolvedConfig,
+    host_problem: &str,
 ) -> Result<(), swage_core::SandboxError> {
     if config.sandbox.allow_degraded_execution {
         Ok(())
     } else {
         Err(swage_core::SandboxError::Unavailable {
-            message: "degraded execution requires sandbox.allow_degraded_execution = true".into(),
+            message: host_problem.to_owned(),
         })
     }
 }
@@ -612,7 +616,7 @@ fn names_workspace(gitdir: &Path, workspace: &Path) -> bool {
     std::process::Command::new("git")
         .env_clear()
         .envs(swage_sandbox::constructed_environment(
-            swage_sandbox::CommandPlacement::OperatorProgram,
+            swage_sandbox::CommandPlacement::Host,
         ))
         .arg("config")
         .arg("--file")
@@ -1268,7 +1272,7 @@ pub(super) async fn build_turn_sandbox(
         config,
         policy.clone(),
         egress,
-        swage_sandbox::find_bwrap().is_ok(),
+        state.host_sandbox().unavailable_detail(),
         true,
     )
     .await
@@ -1338,7 +1342,7 @@ async fn build_turn_sandbox_for_backend_selection(
     config: &swage_config::ResolvedConfig,
     sandbox_config: swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
-    bubblewrap_available: bool,
+    host_problem: Option<&str>,
     spawn_fallback: bool,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
     let provider = state.active_provider();
@@ -1351,7 +1355,17 @@ async fn build_turn_sandbox_for_backend_selection(
     };
 
     let degradation_reason;
-    if bubblewrap_available {
+    if let Some(host_problem) = host_problem {
+        if let Err(error) = require_degraded_execution_opt_in(config, host_problem) {
+            tracing::warn!(
+                error = %error,
+                reason = "bubblewrap_unavailable",
+                "sandbox unavailable; refusing degraded execution without explicit permission"
+            );
+            return Err(error);
+        }
+        degradation_reason = format!("bubblewrap_unavailable: {host_problem}");
+    } else {
         let mut sandbox =
             swage_sandbox::BubblewrapSandbox::new(sandbox_config.clone(), make_llm_handler());
         if let Some(egress) = egress.clone() {
@@ -1377,16 +1391,6 @@ async fn build_turn_sandbox_for_backend_selection(
                 tracing::warn!(error = %error, "sandbox setup failed; using explicitly permitted degraded execution")
             }
         }
-    } else {
-        if let Err(error) = require_degraded_execution_opt_in(config) {
-            tracing::warn!(
-                error = %error,
-                reason = "bubblewrap_unavailable",
-                "sandbox unavailable; refusing degraded execution without explicit permission"
-            );
-            return Err(error);
-        }
-        degradation_reason = "bubblewrap_unavailable".into();
     }
 
     // The fallback has no mount layer, so it hides nothing: the private
@@ -1528,16 +1532,20 @@ pub(crate) async fn build_gateway_dispatcher(
     );
     let isolation = turn_sandbox.isolation().clone();
     tracing::debug!(backend = ?turn_sandbox.backend(), "selected turn sandbox backend");
-    // Python runs under the turn's own policy wherever the turn is
-    // sandboxed, and wherever Python must be although the turn's sandbox
-    // degraded. A turn whose sandbox the person switched off runs Python on
-    // the host as it runs the shell; so does a degraded turn where Python
-    // need not be sandboxed.
-    let python_sandbox = (config.tools.python_execute.enabled
-        && isolation != ExecutionIsolation::SandboxDisabled
-        && (config.tools.python_execute.require_sandbox
-            || turn_sandbox.backend() == SandboxBackend::Bubblewrap))
-        .then(|| Arc::clone(&turn_sandbox));
+    // Python runs under the boundary the turn's shell commands run under:
+    // inside bubblewrap under the turn's policy, through the same governor
+    // in the permitted fallback (the policy's Landlock rules, where the
+    // kernel has Landlock), and plainly on the host only where the turn has
+    // no sandbox at all.
+    let python_boundary = match turn_sandbox.backend() {
+        SandboxBackend::Bubblewrap => {
+            crate::tool_executor::PythonBoundary::Sandboxed(Arc::clone(&turn_sandbox))
+        }
+        SandboxBackend::Fallback => {
+            crate::tool_executor::PythonBoundary::Governed(Arc::clone(&turn_sandbox))
+        }
+        _ => crate::tool_executor::PythonBoundary::Host,
+    };
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
@@ -1631,7 +1639,7 @@ pub(crate) async fn build_gateway_dispatcher(
     // Python's network included.
     let python_egress = egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled);
     let python_execution = crate::tool_executor::PythonExecution {
-        sandbox: python_sandbox,
+        boundary: python_boundary,
         egress: python_egress,
         dispatcher: Arc::new(nested_dispatcher),
         credentials,
@@ -1676,6 +1684,55 @@ pub(crate) struct BuildScopes<'a> {
     pub(crate) agent_id: &'a str,
 }
 
+/// Whom the audit a build leaves belongs to, which is not always the session
+/// the build executes in: a delegated child runs with no session of its own,
+/// yet its build's records belong to the session and turn that asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BuildAuditOwner {
+    /// The session the records are filed under — the one a session filter
+    /// over the trail finds them by. None only for an external request no
+    /// turn of any session stands behind.
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) subject: BuildAuditSubject,
+}
+
+/// The entity a build's audit records are about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildAuditSubject {
+    /// The turn the build was made for; for a delegated child, the sender's.
+    Turn(Uuid),
+    /// The agent message that asked for the build, where no turn did: an
+    /// external delegate request sent without a sender turn.
+    AgentMessage(Uuid),
+    /// The session itself, for a build no turn or message asked for: a
+    /// plugin reply control's tools.
+    Session(Uuid),
+}
+
+impl BuildAuditOwner {
+    pub(crate) fn turn(session_id: Option<Uuid>, turn_id: Uuid) -> Self {
+        Self {
+            session_id,
+            subject: BuildAuditSubject::Turn(turn_id),
+        }
+    }
+
+    pub(crate) fn session(session_id: Uuid) -> Self {
+        Self {
+            session_id: Some(session_id),
+            subject: BuildAuditSubject::Session(session_id),
+        }
+    }
+
+    fn entity(self) -> (&'static str, String) {
+        match self.subject {
+            BuildAuditSubject::Turn(id) => ("turn", id.to_string()),
+            BuildAuditSubject::AgentMessage(id) => ("agent_message", id.to_string()),
+            BuildAuditSubject::Session(id) => ("session", id.to_string()),
+        }
+    }
+}
+
 /// The audit a build leaves before anything runs in it: a degraded
 /// sandbox's event, and any change the configuration files of the scopes it
 /// runs under hold that the trail does not yet record.
@@ -1683,11 +1740,10 @@ pub(crate) async fn record_build_audit(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    owner: BuildAuditOwner,
     scopes: BuildScopes<'_>,
 ) -> Result<(), swage_core::GatewayError> {
-    record_degraded_execution(state, isolation, execution_context, session_id, turn_id).await?;
+    record_degraded_execution(state, isolation, execution_context, owner).await?;
     crate::security_settings::record_relaxations_set_in_files(
         state,
         scopes.topic_id,
@@ -1706,26 +1762,17 @@ pub(crate) async fn record_degraded_execution(
     state: &AppState,
     isolation: &ExecutionIsolation,
     execution_context: &'static str,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    owner: BuildAuditOwner,
 ) -> Result<(), swage_core::GatewayError> {
     let ExecutionIsolation::Degraded { reason } = isolation else {
         return Ok(());
     };
-    let (entity_kind, entity_id) = turn_id.map_or_else(
-        || {
-            (
-                "session",
-                session_id.map_or_else(|| execution_context.into(), |id| id.to_string()),
-            )
-        },
-        |id| ("turn", id.to_string()),
-    );
+    let (entity_kind, entity_id) = owner.entity();
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: format!("sandbox-degradation-{}", Uuid::new_v4()),
-            session_id,
+            session_id: owner.session_id,
             entity_kind: entity_kind.into(),
             entity_id,
             event_kind: "execution_isolation_degraded".into(),
@@ -1733,6 +1780,41 @@ pub(crate) async fn record_degraded_execution(
             metadata: serde_json::json!({
                 "execution_context": execution_context,
                 "reason": reason,
+            }),
+        })
+        .await?;
+    Ok(())
+}
+
+/// Record in the audit trail that a build's sandbox could not be set up:
+/// `sandbox_setup_failed` with the error and the agent the build was for,
+/// under the build's owner — for a delegated child, the sender's session and
+/// turn, or the external message that asked for it. It claims no execution:
+/// a turn the person then lets run without the sandbox records
+/// `execution_isolation_degraded` when its unsandboxed dispatcher is built,
+/// and one that is refused, declined, expires unanswered or is cancelled
+/// records nothing more here.
+pub(crate) async fn record_sandbox_setup_failure(
+    state: &AppState,
+    error: &swage_core::SandboxError,
+    execution_context: &'static str,
+    owner: BuildAuditOwner,
+    agent_id: &str,
+) -> Result<(), swage_core::GatewayError> {
+    let (entity_kind, entity_id) = owner.entity();
+    state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: format!("sandbox-setup-failure-{}", Uuid::new_v4()),
+            session_id: owner.session_id,
+            entity_kind: entity_kind.into(),
+            entity_id,
+            event_kind: "sandbox_setup_failed".into(),
+            summary: "The sandbox could not be set up".into(),
+            metadata: serde_json::json!({
+                "execution_context": execution_context,
+                "agent_id": agent_id,
+                "error": error.to_string(),
             }),
         })
         .await?;
@@ -1810,13 +1892,18 @@ pub(crate) async fn turn_offered_tools(
     registry.offered(names)
 }
 
+/// Build a dispatcher for a turn nobody attends — a delegated child — whose
+/// audit belongs to `audit_owner` rather than to the session it executes in.
+/// A build refused because its sandbox cannot be set up records
+/// `sandbox_setup_failed`; one that runs without the sandbox, as the
+/// configuration allows, records `execution_isolation_degraded`.
 pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     state: &AppState,
     request: GatewayDispatcherRequest<'_>,
     execution_context: &'static str,
+    audit_owner: BuildAuditOwner,
 ) -> Result<GatewayDispatcherBuild, swage_core::GatewayError> {
     let session_id = request.session_id;
-    let turn_id = request.turn_id;
     let topic_id = request.topic_id;
     let agent_id = request.agent_config.agent_id.clone();
     // A build made on a turn's behalf takes the revision serving now: it
@@ -1841,19 +1928,23 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
             }
         }
     };
-    let build = build_gateway_dispatcher(state, request)
-        .await
-        .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))?;
-    // The request's turn is the one the audit attributes the build to — for a
-    // delegated child, the sender's — so no turn row is stamped here: a turn's
-    // own boundary is written where its dispatcher settles for it
-    // (dispatcher_settlement.rs), never from a build made on its behalf.
+    let build = match build_gateway_dispatcher(state, request).await {
+        Ok(build) => build,
+        Err(error) => {
+            record_sandbox_setup_failure(state, &error, execution_context, audit_owner, &agent_id)
+                .await?;
+            return Err(swage_core::GatewayError::ConfigError(error.to_string()));
+        }
+    };
+    // The audit owner's turn is the sender's, not the child's, so no turn row
+    // is stamped here: a turn's own boundary is written where its dispatcher
+    // settles for it (dispatcher_settlement.rs), never from a build made on
+    // its behalf.
     record_build_audit(
         state,
         &build.isolation,
         execution_context,
-        session_id,
-        turn_id,
+        audit_owner,
         BuildScopes {
             topic_id,
             agent_id: &agent_id,
@@ -2028,7 +2119,7 @@ mod tests {
                 swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone())
                     .unwrap(),
             );
-            let pool = swage_python::WorkerPool::new(runtime.clone()).unwrap();
+            let pool = swage_python::WorkerPool::new(runtime.clone(), true).unwrap();
             Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
                 runtime,
                 pool,
@@ -2100,7 +2191,6 @@ mod tests {
             for python_enabled in [true, false] {
                 let mut config = swage_config::ResolvedConfig::default();
                 config.sandbox.enabled = false;
-                config.tools.python_execute.require_sandbox = false;
                 config.tools.python_execute.enabled = python_enabled;
                 config.dangerously_skip_permissions = true;
                 environment_case_dispatcher(config, false).await;
@@ -2118,10 +2208,9 @@ mod tests {
         }
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             // The person switched the sandbox off: Python runs as the shell
-            // does, with the shipped `require_sandbox` left as it is.
+            // does.
             let mut config = swage_config::ResolvedConfig::default();
             config.sandbox.enabled = false;
-            assert!(config.tools.python_execute.require_sandbox);
             config.tools.python_execute.enabled = true;
             config.tools.python_execute.warm_target = 0;
             config.tools.python_execute.runtime_path =
@@ -2131,23 +2220,28 @@ mod tests {
         });
     }
 
+    /// A turn permitted to run without the sandbox on a machine that cannot
+    /// sandbox runs Python as it runs the shell: on the host under the
+    /// turn's policy as Landlock rules, so it writes the workspace and not
+    /// outside it, its network still recorded through the proxy.
     #[test]
     fn degraded_python_records_http_without_bubblewrap() {
-        degraded_python_case(
-            "turn::dispatcher::tests::degraded_python_records_http_without_bubblewrap",
-            false,
-        );
-    }
-
-    #[test]
-    fn degraded_python_required_sandbox_refuses_without_bubblewrap() {
-        degraded_python_case(
-            "turn::dispatcher::tests::degraded_python_required_sandbox_refuses_without_bubblewrap",
-            true,
-        );
-    }
-
-    fn degraded_python_case(name: &str, require_sandbox: bool) {
+        let name = "turn::dispatcher::tests::degraded_python_records_http_without_bubblewrap";
+        // The governor the worker starts under: this binary, given the
+        // program by the agent script below.
+        if let Some(program) = std::env::var_os("SWAGE_TEST_GOVERNED_PROGRAM") {
+            let args = program
+                .to_str()
+                .unwrap()
+                .split_whitespace()
+                .map(std::ffi::OsString::from)
+                .collect();
+            let code = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(swage_sandbox::run_sandboxed_command(args))
+                .unwrap();
+            std::process::exit(code);
+        }
         if std::env::var_os("SWAGE_IPC_SOCKET").is_some() {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 swage_sandbox::run_agent_loop(Vec::new()).await.unwrap();
@@ -2167,8 +2261,9 @@ mod tests {
                 // The fallback child is given the constructed environment, so
                 // the path is written in rather than read from a variable.
                 format!(
-                    "#!/bin/sh\nexec \"{}\" --exact {name} --nocapture\n",
-                    binary.display()
+                    "#!/bin/sh\nif [ \"$1\" = {flag} ]; then shift; SWAGE_TEST_GOVERNED_PROGRAM=\"$*\"; export SWAGE_TEST_GOVERNED_PROGRAM; fi\nexec \"{}\" --exact {name} --nocapture\n",
+                    binary.display(),
+                    flag = swage_sandbox::SANDBOX_EXEC_FLAG,
                 ),
             )
             .unwrap();
@@ -2177,9 +2272,14 @@ mod tests {
                 &swage_config::model::PythonExecuteToolConfig::default(),
             )
             .unwrap();
+            // Outside the workspace and outside /tmp, which the policy
+            // always leaves writable.
+            let outside =
+                tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
             let output = std::process::Command::new(&binary)
                 .args(["--exact", name, "--nocapture"])
                 .env("SWAGE_DEGRADED_PYTHON_CHILD", "1")
+                .env("SWAGE_TEST_OUTSIDE", outside.path())
                 .env("SWAGE_TEST_DISPATCHER_BINARY", &binary)
                 .env("SWAGE_SANDBOX_AGENT_BINARY", agent)
                 .env("SWAGE_ENABLE_TEST_SANDBOX", "1")
@@ -2213,7 +2313,6 @@ mod tests {
             config.sandbox.network = swage_config::SandboxNetwork::Proxy;
             config.sandbox.egress_hosts = vec!["127.0.0.1".into()];
             config.tools.python_execute.enabled = true;
-            config.tools.python_execute.require_sandbox = require_sandbox;
             config.tools.python_execute.warm_target = 0;
             config.tools.python_execute.runtime_path =
                 Some(std::env::var("SWAGE_TEST_PYTHON").unwrap());
@@ -2221,7 +2320,7 @@ mod tests {
             let runtime = Arc::new(
                 swage_python::PythonWorkerRuntime::new(config.tools.python_execute.clone()).unwrap(),
             );
-            let pool = swage_python::WorkerPool::new(runtime.clone()).unwrap();
+            let pool = swage_python::WorkerPool::new(runtime.clone(), true).unwrap();
             let tool: Arc<dyn Tool> = Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
                 runtime,
                 pool,
@@ -2272,45 +2371,43 @@ mod tests {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture",
                 ).await.unwrap();
             });
-            let outside = root.path().join("outside-workspace");
+            let outside = std::path::PathBuf::from(std::env::var("SWAGE_TEST_OUTSIDE").unwrap())
+                .join("outside-workspace");
             let code = format!(
-                "import os, pathlib, urllib.request\nos.environ['no_proxy'] = ''\nos.environ['NO_PROXY'] = ''\npathlib.Path({:?}).write_text('unsandboxed')\nprint(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().decode())",
+                "import os, pathlib, urllib.request\nos.environ['no_proxy'] = ''\nos.environ['NO_PROXY'] = ''\npathlib.Path('inside').write_text('governed')\ntry:\n    pathlib.Path({:?}).write_text('unsandboxed')\nexcept PermissionError:\n    pass\nprint(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().decode())",
                 outside.to_str().unwrap(),
             );
             let mut ctx = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
             ctx.working_directory = workspace.clone();
-            ctx.allowed_paths = vec![workspace];
+            ctx.allowed_paths = vec![workspace.clone()];
             ctx.turn_id = Some(turn_id);
             ctx.call_id = Some("degraded-python".into());
             let result = build.dispatcher.dispatch(
                 "python_execute", serde_json::json!({"code": code}), &ctx, "gateway",
             ).await;
-            if require_sandbox {
-                let error = result.expect_err("required Python sandbox must refuse fallback");
-                assert!(error.to_string().contains("bubblewrap is required"), "{error}");
-                assert!(!outside.exists());
-                fixture.abort();
-            } else {
-                assert!(result.is_ok(), "degraded Python must run: {result:?}");
-                assert_eq!(result.unwrap().result["output"].as_str().unwrap().trim(), "fixture");
-                assert_eq!(std::fs::read_to_string(outside).unwrap(), "unsandboxed");
-                tokio::time::timeout(std::time::Duration::from_secs(5), fixture)
-                    .await.unwrap().unwrap();
-            }
+            assert!(result.is_ok(), "degraded Python must run: {result:?}");
+            assert_eq!(result.unwrap().result["output"].as_str().unwrap().trim(), "fixture");
+            assert!(
+                !outside.exists(),
+                "the turn's policy keeps fallback Python from writing outside its workspace"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("inside")).unwrap(),
+                "governed",
+                "fallback Python writes where the turn's policy lets it"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), fixture)
+                .await.unwrap().unwrap();
             let events = state.storage.list_audit_events().await.unwrap();
             let records: Vec<_> = events.iter()
                 .filter(|event| event.event_kind == "egress_connection").collect();
-            if require_sandbox {
-                assert!(records.is_empty());
-            } else {
-                assert_eq!(records.len(), 1, "the turn must record Python HTTP egress");
-                assert_eq!(records[0].session_id, Some(session_id));
-                assert_eq!(records[0].entity_id, turn_id.to_string());
-                assert_eq!(records[0].metadata["host"], "127.0.0.1");
-                assert_eq!(records[0].metadata["port"], address.port());
-                assert_eq!(records[0].metadata["method"], "GET");
-                assert_eq!(records[0].metadata["verdict"], "allowed");
-            }
+            assert_eq!(records.len(), 1, "the turn must record Python HTTP egress");
+            assert_eq!(records[0].session_id, Some(session_id));
+            assert_eq!(records[0].entity_id, turn_id.to_string());
+            assert_eq!(records[0].metadata["host"], "127.0.0.1");
+            assert_eq!(records[0].metadata["port"], address.port());
+            assert_eq!(records[0].metadata["method"], "GET");
+            assert_eq!(records[0].metadata["verdict"], "allowed");
             build.sandbox_guard.as_ref().unwrap().shutdown().await.unwrap();
         });
     }
@@ -2393,12 +2490,11 @@ mod tests {
     #[test]
     fn degraded_execution_is_denied_by_default() {
         let config = swage_config::ResolvedConfig::default();
-        let error = require_degraded_execution_opt_in(&config)
+        let error = require_degraded_execution_opt_in(&config, "bwrap not found on PATH")
             .expect_err("degraded execution must fail closed without an opt-in");
         assert!(
-            error
-                .to_string()
-                .contains("allow_degraded_execution = true")
+            error.to_string().contains("bwrap not found on PATH"),
+            "{error}"
         );
     }
 
@@ -2406,7 +2502,7 @@ mod tests {
     fn degraded_execution_requires_explicit_opt_in() {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.allow_degraded_execution = true;
-        require_degraded_execution_opt_in(&config)
+        require_degraded_execution_opt_in(&config, "bwrap not found on PATH")
             .expect("the conspicuous config opt-in should permit degradation");
     }
 
@@ -2420,8 +2516,7 @@ mod tests {
                 reason: "fallback_sandbox_without_namespace_isolation".into(),
             },
             "scheduled turn",
-            Some(session_id),
-            Some(turn_id),
+            BuildAuditOwner::turn(Some(session_id), turn_id),
         )
         .await
         .expect("degradation audit should be durable before execution proceeds");
@@ -2508,7 +2603,7 @@ mod tests {
             &config,
             policy,
             test_egress(),
-            false,
+            Some("bwrap not found on PATH"),
             false,
         )
         .await
@@ -2528,8 +2623,7 @@ mod tests {
             &state,
             &build.isolation,
             "scheduled turn",
-            Some(session_id),
-            Some(turn_id),
+            BuildAuditOwner::turn(Some(session_id), turn_id),
         )
         .await
         .expect("fallback selection should be recorded before execution");
@@ -2540,6 +2634,54 @@ mod tests {
                     .as_str()
                     .is_some_and(|reason| reason.starts_with("bubblewrap_unavailable"))
         }));
+    }
+
+    #[tokio::test]
+    async fn a_delegated_build_whose_sandbox_fails_records_the_failed_setup() {
+        let (state, session_id) = make_state_with_session(Vec::new()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_config = AgentConfig::new("delegate")
+            .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+        let config = crate::turn::tests::sandboxed_turn_config();
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let sender_turn = Uuid::new_v4();
+        state.fail_next_dispatcher_builds(1);
+
+        build_gateway_dispatcher_for_unattended_execution(
+            &state,
+            GatewayDispatcherRequest {
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                ws_tx,
+                session_id: None,
+                turn_id: Some(sender_turn),
+                call_hook: None,
+            },
+            "delegated turn",
+            BuildAuditOwner::turn(Some(session_id), sender_turn),
+        )
+        .await
+        .err()
+        .expect("a delegated build whose sandbox fails is refused");
+
+        let events = state.storage.list_audit_events().await.unwrap();
+        let failure = events
+            .iter()
+            .find(|event| event.event_kind == "sandbox_setup_failed")
+            .expect("the failed setup is recorded");
+        assert_eq!(failure.session_id, Some(session_id));
+        assert_eq!(failure.entity_id, sender_turn.to_string());
+        assert_eq!(failure.metadata["execution_context"], "delegated turn");
+        assert_eq!(failure.metadata["agent_id"], "delegate");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.event_kind != "execution_isolation_degraded"),
+            "nothing ran without the sandbox"
+        );
     }
 
     #[tokio::test]
@@ -2567,6 +2709,7 @@ mod tests {
                 call_hook: None,
             },
             "delegated turn",
+            BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),
         )
         .await;
 

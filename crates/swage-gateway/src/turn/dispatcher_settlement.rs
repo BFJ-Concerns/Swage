@@ -12,11 +12,11 @@
 //! once the dispatcher has settled stays the coordinator's.
 
 use super::{
-    AgentConfig, AppState, BuildScopes, CancellationToken, ExecutionIsolation,
-    GatewayDispatcherBuild, GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
+    AgentConfig, AppState, BuildAuditOwner, BuildScopes, CancellationToken, GatewayDispatcherBuild,
+    GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
-    build_gateway_dispatcher, mpsc, record_build_audit, record_degraded_execution,
-    record_failed_turn_on_error, record_terminal_state, record_turn_isolation,
+    build_gateway_dispatcher, mpsc, record_build_audit, record_failed_turn_on_error,
+    record_sandbox_setup_failure, record_terminal_state, record_turn_isolation,
     request_sandbox_degradation_approval, shutdown_sandbox_guard,
 };
 use std::sync::Arc;
@@ -88,15 +88,12 @@ pub(super) async fn settle_turn_dispatcher(
     {
         Ok(build) => build,
         Err(error) if config.sandbox.enabled && attendance == TurnAttendance::Attended => {
-            let detected_degradation = ExecutionIsolation::Degraded {
-                reason: format!("sandbox_setup_failed: {error}"),
-            };
-            if let Err(audit_error) = record_degraded_execution(
+            if let Err(audit_error) = record_sandbox_setup_failure(
                 state,
-                &detected_degradation,
+                &error,
                 execution_context,
-                Some(session_id),
-                Some(prepared_turn_id),
+                BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
+                &agent_config.agent_id,
             )
             .await
             {
@@ -111,19 +108,17 @@ pub(super) async fn settle_turn_dispatcher(
                 request_sandbox_degradation_approval(
                     state,
                     SandboxDegradationApprovalRequest {
-                    config,
-                    ws_tx,
-                    session_id,
-                    turn_id: prepared_turn_id,
-                    agent_id,
-                    prompt:
-                        "Sandbox setup failed. Approve running this turn without sandbox isolation?"
-                            .to_string(),
-                    context: serde_json::json!({
-                        "degradation": "unsandboxed_execution",
-                        "error": error.to_string(),
-                    }),
-                    cancel_token,
+                        config,
+                        ws_tx,
+                        session_id,
+                        turn_id: prepared_turn_id,
+                        agent_id,
+                        prompt: unsandboxed_question(state, &error),
+                        context: serde_json::json!({
+                            "degradation": "unsandboxed_execution",
+                            "error": error.to_string(),
+                        }),
+                        cancel_token,
                     },
                 )
                 .await,
@@ -146,11 +141,29 @@ pub(super) async fn settle_turn_dispatcher(
                     )
                     .await?;
                 }
-                SandboxDegradationApproval::Rejected => {
+                outcome @ (SandboxDegradationApproval::Rejected
+                | SandboxDegradationApproval::Expired) => {
+                    let why = if outcome == SandboxDegradationApproval::Expired {
+                        "the question whether to run without it expired unanswered"
+                    } else {
+                        "running without the sandbox was declined"
+                    };
+                    if let Some(reason) = super::projection::record_failure_explanation(
+                        state,
+                        session_id,
+                        prepared_turn_id,
+                        &format!(
+                            "Sandbox setup failed and {why}; the turn was not executed: {error}"
+                        ),
+                    )
+                    .await
+                    {
+                        tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
+                    }
                     record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
                         .await?;
                     return Err(GatewayError::WebSocketError(format!(
-                        "sandbox setup failed and unsandboxed execution was not approved: {error}"
+                        "sandbox setup failed and {why}: {error}"
                     )));
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
@@ -222,10 +235,12 @@ pub(super) async fn settle_turn_dispatcher(
             .await?
         }
         Err(error) => {
-            let isolation = ExecutionIsolation::Degraded {
-                reason: format!("sandbox_setup_failed: {error}"),
+            let message = match state.host_sandbox().ways_out() {
+                Some(ways_out) => {
+                    format!("Sandbox setup failed; the turn was not executed: {error}. {ways_out}")
+                }
+                None => format!("Sandbox setup failed; the turn was not executed: {error}"),
             };
-            let message = format!("Sandbox setup failed; the turn was not executed: {error}");
             if let Some(reason) = super::projection::record_failure_explanation(
                 state,
                 session_id,
@@ -241,12 +256,12 @@ pub(super) async fn settle_turn_dispatcher(
                 message,
             });
             record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            record_degraded_execution(
+            record_sandbox_setup_failure(
                 state,
-                &isolation,
+                &error,
                 execution_context,
-                Some(session_id),
-                Some(prepared_turn_id),
+                BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
+                &agent_config.agent_id,
             )
             .await?;
             return Err(GatewayError::WebSocketError(format!(
@@ -258,8 +273,7 @@ pub(super) async fn settle_turn_dispatcher(
         state,
         &dispatcher_build.isolation,
         execution_context,
-        Some(session_id),
-        Some(prepared_turn_id),
+        BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
         BuildScopes {
             topic_id: Some(topic_id),
             agent_id: &agent_config.agent_id,
@@ -289,4 +303,22 @@ pub(super) async fn settle_turn_dispatcher(
         return Err(error);
     }
     Ok(SettledDispatcher::Ready(Box::new(dispatcher_build)))
+}
+
+/// The question an attended turn puts when its sandbox cannot be built. On a
+/// machine that cannot sandbox at all it names what stops it and the ways
+/// out that end the question; otherwise this turn's failure. Either way an
+/// approval is remembered for the session (a refusal is not): it lets later
+/// turns there whose sandbox cannot start run without it, unasked, and the
+/// question says so — no more, since a turn whose sandbox starts runs in it.
+fn unsandboxed_question(state: &AppState, error: &swage_core::SandboxError) -> String {
+    let host = state.host_sandbox();
+    match (host.unavailable_detail(), host.ways_out()) {
+        (Some(detail), Some(ways_out)) => format!(
+            "This machine cannot run the sandbox: {detail}. Run this turn without sandbox isolation? If you allow it, later turns in this session also run without it when their sandbox cannot start, without asking again. {ways_out}"
+        ),
+        _ => format!(
+            "The sandbox could not start for this turn: {error}. Run this turn without sandbox isolation? If you allow it, later turns in this session also run without it when their sandbox cannot start, without asking again."
+        ),
+    }
 }

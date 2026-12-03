@@ -774,7 +774,6 @@ CREATE TABLE attachments (
     mime_type         TEXT NOT NULL,
     content_bytes     BLOB NOT NULL,
     byte_count        INTEGER NOT NULL,
-    ingested_markdown TEXT,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -842,20 +841,6 @@ CREATE UNIQUE INDEX idx_workspace_attachments_one_default_per_topic
 
 CREATE INDEX idx_sessions_active_workspace_attachment_id
         ON sessions(active_workspace_attachment_id);
-
-CREATE TRIGGER trg_messages_role_valid_insert
-        BEFORE INSERT ON messages
-        WHEN NEW.role NOT IN ('system', 'user', 'assistant', 'tool')
-    BEGIN
-        SELECT RAISE(ABORT, 'messages.role must be one of system, user, assistant, tool');
-    END;
-
-CREATE TRIGGER trg_messages_role_valid_update
-        BEFORE UPDATE OF role ON messages
-        WHEN NEW.role NOT IN ('system', 'user', 'assistant', 'tool')
-    BEGIN
-        SELECT RAISE(ABORT, 'messages.role must be one of system, user, assistant, tool');
-    END;
 
 CREATE TABLE source_observations (
     id                TEXT NOT NULL PRIMARY KEY,

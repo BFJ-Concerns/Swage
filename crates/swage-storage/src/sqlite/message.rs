@@ -921,8 +921,8 @@ mod tests {
         let error = storage
             .with_conn(|conn| {
                 conn.execute(
-                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at)
-                     VALUES (?1, ?2, NULL, 'bogus', 'oops', 0, 'test-agent', NULL, NULL, ?3)",
+                    "INSERT INTO messages (id, thread_id, turn_id, role, origin, content, position, agent_id, tool_call_id, tool_name, created_at)
+                     VALUES (?1, ?2, NULL, 'bogus', 'user', 'oops', 0, 'test-agent', NULL, NULL, ?3)",
                     params![Uuid::new_v4().to_string(), thread_id.to_string(), now],
                 )?;
                 Ok(())
@@ -933,7 +933,8 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("messages.role must be one of system, user, assistant, tool")
+                .contains("CHECK constraint failed: role IN"),
+            "{error}"
         );
     }
 }

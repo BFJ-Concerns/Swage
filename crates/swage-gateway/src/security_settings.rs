@@ -148,6 +148,19 @@ pub(crate) async fn record_relaxations_set_in_files(
     Ok(())
 }
 
+/// Record, once, the install's checks in force as the gateway starts with
+/// them, where the audit trail does not yet hold them — so a relaxation set
+/// by hand is on record before requests outside any turn use it, and an
+/// unchanged restart adds nothing.
+pub(crate) async fn record_install_settings_in_force(
+    state: &AppState,
+) -> Result<(), swage_core::GatewayError> {
+    let _config_update = state.config_updates.lock().await;
+    record_file_change(state, &SettingsScope::Install)
+        .await
+        .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))
+}
+
 async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(), ApiError> {
     let resolved = ResolvedScope::resolve(state, scope).await?;
     // A scope whose settings do not read here — an install file mistyped
