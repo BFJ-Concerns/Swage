@@ -3,11 +3,9 @@
 **A self-hosted platform for running AI agents you can see inside.**
 
 Swage is an always-on gateway that runs agents on your own hardware — in
-conversation, on a schedule, or as scripted multi-agent workflows — and
-records everything they do in one local audit trail. Every turn's context is
-assembled deliberately and kept, so you can open any reply afterwards and see
-exactly what the model was shown, which tools it called, what it was allowed
-to do, and why.
+conversation, on a schedule, or in scripted multi-agent workflows. Swage
+stores an audit trail locally. The turn inspector lets you review saved
+context, tool calls and the permissions a turn ran under.
 
 It is written in Rust (gateway, agent runtime, workflow engine, sandbox) with
 a Svelte 5 web UI and an Electron desktop shell.
@@ -15,54 +13,44 @@ a Svelte 5 web UI and an Electron desktop shell.
 ![A Swage conversation: the agent writes and runs a Monte Carlo script with its shell tool, then reports the results as a table](docs/images/conversation.png)
 
 > [!WARNING]
-> **Swage is very early alpha.** It is used daily by its author, but it is not
-> ready for anyone else to depend on:
+> **Swage is very early alpha.**
 >
 > - **No compatibility promises.** Storage formats, configuration and APIs
 >   change without migrations or deprecation periods; an upgrade may mean
 >   starting from a fresh data directory.
 > - **Single operator, Linux only.** One person's gateway on their own
 >   machine, by design. Sandboxing relies on Linux (bubblewrap, Landlock).
-> - **Private networks only.** Beyond loopback the gateway serves only
->   clients paired with its token; that is not authentication fit for the
->   public internet.
+> - **Private networks only.** When bound beyond loopback, the default
+>   access gate requires pairing from remote clients. A proxy connecting
+>   over loopback needs its own access restrictions.
 
 ## Why Swage
 
-Most agent tools are either a chat window over an API or a framework you
-assemble yourself. Swage is a long-running service with opinions about three
-things those tend to leave out:
-
-- **Context is governed, not accumulated.** Each turn's context — orientation,
-  operator instructions, `AGENTS.md` guidance, skills, memory, history — is
-  composed by a named assembly that records what it included, what it left
-  out, and why. The web UI's turn inspector shows that record for any reply.
-  Assemblies are swappable, and can be scripted in JavaScript.
-- **Everything is reconstructable.** Turns, tool calls, approvals, assembly
-  decisions, configuration changes and workflow journals all land in one
-  local SQLite store, and the record never leaves the machine. Network
-  traffic is what you enable: model providers, plus tools and channels such
-  as URL fetch, web search and Telegram.
-- **Built for experiments.** Behaviour can be expressed as variants selected
-  per session behind a stable surface — today, context assembly, the working
-  norms a model is given, task prompts and the memory curator's prompt — so
-  two ways of doing something can be compared on real work. Neither the user nor
-  the model sees which variant is running, every selection is recorded, and
-  experimentation can be switched off globally or per location for new
-  sessions.
+- **Context assembly.** A named assembly selects the orientation, operator
+  instructions, `AGENTS.md` guidance, skills, memory and history for a turn.
+  The web UI's turn inspector shows the saved assembly decisions. Assemblies
+  are swappable and can be scripted in JavaScript.
+- **Local audit.** Swage stores turns, tool calls, approvals, assembly
+  decisions, configuration changes and workflow journals in SQLite. Some
+  recording failures leave gaps. For example, a turn can continue after a
+  failed context snapshot write if Swage records that the snapshot is missing.
+- **Experiments.** Swage can select variants per session for context
+  assembly and the working norms a model receives. Swage records the
+  selection or uses the default if it cannot save the choice. Switch
+  experimentation off globally or per location for new sessions.
 
 <p align="center">
   <img src="docs/images/turn-context.png" alt="The turn context inspector: which assembly built the turn, each context element, where it came from, and its estimated token cost" width="85%">
-  <br><em>Every reply links to the context it was built from.</em>
+  <br><em>The turn inspector shows the recorded context for a reply.</em>
 </p>
 
 ## What it does today
 
 | Area | What's there |
 |---|---|
-| **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter, and the built-in Codex app server (temporarily disabled); retries; interactive turns honour the selected model's provider; per-model reasoning effort |
+| **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter, plugin adapters, and the built-in Codex app server (temporarily disabled); retries; interactive turns honour the selected model's provider; per-model reasoning effort |
 | **Tools** | File read/write/edit/search, shell, URL fetch, web search¹, a Chromium browser¹, Python execution¹, memory, a knowledge base with citations, schedules, workflows, and agent-built *surfaces* |
-| **Safety** | Per-tool permissions with interactive approvals, grants that narrow as work is delegated, per-turn bubblewrap + Landlock sandboxing, and credential leak detection with redaction |
+| **Safety** | Per-tool permissions with interactive approvals, grants that narrow as work is delegated, per-turn bubblewrap sandboxing with Landlock on supported kernels, and credential leak detection with redaction |
 | **Workflows** | A JavaScript workflow engine (V8, one isolate per run) whose runs are journalled: a run interrupted by a crash or restart replays and carries on. Token budgets per provider route, durable parking on long timers, and runs that pause on a decision until an agent answers it |
 | **Automation** | Schedules that start or continue sessions, external channels (Telegram¹), delivery targets, and remote *devices* that dial in and execute tools on other machines |
 | **Context** | Scriptable context assembly, compaction, and recovery for sessions that keep failing: separate readers diagnose what went wrong and the session continues from their notes |
@@ -99,13 +87,22 @@ export PATH="$PWD/target/debug:$PATH"
 
 The fetch command downloads the V8 static library and verifies its checksum
 against `v8-archive.toml`. The repository's `just` build and verification
-recipes run this step automatically. Other targets would require an
-[experimental V8 source build](docs/interfaces-and-tooling.md#building-v8-from-source),
-which currently fails on x86-64 Linux with glibc.
+recipes run this step automatically. The manifest pins an archive only for
+`x86_64-unknown-linux-gnu`. To try compiling V8 for another target, see
+[Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source).
 
 The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using
 `./target/debug/swage` also assume the repository root.
+
+To test the source build from the repository root, run:
+
+```bash
+just test
+```
+
+See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
+for just, Rust runner, desktop and browser prerequisites.
 
 Start the gateway; it can run before a provider is configured:
 
@@ -196,13 +193,12 @@ gives the disabled integration's credential location.
 
 ### Sandboxing and approvals
 
-Per-turn sandboxing is on by default: sandbox-eligible tool calls run under
-bubblewrap and Landlock. Tools that need live gateway state run in the gateway
-process, and sessions targeting a remote device use that device's execution
-path. If sandbox setup fails — most often because bubblewrap is not
-installed — a turn you started yourself pauses to ask whether to continue
-unsandboxed; a scheduled or delegated turn, with nobody to ask, fails. The
-failure reason quotes the cause. `sandbox.allow_degraded_execution = true`
+Per-turn sandboxing is on by default. Sandbox-eligible tool calls run under
+bubblewrap, with Landlock restrictions on kernels that support it. Tools
+that need live gateway state run in the gateway process for local sessions.
+Sessions targeting a remote device use that device's execution path. If
+sandbox setup fails, an attended turn asks whether to continue without the
+sandbox. An unattended turn fails and reports the cause. `sandbox.allow_degraded_execution = true`
 skips that approval.
 
 To run a topic without the sandbox, set this in its `config.toml`; its turns
@@ -230,9 +226,9 @@ These register or work only when their prerequisite is present:
 | Capability | Prerequisite |
 |---|---|
 | Web search | A self-hosted [SearxNG](https://github.com/searxng/searxng) instance, configured under `[tools.search]` with `provider_type = "searxng"` and its `base_url` ([details](docs/agents-and-permissions.md#search-configuration)) |
-| Browser tool | Chromium or Chrome on `PATH`, or its path in `SWAGE_BROWSER_BIN` |
-| Python execution | `python3` on `PATH` |
-| Telegram channel | A bot token from BotFather, named under `[channels.telegram]` as `bot_token_env = "<VARIABLE>"` |
+| Browser tool | A Chromium or Chrome binary. Swage uses `binary_path` in `[tools.browser]` first, then `SWAGE_BROWSER_BIN`, then searches `PATH` for `chromium`, `google-chrome-stable` or `chromium-browser`. |
+| Python execution | A Python runtime: one named by `runtime_path` under `[tools.python_execute]`, a bundled runtime in a `python` directory beside the `swage` binary or at `~/.swage/python`, or else `python3` or `python` on `PATH`; and bubblewrap, unless `require_sandbox = false` there |
+| Telegram channel | A BotFather token. In `[channels.telegram]`, set `bot_token_secret_ref` to a governed secret of kind `channel_token`, or use the legacy `bot_token_env` to name an environment variable. The secret reference takes precedence. |
 | Voice | An OpenAI-protocol provider that serves the audio APIs (below) |
 
 ### Voice
@@ -249,7 +245,10 @@ speech_model = "tts-1"
 
 ### Where things live
 
-Everything is under `~/.swage/` (or `$SWAGE_HOME`):
+The data root is `~/.swage/` unless you set `SWAGE_HOME`. When
+`SWAGE_HOME` is unset and `XDG_RUNTIME_DIR` is set, runtime metadata
+uses `$XDG_RUNTIME_DIR/swage/metadata.json`. See [Lifecycle](#lifecycle) for the lookup
+order. The data root contains:
 
 - `config.toml` — providers, models, sandboxing and platform settings.
 - `AGENTS.md` and `instructions/*.md` — operator guidance read into every
@@ -281,7 +280,10 @@ Bound to any address but loopback, the gateway serves another machine only
 once that client has paired: run `swage gateway pair` on the gateway's
 machine for a one-time code and enter it on the client, which remembers the
 gateway's token from then on. A few wrong codes spend every outstanding code.
-Requests from the gateway's own machine need no pairing. The gate is a token,
+Requests from the gateway's own machine need no pairing when they arrive over
+loopback or from the one address the gateway is bound to; bound to every
+address (`0.0.0.0`), a browser on the same machine that uses its network
+address still pairs. The gate is a token,
 not authentication for the public internet, so bind only to a trusted private
 network such as a LAN or a tailnet. The host firewall must also allow the port
 before other machines can connect. [Pairing beyond

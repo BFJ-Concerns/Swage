@@ -20,6 +20,8 @@ mod environment;
 mod fallback;
 pub mod ipc;
 mod landlock;
+#[cfg(target_os = "linux")]
+pub mod launcher;
 pub mod llm_handler;
 mod process;
 mod provider;
