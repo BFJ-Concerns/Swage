@@ -544,6 +544,8 @@ runtime_settings! {
         tool_call: Option<QuestionTimerConfig> = None,
         /// The timer for a question about a location outside the granted ones.
         location: Option<QuestionTimerConfig> = None,
+        /// The timer for a question about an unfamiliar site.
+        site: Option<QuestionTimerConfig> = None,
         /// The timer for the question whether to run without the sandbox.
         unsandboxed: Option<QuestionTimerConfig> = None,
     }

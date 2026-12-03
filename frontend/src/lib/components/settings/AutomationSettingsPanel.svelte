@@ -23,6 +23,7 @@
   const kindsKeepingTimers = $derived([
     { timer: settings.hitl.tool_call, name: "a tool's call" },
     { timer: settings.hitl.location, name: "a location outside the granted ones" },
+    { timer: settings.hitl.site, name: "an unfamiliar site" },
     { timer: settings.hitl.unsandboxed, name: "running without the sandbox" },
   ].filter(({ timer }) => timer?.timeout != null).map(({ name }) => name));
   function lines(values: string[]): string { return values.join("\n"); }

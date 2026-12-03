@@ -413,9 +413,7 @@ fn timer_for_kind(hitl: &HitlConfig, kind: QuestionKind) -> Option<&QuestionTime
     match kind {
         QuestionKind::ToolCall => hitl.tool_call.as_ref(),
         QuestionKind::Location => hitl.location.as_ref(),
-        // Nothing asks about a site yet, so a site question has no
-        // timer setting of its own and takes the one for every kind.
-        QuestionKind::Site => None,
+        QuestionKind::Site => hitl.site.as_ref(),
         QuestionKind::Unsandboxed => hitl.unsandboxed.as_ref(),
     }
 }
@@ -1395,7 +1393,7 @@ timeout_policy = "reject"
     fn a_kind_s_timer_takes_what_it_leaves_out_from_every_kind_s() {
         use swage_core::ApprovalTimeoutPolicy;
         let cfg: HitlConfig = toml::from_str(
-            "timeout = 60\ntimeout_policy = \"interrupt\"\n[location]\ntimeout = 600\n[unsandboxed]\ntimeout_policy = \"reject\"\n",
+            "timeout = 60\ntimeout_policy = \"interrupt\"\n[location]\ntimeout = 600\n[unsandboxed]\ntimeout_policy = \"reject\"\n[site]\ntimeout = 1\ntimeout_policy = \"reject\"\n",
         )
         .unwrap();
         let timer = |kind| cfg.timer_for(kind).map(|t| (t.after.as_secs(), t.policy));
@@ -1406,6 +1404,10 @@ timeout_policy = "reject"
         assert_eq!(
             timer(QuestionKind::Unsandboxed),
             Some((60, ApprovalTimeoutPolicy::Reject))
+        );
+        assert_eq!(
+            timer(QuestionKind::Site),
+            Some((1, ApprovalTimeoutPolicy::Reject))
         );
         assert_eq!(
             timer(QuestionKind::ToolCall),

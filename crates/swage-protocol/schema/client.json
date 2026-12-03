@@ -2673,6 +2673,17 @@
           ],
           "description": "The timer for a question about a location outside the granted ones."
         },
+        "site": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionTimerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The timer for a question about an unfamiliar site."
+        },
         "timeout": {
           "default": null,
           "description": "How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.",

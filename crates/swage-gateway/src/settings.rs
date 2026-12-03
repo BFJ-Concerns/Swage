@@ -3101,7 +3101,7 @@ mod tests {
             serde_json::from_value(json!({
                 "memory": {"curator_idle_minutes": 25},
                 "context": {"assembly": "compact", "timeout": 10, "budget": 8192},
-                "hitl": {"timeout": 600, "timeout_policy": "interrupt"}
+                "hitl": {"timeout": 600, "timeout_policy": "interrupt", "site": {"timeout": 1, "timeout_policy": "reject"}}
             }))
             .unwrap();
         runtime.tools = Some(tools_save(tools));
@@ -3119,6 +3119,19 @@ mod tests {
         assert!(body.contains("[hitl]"));
         assert!(body.contains("timeout = 600"));
         assert!(body.contains("timeout_policy = \"interrupt\""));
+        let reloaded = swage_config::validation::parse_and_validate(
+            &body,
+            std::path::Path::new("config.toml"),
+        )
+        .unwrap();
+        let active = swage_config::merge::resolve(reloaded);
+        let timer = swage_config::QuestionTimers::timer_for(
+            &active.runtime.hitl,
+            swage_protocol::client::question::QuestionKind::Site,
+        )
+        .unwrap();
+        assert_eq!(timer.after.as_secs(), 1);
+        assert_eq!(timer.policy, swage_core::ApprovalTimeoutPolicy::Reject);
         assert!(!body.contains("[sandbox]"));
         assert!(!body.contains("require_approval"));
         assert!(body.contains("[context]"));
