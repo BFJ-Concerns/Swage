@@ -33,11 +33,13 @@ pub struct MailboxContents {
     pub pending_delegates: Vec<AgentMessage>,
 }
 
-/// Check the mailbox for an agent, claiming all pending messages atomically.
+/// Check the mailbox for an agent, claiming its pending messages other than
+/// Results one at a time.
 ///
-/// Messages are transitioned to Delivered as they're claimed. This prevents
+/// Each message is transitioned to Delivered as it is claimed. This prevents
 /// concurrent instantiations from delivering the same message twice — the
 /// `update_agent_message_status` call only succeeds for the first claimer.
+/// Results are left pending for the turn path ([`pending_results`]).
 pub async fn check_mailbox(
     storage: &Arc<dyn Storage>,
     agent_id: &str,
@@ -123,7 +125,7 @@ pub async fn check_mailbox(
 ///
 /// Read-only: nothing is claimed here. `check_mailbox` is
 /// instantiation-shaped — it decides shutdown, collects cancellations, and
-/// claims every kind at once — and a turn loop must not run it, because
+/// claims every other kind — and a turn loop must not run it, because
 /// claiming a Delegate or Shutdown there would swallow lifecycle messages
 /// the instantiation path owns. The turn path reads Results alone, records
 /// each durably, and only then claims it with [`claim_result`]: append

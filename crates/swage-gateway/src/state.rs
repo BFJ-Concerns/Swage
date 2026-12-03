@@ -92,6 +92,12 @@ pub struct AppState {
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    /// Fired once when graceful shutdown begins. Every run's engine halt is
+    /// a child of it, so the gateway stopping halts each engine at once and
+    /// leaves the run, and the journal entries it caught in flight, for the
+    /// next start to resume, as a hard stop does. A person's Stop cancels a
+    /// run through its own token in `active_workflow_runs` instead.
+    pub(crate) workflow_shutdown: CancellationToken,
     /// In-memory liveness evidence for workflow workers which have not yet
     /// written their terminal journal result.
     pub active_workflow_workers: Arc<AsyncMutex<HashMap<Uuid, swage_workflow::WorkerLiveness>>>,
@@ -358,6 +364,7 @@ impl AppState {
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
+            workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),

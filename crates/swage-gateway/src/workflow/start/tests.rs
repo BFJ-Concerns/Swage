@@ -369,3 +369,33 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
         .unwrap();
     assert_eq!(worker.selected_model_id.as_deref(), Some(key));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_run_rejects_arguments_its_header_schema_refuses() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+
+    let error = start_inline_run(
+        State(state),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"export const meta = { argumentSchema: {"type":"object","required":["task"],"properties":{"task":{"type":"string"}}} }; return args;"#.into(),
+            args: serde_json::json!({ "task": 42 }),
+            budget: None,
+        }),
+    )
+    .await
+    .expect_err("arguments the header refuses must be rejected");
+    assert!(
+        error.message().contains("/task"),
+        "validation must name the failing field: {error:?}"
+    );
+    assert!(
+        storage
+            .list_workflow_runs(topic.id)
+            .await
+            .expect("runs")
+            .is_empty(),
+        "rejected arguments must not create a run"
+    );
+}

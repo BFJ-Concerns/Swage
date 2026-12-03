@@ -30,7 +30,13 @@
   let { detail, loadState, errorMessage, onNavigate }: Props = $props();
 
   const agentCalls = $derived(
-    (detail?.journal ?? []).filter((entry) => entry.agent_call !== null),
+    (detail?.journal ?? []).filter((entry) => entry.agent_call != null),
+  );
+  const refusedCalls = $derived(
+    (detail?.journal ?? []).filter((entry) =>
+      entry.kind === "agent_call" && entry.status === "failed"
+      && (entry.agent_call == null || entry.agent_call.termination.termination === "unsettled"),
+    ),
   );
 
   // Absence and zero are different facts, and the wording keeps them apart:
@@ -273,6 +279,18 @@
               </tbody>
             </table>
           {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  {#if loadState === "loaded" && refusedCalls.length}
+    <h3>Dispatch refusals</h3>
+    <ul class="calls">
+      {#each refusedCalls as entry (entry.id)}
+        <li class="call">
+          {#if entry.label}<strong>{entry.label}</strong>{/if}
+          {#if entry.error_message}<p>{entry.error_message}</p>{/if}
         </li>
       {/each}
     </ul>

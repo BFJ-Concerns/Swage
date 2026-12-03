@@ -1261,14 +1261,44 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
-    async fn fail_workflow_journal_entry(
+    async fn fail_workflow_journal_entry_with_request(
         &self,
         id: Uuid,
         error_message: &str,
+        request: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError> {
+        let request = request
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let error_message = error_message.to_string();
         let now = Utc::now();
-        self.with_conn(move |conn| { let tx=conn.unchecked_transaction()?; let run_id:String=tx.query_row("SELECT run_id FROM workflow_journal WHERE id=?1",[id.to_string()],|row|row.get(0))?; let order:i64=tx.query_row("SELECT COALESCE(MAX(completed_order),0)+1 FROM workflow_journal WHERE run_id=?1",[run_id],|row|row.get(0))?; tx.execute("UPDATE workflow_journal SET status='failed', error_message=?2, completed_order=?3, completed_at=?4 WHERE id=?1",params![id.to_string(),error_message,order,now.to_rfc3339()])?; tx.commit()?; conn.query_row(&format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),[id.to_string()],journal_row) }).await
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let run_id: String = tx.query_row(
+                "SELECT run_id FROM workflow_journal WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )?;
+            let order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(completed_order),0)+1 FROM workflow_journal WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "UPDATE workflow_journal SET status='failed', error_message=?2, completed_order=?3, \
+                 completed_at=?4, request_json=COALESCE(?5, request_json) WHERE id=?1",
+                params![id.to_string(), error_message, order, now.to_rfc3339(), request],
+            )?;
+            tx.commit()?;
+            conn.query_row(
+                &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),
+                [id.to_string()],
+                journal_row,
+            )
+        })
+        .await
     }
 
     async fn record_workflow_call_dispatch(

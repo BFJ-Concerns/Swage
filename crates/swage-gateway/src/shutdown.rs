@@ -104,7 +104,9 @@ pub async fn shutdown_active_turns(state: &AppState) {
         }
     }
     // Parent cancellation also wakes children, so record their interruptions
-    // before cancelling any token.
+    // before cancelling any token. Halt workflow runs before cancelling
+    // held turns so their workers can distinguish shutdown from failure.
+    state.workflow_shutdown.cancel();
     for held in &turns {
         held.token.cancel();
     }
