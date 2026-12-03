@@ -36,6 +36,21 @@ pub(super) struct CompletionCaller {
     pub default_model: Option<String>,
 }
 
+/// Resolve the provider and the default model from the same serving configuration.
+pub(super) async fn complete_for_conversation(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    lifetime: &InvocationLifetime,
+    caller: &CompletionCaller,
+    request: Value,
+) -> Result<Value, HostCallFailure> {
+    let mut caller = caller.clone();
+    let model = config.default_model_id();
+    caller.default_model = (!model.is_empty()).then(|| model.to_owned());
+    let provider = crate::startup::conversation_completion_provider(state, config).await;
+    complete(state, lifetime, &caller, provider, request).await
+}
+
 pub(super) async fn complete(
     state: &AppState,
     lifetime: &InvocationLifetime,

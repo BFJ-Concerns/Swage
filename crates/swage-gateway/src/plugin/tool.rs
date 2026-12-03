@@ -184,6 +184,7 @@ impl Tool for PluginTool {
             nested,
             state: state.clone(),
             lifetime: Arc::clone(&lifetime),
+            completion_config: gateway_ctx.plugin_completion_config().cloned(),
             caller: CompletionCaller {
                 kind: "tool",
                 name: self.name().to_owned(),
@@ -247,6 +248,7 @@ struct GatewayPluginHost {
     nested: Option<NestedToolRuntime>,
     state: crate::state::AppState,
     lifetime: Arc<InvocationLifetime>,
+    completion_config: Option<Arc<swage_config::ResolvedConfig>>,
     caller: CompletionCaller,
 }
 
@@ -277,11 +279,18 @@ impl PluginHost for GatewayPluginHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        completion::complete(
+        let config = self
+            .completion_config
+            .as_deref()
+            .ok_or_else(|| HostCallFailure {
+                name: "HostUnavailableError".to_owned(),
+                message: "the conversation's model configuration is unavailable".to_owned(),
+            })?;
+        completion::complete_for_conversation(
             &self.state,
+            config,
             &self.lifetime,
             &self.caller,
-            self.state.active_provider(),
             request,
         )
         .await
@@ -572,7 +581,8 @@ mod tests {
             state.secret_manager.clone(),
             storage.clone(),
             Some(state.clone()),
-        );
+        )
+        .with_plugin_completion_config(Arc::new(state.active_config()));
         let mut ctx = MockToolContext::new("agent-a", session_id.to_string());
         ctx.call_id = Some("call-compose".into());
         ctx.turn_id = Some(turn_id);

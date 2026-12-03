@@ -5,7 +5,7 @@ import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
 import { getConversation, listBranches } from "../api/conversations";
-import { listReplyControls } from "../api/plugins";
+import { invokeReplyControl, listReplyControls } from "../api/plugins";
 import type { ServerEvent } from "../types";
 
 vi.mock("../api/conversations", () => ({ getConversation: vi.fn(), listBranches: vi.fn() }));
@@ -64,7 +64,8 @@ it.each(["completed", "cancelled", "incomplete"] as const)(
   },
 );
 
-it("keeps an open reply draft while a later turn refreshes its offers", async () => {
+it.each(["replaced", "removed"])("keeps the opened reply offer after it is %s", async (change) => {
+  vi.mocked(invokeReplyControl).mockRejectedValue(new Error("The offer has expired."));
   const control = {
     function: "reply_controls.note",
     binding: "offer-1",
@@ -110,7 +111,21 @@ it("keeps an open reply draft while a later turn refreshes its offers", async ()
   streaming.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "child");
   await vi.waitFor(() => expect(refresh).toBeTypeOf("function"));
   expect(document.querySelector("textarea")?.value).toBe("draft about the earlier reply");
-  refresh([{ ...control, binding: "offer-2" }]);
+  const latest = { ...control, binding: "offer-2", control: { ...control.control, label: "Save updated note" } };
+  refresh(change === "replaced" ? [latest] : []);
   await tick();
-  expect(document.querySelector("textarea")?.value).toBe("draft about the earlier reply");
+  const form = document.querySelector<HTMLFormElement>('form[aria-label="Save note"]')!;
+  expect(form?.querySelector("textarea")?.value).toBe("draft about the earlier reply");
+  form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+  await vi.waitFor(() => expect(invokeReplyControl).toHaveBeenCalledWith("child", "reply-1", control, "draft about the earlier reply"));
+  expect(form.querySelector("textarea")?.value).toBe("draft about the earlier reply");
+  expect(document.querySelector(".reply-controls [role=alert]")?.textContent).toBe("The offer has expired.");
+  form.querySelector<HTMLButtonElement>('button[type="button"]')!.click();
+  await tick();
+  expect(form.isConnected).toBe(false);
+  if (change === "replaced") {
+    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === latest.control.label)!.click();
+    await tick();
+    expect(document.querySelector<HTMLTextAreaElement>('form[aria-label="Save updated note"] textarea')?.value).toBe("");
+  }
 });
