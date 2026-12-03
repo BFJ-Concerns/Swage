@@ -729,13 +729,15 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
             "generation presets must be named".to_string(),
         ));
     }
-    // The declaration refuses a blank Python runtime path; whether a named
-    // one exists is a fact of the gateway's own machine, checked here.
+    // Only enabled Python needs its configured executable. The declaration
+    // checks the path text, and the gateway checks its own filesystem.
     if let Some(runtime_path) = request
         .runtime
         .tools
         .as_ref()
-        .and_then(|tools| tools.python_execute.runtime_path.as_deref())
+        .map(|tools| &tools.python_execute)
+        .filter(|python| python.enabled)
+        .and_then(|python| python.runtime_path.as_deref())
         && !runtime_path.trim().is_empty()
         && !PathBuf::from(runtime_path).exists()
     {
@@ -1874,6 +1876,95 @@ mod tests {
         tools: swage_config::ToolConfig,
     ) -> swage_protocol::client::settings::ToolConfigUpdate {
         serde_json::from_value(tools_update(tools)).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saving_unrelated_settings_keeps_a_disabled_python_runtime_path() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let home = SwageHomeGuard::new();
+        let missing = home.path().join("missing-python");
+        std::fs::write(
+            global_config_path(home.path()),
+            format!("[tools.python_execute]\nenabled = false\nruntime_path = {missing:?}\n"),
+        )
+        .expect("write the install settings");
+        let reload = || {
+            swage_config::load_resolved_config_from(home.path(), &ScopeLocation::General, "default")
+                .expect("the loader accepts a missing path for disabled Python")
+        };
+        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            reload(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let router = crate::server::build_router(state);
+        let read = router
+            .clone()
+            .oneshot(
+                Request::get("/api/settings")
+                    .body(Body::empty())
+                    .expect("build Settings read request"),
+            )
+            .await
+            .expect("read Settings");
+        assert_eq!(read.status(), StatusCode::OK);
+        let body = to_bytes(read.into_body(), usize::MAX)
+            .await
+            .expect("read Settings response body");
+        let settings: SettingsResponse =
+            serde_json::from_slice(&body).expect("decode loaded Settings");
+        let mut sessions = settings.runtime.sessions;
+        sessions.archive_after_days += 1;
+        let update = json!({
+            "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+            "tools": tools_update(settings.runtime.tools),
+            "sessions": sessions,
+        });
+        let put = |body: serde_json::Value| {
+            Request::put("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("build Settings save request")
+        };
+
+        let mut enable_python = update.clone();
+        enable_python["tools"]["python_execute"]["enabled"] = json!(true);
+        let refused = router
+            .clone()
+            .oneshot(put(enable_python))
+            .await
+            .expect("send Settings save that enables Python");
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refused = to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .expect("read Settings validation error");
+        assert!(String::from_utf8_lossy(&refused).contains("runtime_path"));
+
+        let saved = router.oneshot(put(update)).await.expect("save Settings");
+        let status = saved.status();
+        let body = to_bytes(saved.into_body(), usize::MAX)
+            .await
+            .expect("read Settings save response");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let reloaded = reload();
+        assert_eq!(
+            reloaded.runtime.sessions.archive_after_days,
+            sessions.archive_after_days
+        );
+        let python = reloaded.runtime.tools.python_execute;
+        assert!(!python.enabled);
+        assert_eq!(python.runtime_path.as_deref(), missing.to_str());
     }
 
     #[test]
