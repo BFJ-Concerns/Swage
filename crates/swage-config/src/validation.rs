@@ -1971,6 +1971,14 @@ allowed_fields = ["user"]
             )
             .is_empty()
         );
+        let parsed = parse_and_validate("[hitl.site]\ntimeout = 5", &path("config.toml"))
+            .expect("the loader accepts a Site timer");
+        let timer = crate::merge::resolve(parsed)
+            .runtime
+            .hitl
+            .site
+            .expect("the resolved settings contain the Site timer");
+        assert_eq!(timer.timeout, Some(5));
     }
 
     #[test]
@@ -1996,7 +2004,6 @@ allowed_fields = ["user"]
                 "{toml} must be refused, as the loader refuses it"
             );
         }
-        assert!(parse_and_validate("[hitl.site]\ntimeout = 5", &path("config.toml")).is_err());
     }
 
     #[test]
