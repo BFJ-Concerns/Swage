@@ -257,6 +257,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
         None,
         None,
         false,
+        None,
     )
     .await
     .unwrap();

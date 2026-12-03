@@ -128,6 +128,10 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) user_message: String,
     pub(super) assembled_messages: Vec<ChatMessage>,
+    /// What writes the summary when the runtime compacts the context, when
+    /// the turn's captured graph carries the succession step.
+    pub(super) compaction_summariser:
+        Option<Arc<dyn swage_agent::compaction::CompactionSummariser>>,
     pub(super) agent_config: AgentConfig,
     pub(super) dispatcher: ToolDispatcher,
     pub(super) compaction_focus: Option<String>,
@@ -159,6 +163,7 @@ pub(super) async fn launch_turn_runtime(
         ws_tx,
         user_message,
         assembled_messages,
+        compaction_summariser,
         agent_config,
         dispatcher,
         compaction_focus,
@@ -242,6 +247,9 @@ pub(super) async fn launch_turn_runtime(
             .context_transfer_config(config.runtime.communication.context_transfer.clone());
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);
+        }
+        if let Some(summariser) = compaction_summariser {
+            agent_builder = agent_builder.compaction_summariser(summariser);
         }
         let agent = match agent_builder.build() {
             Ok(agent) => agent,

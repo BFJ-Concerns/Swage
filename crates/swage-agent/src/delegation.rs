@@ -187,6 +187,9 @@ pub struct DelegatedAssembly {
     pub report: serde_json::Value,
     /// Reports the recorded ending to the observer captured with the assembly.
     pub observe_end: Option<ObserveDelegatedEnd>,
+    /// What writes the summary when the child's context is compacted, when
+    /// the embedder serves summaries through its own step.
+    pub compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
 }
 
 impl DelegationExecutor {
@@ -459,6 +462,9 @@ impl DelegationExecutor {
 
         if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
             builder = builder.tool_dispatcher(dispatcher);
+        }
+        if let Some(summariser) = assembled.compaction_summariser {
+            builder = builder.compaction_summariser(summariser);
         }
         if let Some(ref registry) = self.hook_registry {
             builder = builder.hook_registry(registry.clone());
@@ -872,6 +878,7 @@ mod tests {
                 messages: delegated_history,
                 report: serde_json::json!({}),
                 observe_end: None,
+                compaction_summariser: None,
             })
         }
     }

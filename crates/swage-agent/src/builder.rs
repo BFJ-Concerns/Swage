@@ -25,6 +25,7 @@ pub struct AgentBuilder {
     request_judge: Option<crate::judge::SharedRequestJudge>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
+    compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
 }
 
 impl AgentBuilder {
@@ -40,6 +41,7 @@ impl AgentBuilder {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: None,
+            compaction_summariser: None,
         }
     }
 
@@ -103,6 +105,16 @@ impl AgentBuilder {
         self
     }
 
+    /// What writes the summary when the turn's context is compacted, in
+    /// place of the turn's provider.
+    pub fn compaction_summariser(
+        mut self,
+        summariser: Arc<dyn crate::compaction::CompactionSummariser>,
+    ) -> Self {
+        self.compaction_summariser = Some(summariser);
+        self
+    }
+
     /// Validate configuration and produce a ready-to-use [`Agent`].
     pub fn build(self) -> Result<Agent, AgentError> {
         // Required fields must be present before we inspect their contents.
@@ -129,6 +141,7 @@ impl AgentBuilder {
             request_judge: self.request_judge,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
+            compaction_summariser: self.compaction_summariser,
         })
     }
 }

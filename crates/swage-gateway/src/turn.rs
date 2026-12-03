@@ -1050,7 +1050,11 @@ async fn coordinate_turn(
         )
     };
     let output = assemble(&elements);
-    let (output, succession_record) = Box::pin(succession::apply_succession(
+    let succession::SuccessionOutcome {
+        output,
+        account: succession_record,
+        compaction_summariser,
+    } = Box::pin(succession::apply_succession(
         succession::SuccessionTurn {
             state,
             graph: &active_graph,
@@ -1177,6 +1181,7 @@ async fn coordinate_turn(
             ws_tx: &ws_tx,
             user_message: before_inbound.canonical_content.clone(),
             assembled_messages,
+            compaction_summariser,
             agent_config,
             dispatcher,
             compaction_focus,
