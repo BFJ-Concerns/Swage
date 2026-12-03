@@ -1067,6 +1067,7 @@ async fn coordinate_turn(
             focus: compaction_focus.as_deref(),
             variables: &session_variables,
             tokeniser: &tokeniser,
+            stop: Some(&cancel_token),
         },
         elements,
         output,

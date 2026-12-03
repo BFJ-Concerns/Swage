@@ -148,6 +148,14 @@ pub(crate) struct ShadowOutcome {
 }
 
 impl Summariser {
+    /// A plugin summariser serving `turn` as its step: see
+    /// [`crate::plugin::slot::PluginSlot::serve_turn`].
+    pub(super) fn serve_turn(&mut self, turn: &crate::plugin::slot::ServingTurn) {
+        if let Self::Plugin(slot) = self {
+            slot.serve_turn(turn);
+        }
+    }
+
     pub(super) fn use_provider(
         &mut self,
         state: &AppState,

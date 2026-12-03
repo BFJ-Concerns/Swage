@@ -21,6 +21,7 @@ use swage_provider::{
     attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
 };
 use swage_storage::NewAuditEvent;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -28,7 +29,10 @@ use super::{
     diagnosis_stage_provider, recent_degradation, run_summary_workflow, succeed_over_threshold,
     summary_text,
 };
-use crate::plugin::slot::{slot_for_plugin, slot_variant};
+use crate::plugin::{
+    invocation::cancelled,
+    slot::{ServingTurn, slot_for_plugin, slot_variant},
+};
 use crate::state::AppState;
 use crate::turn_graph::{
     ActiveGraph,
@@ -47,6 +51,8 @@ pub(in crate::turn) struct SuccessionTurn<'a> {
     pub focus: Option<&'a str>,
     pub variables: &'a BTreeMap<String, String>,
     pub tokeniser: &'a TiktokenTokeniser,
+    /// The turn's Stop: it ends a visit to the step where it stands.
+    pub stop: Option<&'a CancellationToken>,
 }
 
 /// What the succession site leaves the turn: the assembly it runs on, the
@@ -88,7 +94,16 @@ pub(in crate::turn) async fn apply_succession(
         Some(turn.turn_id),
     ))
     .await;
+    let serving = ServingTurn {
+        turn_id: turn.turn_id,
+        topic_id: turn.topic_id,
+        graph_revision: turn.graph.revision,
+        default_model: Some(turn.config.default_model_id().to_owned())
+            .filter(|model| !model.is_empty()),
+        stop: turn.stop.cloned(),
+    };
     summariser.use_provider(turn.state, &provider);
+    summariser.serve_turn(&serving);
     let summariser_name = summariser.describe();
     let mut shadows = Vec::new();
     let mut degradation = None;
@@ -142,6 +157,7 @@ pub(in crate::turn) async fn apply_succession(
         fallback: fallback.clone(),
         model_key: model_key.map(str::to_owned),
         site: SummarySite::Succession,
+        serving,
     };
     let instructions = SessionSummaryInstructions {
         state: turn.state,
@@ -237,6 +253,7 @@ pub(super) struct SummaryVisit {
     /// The session's catalogue entry, which a workflow filler's agents inherit.
     model_key: Option<String>,
     site: SummarySite,
+    serving: ServingTurn,
 }
 
 impl SummaryVisit {
@@ -250,7 +267,16 @@ impl SummaryVisit {
             model: request.model.clone(),
             calls,
         };
-        match self.graph.execute_slot(&mut executor, request).await? {
+        // Stop ends the visit where it stands: a provider call is dropped, a
+        // plugin's host calls are interrupted and a saved run is cancelled.
+        let outcome = tokio::select! {
+            biased;
+            () = cancelled(self.serving.stop.as_ref()) => {
+                return Err(SuccessionError::Summariser("the turn was stopped".into()));
+            }
+            outcome = self.graph.execute_slot(&mut executor, request) => outcome?,
+        };
+        match outcome {
             SlotOutcome::Served(summary) => Ok(summary),
             SlotOutcome::Removed(_) => Err(SuccessionError::Summariser(
                 "the captured graph has no succession step".into(),
@@ -367,6 +393,7 @@ impl SummaryExecutor<'_> {
                     Ok(mut slot) => {
                         implementation = Some(format!("plugin {}", slot.plugin));
                         slot.use_provider(&visit.state, &visit.provider);
+                        slot.serve_turn(&visit.serving);
                         slot.transform_summary(
                             call.step.function_name(),
                             &input,

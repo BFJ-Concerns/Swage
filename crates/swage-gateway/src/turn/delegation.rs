@@ -498,6 +498,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 focus: None,
                 variables: &session_variables,
                 tokeniser: &tokeniser,
+                stop: Some(cancel_token),
             },
             elements,
             output,

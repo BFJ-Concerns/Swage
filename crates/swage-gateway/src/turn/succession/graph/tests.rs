@@ -748,3 +748,165 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
         assert!(!texts.iter().any(|text| text.contains("field notes")));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_a_turn_waiting_on_its_succession_step() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (conversation, captured) = CapturingMultiRoundProvider::new(vec![]);
+    let provider = Arc::new(SummaryProvider {
+        conversation,
+        first: AtomicBool::new(false),
+        reached_summary: Notify::new(),
+        finish_summary: Notify::new(),
+    });
+    let mut config = ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    state.turn_graph.load().await.unwrap();
+    let router = crate::server::build_router(state.clone());
+    let path = root.path().join("prepare");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(
+        path.join("plugin.toml"),
+        r#"
+        name = "prepare"
+        version = "1"
+        description = "Prepares the summary request."
+        script = "plugin.js"
+        [[provides.slots]]
+        name = "prepare_notes"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("plugin.js"),
+        r#"
+        swage.provide.slot("prepare_notes", (input) => ({
+            ...input, messages: [...input.messages, {role: "user", content: "prepared"}]
+        }));
+    "#,
+    )
+    .unwrap();
+    request(
+        &router,
+        "POST",
+        "/api/plugins",
+        json!({"source_path": path}),
+        StatusCode::OK,
+    )
+    .await;
+    request(
+        &router,
+        "PUT",
+        "/api/plugins/prepare/enablement",
+        json!({"enabled": true}),
+        StatusCode::OK,
+    )
+    .await;
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let index = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::Succession)
+        .unwrap();
+    graph.steps.insert(
+        index,
+        serde_json::from_value(json!(
+            {"id":"prepare_notes","slot":"succession","position":"before","filler":{"kind":"plugin","name":"prepare"}}
+        ))
+        .unwrap(),
+    );
+    let revision = propose(&router, &graph).await;
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .append_message(AppendMessage {
+            thread_id: thread.id,
+            attachments: vec![],
+            turn_id: None,
+            role: Role::User,
+            origin: MessageOrigin::User,
+            delivered: false,
+            content: "older conversation ".repeat(3_500),
+            agent_id: session.agent_id.clone(),
+        })
+        .await
+        .unwrap();
+    let turn_state = state.clone();
+    let session_id = session.id;
+    let turn = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        crate::turn::process_turn(
+            &turn_state,
+            session_id,
+            None,
+            crate::turn::TurnInput::from("Continue."),
+            tx,
+            Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
+                true,
+            ))),
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(15), provider.reached_summary.notified())
+        .await
+        .unwrap();
+    crate::turn::cancel_turn(&state, session.id).await.unwrap();
+    // The summary call is never answered: the turn ends at Stop.
+    tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the stopped turn ends without its summary")
+        .unwrap()
+        .ok();
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, swage_storage::TurnState::Cancelled);
+    assert!(captured.lock().unwrap().is_empty());
+    let report: Value =
+        serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+    assert!(
+        report["compaction_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["failure_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("the turn was stopped"))),
+        "{report}"
+    );
+}

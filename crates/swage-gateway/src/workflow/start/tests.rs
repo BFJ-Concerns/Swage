@@ -369,3 +369,89 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
         .unwrap();
     assert_eq!(worker.selected_model_id.as_deref(), Some(key));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
+    use crate::workflow::test_support::wait_for_run_state;
+    use serde_json::json;
+    use swage_storage::SessionStore;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let mut new_session = swage_storage::fixtures::new_session(topic.id);
+    new_session.metadata = Some(json!({
+        "dispatch_bound_agent_ids": ["dispatcher"],
+        "dispatch_bound_task_definition_ids": ["review"],
+        "workflow_call_tools": ["memory_read"],
+    }));
+    let session = storage.create_session(new_session).await.expect("session");
+    for (name, source) in [
+        ("notes", "return {summary: 'noted'};"),
+        (
+            "waiting-notes",
+            "await wait({watches: [], timerMs: 30000}); return {summary: 'late'};",
+        ),
+    ] {
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic.id,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: None,
+            })
+            .await
+            .expect("workflow");
+    }
+
+    let output = super::run_saved_workflow_for_slot(
+        state.clone(),
+        "notes",
+        json!({}),
+        std::time::Duration::from_secs(5),
+        Some(session.id),
+        None,
+    )
+    .await
+    .expect("slot run");
+    assert_eq!(output, json!({"summary": "noted"}));
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        run.dispatch_bound_agent_ids,
+        ["dispatcher".to_owned(), session.agent_id.clone()]
+    );
+    assert_eq!(run.dispatch_bound_task_definition_ids, ["review"]);
+    assert_eq!(
+        run.workflow_call_tools,
+        Some(vec!["memory_read".to_owned()])
+    );
+
+    // A step whose turn stops lets go of its run before the run ends.
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        super::run_saved_workflow_for_slot(
+            state.clone(),
+            "waiting-notes",
+            json!({}),
+            std::time::Duration::from_secs(60),
+            Some(session.id),
+            None,
+        ),
+    )
+    .await;
+    assert!(abandoned.is_err(), "{abandoned:?}");
+    let waiting = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.id != run.id)
+        .expect("the waiting run");
+    wait_for_run_state(&storage, waiting.id, "cancelled").await;
+}
