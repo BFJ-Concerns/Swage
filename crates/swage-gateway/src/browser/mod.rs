@@ -4,6 +4,7 @@
 //! only stable refs from the accessibility snapshot; CDP ids stay inside this
 //! module as implementation detail.
 
+pub(crate) mod lifecycle;
 mod render;
 
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,6 @@ use futures::StreamExt;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
-use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig};
 use swage_core::ToolError;
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
@@ -37,6 +37,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+pub use lifecycle::BrowserConfig;
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, tail_truncate};
 
@@ -44,31 +45,6 @@ const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
 /// The one Chromium is the install's, shared by every session's pages.
 const INSTALL_SCOPE: &str = "install";
-
-#[derive(Debug, Clone)]
-pub struct BrowserConfig {
-    pub binary_path: Option<String>,
-    pub profile_root: PathBuf,
-    pub page_idle: Duration,
-    pub process_idle: Duration,
-    pub max_snapshot_bytes: usize,
-    pub screenshots: BrowserScreenshotPolicy,
-    pub allow_hosts: Vec<String>,
-}
-
-impl BrowserConfig {
-    pub fn from_tool_config(config: &BrowserToolConfig, config_root: &std::path::Path) -> Self {
-        Self {
-            binary_path: config.binary_path.clone(),
-            profile_root: config_root.join("browser").join("profiles"),
-            page_idle: Duration::from_secs(config.page_idle_secs),
-            process_idle: Duration::from_secs(config.process_idle_secs),
-            max_snapshot_bytes: config.max_snapshot_bytes,
-            screenshots: config.screenshots.clone(),
-            allow_hosts: config.allow_hosts.clone(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserActionKind {
@@ -465,14 +441,11 @@ impl BrowserHost {
         Ok((observation, audit))
     }
 
-    pub async fn screenshot_after_action(
+    async fn capture_screenshot(
         &self,
         session_id: &str,
         tool_name: &str,
     ) -> Result<Option<Vec<u8>>, ToolError> {
-        if self.config.screenshots == BrowserScreenshotPolicy::Off {
-            return Ok(None);
-        }
         // Text-tree masking cannot redact screenshot pixels. Type actions are
         // therefore never post-captured: an honest absence beats a leaked JPEG.
         if tool_name == "browser_type" {
