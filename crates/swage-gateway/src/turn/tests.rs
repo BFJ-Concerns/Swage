@@ -13203,6 +13203,21 @@ async fn assert_delegation_to_fails_before_child_creation(
 async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "agent-b".into(),
+            topic_id: Some(topic.id),
+            display_name: "Agent B".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the delegated target");
     let session = storage
         .create_session(new_session(topic.id))
         .await
