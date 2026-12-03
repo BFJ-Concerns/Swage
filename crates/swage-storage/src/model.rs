@@ -2143,6 +2143,11 @@ pub struct StoredRememberedAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
     pub id: Uuid,
+    /// Topic of the send, retained so a correlated reply can use the same topic.
+    pub topic_id: Option<Uuid>,
+    /// UTC delivery deadline in Unix milliseconds. Only an ephemeral Notify
+    /// returned directly by the router has no deadline.
+    pub expires_at_ms: Option<i64>,
     /// The agent that originated this message.
     pub sender_agent_id: String,
     /// The intended recipient agent.
@@ -2170,6 +2175,14 @@ pub struct AgentMessage {
 /// the fields they control.
 #[derive(Debug, Clone)]
 pub struct NewAgentMessage {
+    /// A Result or Cancel belongs to its delegate's recorded topic, including
+    /// during restart recovery. A turn sends in its session topic. A direct
+    /// send without either uses the request topic, or the Global and Agent
+    /// layers alone when absent. An explicit topic must agree with the owner.
+    pub topic_id: Option<Uuid>,
+    /// The sending agent's effective communication.message_ttl_secs in that
+    /// scope. Each durable send starts its own lifetime when enqueued.
+    pub lifetime_secs: u64,
     pub sender_agent_id: String,
     pub recipient_agent_id: String,
     pub kind: swage_core::MessageKind,
@@ -2179,6 +2192,18 @@ pub struct NewAgentMessage {
 }
 
 impl NewAgentMessage {
+    /// Stamp the deadline from the same clock reading used for creation.
+    pub fn expires_at_ms(&self, created_at: DateTime<Utc>) -> Result<i64, StorageError> {
+        self.lifetime_secs
+            .checked_mul(1000)
+            .and_then(|ms| created_at.timestamp_millis().checked_add_unsigned(ms))
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation(
+                    "message lifetime exceeds the supported deadline".into(),
+                )
+            })
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
         match self.kind {
             swage_core::MessageKind::Result | swage_core::MessageKind::Cancel => {
@@ -3621,6 +3646,8 @@ mod tests {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let msg = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
@@ -3642,6 +3669,8 @@ mod tests {
         use swage_core::{MessageKind, MessageStatus};
         let now = Utc::now();
         let msg = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "a".to_string(),
             recipient_agent_id: "b".to_string(),
@@ -3668,6 +3697,8 @@ mod tests {
         let sender = Uuid::new_v4();
         let _ = sender; // correlation_id is Option<Uuid>, not necessarily sender
         let nm = NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Cancel,

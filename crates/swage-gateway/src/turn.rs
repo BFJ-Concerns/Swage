@@ -369,8 +369,17 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let (config, task_defines_output_retries) =
-        resolve_turn_admission_config(state, &scope, &session).await?;
+    let (config, task_defines_output_retries, browser) = {
+        let _settings = state.config_updates.lock().await;
+        let (config, output_retries) =
+            resolve_turn_admission_config(state, &scope, &session).await?;
+        let browser = state
+            .browser_runtime
+            .for_turn(session_id.to_string(), &config.runtime.tools.browser)
+            .await
+            .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+        (config, output_retries, Arc::new(browser))
+    };
 
     let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
         state,
@@ -941,6 +950,7 @@ async fn coordinate_turn(
         Some(topic_id),
         Some(session_id),
         Some(prepared_turn_id),
+        Some(browser),
     )
     .await;
     let offered_tools = dispatcher::turn_offered_tools(
@@ -1936,7 +1946,7 @@ mod output_scratch_regressions {
         let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
             &config,
             storage.clone(),
-            None,
+            false,
             false,
         );
         let state = AppState::new_with_config_root(

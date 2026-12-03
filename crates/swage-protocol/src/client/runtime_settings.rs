@@ -17,9 +17,8 @@ use save::{GeneralSettingsSave, declare_section};
 pub use tool_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PartialBrowserToolConfig,
     PartialPythonExecuteToolConfig, PartialSearchProviderConfig, PartialToolPermissionConfig,
-    PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy,
-    SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
-    default_high_risk_tool_approvals, unsupported_search_provider_message,
+    PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy, SearchBackend,
+    SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
 };
 
 use super::settings::{

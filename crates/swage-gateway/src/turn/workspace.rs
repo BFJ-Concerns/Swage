@@ -513,13 +513,13 @@ pub(crate) fn session_policy(
 /// its calls run without a question.
 pub(super) fn build_permission_config(
     config: &swage_config::ResolvedConfig,
-    startup_config: &swage_config::ResolvedConfig,
+    install_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
 ) -> PermissionConfig {
-    let policy = session_policy(config, startup_config);
+    let policy = session_policy(config, install_config);
 
     let mut deny = config.runtime.tools.permissions.deny.clone();
-    for entry in &startup_config.runtime.tools.permissions.deny {
+    for entry in &install_config.runtime.tools.permissions.deny {
         if !deny.contains(entry) {
             deny.push(entry.clone());
         }

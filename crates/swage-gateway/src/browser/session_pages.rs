@@ -19,6 +19,7 @@ pub(super) struct SessionPages {
 struct Slot {
     page: Option<PageSession>,
     last_used: Instant,
+    idle: Duration,
 }
 
 #[derive(Clone)]
@@ -39,6 +40,7 @@ impl SessionPages {
                 slot: Arc::new(Mutex::new(Slot {
                     page: None,
                     last_used: Instant::now(),
+                    idle: Duration::ZERO,
                 })),
                 process_closed: process_closed.clone(),
             })
@@ -49,7 +51,7 @@ impl SessionPages {
         self.entries.get(session_id).cloned()
     }
 
-    pub(super) fn take_idle(&mut self, now: Instant, idle: Duration) -> Vec<PageSession> {
+    pub(super) fn take_idle(&mut self, now: Instant) -> Vec<PageSession> {
         let mut expired = Vec::new();
         self.entries.retain(|_, entry| {
             // A caller queued on the page owns a reservation too.
@@ -57,7 +59,7 @@ impl SessionPages {
                 return true;
             };
             let slot = slot.get_mut();
-            if slot.page.is_some() && now.duration_since(slot.last_used) < idle {
+            if slot.page.is_some() && now.saturating_duration_since(slot.last_used) < slot.idle {
                 return true;
             }
             expired.extend(slot.page.take());
@@ -74,6 +76,7 @@ impl SessionPages {
 impl PageUse {
     pub(super) async fn run<R>(
         self,
+        idle: Duration,
         action: impl AsyncFnOnce(&mut Option<PageSession>) -> Result<R, ToolError>,
     ) -> Result<R, ToolError> {
         tokio::select! {
@@ -84,7 +87,8 @@ impl PageUse {
             }),
             result = async {
                 let mut slot = self.slot.lock().await;
-                let Slot { page, last_used } = &mut *slot;
+                slot.idle = idle;
+                let Slot { page, last_used, .. } = &mut *slot;
                 let _in_use = RecordRelease(last_used);
                 action(page).await
             } => result,

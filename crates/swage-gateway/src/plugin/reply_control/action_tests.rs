@@ -121,9 +121,18 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
                 &Default::default(),
                 ctx.working_directory(),
             ));
-            let host =
-                crate::tool::browser::decide_site(&host, self.name(), "https://example.org/", ctx)
-                    .await?;
+            let browser = crate::browser::BrowserTurn::new(
+                host,
+                ctx.session_id().into(),
+                &Default::default(),
+            );
+            let host = crate::tool::browser::decide_site(
+                &browser,
+                self.name(),
+                "https://example.org/",
+                ctx,
+            )
+            .await?;
             Ok(json!({"host": host}))
         }
     }
@@ -1255,7 +1264,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 tool_name: Some("file_write".into()),
                                 tool_arguments: None,
                                 prompt: "Plugin reply-notes asks to run tool: file_write".into(),
-                                context: None,
+                                context: Some(json!({ "destination": "notes" })),
                                 timer: None,
                             },
                         )
@@ -1290,6 +1299,11 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         .unwrap()
         .unwrap();
     assert_eq!(approval.state, swage_storage::ApprovalState::Expired);
+    assert!(approval.prompt.starts_with("Save to notes — "));
+    assert_eq!(
+        approval.context,
+        Some(json!({ "plugin": "reply-notes", "tool_question": { "destination": "notes" } }))
+    );
     let calls = action.take_calls();
     assert_eq!(calls.len(), 1);
     let call = serde_json::to_value(&calls[0]).unwrap();

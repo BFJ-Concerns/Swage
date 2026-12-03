@@ -81,8 +81,10 @@ pub struct AgentConfig {
     /// covers is passed without a prompt.
     #[serde(default)]
     pub remembered_answers: Vec<swage_protocol::client::question::QuestionSubject>,
-    /// How long each kind of question waits for an answer. A question with
-    /// no timer waits until answered or the turn is stopped.
+    /// How long a pending message from this agent waits for delivery.
+    #[serde(default = "default_message_lifetime_secs")]
+    pub message_lifetime_secs: u64,
+    /// How long each kind of question waits for an answer.
     #[serde(default)]
     pub question_timers: swage_config::HitlConfig,
     /// The request put to the model when its final round after tool rounds
@@ -137,6 +139,7 @@ impl AgentConfig {
             approval_prompts_enabled: true,
             session_has_topic: false,
             remembered_answers: Vec::new(),
+            message_lifetime_secs: default_message_lifetime_secs(),
             question_timers: swage_config::HitlConfig::default(),
             closing_account_request: default_closing_account_request(),
             delivered_material_frame: swage_core::DeliveredMaterialFrame::authored(),
@@ -386,4 +389,8 @@ mod compaction_threshold_tests {
             serde_json::from_str(&json).expect("deserialise MessageCount");
         assert_eq!(original, decoded);
     }
+}
+
+fn default_message_lifetime_secs() -> u64 {
+    swage_config::CommunicationConfig::default().message_ttl_secs
 }

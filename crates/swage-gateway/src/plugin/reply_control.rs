@@ -257,8 +257,8 @@ async fn invoke_control(
             "a reply control acts on an assistant reply".to_owned(),
         ));
     }
-    let (topic, config) = session_config(state, &session).await?;
-    let scope = SessionScope::build(state, &session, topic, config).await;
+    let (topic, config, browser) = session_config_with_browser(state, &session).await?;
+    let scope = SessionScope::build(state, &session, topic, config, browser).await;
     let (plugin, target) = match admission {
         ControlAdmission::Private {
             plugin,
@@ -477,6 +477,7 @@ async fn invoke_control(
 /// Where the reply's session works: its topic, the configuration a turn of
 /// it runs under, and the agent configuration with its workspace.
 struct SessionScope {
+    browser: Arc<crate::browser::BrowserTurn>,
     topic: swage_storage::model::Topic,
     config: swage_config::ResolvedConfig,
     agent_config: swage_agent::AgentConfig,
@@ -502,14 +503,35 @@ async fn session_config(
     Ok((topic, config))
 }
 
+async fn session_config_with_browser(
+    state: &AppState,
+    session: &swage_storage::Session,
+) -> Result<
+    (
+        swage_storage::Topic,
+        swage_config::ResolvedConfig,
+        Arc<crate::browser::BrowserTurn>,
+    ),
+    ReplyControlError,
+> {
+    let _settings = state.config_updates.lock().await;
+    let (topic, config) = session_config(state, session).await?;
+    let browser = state
+        .browser_runtime
+        .for_turn(session.id.to_string(), &config.runtime.tools.browser)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    Ok((topic, config, Arc::new(browser)))
+}
+
 impl SessionScope {
     #[cfg(test)]
     async fn resolve(
         state: &AppState,
         session: &swage_storage::Session,
     ) -> Result<Self, ReplyControlError> {
-        let (topic, config) = session_config(state, session).await?;
-        Ok(Self::build(state, session, topic, config).await)
+        let (topic, config, browser) = session_config_with_browser(state, session).await?;
+        Ok(Self::build(state, session, topic, config, browser).await)
     }
 
     async fn build(
@@ -517,6 +539,7 @@ impl SessionScope {
         session: &swage_storage::Session,
         topic: swage_storage::Topic,
         config: swage_config::ResolvedConfig,
+        browser: Arc<crate::browser::BrowserTurn>,
     ) -> Self {
         let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
@@ -529,6 +552,7 @@ impl SessionScope {
         )
         .await;
         Self {
+            browser,
             topic,
             config,
             agent_config,
@@ -562,6 +586,7 @@ impl ReplyControlHost {
     async fn session_tools(&self) -> Result<SessionTools, String> {
         let state = &self.state;
         let SessionScope {
+            browser,
             topic,
             config,
             agent_config,
@@ -576,6 +601,7 @@ impl ReplyControlHost {
             crate::turn::GatewayDispatcherRequest {
                 worker_placement: None,
                 tool_surface: None,
+                browser: Some(Arc::clone(browser)),
                 config,
                 agent_config,
                 session_metadata: self.session.metadata.as_ref(),
@@ -867,9 +893,6 @@ mod tests {
         state.replace_tool_dispatcher(crate::startup::build_tool_dispatcher(
             &state.config,
             state.storage.clone(),
-            &state.config_root,
-            &state.browser_host,
-            false,
         ));
         prepare(&storage).await;
         let topic = storage.general_scope().await.unwrap();

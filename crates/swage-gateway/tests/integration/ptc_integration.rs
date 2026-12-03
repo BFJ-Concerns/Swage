@@ -811,7 +811,7 @@ async fn run_program_answering_its_nested_question(
             swage_config::model::RequireApprovalOptions {
                 timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
                 ..
-            },
+            }
         )
     );
     let provider = MultiRoundProvider::new(vec![

@@ -440,6 +440,7 @@ impl DelegationExecutor {
         let assembled_context = assembled.messages;
 
         // 4. Build agent config with schema override.
+        let message_lifetime_secs = target_config.message_lifetime_secs;
         let mut agent_config = target_config;
         agent_config.output_schema = delegation_output.schema;
         agent_config.max_output_retries = delegation_output.max_retries;
@@ -566,6 +567,8 @@ impl DelegationExecutor {
         //    can come back to this child later and the record says which
         //    child answered.
         let send_result = |mut payload: serde_json::Value| NewAgentMessage {
+            topic_id: delegate_msg.topic_id,
+            lifetime_secs: message_lifetime_secs,
             sender_agent_id: delegate_msg.recipient_agent_id.clone(),
             recipient_agent_id: delegate_msg.sender_agent_id.clone(),
             kind: MessageKind::Result,
@@ -929,6 +932,8 @@ mod tests {
         let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
         let delegate_message = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -1015,6 +1020,8 @@ mod tests {
         let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
         let delegate_message = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,

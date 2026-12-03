@@ -10,7 +10,7 @@ use swage_tool::context::ToolContext;
 use tokio::io::AsyncWriteExt;
 
 use crate::browser::{
-    BrowserActionAudit, BrowserActionKind, BrowserHost, BrowserObservation, SiteDecisions,
+    BrowserActionAudit, BrowserActionKind, BrowserObservation, BrowserTurn, SiteDecisions,
 };
 use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
@@ -18,24 +18,33 @@ use crate::tool_executor::GatewayToolContext;
 
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
-pub fn browser_tools(host: Arc<BrowserHost>) -> Vec<Arc<dyn Tool>> {
+pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(BrowserNavigateTool::new(Arc::clone(&host))),
-        Arc::new(BrowserSnapshotTool::new(Arc::clone(&host))),
-        Arc::new(BrowserClickTool::new(Arc::clone(&host))),
-        Arc::new(BrowserTypeTool::new(Arc::clone(&host))),
-        Arc::new(BrowserSelectTool::new(Arc::clone(&host))),
-        Arc::new(BrowserScrollTool::new(host)),
+        Arc::new(BrowserNavigateTool::new(browser.clone())),
+        Arc::new(BrowserSnapshotTool::new(browser.clone())),
+        Arc::new(BrowserClickTool::new(browser.clone())),
+        Arc::new(BrowserTypeTool::new(browser.clone())),
+        Arc::new(BrowserSelectTool::new(browser.clone())),
+        Arc::new(BrowserScrollTool::new(browser)),
     ]
 }
 
+fn bound_browser(browser: &Option<Arc<BrowserTurn>>) -> Result<&BrowserTurn, ToolError> {
+    browser
+        .as_deref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser".into(),
+            message: "the turn has no browser session".into(),
+        })
+}
+
 struct BrowserNavigateTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserNavigateTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -76,10 +85,9 @@ impl Tool for BrowserNavigateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
-        let observation = with_site_decisions(&self.host, self.name(), ctx, true, async |sites| {
-            self.host
-                .navigate_with_sites(ctx.session_id(), url, sites)
-                .await
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let observation = with_site_decisions(&browser, self.name(), ctx, true, async |sites| {
+            browser.navigate_with_sites(url, sites).await
         })
         .await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
@@ -96,7 +104,7 @@ impl Tool for BrowserNavigateTool {
 /// policy, and only the address's own checks apply: `None` says so;
 /// otherwise the decided host is returned.
 pub(crate) async fn decide_site(
-    browser: &BrowserHost,
+    browser: &BrowserTurn,
     tool_name: &str,
     url: &str,
     ctx: &dyn ToolContext,
@@ -188,7 +196,7 @@ pub(crate) async fn decide_site(
 /// the page. The action and questions are polled together so process
 /// shutdown can end the command even while a question is waiting.
 async fn with_site_decisions<T>(
-    browser: &BrowserHost,
+    browser: &BrowserTurn,
     tool_name: &str,
     ctx: &dyn ToolContext,
     fresh: bool,
@@ -224,12 +232,12 @@ async fn with_site_decisions<T>(
 }
 
 struct BrowserSnapshotTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserSnapshotTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -259,8 +267,9 @@ impl Tool for BrowserSnapshotTool {
     }
 
     async fn execute(&self, _params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let observation = with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
-            self.host.snapshot_with_sites(ctx.session_id(), sites).await
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let observation = with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+            browser.snapshot_with_sites(sites).await
         })
         .await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
@@ -268,12 +277,12 @@ impl Tool for BrowserSnapshotTool {
 }
 
 struct BrowserClickTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserClickTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -299,24 +308,23 @@ impl Tool for BrowserClickTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
         let (observation, audit) =
-            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
-                self.host
-                    .click_with_sites(ctx.session_id(), reference, sites)
-                    .await
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser.click_with_sites(reference, sites).await
             })
             .await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
 struct BrowserTypeTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserTypeTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -367,24 +375,25 @@ impl Tool for BrowserTypeTool {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
         let (observation, audit) =
-            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
-                self.host
-                    .type_text_with_sites(ctx.session_id(), reference, text, replace, submit, sites)
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser
+                    .type_text_with_sites(reference, text, replace, submit, sites)
                     .await
             })
             .await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
 struct BrowserSelectTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserSelectTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -418,24 +427,23 @@ impl Tool for BrowserSelectTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
         let value = string_param(&params, "value", self.name())?;
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
         let (observation, audit) =
-            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
-                self.host
-                    .select_with_sites(ctx.session_id(), reference, value, sites)
-                    .await
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser.select_with_sites(reference, value, sites).await
             })
             .await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
 struct BrowserScrollTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserScrollTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -487,14 +495,13 @@ impl Tool for BrowserScrollTool {
                 message: "provide either direction or ref".to_string(),
             });
         }
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
         let (observation, audit) =
-            with_site_decisions(&self.host, self.name(), ctx, false, async |sites| {
-                self.host
-                    .scroll_with_sites(ctx.session_id(), direction, reference, sites)
-                    .await
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser.scroll_with_sites(direction, reference, sites).await
             })
             .await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
@@ -525,12 +532,12 @@ async fn finish_read_call(
 async fn finish_action_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    host: &BrowserHost,
+    browser: &BrowserTurn,
     observation: BrowserObservation,
     audit: BrowserActionAudit,
 ) -> Result<Value, ToolError> {
     let full_snapshot = write_full_snapshot(ctx, &observation).await?;
-    let screenshot = write_screenshot(tool_name, ctx, host, &audit).await?;
+    let screenshot = write_screenshot(tool_name, ctx, browser, &audit).await?;
     write_audit_event(
         tool_name,
         ctx,
@@ -570,13 +577,10 @@ async fn write_full_snapshot(
 async fn write_screenshot(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    host: &BrowserHost,
+    browser: &BrowserTurn,
     audit: &BrowserActionAudit,
 ) -> Result<Option<String>, ToolError> {
-    let Some(bytes) = host
-        .screenshot_after_action(ctx.session_id(), tool_name)
-        .await?
-    else {
+    let Some(bytes) = browser.screenshot_after_action(tool_name).await? else {
         return Ok(None);
     };
     let path = tool_output_artifact_path(ctx, "screenshot.jpg");
@@ -752,20 +756,20 @@ mod tests {
             None,
             root.path().to_path_buf(),
         );
-        let host = BrowserHost::new(crate::browser::BrowserConfig {
-            binary_path: None,
-            profile_root: root.path().join("profiles"),
-            page_idle: std::time::Duration::from_secs(30),
-            process_idle: std::time::Duration::from_secs(30),
-            max_snapshot_bytes: 40_000,
-            screenshots: swage_config::BrowserScreenshotPolicy::Off,
-            allow_hosts: vec!["configured.example".into()],
-        });
+        let host = state.browser_runtime.host().await.unwrap();
+        let browser = BrowserTurn::new(
+            host,
+            session.id.to_string(),
+            &swage_config::BrowserToolConfig {
+                allow_hosts: vec!["configured.example".into()],
+                ..Default::default()
+            },
+        );
         Fixture {
             state,
             storage,
             session_id: session.id,
-            tool: BrowserNavigateTool::new(host),
+            tool: BrowserNavigateTool::new(Some(Arc::new(browser))),
             _root: root,
         }
     }
@@ -804,9 +808,14 @@ mod tests {
                 attendance,
                 sandboxed: true,
             }));
-            let result = decide_site(&self.tool.host, "browser_navigate", url, &ctx)
-                .await
-                .map(drop);
+            let result = decide_site(
+                self.tool.browser.as_deref().unwrap(),
+                "browser_navigate",
+                url,
+                &ctx,
+            )
+            .await
+            .map(drop);
             let asked = person.asked.lock().unwrap().clone();
             (result, asked)
         }

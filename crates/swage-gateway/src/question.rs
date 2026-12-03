@@ -209,7 +209,7 @@ pub(crate) async fn forget_remembered_answer(
     match answer.subject {
         QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
         QuestionSubject::Site { host } => {
-            if let Some(browser) = state.browser_host.get() {
+            if let Some(browser) = state.browser_runtime.host().await {
                 let session = match answer.remembered_for {
                     RememberedFor::Session { session_id } => Some(session_id.to_string()),
                     // Site questions offer session and install scopes.

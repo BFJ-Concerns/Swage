@@ -378,13 +378,12 @@ read-only refusal still apply.
 
 ### Resolution order
 
-With permission bypass off, the dispatcher unions the resolved turn's
-`deny` list with the startup `deny` list. A Settings save or scoped
-override cannot clear a startup entry. Remove it from startup
-configuration and restart the gateway. `check_permission`
-(`swage-tool/src/permission.rs`) evaluates in this order:
+The dispatcher unions the resolved turn's `deny` list with the install's
+current `deny` list. Changes saved in Settings apply to new turns.
+`check_permission` (`swage-tool/src/permission.rs`) evaluates in this order:
 
-1. **Deny wins.** If the tool is in `deny`, return `PermissionDenied(ExplicitlyDenied)`.
+1. **Deny wins.** A tool name or glob pattern matching the tool returns
+   `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
@@ -421,10 +420,8 @@ The file-config default (`ToolPermissionConfig::default()` in
 When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
 intersects with the config's default `["*"]`. Since `*` on the config side
 defers to the overlay, the effective allow becomes `["tool_a", "tool_b"]`.
-The default `require_approval` entries for `shell`, `file_edit`, etc. remain
-in the config but are inert: `check_permission` rejects those tools at the
-allow gate (step 2) before reaching the approval check (step 3). Setting
-`allow: []` yields zero permitted tools.
+Any configured `require_approval` entries for tools outside the effective
+allow list are inert. Setting `allow: []` yields zero permitted tools.
 
 ## Dispatch-bound grant intersection
 
@@ -459,14 +456,14 @@ preventing a shared bundle label from smuggling a wider definition):
 
 ### Audit record
 
-`effective_tool_permissions_record` produces a JSON object with all bundle
-labels expanded to concrete tool names. Its `require_approval` is the
-dispatcher's own account (`ToolDispatcher::enforced_approvals`, shared with
-the security record's approval list): each registered tool whose call the
-turn's call policy reviews, with its timer, and each configured entry for a
-tool not registered where a call would be reviewed. A preset that asks
-nothing, skipped questions or an unattended turn leaves it empty; an
-unsandboxed workspace turn lists every acting tool:
+`effective_tool_permissions_record` expands bundle labels in `allow` and
+`require_approval` and retains the names and patterns in `deny`.
+`ToolDispatcher::enforced_approvals` supplies both the record's
+`require_approval` list and the security record's approval list. It includes
+registered tools whose calls the turn reviews, with their timers, and
+configured entries for unregistered tools whose calls would be reviewed.
+The list is empty when the preset asks nothing, questions are skipped or the
+turn is unattended. An unsandboxed workspace turn lists every acting tool.
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }

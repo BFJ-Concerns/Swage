@@ -128,9 +128,14 @@ pub(super) async fn session_tool_surface(
     topic_id: Option<Uuid>,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
+    browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
-    let base_registry = Arc::clone(state.active_tool_dispatcher().registry());
+    let base_registry = Arc::new(scoped_builtin_registry(
+        state.active_tool_dispatcher().registry(),
+        config,
+        browser,
+    ));
     let mut registry = base_registry.for_agent(agent_id);
     // A gateway isolate cannot implement a tool forwarded to a paired device.
     if device
@@ -159,6 +164,7 @@ pub(super) async fn session_tool_surface(
 pub(crate) struct GatewayDispatcherRequest<'a> {
     pub(crate) worker_placement: Option<&'a super::ResolvedWorkerDirectory>,
     pub(crate) tool_surface: Option<SessionToolSurface>,
+    pub(crate) browser: Option<Arc<crate::browser::BrowserTurn>>,
     pub(crate) config: &'a swage_config::ResolvedConfig,
     pub(crate) agent_config: &'a AgentConfig,
     pub(crate) session_metadata: Option<&'a serde_json::Value>,
@@ -1529,6 +1535,40 @@ fn degraded_reason(reason: String, masked_paths: &[PathBuf]) -> String {
     format!("{reason}; unmasked: {unmasked}")
 }
 
+/// Apply the turn's scoped settings to the installed built-ins before
+/// selecting plugin tools for the recorded session.
+fn scoped_builtin_registry(
+    base: &swage_tool::registry::ToolRegistry,
+    config: &swage_config::ResolvedConfig,
+    browser: Option<Arc<crate::browser::BrowserTurn>>,
+) -> swage_tool::registry::ToolRegistry {
+    use crate::tool::web_search::WebSearchTool;
+
+    let mut replacements: Vec<Arc<dyn swage_tool::tool::Tool>> = browser
+        .map(|browser| crate::tool::browser::browser_tools(Some(browser)))
+        .unwrap_or_default();
+    if base.get("web_search").is_some() {
+        replacements.push(Arc::new(WebSearchTool {
+            provider_config: config.runtime.tools.search.clone(),
+        }));
+    }
+    replacements.retain(|tool| base.get(tool.name()).is_some());
+    let mut withheld: Vec<_> = replacements
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    if !config.runtime.tools.python_execute.enabled {
+        withheld.push("python_execute".into());
+    }
+    let mut registry = base.withholding(&withheld);
+    for tool in replacements {
+        registry
+            .register_builtin(tool)
+            .expect("built-in tool was removed");
+    }
+    registry
+}
+
 pub(crate) async fn build_gateway_dispatcher(
     state: &AppState,
     request: GatewayDispatcherRequest<'_>,
@@ -1536,6 +1576,7 @@ pub(crate) async fn build_gateway_dispatcher(
     let GatewayDispatcherRequest {
         worker_placement,
         tool_surface,
+        browser,
         config,
         agent_config,
         session_metadata,
@@ -1555,8 +1596,8 @@ pub(crate) async fn build_gateway_dispatcher(
 
     let remembered_answers =
         crate::question::SessionAnswers::load(state, session_id, topic_id).await;
-    let startup_config = &state.config;
-    let permissions = build_permission_config(config, startup_config, &remembered_answers);
+    let install_config = state.active_config();
+    let permissions = build_permission_config(config, &install_config, &remembered_answers);
 
     let SessionToolSurface {
         registry,
@@ -1573,6 +1614,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 topic_id,
                 session_id,
                 turn_id,
+                browser,
             )
             .await
         }
@@ -1688,7 +1730,7 @@ pub(crate) async fn build_gateway_dispatcher(
     // Every call of the turn, and every call made on its behalf, is decided
     // under the session's preset within the same grants.
     let call_policy = swage_tool::session_policy::TurnCallPolicy {
-        session: super::workspace::session_policy(config, startup_config),
+        session: super::workspace::session_policy(config, &install_config),
         attendance: if agent_config.approval_prompts_enabled {
             super::TurnAttendance::Attended
         } else {
@@ -2097,7 +2139,7 @@ pub(crate) fn turn_offered_tools(
 ) -> swage_tool::registry::OfferedTools {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
 
-    let permissions = build_permission_config(config, &state.config, remembered_answers);
+    let permissions = build_permission_config(config, &state.active_config(), remembered_answers);
     let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
     let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry
@@ -2281,6 +2323,136 @@ async fn complete_for_sandbox(
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topics_tool_settings_reach_the_dispatcher() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use swage_config::SearchProviderConfig;
+        use swage_core::ScopeLocation;
+        use swage_protocol::client::settings::SearchBackend;
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let (mut state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+            Vec::new(),
+            storage.clone(),
+            Some(root.path().to_owned()),
+        )
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let search_result = |title: &'static str| async move {
+            Json(json!({"results": [{"title": title, "url": "https://result.invalid"}]}))
+        };
+        let app = Router::new()
+            .route(
+                "/install/search",
+                get(move || search_result("install backend")),
+            )
+            .route("/topic/search", get(move || search_result("topic backend")));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        state.config.runtime.tools.permissions.deny = vec!["file_read".into()];
+        let mut running = state.active_config();
+        running.sandbox.enabled = false;
+        running.runtime.tools.permissions.allow = vec!["*".into()];
+        running.runtime.tools.permissions.require_approval.clear();
+        running.runtime.tools.permissions.deny = vec!["file_w*".into()];
+        running.runtime.tools.search = Some(SearchProviderConfig {
+            provider_type: SearchBackend::SearxNg,
+            base_url: format!("{endpoint}/install"),
+        });
+        let dispatcher =
+            crate::startup::build_tool_dispatcher_with_browser(&running, storage, false, false);
+        state.replace_runtime(running, state.active_provider(), dispatcher);
+        assert!(
+            state
+                .active_tool_dispatcher()
+                .registry()
+                .get("python_execute")
+                .is_some()
+        );
+
+        let scope = ScopeLocation::topic("tools");
+        let topic_path = scope.data_dir(root.path());
+        std::fs::create_dir_all(&topic_path).unwrap();
+        std::fs::write(
+            topic_path.join("config.toml"),
+            format!("[tools]\ndeny = []\n[tools.search]\nbase_url = \"{endpoint}/topic\"\n[tools.python_execute]\nenabled = false\n"),
+        )
+        .unwrap();
+        let effective =
+            super::super::load_session_config(&state, Uuid::nil(), &scope, "gateway").unwrap();
+        let agent_config =
+            AgentConfig::new("gateway").with_workspace(root.path(), vec![root.path().to_owned()]);
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let build = build_gateway_dispatcher(
+            &state,
+            GatewayDispatcherRequest {
+                worker_placement: None,
+                tool_surface: None,
+                browser: None,
+                config: &effective,
+                agent_config: &agent_config,
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                ws_tx,
+                session_id: Some(session_id),
+                turn_id: Some(Uuid::new_v4()),
+                call_hook: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ctx = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let result = build
+            .dispatcher
+            .dispatch("web_search", json!({"query": "scope"}), &ctx, "gateway")
+            .await
+            .unwrap();
+        server.abort();
+        let reached_topic = result.result["output"]
+            .as_str()
+            .unwrap()
+            .contains("topic backend");
+        let offered = build.dispatcher.offered_tools();
+        let execution = build
+            .dispatcher
+            .dispatch(
+                "python_execute",
+                json!({"code": "print(1)"}),
+                &ctx,
+                "gateway",
+            )
+            .await;
+        let python_withheld = matches!(execution, Err(swage_core::ToolError::NotFound { .. }));
+        let denied_write = build
+            .dispatcher
+            .dispatch(
+                "file_write",
+                json!({"path": "probe", "content": "denied"}),
+                &ctx,
+                "gateway",
+            )
+            .await;
+        assert!(matches!(
+            denied_write,
+            Err(swage_core::ToolError::PermissionDenied {
+                reason: swage_core::PermissionDeniedReason::ExplicitlyDenied,
+                ..
+            })
+        ));
+        assert!(
+            reached_topic
+                && !offered.contains("python_execute")
+                && python_withheld
+                && offered.contains("file_read")
+                && !offered.contains("file_write"),
+            "topic search: {reached_topic}, offered: {offered:?}, Python withheld: {python_withheld}"
+        );
+    }
+
     /// Answers a plain completion with text and a tool completion with a
     /// call, each naming a different serving model.
     struct ToolAwareProvider;
@@ -2414,6 +2586,8 @@ mod tests {
             &state,
             GatewayDispatcherRequest {
                 worker_placement: None,
+                tool_surface: None,
+                browser: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
@@ -2423,7 +2597,6 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(turn_id),
                 call_hook: None,
-                tool_surface: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),
@@ -2500,6 +2673,7 @@ mod tests {
             GatewayDispatcherRequest {
                 worker_placement: None,
                 tool_surface: None,
+                browser: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
@@ -2700,6 +2874,7 @@ mod tests {
                 GatewayDispatcherRequest {
                     worker_placement: None,
                     tool_surface: None,
+                    browser: None,
                     config: &config,
                     agent_config: &agent_config,
                     session_metadata: None,
@@ -3015,6 +3190,7 @@ mod tests {
             GatewayDispatcherRequest {
                 worker_placement: None,
                 tool_surface: None,
+                browser: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
@@ -3065,6 +3241,7 @@ mod tests {
             GatewayDispatcherRequest {
                 worker_placement: None,
                 tool_surface: None,
+                browser: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,

@@ -897,6 +897,7 @@ mod tests {
             GatewayDispatcherRequest {
                 worker_placement: None,
                 tool_surface: None,
+                browser: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,

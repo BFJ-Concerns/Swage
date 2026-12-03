@@ -72,6 +72,24 @@ impl AppServerClient {
         client
     }
 
+    /// Complete the App Server handshake once on a newly opened transport.
+    pub(crate) async fn initialise(&self) -> Result<Option<String>, ClientError> {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {"name":"swage", "version":env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"experimentalApi":true}
+                }),
+            )
+            .await?;
+        self.notify("initialized", json!({})).await?;
+        Ok(result
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.notifications.subscribe()
     }

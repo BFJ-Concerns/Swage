@@ -1004,20 +1004,16 @@ impl DelegationHandler for GatewayDelegationHandler {
         let active_workspace_attachment_id =
             sender_filesystem_authority.active_workspace_attachment_id;
         let sender_session_id = sender_filesystem_authority.session_id;
-        let depth_limit = match self.depth_limit {
-            Some(limit) => limit,
-            None => {
-                load_session_config(&self.state, topic.id, &topic.location(), sender_agent_id)
-                    .map_err(|error| {
-                        AgentError::InvalidConfig(format!(
-                            "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
-                        ))
-                    })?
-                    .runtime
-                    .sessions
-                    .max_delegation_depth
-            }
-        };
+        let sender_config =
+            load_session_config(&self.state, topic.id, &topic.location(), sender_agent_id)
+                .map_err(|error| {
+                    AgentError::InvalidConfig(format!(
+                        "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
+                    ))
+                })?;
+        let depth_limit = self
+            .depth_limit
+            .unwrap_or(sender_config.runtime.sessions.max_delegation_depth);
         let child_depth = self.depth + 1;
         let child_handler = Self {
             state: self.state.clone(),
@@ -1103,13 +1099,23 @@ impl DelegationHandler for GatewayDelegationHandler {
             None => composition,
         };
 
-        let target_resolved =
+        let (target_resolved, browser) = {
+            let _settings = self.state.config_updates.lock().await;
+            let target_resolved =
             load_session_config(&self.state, topic.id, &topic.location(), target_agent_id).map_err(|error| {
                 AgentError::InvalidConfig(format!(
                     "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
                     topic.slug
                 ))
             })?;
+            let browser = self
+                .state
+                .browser_runtime
+                .for_turn(String::new(), &target_resolved.runtime.tools.browser)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            (target_resolved, browser)
+        };
         let target_resolved = match crate::service::resolve_effective_agent_definition(
             self.state.storage.as_ref(),
             target_agent_id,
@@ -1429,6 +1435,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             GatewayDispatcherRequest {
                 worker_placement: placement.as_ref(),
                 tool_surface: None,
+                browser: Some(Arc::new(browser)),
                 config: &effective_target_resolved,
                 agent_config: &target_agent_config,
                 session_metadata: Some(&session_metadata),
@@ -1545,6 +1552,8 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let delegate_msg = match router
             .send_message(NewAgentMessage {
+                topic_id: (!topic.is_general).then_some(topic.id),
+                lifetime_secs: sender_config.runtime.communication.message_ttl_secs,
                 sender_agent_id: sender_agent_id.to_string(),
                 recipient_agent_id: target_agent_id.to_string(),
                 kind: swage_core::MessageKind::Delegate,
@@ -1950,6 +1959,8 @@ mod settlement_tests {
             state
                 .storage
                 .create_agent_message(swage_storage::NewAgentMessage {
+                    topic_id: None,
+                    lifetime_secs: 86_400,
                     sender_agent_id: "gateway".into(),
                     recipient_agent_id: "parent".into(),
                     kind: swage_core::MessageKind::Result,

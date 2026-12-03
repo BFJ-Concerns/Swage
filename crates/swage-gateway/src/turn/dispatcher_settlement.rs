@@ -77,6 +77,7 @@ pub(super) async fn settle_turn_dispatcher(
         GatewayDispatcherRequest {
             worker_placement: None,
             tool_surface: Some(tool_surface.clone()),
+            browser: None,
             config,
             agent_config,
             session_metadata,
@@ -228,6 +229,7 @@ pub(super) async fn settle_turn_dispatcher(
                     GatewayDispatcherRequest {
                         worker_placement: None,
                         tool_surface: Some(tool_surface.clone()),
+                        browser: None,
                         config: &unsandboxed_config,
                         agent_config,
                         session_metadata,

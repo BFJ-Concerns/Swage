@@ -31,6 +31,7 @@
     displayPreferences?: DisplayPreferences;
     modelOptions?: string[];
     modelCatalogueReady?: boolean;
+    topicConfigurationError?: string | null;
     defaultModelId?: string | null;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     selectedAgentId: string;
@@ -46,6 +47,7 @@
     displayPreferences,
     modelOptions = [],
     modelCatalogueReady = false,
+    topicConfigurationError = null,
     defaultModelId = null,
     agentDefinitions = [],
     selectedAgentId = $bindable(),
@@ -205,7 +207,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} {topicConfigurationError} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

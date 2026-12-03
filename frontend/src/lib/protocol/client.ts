@@ -224,16 +224,6 @@ export async function getConversation(id: string): Promise<ConversationDetail> {
   return request<ConversationDetail>("GET", `/api/conversations/${encodeURIComponent(id)}`);
 }
 
-/** Read the preset a conversation runs under. */
-export async function getPermissionPreset(id: string): Promise<PermissionPresetResponse> {
-  return request<PermissionPresetResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/permission-preset`);
-}
-
-/** Switch the preset a conversation runs under, or say what confirms the switch. */
-export async function switchPermissionPreset(id: string, body: SwitchPermissionPresetRequest): Promise<PermissionPresetResponse> {
-  return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
-}
-
 /** List turns in a conversation thread, optionally filtered by state or agent. */
 export async function listConversationTurns(id: string, threadId?: string | null, state?: string | null, agentId?: string | null): Promise<TurnListResponse> {
   const query = new URLSearchParams();
@@ -242,6 +232,16 @@ export async function listConversationTurns(id: string, threadId?: string | null
   if (agentId != null) query.set("agent_id", agentId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<TurnListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/turns${suffix}`);
+}
+
+/** Read the preset a conversation runs under. */
+export async function getPermissionPreset(id: string): Promise<PermissionPresetResponse> {
+  return request<PermissionPresetResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/permission-preset`);
+}
+
+/** Switch the preset a conversation runs under, or say what confirms the switch. */
+export async function switchPermissionPreset(id: string, body: SwitchPermissionPresetRequest): Promise<PermissionPresetResponse> {
+  return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
 }
 
 /** List a conversation's branches: the sibling threads taken from earlier messages. */

@@ -213,9 +213,11 @@ enabled = false
 Each session runs under a permission preset, switched from the conversation:
 **Workspace** (the default) works inside the sandbox and asks before
 reaching beyond the workspace, **Read-only** refuses every change, and
-**Unrestricted** asks nothing and runs without the sandbox. No tool asks for
-approval by default; a `require_approval` list adds a review to the tools you
-name. Scheduled, channel and delegated work runs on its grants alone.
+**Unrestricted** asks nothing and runs without the sandbox. The default
+`require_approval` list is empty. Add tools to that list to review their
+calls in attended turns. Unattended turns pass tool and hook review
+automatically, and requests beyond their location grants go to the request
+judge.
 [Agents and permissions](docs/agents-and-permissions.md#permission-presets)
 covers the presets, what the sandbox confines, and how approvals work.
 

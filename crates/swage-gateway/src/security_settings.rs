@@ -573,17 +573,21 @@ impl ResolvedScope {
                 }
             }
         }
-        let own_bundles = chain
-            .last()
-            .and_then(|partial| partial.runtime.tools.as_ref())
-            .and_then(|tools| tools.permissions.bundles.clone())
-            .unwrap_or_default();
+        let bundles = if chain.len() == 1 {
+            active.runtime.tools.permissions.bundles.clone()
+        } else {
+            chain
+                .last()
+                .and_then(|own| own.runtime.tools.as_ref())
+                .and_then(|tools| tools.permissions.bundles.clone())
+                .unwrap_or_default()
+        };
         let config = if chain.len() == 1 {
             active
         } else {
             swage_config::merge::resolve(swage_config::merge::merge_chain(chain))
         };
-        Ok((config, layers, own_bundles))
+        Ok((config, layers, bundles))
     }
 
     /// The reading a hand edit is described from. For the install, its last
@@ -2014,39 +2018,46 @@ mod tests {
         let dir = location.data_dir(root.path());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        let body = "[sessions]\nmax_delegation_depth = 0\n";
-        std::fs::write(&path, body).unwrap();
+        for (field, body) in [
+            (
+                "sessions.max_delegation_depth",
+                "[sessions]\nmax_delegation_depth = 0\n",
+            ),
+            ("server.access", "[server]\naccess = \"off\"\n"),
+        ] {
+            std::fs::write(&path, body).unwrap();
 
-        let error = swage_config::overlay_scope_layers(
-            state.active_config(),
-            root.path(),
-            &location,
-            AGENT,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("sessions.max_delegation_depth"), "{error}");
+            let error = swage_config::overlay_scope_layers(
+                state.active_config(),
+                root.path(),
+                &location,
+                AGENT,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(field), "{error}");
 
-        let scope = SettingsScope::Topic { topic_id: topic.id };
-        let error = read_security_settings(&state, scope.clone())
+            let scope = SettingsScope::Topic { topic_id: topic.id };
+            let error = read_security_settings(&state, scope.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(field), "{error}");
+            let error = save_security_settings(
+                &state,
+                scope,
+                save(SecurityOverrides {
+                    sandbox_enabled: Some(false),
+                    ..Default::default()
+                }),
+            )
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("sessions.max_delegation_depth"), "{error}");
-        let error = save_security_settings(
-            &state,
-            scope,
-            save(SecurityOverrides {
-                sandbox_enabled: Some(false),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("sessions.max_delegation_depth"), "{error}");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
-        assert!(security_summaries(&storage).await.is_empty());
+            assert!(error.contains(field), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            assert!(security_summaries(&storage).await.is_empty());
+        }
     }
 
     /// A topic naming a default model only its agent's catalogue supplies
@@ -2233,18 +2244,24 @@ mod tests {
         )
         .expect("reload");
         *state.runtime_config.write().unwrap() = reloaded;
-        for _ in 0..2 {
-            record_relaxations_set_in_files(&state, None, AGENT)
-                .await
-                .expect("reconcile");
-        }
+        record_install_settings_in_force(&state)
+            .await
+            .expect("audit the reloaded settings at startup");
+        let startup = security_summaries(&storage).await;
         assert_eq!(
-            security_summaries(&storage).await,
+            startup,
             [
                 "security settings saved for the install: approval prompts tightened",
                 "security settings found in the configuration file for the install: approval prompts relaxed",
             ]
         );
+        record_install_settings_in_force(&state)
+            .await
+            .expect("audit an unchanged restart");
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("audit before a turn");
+        assert_eq!(security_summaries(&storage).await, startup);
     }
 
     #[tokio::test(flavor = "multi_thread")]

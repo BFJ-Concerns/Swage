@@ -7832,7 +7832,10 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         }
 
         let now = chrono::Utc::now();
+        let expires_at_ms = Some(msg.expires_at_ms(now)?);
         let record = AgentMessage {
+            topic_id: msg.topic_id,
+            expires_at_ms,
             id: Uuid::new_v4(),
             sender_agent_id: msg.sender_agent_id,
             recipient_agent_id: msg.recipient_agent_id,
@@ -7951,10 +7954,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         messages.sort_by_key(|message| message.created_at);
         Ok(messages)
     }
-    async fn expire_stale_messages(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Result<u64, StorageError> {
+    async fn expire_due_messages(&self) -> Result<u64, StorageError> {
         let now = chrono::Utc::now();
         let mut db = self.db.lock().await;
         let mut expired = 0;
@@ -7962,10 +7962,10 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
             if message.status != swage_core::MessageStatus::Pending {
                 continue;
             }
-            let Ok(age) = now.signed_duration_since(message.created_at).to_std() else {
-                continue;
-            };
-            if age > max_age {
+            if message
+                .expires_at_ms
+                .is_some_and(|deadline| deadline <= now.timestamp_millis())
+            {
                 message.status = swage_core::MessageStatus::Failed;
                 message.failure_reason = Some("delivery timeout".into());
                 message.delivered_at = None;
@@ -9951,6 +9951,8 @@ async fn delegated_result_delivery_failure_clears_active_turn() {
     let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "researcher".into(),
             recipient_agent_id: "gateway".into(),
             kind: swage_core::MessageKind::Result,
@@ -10109,7 +10111,14 @@ async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
     );
     assert!(state.storage.list_all_pending().await.unwrap().is_empty());
     assert!(captured.lock().unwrap().is_empty());
-    assert!(!state.turn_ownership.session(session_id).is_held().await);
+    assert!(
+        state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .is_some()
+    );
 
     let thread = state
         .storage
@@ -16673,6 +16682,8 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
     } else {
         let cancel = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "gateway".to_string(),
                 recipient_agent_id: "agent-b".to_string(),
                 kind: swage_core::MessageKind::Cancel,
@@ -23161,6 +23172,8 @@ fn approval_events_routed_to_ws_tx_not_broadcast() {
 #[test]
 fn delegation_result_renders_response_and_structured_output() {
     let message = swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
         id: Uuid::new_v4(),
         sender_agent_id: "researcher".into(),
         recipient_agent_id: "gateway".into(),
@@ -23187,6 +23200,8 @@ fn delegation_result_renders_response_and_structured_output() {
 #[test]
 fn delegation_result_renders_failure_and_unknown_shapes() {
     let base = |payload| swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
         id: Uuid::new_v4(),
         sender_agent_id: "researcher".into(),
         recipient_agent_id: "gateway".into(),
@@ -26209,11 +26224,7 @@ async fn settlement_empty_optional_targets_are_validation_failures() {
             "an omitted optional target represented by null must reach gateway validation: {error}"
         );
     }
-    let host = crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
-        &Default::default(),
-        std::path::Path::new("/unused"),
-    ));
-    let scroll = crate::tool::browser::browser_tools(host)
+    let scroll = crate::tool::browser::browser_tools(None)
         .into_iter()
         .find(|tool| tool.name() == "browser_scroll")
         .unwrap();
@@ -28313,6 +28324,8 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
     let result = |payload: serde_json::Value| async {
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "worker".to_string(),
                 recipient_agent_id: "lead".to_string(),
                 kind: MessageKind::Result,
@@ -28396,6 +28409,8 @@ async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
     let (sibling_thread, sibling_turn) = threads[1];
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "lead".to_string(),
             recipient_agent_id: "scout".to_string(),
             kind: MessageKind::Delegate,
@@ -28406,6 +28421,8 @@ async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
         .unwrap();
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "scout".to_string(),
             recipient_agent_id: "lead".to_string(),
             kind: MessageKind::Result,
@@ -28540,6 +28557,8 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         .unwrap();
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "lead".to_string(),
             recipient_agent_id: "scout".to_string(),
             kind: MessageKind::Delegate,
@@ -28550,6 +28569,8 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         .unwrap();
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "scout".to_string(),
             recipient_agent_id: "lead".to_string(),
             kind: MessageKind::Result,
@@ -28656,6 +28677,8 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
     let (other_session, other_thread, other_turn) = sessions[1];
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "lead".to_string(),
             recipient_agent_id: "scout".to_string(),
             kind: MessageKind::Delegate,
@@ -28666,6 +28689,8 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
         .unwrap();
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "scout".to_string(),
             recipient_agent_id: "lead".to_string(),
             kind: MessageKind::Result,

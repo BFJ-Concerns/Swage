@@ -4,6 +4,7 @@
 //! only stable refs from the accessibility snapshot; CDP ids stay inside this
 //! module as implementation detail.
 
+pub(crate) mod lifecycle;
 mod render;
 mod session_pages;
 
@@ -30,7 +31,6 @@ use futures::StreamExt;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
-use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig};
 use swage_core::ToolError;
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
@@ -41,6 +41,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+pub use lifecycle::{BrowserConfig, BrowserTurn};
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, tail_truncate};
 use session_pages::SessionPages;
@@ -49,31 +50,6 @@ const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
 /// The one Chromium is the install's, shared by every session's pages.
 const INSTALL_SCOPE: &str = "install";
-
-#[derive(Debug, Clone)]
-pub struct BrowserConfig {
-    pub binary_path: Option<String>,
-    pub profile_root: PathBuf,
-    pub page_idle: Duration,
-    pub process_idle: Duration,
-    pub max_snapshot_bytes: usize,
-    pub screenshots: BrowserScreenshotPolicy,
-    pub allow_hosts: Vec<String>,
-}
-
-impl BrowserConfig {
-    pub fn from_tool_config(config: &BrowserToolConfig, config_root: &std::path::Path) -> Self {
-        Self {
-            binary_path: config.binary_path.clone(),
-            profile_root: config_root.join("browser").join("profiles"),
-            page_idle: Duration::from_secs(config.page_idle_secs),
-            process_idle: Duration::from_secs(config.process_idle_secs),
-            max_snapshot_bytes: config.max_snapshot_bytes,
-            screenshots: config.screenshots.clone(),
-            allow_hosts: config.allow_hosts.clone(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserActionKind {
@@ -167,6 +143,7 @@ impl Drop for SiteHold {
 /// go on after one.
 #[derive(Debug, Default)]
 struct SiteGate {
+    configured: Vec<String>,
     stopped: Option<StoppedNavigation>,
     acting: bool,
     held: usize,
@@ -343,7 +320,7 @@ impl BrowserHost {
         let now = Instant::now();
         let expired = {
             let mut state = self.lifecycle.lock().await;
-            let expired = state.sessions.take_idle(now, self.config.page_idle);
+            let expired = state.sessions.take_idle(now);
             if state.sessions.is_empty() {
                 state.processes.sweep_idle(now).await;
             }
@@ -354,47 +331,6 @@ impl BrowserHost {
                 debug!(%error, "failed to close an expired browser page");
             }
         }
-    }
-
-    /// Run a non-navigation action on the session's existing page.
-    async fn with_existing_page<R>(
-        &self,
-        session_id: &str,
-        sites: SiteDecisions,
-        tool: &str,
-        kind: BrowserActionKind,
-        action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
-    ) -> Result<Option<R>, ToolError> {
-        let reservation = self.lifecycle.lock().await.sessions.existing(session_id);
-        let Some(reservation) = reservation else {
-            return Ok(None);
-        };
-        reservation
-            .run(async |slot| match slot.as_mut() {
-                Some(page) => {
-                    let _hold = self.install_site_decisions(session_id, sites);
-                    let url = current_url(&page.page).await?;
-                    let hop = Hop {
-                        gate: Arc::clone(&page.sites),
-                        session_id: session_id.to_owned(),
-                        authorities: Arc::clone(&self.sites),
-                        configured: self.config.allow_hosts.clone(),
-                    };
-                    if let Some(stopped) = hop.decide(&url).await {
-                        page.refs.clear();
-                        return Err(stopped.into_error(tool));
-                    }
-                    let _acting = matches!(kind, BrowserActionKind::Action).then(|| {
-                        let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                        gate.stopped = None;
-                        gate.acting = true;
-                        ActingOnPage(Arc::clone(&page.sites))
-                    });
-                    action(page).await.map(Some)
-                }
-                None => Ok(None),
-            })
-            .await
     }
 }
 
@@ -538,23 +474,65 @@ impl BrowserHost {
             } => Some(self.hold_sites(session_id, asker, fresh, policy)),
         }
     }
+}
+
+impl BrowserTurn {
+    /// Run a non-navigation action on the session's existing page.
+    async fn with_existing_page<R>(
+        &self,
+        sites: SiteDecisions,
+        tool: &str,
+        kind: BrowserActionKind,
+        action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
+    ) -> Result<Option<R>, ToolError> {
+        let reservation = self
+            .host
+            .lifecycle
+            .lock()
+            .await
+            .sessions
+            .existing(&self.session_id);
+        let Some(reservation) = reservation else {
+            return Ok(None);
+        };
+        reservation
+            .run(self.page_idle, async |slot| match slot.as_mut() {
+                Some(page) => {
+                    self.refresh_site_settings(page);
+                    let _hold = self.install_site_decisions(sites);
+                    let url = current_url(&page.page).await?;
+                    let hop = Hop {
+                        gate: Arc::clone(&page.sites),
+                        session_id: self.session_id.clone(),
+                        authorities: Arc::clone(&self.host.sites),
+                    };
+                    if let Some(stopped) = hop.decide(&url).await {
+                        page.refs.clear();
+                        return Err(stopped.into_error(tool));
+                    }
+                    let _acting = matches!(kind, BrowserActionKind::Action).then(|| {
+                        let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                        gate.stopped = None;
+                        gate.acting = true;
+                        ActingOnPage(Arc::clone(&page.sites))
+                    });
+                    action(page).await.map(Some)
+                }
+                None => Ok(None),
+            })
+            .await
+    }
 
     /// Open `url`. Its top-level requests — the address, its redirects and
     /// anything the page opens on load — meet the session's site authority
     /// (`hold_sites`, `open_sites`) and the address checks before they are
     /// sent.
-    pub async fn navigate(
-        &self,
-        session_id: &str,
-        url: &str,
-    ) -> Result<BrowserObservation, ToolError> {
-        self.navigate_with_sites(session_id, url, SiteDecisions::Keep)
-            .await
+    pub async fn navigate(&self, url: &str) -> Result<BrowserObservation, ToolError> {
+        self.navigate_with_sites(url, SiteDecisions::Keep).await
     }
 
     pub(crate) async fn navigate_with_sites(
         &self,
-        session_id: &str,
         url: &str,
         sites: SiteDecisions,
     ) -> Result<BrowserObservation, ToolError> {
@@ -562,28 +540,23 @@ impl BrowserHost {
         self.ensure_navigation_is_allowed(&parsed).await?;
 
         let (process, reservation) = {
-            let mut state = self.lifecycle.lock().await;
+            let mut state = self.host.lifecycle.lock().await;
             let process = state
-                .ensure_process(&self.config, self.policy.as_deref())
+                .ensure_process(&self.host.config, self.host.policy.as_deref())
                 .await?;
-            let reservation = state.sessions.reserve(session_id, &process.closed);
+            let reservation = state.sessions.reserve(&self.session_id, &process.closed);
             (process, reservation)
         };
         reservation
-            .run(async |slot| {
-                let _hold = self.install_site_decisions(session_id, sites);
+            .run(self.page_idle, async |slot| {
                 let page = match slot {
                     Some(page) => page,
                     None => slot.insert(
-                        PageSession::open(
-                            &process,
-                            session_id,
-                            &self.config.allow_hosts,
-                            &self.sites,
-                        )
-                        .await?,
+                        PageSession::open(&process, &self.session_id, &self.host.sites).await?,
                     ),
                 };
+                self.refresh_site_settings(page);
+                let _hold = self.install_site_decisions(sites);
                 page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped = None;
                 let went = page
                     .page
@@ -610,18 +583,15 @@ impl BrowserHost {
             .await
     }
 
-    pub async fn snapshot(&self, session_id: &str) -> Result<BrowserObservation, ToolError> {
-        self.snapshot_with_sites(session_id, SiteDecisions::Keep)
-            .await
+    pub async fn snapshot(&self) -> Result<BrowserObservation, ToolError> {
+        self.snapshot_with_sites(SiteDecisions::Keep).await
     }
 
     pub(crate) async fn snapshot_with_sites(
         &self,
-        session_id: &str,
         sites: SiteDecisions,
     ) -> Result<BrowserObservation, ToolError> {
         self.with_existing_page(
-            session_id,
             sites,
             "browser_snapshot",
             BrowserActionKind::Read,
@@ -636,20 +606,17 @@ impl BrowserHost {
 
     pub async fn click(
         &self,
-        session_id: &str,
         reference: &str,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.click_with_sites(session_id, reference, SiteDecisions::Keep)
-            .await
+        self.click_with_sites(reference, SiteDecisions::Keep).await
     }
 
     pub(crate) async fn click_with_sites(
         &self,
-        session_id: &str,
         reference: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, "browser_click", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_click", BrowserActionKind::Action, async |page| {
             self.act_on_ref(page, reference, "browser_click", false, |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
@@ -672,33 +639,24 @@ impl BrowserHost {
 
     pub async fn type_text(
         &self,
-        session_id: &str,
         reference: &str,
         text: &str,
         replace: bool,
         submit: bool,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.type_text_with_sites(
-            session_id,
-            reference,
-            text,
-            replace,
-            submit,
-            SiteDecisions::Keep,
-        )
-        .await
+        self.type_text_with_sites(reference, text, replace, submit, SiteDecisions::Keep)
+            .await
     }
 
     pub(crate) async fn type_text_with_sites(
         &self,
-        session_id: &str,
         reference: &str,
         text: &str,
         replace: bool,
         submit: bool,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, "browser_type", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_type", BrowserActionKind::Action, async |page| {
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -755,22 +713,20 @@ impl BrowserHost {
 
     pub async fn select(
         &self,
-        session_id: &str,
         reference: &str,
         value: &str,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.select_with_sites(session_id, reference, value, SiteDecisions::Keep)
+        self.select_with_sites(reference, value, SiteDecisions::Keep)
             .await
     }
 
     pub(crate) async fn select_with_sites(
         &self,
-        session_id: &str,
         reference: &str,
         value: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, "browser_select", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_select", BrowserActionKind::Action, async |page| {
             let quoted_value = serde_json::to_string(value).expect("value serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -820,22 +776,20 @@ impl BrowserHost {
 
     pub async fn scroll(
         &self,
-        session_id: &str,
         direction: Option<&str>,
         reference: Option<&str>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.scroll_with_sites(session_id, direction, reference, SiteDecisions::Keep)
+        self.scroll_with_sites(direction, reference, SiteDecisions::Keep)
             .await
     }
 
     pub(crate) async fn scroll_with_sites(
         &self,
-        session_id: &str,
         direction: Option<&str>,
         reference: Option<&str>,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(session_id, sites, "browser_scroll", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_scroll", BrowserActionKind::Action, async |page| {
             let url_before = current_url(&page.page).await.ok();
             let target = if let Some(reference) = reference {
                 let entry =
@@ -898,21 +852,16 @@ impl BrowserHost {
         })
     }
 
-    pub async fn screenshot_after_action(
+    pub(super) async fn capture_screenshot(
         &self,
-        session_id: &str,
         tool_name: &str,
     ) -> Result<Option<Vec<u8>>, ToolError> {
-        if self.config.screenshots == BrowserScreenshotPolicy::Off {
-            return Ok(None);
-        }
         // Text-tree masking cannot redact screenshot pixels. Type actions are
         // therefore never post-captured: an honest absence beats a leaked JPEG.
         if tool_name == "browser_type" {
             return Ok(None);
         }
         self.with_existing_page(
-            session_id,
             SiteDecisions::Keep,
             tool_name,
             BrowserActionKind::Read,
@@ -1125,7 +1074,7 @@ impl BrowserHost {
             &url,
             &title,
             page.snapshot_seq,
-            self.config.max_snapshot_bytes,
+            self.max_snapshot_bytes,
             &page.masked_backend_nodes,
         );
         if !rendered.has_page_content {
@@ -1134,7 +1083,7 @@ impl BrowserHost {
                 &url,
                 &title,
                 page.snapshot_seq,
-                self.config.max_snapshot_bytes,
+                self.max_snapshot_bytes,
                 &page.masked_selectors,
             )
             .await?;
@@ -1167,19 +1116,29 @@ impl BrowserHost {
     /// Whether the configuration allows the browser on `host` outright
     /// (`tools.browser.allow_hosts`).
     pub(crate) fn host_configured(&self, host: &str) -> bool {
-        self.config
-            .allow_hosts
+        self.allow_hosts
             .iter()
-            .any(|allowed| allowed == host)
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    }
+
+    fn refresh_site_settings(&self, page: &PageSession) {
+        let mut gate = page.sites.lock().unwrap_or_else(|error| error.into_inner());
+        if gate.configured != self.allow_hosts {
+            self.host.forget_sites(&self.session_id);
+            gate.configured.clone_from(&self.allow_hosts);
+        }
+    }
+
+    fn install_site_decisions(&self, sites: SiteDecisions) -> Option<SiteHold> {
+        self.host.install_site_decisions(&self.session_id, sites)
     }
 
     async fn ensure_navigation_is_allowed(&self, url: &Url) -> Result<(), ToolError> {
         if let Some(host) = url.host_str()
             && self
-                .config
                 .allow_hosts
                 .iter()
-                .any(|allowed| allowed == host)
+                .any(|allowed| allowed.eq_ignore_ascii_case(host))
         {
             return Ok(());
         }
@@ -1197,7 +1156,6 @@ async fn watch_sites(
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
     authorities: Arc<SiteAuthorities>,
-    configured: Vec<String>,
 ) -> Result<SiteWatch, ToolError> {
     use chromiumoxide::cdp::browser_protocol::fetch::{
         ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
@@ -1234,7 +1192,6 @@ async fn watch_sites(
         gate,
         session_id,
         authorities,
-        configured,
     });
     Ok(SiteWatch(tokio::spawn(async move {
         while let Some(event) = paused.next().await {
@@ -1285,7 +1242,6 @@ struct Hop {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
     authorities: Arc<SiteAuthorities>,
-    configured: Vec<String>,
 }
 
 enum HopAuthority {
@@ -1307,6 +1263,9 @@ impl Hop {
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
         if self
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
             .configured
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(&host))
@@ -1390,7 +1349,6 @@ impl PageSession {
     async fn open(
         process: &BrowserProcess,
         session_id: &str,
-        configured: &[String],
         authorities: &Arc<SiteAuthorities>,
     ) -> Result<Self, ToolError> {
         let page = process
@@ -1406,7 +1364,6 @@ impl PageSession {
             Arc::clone(&sites),
             session_id.to_string(),
             Arc::clone(authorities),
-            configured.to_vec(),
         )
         .await?;
         Ok(Self {
@@ -2120,11 +2077,7 @@ pub(crate) mod tests {
             BrowserHost::new(BrowserConfig {
                 binary_path: None,
                 profile_root: root.join("profiles"),
-                page_idle: std::time::Duration::from_secs(30),
                 process_idle: std::time::Duration::from_secs(30),
-                max_snapshot_bytes: 40_000,
-                screenshots: swage_config::BrowserScreenshotPolicy::Off,
-                allow_hosts: Vec::new(),
             })
         }
 
@@ -2143,7 +2096,6 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: session.into(),
                 authorities: Arc::clone(&browser.sites),
-                configured: Vec::new(),
             };
             let answering = tokio::spawn(async move {
                 let mut asked = 0;
@@ -2168,7 +2120,6 @@ pub(crate) mod tests {
             use uuid::Uuid;
 
             let root = tempfile::tempdir().unwrap();
-            let browser = host(root.path());
             let storage = Arc::new(SqliteStorage::in_memory().unwrap());
             let topic = storage.general_scope().await.unwrap();
             let first = storage
@@ -2192,7 +2143,7 @@ pub(crate) mod tests {
                 None,
                 root.path().to_path_buf(),
             );
-            assert!(state.browser_host.set(Arc::clone(&browser)).is_ok());
+            let browser = state.browser_runtime.host().await.unwrap();
 
             let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
             let subject = QuestionSubject::Site {
@@ -2237,7 +2188,6 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: first_name.clone(),
                 authorities: Arc::clone(&browser.sites),
-                configured: Vec::new(),
             };
             assert!(
                 idle.decide(PAGE).await.is_some(),
@@ -2289,7 +2239,6 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
-                configured: Vec::new(),
             };
             let (result, ()) = tokio::join!(decider.decide(PAGE), async {
                 let allowed = requests.recv().await.unwrap();
@@ -2333,7 +2282,6 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
-                configured: Vec::new(),
             };
             assert!(
                 idle.decide(PAGE).await.is_some(),
@@ -2342,21 +2290,28 @@ pub(crate) mod tests {
         }
     }
 
+    fn launch_test_turn(host: std::sync::Arc<super::BrowserHost>) -> super::BrowserTurn {
+        super::BrowserTurn::new(
+            host,
+            "launch-test".into(),
+            &swage_config::BrowserToolConfig {
+                allow_hosts: vec!["fixture.invalid".into()],
+                ..Default::default()
+            },
+        )
+    }
+
     #[tokio::test]
     async fn failed_browser_launch_explains_recovery() {
         let root = tempfile::tempdir().expect("temporary browser root");
         let config = super::BrowserConfig {
             binary_path: Some(root.path().join("missing-chromium").display().to_string()),
             profile_root: root.path().join("profiles"),
-            page_idle: std::time::Duration::from_secs(30),
             process_idle: std::time::Duration::from_secs(30),
-            max_snapshot_bytes: 40_000,
-            screenshots: swage_config::BrowserScreenshotPolicy::Off,
-            allow_hosts: vec!["fixture.invalid".into()],
         };
         let host = super::BrowserHost::new(config);
-        let error = host
-            .navigate("launch-test", "http://fixture.invalid/")
+        let error = launch_test_turn(host)
+            .navigate("http://fixture.invalid/")
             .await
             .expect_err("missing binary cannot launch");
         let message = error.to_string();
@@ -2385,16 +2340,12 @@ pub(crate) mod tests {
         let config = super::BrowserConfig {
             binary_path: Some(browser.display().to_string()),
             profile_root: root.path().join("profiles"),
-            page_idle: std::time::Duration::from_secs(30),
             process_idle: std::time::Duration::from_secs(30),
-            max_snapshot_bytes: 40_000,
-            screenshots: swage_config::BrowserScreenshotPolicy::Off,
-            allow_hosts: vec!["fixture.invalid".into()],
         };
-        let host = super::BrowserHost::new(config);
+        let turn = launch_test_turn(super::BrowserHost::new(config));
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            host.navigate("launch-test", "http://fixture.invalid/"),
+            turn.navigate("http://fixture.invalid/"),
         )
         .await
         .expect("browser launch reports the exit")

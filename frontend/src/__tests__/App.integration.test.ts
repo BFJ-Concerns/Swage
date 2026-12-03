@@ -1388,8 +1388,15 @@ describe("App", () => {
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, model, null, null);
   });
 
-  it.each([null, "global"])("topic default %s controls model availability", async (model) => {
-    const selectedTopic = makeTopic({ effective_default_model: model });
+  it.each([
+    { model: "global", error: null },
+    { model: null, error: null },
+    { model: null, error: "sessions.max_delegation_depth must be at least 1" },
+  ])("shows the topic model or its unavailability ($model, $error)", async ({ model, error }) => {
+    const selectedTopic = makeTopic({
+      effective_default_model: model,
+      configuration_error: error,
+    });
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([selectedTopic]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
     const entry = { provider_id: "local", model_id: "wire", aliases: [], generation_preset: null, default_effort: null };
@@ -1405,8 +1412,14 @@ describe("App", () => {
     const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]');
     const offered = Array.from(picker?.options ?? []).map(option => option.value);
     expect(offered).toEqual(model ? ["global"] : []);
-    if (model) expect(picker?.value).toBe("global");
-    else expect(document.body.textContent).toContain("No models are configured.");
+    if (model) {
+      expect(picker?.value).toBe("global");
+    } else if (error) {
+      expect(document.querySelector(".model-guidance[role=alert]")?.textContent).toBe(error);
+      expect(document.body.textContent).not.toContain("No models are configured.");
+    } else {
+      expect(document.body.textContent).toContain("No models are configured.");
+    }
     const textarea = document.querySelector("textarea")!;
     flushSync(() => {
       textarea.value = "Use the inherited model";

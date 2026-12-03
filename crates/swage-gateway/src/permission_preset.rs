@@ -456,7 +456,7 @@ async fn publish_switch(
 ) -> Result<(), ApiError> {
     // A page the session left open must not keep sites the old preset
     // decided; the next browser call decides them under the new one.
-    if let Some(browser) = state.browser_host.get() {
+    if let Some(browser) = state.browser_runtime.host().await {
         browser.forget_sites(&session_id.to_string());
     }
     record_config_change(
@@ -630,12 +630,11 @@ mod tests {
     /// decided is decided again, even by a call still carrying that preset.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_switch_forgets_the_sites_the_old_preset_decided() {
-        use crate::browser::tests::sites::{hop, host, policy};
+        use crate::browser::tests::sites::{hop, policy};
         use swage_tool::session_policy::TurnAttendance;
 
-        let (state, _storage, session_id, root) = fixture(PermissionPreset::Unrestricted).await;
-        let browser = host(root.path());
-        assert!(state.browser_host.set(Arc::clone(&browser)).is_ok());
+        let (state, _storage, session_id, _root) = fixture(PermissionPreset::Unrestricted).await;
+        let browser = state.browser_runtime.host().await.unwrap();
         let page = session_id.to_string();
         let unrestricted = policy(PermissionPreset::Unrestricted, TurnAttendance::Attended);
 
@@ -937,12 +936,9 @@ mod tests {
             .await
             .unwrap();
 
-        crate::shutdown::recover_expired_approvals(
-            storage.as_ref(),
-            swage_agent::DEFAULT_MESSAGE_TTL,
-        )
-        .await
-        .unwrap();
+        crate::shutdown::recover_expired_approvals(storage.as_ref())
+            .await
+            .unwrap();
         assert_eq!(
             storage
                 .get_approval(persisted.id)

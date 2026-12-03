@@ -64,11 +64,14 @@ impl TopicService {
             &topic.location(),
             "gateway",
         );
-        let default_model = match config {
-            Ok(config) => (!config.models.default.is_empty()).then_some(config.models.default),
+        let (default_model, configuration_error) = match config {
+            Ok(config) => (
+                (!config.models.default.is_empty()).then_some(config.models.default),
+                None,
+            ),
             Err(error) => {
                 tracing::warn!(topic_id = %topic.id, %error, "topic default model is unavailable");
-                None
+                (None, Some(error.to_string()))
             }
         };
         Ok(TopicResponse {
@@ -78,6 +81,7 @@ impl TopicService {
             slug: topic.slug.to_string(),
             tags: topic.tags,
             effective_default_model: default_model,
+            configuration_error,
             created_at: topic.created_at,
         })
     }
