@@ -24,7 +24,10 @@ use swage_core::{
 use crate::openai::{model_effort_capability, openai_reasoning_effort};
 
 use crate::http::{HttpClient, SseEvent, request_destination};
-use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{
+    CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
+    spawn_stream_forwarder,
+};
 
 const RESPONSES_PATH: &str = "/responses";
 
@@ -153,6 +156,7 @@ enum ResponseContentPart {
 /// whole parse.
 #[derive(Deserialize, Debug)]
 struct ResponsesResponse {
+    model: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -706,6 +710,40 @@ impl ResponsesProvider {
             message: format!("failed to parse Responses SSE payload: {error}"),
         }
     }
+    fn request_document(body: &ResponsesRequest, stream: bool) -> serde_json::Value {
+        serde_json::json!({
+            "provider": "openai",
+            "protocol": "responses",
+            "stream": stream,
+            "body": body,
+            "divergences": RESPONSES_REQUEST_DIVERGENCES,
+        })
+    }
+
+    async fn complete_once(
+        &self,
+        body: &ResponsesRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ResponsesResponse, ProviderError> {
+        report(CallObservation::RequestSent {
+            model: body.model.clone(),
+            request: Self::request_document(body, false),
+        });
+        let response: ResponsesResponse = self
+            .make_http_client(false)
+            .post_json(RESPONSES_PATH, body)
+            .await?;
+        if let Some(model) = &response.model {
+            report(CallObservation::ResponseModel(model.clone()));
+        }
+        if let Some(usage) = &response.usage {
+            report(CallObservation::Usage(swage_core::TokenUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+            }));
+        }
+        Ok(response)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -723,13 +761,7 @@ impl LlmProvider for ResponsesProvider {
     }
 
     fn provider_request_snapshot(&self, request: &CompletionRequest, stream: bool) -> Value {
-        serde_json::json!({
-            "provider": "openai",
-            "protocol": "responses",
-            "stream": stream,
-            "body": self.build_request(request, stream),
-            "divergences": RESPONSES_REQUEST_DIVERGENCES,
-        })
+        Self::request_document(&self.build_request(request, stream), stream)
     }
 
     fn provider_request_destination(
@@ -744,10 +776,16 @@ impl LlmProvider for ResponsesProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let body = self.build_request(&request, false);
-        let client = self.make_http_client(false);
+        self.complete_reporting(request, &|_| {}).await
+    }
 
-        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let body = self.build_request(&request, false);
+        let response = self.complete_once(&body, report).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
@@ -776,7 +814,7 @@ impl LlmProvider for ResponsesProvider {
             content: output.text,
             provider_stop_reason: None,
             cost: None,
-            model: None,
+            model: response.model,
         })
     }
 
@@ -784,10 +822,16 @@ impl LlmProvider for ResponsesProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let body = self.build_tool_request(&request, false);
-        let client = self.make_http_client(false);
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
 
-        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, &body).await?;
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        let body = self.build_tool_request(&request, false);
+        let response = self.complete_once(&body, report).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
@@ -816,7 +860,7 @@ impl LlmProvider for ResponsesProvider {
             cost: None,
             content: output.text,
             tool_calls: output.calls,
-            model: None,
+            model: response.model,
         })
     }
 

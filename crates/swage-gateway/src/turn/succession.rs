@@ -1987,8 +1987,8 @@ mod tests {
         let call = |stage, model: &str, report: Option<&str>| SuccessionCall {
             stage,
             model: model.to_string(),
-            input_tokens: 11,
-            output_tokens: 7,
+            input_tokens: Some(11),
+            output_tokens: Some(7),
             cost: Some(0.25),
             report: report.map(str::to_owned),
             failure_reason: None,
@@ -2340,8 +2340,14 @@ mod tests {
             }
             let summary = record.calls.last().unwrap();
             assert_eq!(summary.model, "recording");
-            assert_eq!(summary.input_tokens, if mode == "failed" { 0 } else { 11 });
-            assert_eq!(summary.output_tokens, if mode == "failed" { 0 } else { 7 });
+            assert_eq!(
+                summary.input_tokens,
+                if mode == "failed" { None } else { Some(11) }
+            );
+            assert_eq!(
+                summary.output_tokens,
+                if mode == "failed" { None } else { Some(7) }
+            );
             assert_eq!(
                 summary.cost,
                 if mode == "failed" { None } else { Some(0.25) }

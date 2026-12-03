@@ -1,5 +1,7 @@
 //! Provider-neutral vocabulary shared by the turn and provider adapters.
 
+pub mod message;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;

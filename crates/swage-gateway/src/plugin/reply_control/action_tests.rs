@@ -72,7 +72,7 @@ impl crate::tool::Tool for EchoShell {
 async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::Fixture {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval.clear();
-    config.runtime.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -169,7 +169,7 @@ async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
     assert!(!error.to_string().contains("another thread's"));
 }
 
-/// `python_execute` without a sandbox. The tool is built before the
+/// `python_execute` on the host, as under a switched-off sandbox. The tool is built before the
 /// fixture's store exists; a reply action's children are recorded in the
 /// action's account, not in this store.
 fn python_tool() -> Arc<dyn crate::tool::Tool> {
@@ -180,12 +180,11 @@ fn python_tool() -> Arc<dyn crate::tool::Tool> {
 fn python_tool_within(timeout_secs: u64) -> Arc<dyn crate::tool::Tool> {
     let runtime =
         swage_python::PythonWorkerRuntime::new(swage_config::model::PythonExecuteToolConfig {
-            require_sandbox: false,
             timeout_secs,
             ..swage_config::model::PythonExecuteToolConfig::default()
         })
         .expect("Python worker runtime");
-    let pool = swage_python::WorkerPool::new(Arc::new(runtime)).expect("worker pool");
+    let pool = swage_python::WorkerPool::new(Arc::new(runtime), true).expect("worker pool");
     Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
         Arc::clone(pool.runtime()),
         Arc::clone(&pool),
@@ -297,12 +296,24 @@ const PERSISTENT_MANIFEST: &str = r#"
     [[provides.reply_controls]]
     name = "summarise"
     label = "Summarise"
+
+    [[provides.reply_controls]]
+    name = "second_summary"
+    label = "Summarise again"
 "#;
 
 const PERSISTENT_SCRIPT: &str = r#"
     swage.provide.replyControl("summarise", async ({ content }) => {
       const reply = await swage.complete({ messages: [{ role: "user", content }] });
       return { message: reply.content };
+    });
+    swage.provide.replyControl("second_summary", async ({ content }) => {
+      try {
+        await swage.complete({ messages: [{ role: "user", content }] });
+      } catch (error) {
+        return { message: error.name };
+      }
+      return { message: "second finished" };
     });
     swage.provide.replyControl("write_then_read", async ({ content }) => {
       let wrote = "no";
@@ -490,6 +501,118 @@ async fn a_failed_reply_completion_is_recorded_with_its_action() {
     assert_eq!(completion["error"]["kind"], "ProviderError");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_reply_completions_name_the_control_and_the_action() {
+    use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture
+        .state
+        .replace_provider(Arc::new(OpenAiProvider::from_config(
+            ProviderConfig::keyless(
+                "model",
+                format!("http://{}/v1", endpoint.local_addr().unwrap()),
+            ),
+        )));
+    let first = tokio::spawn({
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
+        async move { invoke(&state, call).await }
+    });
+    let (connection, _) = timeout(Duration::from_secs(5), endpoint.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::spawn({
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "second_summary", 1, None);
+        async move { invoke(&state, call).await }
+    });
+    let (first_start, second_start, attempt) = timeout(Duration::from_secs(5), async {
+        loop {
+            let events = fixture
+                .storage
+                .list_audit_events_by_session(fixture.session_id)
+                .await
+                .unwrap();
+            let started = |control: &str| {
+                events.iter().find(|event| {
+                    event.event_kind == "plugin_reply_control_started"
+                        && event.metadata["control"] == control
+                })
+            };
+            if let (Some(first), Some(second)) = (started("summarise"), started("second_summary")) {
+                let attempt = events
+                    .iter()
+                    .find(|event| event.event_kind == "plugin_completion_started");
+                break (
+                    first.metadata.clone(),
+                    second.metadata.clone(),
+                    attempt.map(|event| event.metadata.clone()),
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The running completion uses the captured provider. The queued control
+    // will catch a failure from the replacement when the isolate reaches it.
+    fixture.state.replace_provider(Arc::new(
+        crate::turn::tests::MockProvider::with_failing_completions(Vec::new()),
+    ));
+    use tokio::io::AsyncWriteExt;
+    let mut connection = connection;
+    connection
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    drop(connection);
+    assert!(
+        timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let fallback = timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fallback.message, "ProviderError");
+
+    let attempt = attempt.expect("an in-flight completion has an account");
+    assert_eq!(attempt["function"], "summarise");
+    assert_eq!(attempt["invocation_id"], first_start["invocation_id"]);
+    let events = fixture
+        .storage
+        .list_audit_events_by_session(fixture.session_id)
+        .await
+        .unwrap();
+    for start in [first_start, second_start] {
+        let settled = events
+            .iter()
+            .find(|event| {
+                event.event_kind == "plugin_completion"
+                    && event.metadata["invocation_id"] == start["invocation_id"]
+            })
+            .expect("the completion is recorded against its action");
+        assert_eq!(settled.metadata["function"], start["control"]);
+        assert_eq!(settled.metadata["function_kind"], "reply_control");
+        assert_eq!(settled.metadata["outcome"], "failed");
+        if start["control"] == "summarise" {
+            assert_eq!(settled.metadata["call_id"], attempt["call_id"]);
+        }
+    }
+}
+
 /// The action and its account outlive the request that started it: with
 /// the request gone while the question waits, an answer still lets the
 /// action finish, and its outcome is recorded.
@@ -607,7 +730,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
 
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval.clear();
-    config.runtime.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -729,7 +852,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
 async fn a_python_question_waits_beyond_the_program_time_limit() {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval.clear();
-    config.runtime.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -820,6 +943,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
             .begin("reply-notes", Some(fixture.session_id))
             .unwrap(),
         &reply,
+        "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
     ));
@@ -907,7 +1031,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
 async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval.clear();
-    config.runtime.tools.python_execute.require_sandbox = false;
+    config.sandbox.enabled = false;
     config.runtime.hitl.timeout = Some(1);
     config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let fixture = fixture_with_package(
@@ -995,6 +1119,11 @@ async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        question.prompt.starts_with("Write then read — "),
+        "{}",
+        question.prompt
+    );
     assert!(
         question.timeout_at.is_none(),
         "the question waits until answered"

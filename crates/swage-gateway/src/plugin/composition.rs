@@ -55,6 +55,10 @@ impl PluginHost for CompositionHost {
     fn log(&self, message: &str) {
         self.parent.log(message);
     }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.parent.invocation_stop()
+    }
 }
 
 /// What the host did on a composition's behalf, for the report to be built
@@ -85,7 +89,9 @@ pub(super) async fn compose(
 ) -> Result<(Value, HostWork), String> {
     let (requests, mut receiver) = mpsc::unbounded_channel();
     let host = Arc::new(CompositionHost {
-        parent: Arc::clone(&slot.host),
+        parent: slot
+            .invocation_host("slot", "context_program")
+            .map_err(|error| error.to_string())?,
         requests,
     });
     let invocation = slot

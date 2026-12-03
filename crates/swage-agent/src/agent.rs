@@ -2724,7 +2724,9 @@ impl Agent {
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
-                                provider_stop_reason = None;
+                                if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    provider_stop_reason = None;
+                                }
                                 Some(record.clone())
                             } else {
                                 None

@@ -338,8 +338,8 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             calls: vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: Some(0),
+                output_tokens: Some(0),
                 cost: None,
                 report: None,
                 failure_reason: Some("filtered".into()),
@@ -441,6 +441,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         started_at_ms: 1,
         ended_at_ms: None,
         outcome: ProviderAttemptOutcome::Outstanding,
+        usage: None,
         error: None,
     };
     apply_provider_snapshot_event(
@@ -853,15 +854,18 @@ async fn a_revision_without_the_succession_step_runs_no_succession() {
     );
 }
 
-/// A message a plugin refuses is never recorded, so the conversation keeps
-/// an account of the refusal in its place, carrying the turn's failure and
-/// why — what a reload shows is what the open view was told.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
+/// A gateway whose turn graph attaches a plugin that vetoes every inbound
+/// message, with one session on its own thread.
+async fn state_with_refusing_plugin(
+    root: &std::path::Path,
+) -> (
+    AppState,
+    Arc<swage_storage::SqliteStorage>,
+    swage_storage::Session,
+) {
     use swage_protocol::client::turn_graph::{
         HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
     };
-    let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
@@ -884,9 +888,9 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
-        root.path().to_owned(),
+        root.to_owned(),
     );
-    let package = root.path().join("refuser");
+    let package = root.join("refuser");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         package.join("plugin.toml"),
@@ -895,7 +899,7 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     .unwrap();
     std::fs::write(
         package.join("plugin.js"),
-        r#"swage.provide.hook("message_inbound", () => ({ action: "veto", reason: "not this one" }));"#,
+        r#"swage.provide.hook("message_inbound", (event) => event.content.includes("refused") ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
     )
     .unwrap();
     state.plugins.install(&package, &[], None).await.unwrap();
@@ -920,6 +924,17 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         RevisionActivation::Active,
         "{revision:?}"
     );
+
+    (state, storage, session)
+}
+
+/// A message a plugin refuses is never recorded, so the conversation keeps
+/// an account of the refusal in its place, carrying the turn's failure and
+/// why — what a reload shows is what the open view was told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
 
     let (tx, _rx) = mpsc::unbounded_channel();
     let refusal = process_turn(
@@ -955,7 +970,279 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         "a reload shows the error the open view was sent"
     );
     assert!(refusal.to_string().contains("refuser: not this one"));
-    assert!(state.active_turns.lock().await.is_empty());
+    assert!(state.occupied_sessions().await.is_empty());
+}
+
+/// A queued message a plugin refuses was already shown to the open views
+/// as sent; it is not kept, so they are told to drop it, and the
+/// conversation reads as a refused direct message's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session.id, None)
+            .await
+            .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session.id, listener).await;
+    state
+        .occupy_session(session.id, CancellationToken::new())
+        .await;
+    crate::turn_queue::queue_input(
+        &state,
+        session.id,
+        thread.id,
+        TurnInput::text("the refused text"),
+    )
+    .await
+    .expect("queued");
+    state.vacate_session(session.id).await;
+    crate::turn_queue::drain_queue(&state, session.id)
+        .await
+        .expect_err("the plugin refuses the queued message");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let shown: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::QueuedMessageSent { message, .. } => Some(message.id),
+            _ => None,
+        })
+        .collect();
+    let removed: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessagesRemoved { message_ids, .. } => Some(message_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(removed, shown, "the views drop the row they were shown");
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    let [account] = messages.as_slice() else {
+        panic!("one account and no refused text: {messages:?}");
+    };
+    assert_eq!(account.origin, swage_storage::MessageOrigin::Platform);
+}
+
+/// A queued message a plugin refuses goes alone: the messages queued
+/// beside it run as their turn, and the refused one leaves the account a
+/// refused direct message leaves, on a failed turn of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session.id, None)
+            .await
+            .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session.id, listener).await;
+    state
+        .occupy_session(session.id, CancellationToken::new())
+        .await;
+    for text in ["keep this", "the refused text", "and this"] {
+        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text))
+            .await
+            .expect("queued");
+    }
+    state.vacate_session(session.id).await;
+    let ran = crate::turn_queue::drain_queue(&state, session.id)
+        .await
+        .expect("the neighbours run")
+        .expect("a turn ran");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let shown: Vec<(Uuid, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::QueuedMessageSent { message, .. } => {
+                Some((message.id, message.content.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let refused_id = shown
+        .iter()
+        .find(|(_, content)| content == "the refused text")
+        .map(|(id, _)| *id)
+        .expect("the refused row was shown as sent");
+    let removed: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessagesRemoved { message_ids, .. } => Some(message_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(removed, [refused_id], "only the refused row is dropped");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::Error { .. })),
+        "the turn the neighbours ran did not fail"
+    );
+
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    let users: Vec<(&str, Option<Uuid>, swage_storage::MessageHistory)> = messages
+        .iter()
+        .filter(|message| message.origin == swage_storage::MessageOrigin::User)
+        .map(|message| (message.content.as_str(), message.turn_id, message.history))
+        .collect();
+    assert_eq!(
+        users,
+        [
+            (
+                "keep this",
+                Some(ran),
+                swage_storage::MessageHistory::Replay
+            ),
+            ("and this", Some(ran), swage_storage::MessageHistory::Replay),
+        ]
+    );
+    let ran_turn = storage.get_turn(ran).await.unwrap().unwrap();
+    assert_eq!(ran_turn.state, TurnState::Completed);
+    assert_eq!(
+        ran_turn.user_input.as_deref(),
+        Some("keep this\n\nand this")
+    );
+    let account = messages
+        .iter()
+        .find(|message| message.origin == swage_storage::MessageOrigin::Platform)
+        .expect("the refusal's account");
+    let refused_turn = storage
+        .get_turn(account.turn_id.expect("the account names its turn"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(refused_turn.id, ran);
+    assert_eq!(refused_turn.state, TurnState::Failed);
+    assert!(
+        refused_turn
+            .failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("refuser: not this one")),
+        "{refused_turn:?}"
+    );
+    assert!(state.occupied_sessions().await.is_empty());
+}
+
+/// A schedule brief refused in a queued batch ends its run on the refusal,
+/// while a brief admitted beside it settles on the turn the batch ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
+    use swage_storage::{
+        NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunState,
+        ScheduleRunTrigger, ScheduleStatus, ScheduleStore, SessionPolicy,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session.id, None)
+            .await
+            .unwrap();
+    // One schedule per run: a schedule holds one pending run at a time.
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "brief".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Interval,
+                expression: "every 5 minutes".into(),
+                session_policy: SessionPolicy::Continuation {
+                    session_id: session.id,
+                },
+                creator: ScheduleCreator::User,
+                delivery_routing: serde_json::json!({}),
+                gate: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        storage
+            .update_schedule_run(
+                run.id,
+                swage_storage::ScheduleRunUpdate {
+                    session_id: Some(session.id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        runs.push(run);
+    }
+    state
+        .occupy_session(session.id, CancellationToken::new())
+        .await;
+    crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text("keep this"))
+        .await
+        .expect("queued");
+    for (text, run) in [("the refused brief", &runs[0]), ("a kept brief", &runs[1])] {
+        crate::turn_queue::queue_input_with_attribution(
+            &state,
+            session.id,
+            thread.id,
+            TurnInput::text(text).with_origin(swage_storage::MessageOrigin::Schedule),
+            None,
+            Some(run.id),
+            Vec::new(),
+            crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
+            Vec::new(),
+        )
+        .await
+        .expect("queued");
+    }
+    state.vacate_session(session.id).await;
+    let ran = crate::turn_queue::drain_queue(&state, session.id)
+        .await
+        .expect("the admitted messages run")
+        .expect("a turn ran");
+
+    let refused_run = storage.get_schedule_run(runs[0].id).await.unwrap().unwrap();
+    let kept_run = storage.get_schedule_run(runs[1].id).await.unwrap().unwrap();
+    assert_eq!(
+        refused_run.state,
+        ScheduleRunState::Failed,
+        "{refused_run:?}"
+    );
+    assert!(
+        refused_run
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("refuser: not this one")),
+        "{refused_run:?}"
+    );
+    let refused_turn = refused_run.turn_id.expect("the refused run names its turn");
+    assert_ne!(
+        refused_turn, ran,
+        "the refused brief's run is not the batch's"
+    );
+    assert_eq!(
+        storage.get_turn(refused_turn).await.unwrap().unwrap().state,
+        TurnState::Failed
+    );
+    // The kept brief's run takes the batch's reply as its output; this
+    // schedule has nowhere to deliver it, which is not under test here.
+    assert_eq!(kept_run.turn_id, Some(ran));
+    assert_eq!(
+        kept_run.output_text.as_deref(),
+        Some("answer"),
+        "{kept_run:?}"
+    );
+    assert_eq!(refused_run.output_text, None, "{refused_run:?}");
 }
 
 #[tokio::test]
@@ -2374,6 +2661,18 @@ impl LlmProvider for MockProvider {
         })
     }
 
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: self.model_id().to_owned(),
+            request: self.provider_request_snapshot(&request, false),
+        });
+        self.complete(request).await
+    }
+
     async fn complete_with_tools(
         &self,
         _request: ToolCompletionRequest,
@@ -2848,6 +3147,27 @@ impl Hook for BlockInboundHook {
 
     async fn execute(&self, _event: &HookEvent) -> HookOutcome {
         HookOutcome::Block("blocked by test hook".to_string())
+    }
+}
+
+struct PausingInboundRefusal {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Hook for PausingInboundRefusal {
+    fn name(&self) -> &str {
+        "pause-inbound-refusal"
+    }
+
+    async fn execute(&self, event: &HookEvent) -> HookOutcome {
+        if matches!(event, HookEvent::BeforeInbound { .. }) {
+            self.reached.notify_one();
+            self.release.notified().await;
+            return HookOutcome::Block("blocked by test hook".into());
+        }
+        HookOutcome::Continue
     }
 }
 
@@ -3464,6 +3784,10 @@ pub(crate) struct InMemoryDb {
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) session_variables: Vec<swage_storage::SessionVariable>,
     pub(crate) turn_queue: Vec<swage_storage::QueuedTurnInput>,
+    /// Each drained input's source and admission decision, keyed by the
+    /// batch turn that drained it, as the store's `turn_input_accounts`.
+    pub(crate) turn_input_accounts:
+        Vec<(Uuid, swage_storage::turn_input_account::TurnInputAccount)>,
     pub(crate) channel_messages: Vec<swage_storage::ChannelInboundMessage>,
 }
 
@@ -5196,6 +5520,7 @@ impl ThreadStore for MockStorage {
                 role: message.role,
                 origin: message.origin,
                 delivered: message.delivered,
+                history: message.history,
                 content: message.content,
                 position: message.position,
                 agent_id: message.agent_id,
@@ -5686,6 +6011,7 @@ impl MessageStore for MockStorage {
             role: message.role,
             origin: message.origin,
             delivered: message.delivered,
+            history: swage_storage::MessageHistory::Replay,
             content: message.content,
             position: message.position,
             agent_id: message.agent_id,
@@ -5697,7 +6023,150 @@ impl MessageStore for MockStorage {
         Ok(m)
     }
 
-    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError> {
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: swage_storage::QueuedInputAdmission,
+    ) -> Result<(), StorageError> {
+        use swage_storage::turn_input_account::InputOutcome;
+        let mut db = self.db.lock().await;
+        let awaiting = |message: &Message| {
+            message.turn_id == Some(turn_id)
+                && message.role == Role::User
+                && message.history == swage_storage::MessageHistory::TranscriptOnly
+        };
+        let refused = !matches!(admission, swage_storage::QueuedInputAdmission::Admitted(_));
+        match admission {
+            swage_storage::QueuedInputAdmission::Admitted(rows) => {
+                for (id, content) in rows {
+                    if let Some(message) = db
+                        .messages
+                        .iter_mut()
+                        .find(|message| message.id == id && awaiting(message))
+                    {
+                        message.content = content;
+                        message.history = swage_storage::MessageHistory::Replay;
+                        if let Some((_, account)) =
+                            db.turn_input_accounts.iter_mut().find(|(batch, account)| {
+                                *batch == turn_id
+                                    && account.message_id == id
+                                    && account.outcome == InputOutcome::AwaitingAdmission
+                            })
+                        {
+                            account.outcome = InputOutcome::Admitted;
+                        }
+                    }
+                }
+            }
+            swage_storage::QueuedInputAdmission::Refused => {
+                for message in db.messages.iter_mut().filter(|message| awaiting(message)) {
+                    message.attachments.clear();
+                }
+            }
+            swage_storage::QueuedInputAdmission::Discarded => {
+                db.messages.retain(|message| !awaiting(message));
+            }
+        }
+        if refused {
+            for (_, account) in db
+                .turn_input_accounts
+                .iter_mut()
+                .filter(|(batch, account)| {
+                    *batch == turn_id && account.outcome == InputOutcome::AwaitingAdmission
+                })
+            {
+                account.outcome = InputOutcome::Refused;
+            }
+        }
+        Ok(())
+    }
+
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: swage_storage::QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let awaiting = {
+            let db = self.db.lock().await;
+            db.messages
+                .iter()
+                .find(|message| {
+                    message.id == message_id
+                        && message.role == Role::User
+                        && message.history == swage_storage::MessageHistory::TranscriptOnly
+                })
+                .cloned()
+        };
+        let Some(message) = awaiting else {
+            return Ok(None);
+        };
+        let Some(draining) = self.get_turn(message.turn_id.unwrap_or_default()).await? else {
+            return Ok(None);
+        };
+        if draining.state.is_terminal() {
+            return Ok(None);
+        }
+        let refused = self
+            .create_attributed_turn(
+                swage_storage::NewTurn {
+                    thread_id: message.thread_id,
+                    agent_id: draining.agent_id.clone(),
+                    state: swage_storage::TurnState::Failed,
+                    user_input: Some(message.content.clone()),
+                    parent_turn_id: None,
+                },
+                swage_storage::model::TurnAttribution {
+                    attended: draining.attribution.attended,
+                    client_id: None,
+                    automation_owned: draining.attribution.automation_owned,
+                    delivery_targets: Vec::new(),
+                },
+            )
+            .await?;
+        {
+            let mut db = self.db.lock().await;
+            if let Some((_, account)) = db.turn_input_accounts.iter_mut().find(|(_, account)| {
+                account.message_id == message_id
+                    && account.outcome
+                        == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
+            }) {
+                account.outcome = swage_storage::turn_input_account::InputOutcome::Refused;
+                account.turn_id = refused.id;
+            }
+            match refusal {
+                swage_storage::QueuedMessageRefusal::Kept => {
+                    if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
+                        row.turn_id = Some(refused.id);
+                        row.attachments.clear();
+                    }
+                }
+                swage_storage::QueuedMessageRefusal::Discarded => {
+                    db.messages.retain(|row| row.id != message_id);
+                }
+            }
+            let remaining = db
+                .messages
+                .iter()
+                .filter(|row| {
+                    row.turn_id == Some(draining.id)
+                        && row.role == Role::User
+                        && row.history == swage_storage::MessageHistory::TranscriptOnly
+                })
+                .map(|row| row.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if let Some(turn) = db.turns.get_mut(&draining.id) {
+                turn.user_input = Some(remaining);
+            }
+        }
+        Ok(Some(refused.id))
+    }
+
+    async fn append_message_with_history(
+        &self,
+        message: AppendMessage,
+        history: swage_storage::MessageHistory,
+    ) -> Result<Message, StorageError> {
         let call = self.append_message_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_append_message_at.load(Ordering::SeqCst) == call {
             return Err(StorageError::QueryFailed(
@@ -5720,6 +6189,7 @@ impl MessageStore for MockStorage {
             role: message.role,
             origin: message.origin,
             delivered: message.delivered,
+            history,
             content: message.content,
             position,
             agent_id: message.agent_id,
@@ -6313,6 +6783,21 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
             .collect())
     }
 
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        for row in db.channel_messages.iter_mut().filter(|row| {
+            message_ids.contains(&row.id)
+                && row.state == swage_storage::ChannelInboundMessageState::Presented
+        }) {
+            row.turn_id = Some(turn_id);
+        }
+        Ok(())
+    }
+
     async fn requeue_presented_for_inflight_turns(&self) -> Result<u64, StorageError> {
         Ok(0)
     }
@@ -6429,6 +6914,7 @@ fn enqueue_mock_turn_input(
         requested_model: input.requested_model,
         delivery_targets: input.delivery_targets,
         attended: input.attended,
+        unattended_only: input.unattended_only,
         client_id: input.client_id,
         id: Uuid::new_v4(),
         session_id: input.session_id,
@@ -6529,6 +7015,20 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(queued)
     }
 
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<swage_storage::turn_input_account::TurnInputAccount>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .turn_input_accounts
+            .iter()
+            .filter(|(batch, _)| *batch == batch_turn_id)
+            .map(|(_, account)| account.clone())
+            .collect())
+    }
     async fn drain_queued_turn_inputs(
         &self,
         session_id: Uuid,
@@ -6541,9 +7041,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let thread_id = first.thread_id;
         let group_len = queued
             .iter()
-            .take_while(|item| {
-                item.thread_id == thread_id && item.requested_model == first.requested_model
-            })
+            .take_while(|item| item.shares_turn_with(first))
             .count();
         queued.truncate(group_len);
         let user_input = queued
@@ -6567,16 +7065,19 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let mut messages = Vec::new();
         for item in &queued {
             messages.push(
-                self.append_message(swage_storage::model::AppendMessage {
-                    thread_id,
-                    turn_id: Some(turn.id),
-                    role: Role::User,
-                    origin: item.origin,
-                    delivered: false,
-                    content: item.content.clone(),
-                    attachments: item.attachments.clone(),
-                    agent_id: agent_id.to_string(),
-                })
+                self.append_message_with_history(
+                    swage_storage::model::AppendMessage {
+                        thread_id,
+                        turn_id: Some(turn.id),
+                        role: Role::User,
+                        origin: item.origin,
+                        delivered: false,
+                        content: item.content.clone(),
+                        attachments: item.attachments.clone(),
+                        agent_id: agent_id.to_string(),
+                    },
+                    swage_storage::MessageHistory::TranscriptOnly,
+                )
                 .await?,
             );
         }
@@ -6611,6 +7112,17 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             }
             db.turn_queue
                 .retain(|item| !queued.iter().any(|drained| drained.id == item.id));
+            for (item, message) in queued.iter().zip(&messages) {
+                db.turn_input_accounts.push((
+                    turn.id,
+                    swage_storage::turn_input_account::TurnInputAccount {
+                        message_id: message.id,
+                        source: item.into(),
+                        turn_id: turn.id,
+                        outcome: swage_storage::turn_input_account::InputOutcome::AwaitingAdmission,
+                    },
+                ));
+            }
         }
         Ok(Some(swage_storage::DrainedTurnQueue {
             delivery_targets: attribution.delivery_targets,
@@ -7627,8 +8139,7 @@ async fn failed_codex_attempt_recording_releases_the_prepared_turn() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         DispatchContextComposition::default(),
         Some(Uuid::new_v4()),
@@ -7655,7 +8166,7 @@ async fn failed_codex_attempt_recording_releases_the_prepared_turn() {
         .expect("prepared turn exists");
     assert_eq!(turn.state, TurnState::Failed);
     assert!(
-        state.active_turns.lock().await.is_empty(),
+        state.occupied_sessions().await.is_empty(),
         "a refused Codex turn must not remain active"
     );
 }
@@ -7682,8 +8193,7 @@ async fn failed_ordinary_attempt_recording_releases_the_prepared_turn() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         DispatchContextComposition::default(),
         Some(Uuid::new_v4()),
@@ -7710,7 +8220,7 @@ async fn failed_ordinary_attempt_recording_releases_the_prepared_turn() {
         .expect("prepared turn exists");
     assert_eq!(turn.state, TurnState::Failed);
     assert!(
-        state.active_turns.lock().await.is_empty(),
+        state.occupied_sessions().await.is_empty(),
         "a refused ordinary provider turn must not remain active"
     );
 }
@@ -7982,7 +8492,7 @@ async fn cancelled_turn_stores_partial_and_marks_cancelled() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ServerEvent::Cancelled {})),
+            .any(|e| matches!(e, ServerEvent::Cancelled { .. })),
         "expected Cancelled event"
     );
 
@@ -8067,7 +8577,7 @@ async fn shutdown_reports_interruption_live_and_in_the_reloaded_conversation() {
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, ServerEvent::Cancelled {}))
+            .any(|event| matches!(event, ServerEvent::Cancelled { .. }))
     );
     let live_reason = events
         .iter()
@@ -8882,8 +9392,8 @@ async fn blocked_inbound_hook_marks_turn_failed_and_clears_active_turn() {
         "expected blocked inbound hook error, got: {result:?}"
     );
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
-        "blocked inbound hook must not leave a stale active_turns entry"
+        !state.session_is_occupied(session_id).await,
+        "blocked inbound hook must not leave its session held"
     );
 
     let threads = state.storage.list_by_session(session_id).await.unwrap();
@@ -8891,6 +9401,78 @@ async fn blocked_inbound_hook_marks_turn_failed_and_clears_active_turn() {
     let turns = state.storage.list_turns_by_thread(thread_id).await.unwrap();
     assert_eq!(turns.len(), 1, "expected placeholder turn to be created");
     assert_eq!(turns[0].state, TurnState::Failed);
+}
+
+#[tokio::test]
+async fn stop_during_inbound_refusal_keeps_the_recorded_cancelled_request() {
+    let (mut state, session_id) = make_state_with_session(vec![]).await;
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut hooks = HookRegistry::new();
+    hooks.register(HookRegistration::new(Arc::new(PausingInboundRefusal {
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+    })));
+    state.hook_registry = Some(Arc::new(hooks));
+    let state = Arc::new(state);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            process_person_turn(
+                &state,
+                session_id,
+                None,
+                TurnInput::text("cancel this request").with_client_id(Some(client_id)),
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the inbound hook is waiting");
+    cancel_turn(&state, session_id).await.unwrap();
+    release.notify_one();
+    task.await.unwrap().unwrap_err();
+
+    let conversation = crate::service::ConversationService::new(
+        Arc::clone(&state.storage),
+        Arc::clone(&state.topic_store),
+    )
+    .get_conversation(session_id)
+    .await
+    .unwrap();
+    let [message] = conversation.messages.as_slice() else {
+        panic!("the reopened conversation must keep one request");
+    };
+    assert_eq!(message.content, "cancel this request");
+    assert_eq!(
+        message.turn_state,
+        Some(swage_protocol::client::conversation::TurnState::Cancelled)
+    );
+    assert_eq!(message.client_id, Some(client_id));
+    assert_eq!(message.failure_message, None);
+    let stored = state
+        .storage
+        .get_message(message.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.history,
+        swage_storage::MessageHistory::TranscriptOnly
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::RequestRecorded { client_id: Some(sent), message: recorded, .. }
+                if sent == client_id && recorded.id == message.id
+        ))
+    );
 }
 
 #[tokio::test]
@@ -8921,7 +9503,7 @@ async fn terminal_state_write_failure_still_clears_active_turn() {
             .contains("injected turn state write failure")
     );
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "terminal-state persistence failure must release the turn guard"
     );
 }
@@ -8968,7 +9550,7 @@ async fn inbound_audit_write_failure_clears_active_turn() {
     .expect_err("the injected inbound-audit write must fail");
 
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "inbound-audit persistence failure must release the turn guard"
     );
     let thread = state
@@ -9002,7 +9584,7 @@ async fn initial_message_write_failure_clears_active_turn() {
     .expect_err("the injected user-message write must fail");
 
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "user-message persistence failure must release the turn guard"
     );
     let thread = state
@@ -9081,7 +9663,7 @@ async fn history_rebuild_failure_clears_active_turn() {
     .expect_err("the injected history read must fail");
 
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "history rebuild failure must release the turn guard"
     );
     let thread = state
@@ -9115,7 +9697,7 @@ async fn session_variable_read_failure_clears_active_turn() {
     .expect_err("the injected session variable read must fail");
 
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "session variable read failure must release the turn guard"
     );
     let thread = state
@@ -9177,7 +9759,7 @@ async fn approved_sandbox_fallback_build_failure_clears_active_turn() {
         "unexpected error: {error}"
     );
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "fallback dispatcher failure must release the turn guard"
     );
     let thread = state
@@ -9372,9 +9954,153 @@ async fn attended_sandbox_failure_records_interactive_attendance() {
 
     let audit = state.storage.list_audit_events().await.unwrap();
     assert!(audit.iter().any(|event| {
-        event.event_kind == "execution_isolation_degraded"
+        event.event_kind == "sandbox_setup_failed"
             && event.metadata["execution_context"] == "interactive turn"
     }));
+    assert!(
+        audit
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "a turn that did not run records no degraded execution"
+    );
+}
+
+#[tokio::test]
+async fn declined_unsandboxed_start_records_its_failure_without_claiming_execution() {
+    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let approval_channels = Arc::clone(&state.approval_channels);
+    let state_for_task = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &state_for_task,
+            session_id,
+            None,
+            "message".to_string(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+
+    let approval_id = match rx.recv().await.expect("approval event should be sent") {
+        ServerEvent::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got: {other:?}"),
+    };
+    let before_answer = state.storage.list_audit_events().await.unwrap();
+    assert!(
+        before_answer
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "nothing has run without the sandbox before the person answers"
+    );
+    assert!(
+        before_answer
+            .iter()
+            .any(|event| event.event_kind == "sandbox_setup_failed")
+    );
+    approval_channels
+        .lock()
+        .unwrap()
+        .remove(&approval_id)
+        .expect("approval channel should be registered")
+        .send(swage_agent::ApprovalDecision {
+            decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
+            scope: swage_agent::approval::AnswerScope::Once,
+            reason: None,
+        })
+        .expect("approval decision should be delivered");
+    task.await
+        .expect("turn task should finish")
+        .expect_err("a declined unsandboxed start fails the turn");
+
+    let audit = state.storage.list_audit_events().await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "a declined start records no degraded execution"
+    );
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    assert!(
+        turn.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("declined")),
+        "the failed turn says why it did not run: {:?}",
+        turn.failure_message
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_unsandboxed_question_that_expires_is_not_recorded_as_declined() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = Some(0);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Reject;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("an expired question under the reject policy fails the turn");
+
+    let mut expired = false;
+    while let Ok(event) = rx.try_recv() {
+        expired |= matches!(event, ServerEvent::ApprovalExpired { .. });
+    }
+    assert!(expired, "the question expired unanswered");
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let message = turn.failure_message.unwrap_or_default();
+    assert!(
+        !message.contains("declined"),
+        "nobody declined an unanswered question: {message}"
+    );
+    assert!(message.contains("unanswered"), "{message}");
+    assert!(
+        state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "nothing ran without the sandbox"
+    );
 }
 
 #[tokio::test]
@@ -9393,8 +10119,7 @@ async fn unattended_sandbox_failure_records_unattended_attendance() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Unattended,
         DispatchContextComposition::default(),
         None,
@@ -9404,9 +10129,15 @@ async fn unattended_sandbox_failure_records_unattended_attendance() {
 
     let audit = state.storage.list_audit_events().await.unwrap();
     assert!(audit.iter().any(|event| {
-        event.event_kind == "execution_isolation_degraded"
+        event.event_kind == "sandbox_setup_failed"
             && event.metadata["execution_context"] == "unattended turn"
     }));
+    assert!(
+        audit
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "a refused unattended turn records no degraded execution"
+    );
 }
 
 #[tokio::test]
@@ -9434,8 +10165,7 @@ async fn unattended_turn_rejects_a_relative_managed_scratch_root() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Unattended,
         DispatchContextComposition::default(),
         None,
@@ -9460,7 +10190,7 @@ async fn unattended_turn_rejects_a_relative_managed_scratch_root() {
         .expect("turns");
     assert_eq!(turns[0].state, TurnState::Failed);
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "the rejected turn must release its active-turn guard"
     );
 }
@@ -9468,7 +10198,7 @@ async fn unattended_turn_rejects_a_relative_managed_scratch_root() {
 /// A relative path from the test's working directory to `directory`, so a
 /// relative root is one whose files land in a temporary directory and never
 /// in the repository.
-fn relative_path_to(directory: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn relative_path_to(directory: &std::path::Path) -> std::path::PathBuf {
     let working_directory = std::env::current_dir().expect("working directory");
     let mut path = std::path::PathBuf::new();
     for _ in working_directory.components().skip(1) {
@@ -9527,8 +10257,7 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Unattended,
         DispatchContextComposition::default(),
         None,
@@ -10431,7 +11160,7 @@ async fn cancelled_during_tool_dispatch_persists_partial_without_waiting() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ServerEvent::Cancelled {})),
+            .any(|e| matches!(e, ServerEvent::Cancelled { .. })),
         "expected Cancelled event, got: {events:?}"
     );
     assert!(
@@ -10595,7 +11324,7 @@ async fn cancelled_dispatch_with_failed_record_remains_cancelled_and_keeps_cause
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ServerEvent::Cancelled {})),
+            .any(|e| matches!(e, ServerEvent::Cancelled { .. })),
         "expected Cancelled event, got: {events:?}"
     );
     assert!(
@@ -12441,6 +13170,91 @@ async fn assert_delegation_fails_before_child_creation(
         child_count_before_failure,
         "{assertion_message}"
     );
+}
+
+/// A delegated child executes without a session of its own, so a build
+/// refused because its sandbox cannot be set up is recorded under the
+/// sender's session and turn, where a session filter over the trail finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create sender thread");
+    let sender_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create sender turn");
+    let swage_home = SwageHomeGuard::new();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    state.fail_next_dispatcher_builds(1);
+
+    let result = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "agent-b",
+            "This must not start",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "refused-setup-delegate",
+            "gateway",
+            sender_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await;
+    let error = result
+        .err()
+        .expect("a delegated build whose sandbox fails is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("failed to build delegated sandbox"),
+        "{error}"
+    );
+
+    let failure = state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "sandbox_setup_failed")
+        .expect("the refused setup is recorded");
+    assert_eq!(failure.session_id, Some(session.id));
+    assert_eq!(failure.entity_kind, "turn");
+    assert_eq!(failure.entity_id, sender_turn.id.to_string());
+    assert_eq!(failure.metadata["agent_id"], "agent-b");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16359,8 +17173,7 @@ async fn invalid_call_scoped_assembly_is_rejected_before_provider_dispatch() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         DispatchContextComposition {
             assembly: Some("../../outside".into()),
@@ -16411,8 +17224,7 @@ async fn unknown_forced_context_assembly_rejects_call_scoped_override() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         DispatchContextComposition {
             assembly: Some("default".into()),
@@ -16451,7 +17263,7 @@ async fn unknown_forced_context_assembly_rejects_call_scoped_override() {
         .unwrap();
     assert_eq!(turns[0].state, TurnState::Failed);
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "context-assembly selection failure must release the turn guard"
     );
 }
@@ -17106,8 +17918,7 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         None,
         Some("fast".to_string()),
@@ -17175,8 +17986,7 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         None,
         None,
@@ -17220,8 +18030,7 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         None,
         None,
@@ -20786,8 +21595,7 @@ async fn existing_placeholder_turn_receives_provider_visible_snapshot() {
         None,
         None,
         None,
-        None,
-        Some(placeholder.id),
+        crate::turn::TurnAuthority::Recorded(placeholder.id),
         TurnAttendance::Attended,
     )
     .await
@@ -20850,7 +21658,7 @@ async fn failed_agent_build_marks_turn_failed_and_leaves_thread_usable() {
         Some(ServerEvent::Error { code, .. }) if code == "agent_construction_error"
     ));
     assert!(
-        !state.active_turns.lock().await.contains_key(&session_id),
+        !state.session_is_occupied(session_id).await,
         "failed construction must release the in-memory turn guard"
     );
 
@@ -21800,6 +22608,65 @@ async fn sandbox_degradation_approval_preserves_cancelled_wait() {
 }
 
 #[tokio::test]
+async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = Some(0);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let mut input = TurnInput::text("wait for sandbox approval");
+    input.client_id = Some(client_id);
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        input,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .unwrap();
+
+    let mut ending = None;
+    let mut request = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ServerEvent::Cancelled { .. } => panic!("sandbox expiry published cancellation"),
+            ServerEvent::TurnInterrupted {
+                turn_id, message, ..
+            } => {
+                assert!(ending.replace((turn_id, message)).is_none());
+            }
+            ServerEvent::RequestRecorded {
+                client_id: correlation,
+                message,
+                ..
+            } => {
+                assert_eq!(correlation, Some(client_id));
+                request = Some(message);
+            }
+            _ => {}
+        }
+    }
+    let (turn_id, explanation) = ending.expect("the interrupted turn must reach the socket");
+    let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.state, TurnState::Interrupted);
+    assert_eq!(turn.failure_message.as_deref(), Some(explanation.as_str()));
+    let request = request.expect("the recorded request must reach open views");
+    assert_eq!(request.turn_id, Some(turn_id));
+    assert_eq!(
+        request.turn_state,
+        Some(crate::service::turn_state_to_wire(&turn.state))
+    );
+    assert_eq!(
+        request.failure_message.as_deref(),
+        Some(explanation.as_str())
+    );
+}
+
+#[tokio::test]
 async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
     let (state, session_id) = make_state_with_session(vec![]).await;
     let threads = state.storage.list_by_session(session_id).await.unwrap();
@@ -22330,8 +23197,7 @@ async fn selected_openai_model_admits_a_web_image_when_the_default_is_google() {
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         None,
         Some("selected-model".into()),
@@ -22370,8 +23236,7 @@ async fn selected_codex_model_refuses_an_image_when_the_default_is_anthropic() {
             None,
             None,
             None,
-            None,
-            None,
+            crate::turn::TurnAuthority::New(None),
             TurnAttendance::Attended,
             None,
             Some("selected-model".into()),
@@ -23204,8 +24069,7 @@ async fn operation_outcome_turn_with_config(
         None,
         None,
         None,
-        None,
-        None,
+        crate::turn::TurnAuthority::New(None),
         attendance,
         DispatchContextComposition::default(),
         None,
@@ -23692,7 +24556,11 @@ async fn spawn_fixed_body_endpoint(
 async fn turn_against_single_provider(
     protocol: swage_config::Protocol,
     base_url: &str,
-) -> (TurnState, Vec<String>) {
+) -> (
+    TurnState,
+    Vec<String>,
+    swage_protocol::client::context::AssemblyReport,
+) {
     let (storage, session_id) = make_storage_with_session().await;
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(
@@ -23758,7 +24626,163 @@ async fn turn_against_single_provider(
             _ => None,
         })
         .collect();
-    (turn.state, errors)
+    let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    (turn.state, errors, serde_json::from_str(&snapshot).unwrap())
+}
+
+#[tokio::test]
+async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_account() {
+    use axum::{Json, Router, routing::post};
+    use swage_protocol::client::{
+        context::{SuccessionStage, TurnContextResponse},
+        turn_graph::SuccessionAccount,
+    };
+    use swage_provider::{
+        ProviderConfig,
+        responses::ResponsesProvider,
+        retry::{RetryConfig, RetryProvider},
+    };
+    use tower::ServiceExt;
+
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let endpoint = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let sent = sent.clone();
+            async move {
+                assert!(body["stream"] != true);
+                sent.send(body).unwrap();
+                Json(serde_json::json!({
+                    "model": "served-snapshot",
+                    "status": "failed",
+                    "error": {"message": "summary failed upstream"},
+                    "usage": {"input_tokens": 37, "output_tokens": 0},
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.context.compaction_threshold =
+        Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
+    let native = ResponsesProvider::from_config(ProviderConfig::keyless("requested", url));
+    let recording = crate::completion_record::RecordingProvider::new(
+        Arc::new(native),
+        Arc::clone(&state.storage),
+        (*state.secret_manager).clone(),
+    );
+    *state.runtime_provider.write().unwrap() = Arc::new(RetryProvider::new(
+        recording,
+        RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+    ));
+    seed_history(&storage, session_id, 90).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let response = crate::server::build_router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/turns/{}/context", turn.id))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let report: TurnContextResponse = serde_json::from_slice(&bytes).unwrap();
+    let report = report.report;
+    let call = report
+        .compaction_applied
+        .iter()
+        .flat_map(|record| &record.calls)
+        .find(|call| call.stage == SuccessionStage::Summary)
+        .expect("failed summary recorded");
+    let first_sent = requests.try_recv().expect("summary request sent");
+    assert_eq!(call.request.as_ref().unwrap()["body"], first_sent);
+    assert_eq!(call.model, "served-snapshot");
+    assert_eq!((call.input_tokens, call.output_tokens), (Some(37), Some(0)));
+    assert!(
+        call.failure_reason
+            .as_ref()
+            .unwrap()
+            .contains("summary failed upstream")
+    );
+    assert!(matches!(
+        report.turn_graph.unwrap().succession,
+        SuccessionAccount::Configured {
+            served: None,
+            summary_failed: true,
+            ..
+        },
+    ));
+}
+
+#[tokio::test]
+async fn a_responses_failure_before_output_keeps_the_attempts_usage() {
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    let url = spawn_fixed_body_endpoint(
+        "/v1/responses",
+        "text/event-stream",
+        concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"},",
+            "\"usage\":{\"input_tokens\":21,\"output_tokens\":0}}}\n\n"
+        ),
+    )
+    .await;
+    let (state, errors, report) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &url).await;
+    assert_eq!(state, TurnState::Failed, "{errors:?}");
+    let attempts = &report.provider_attempts;
+    let attempt = attempts
+        .iter()
+        .find(|attempt| attempt.outcome == ProviderAttemptOutcome::Failed)
+        .unwrap_or_else(|| panic!("failed attempt missing from {attempts:?}: {errors:?}"));
+    assert_eq!(
+        attempt.usage,
+        Some(swage_core::TokenUsage {
+            input_tokens: 21,
+            output_tokens: 0
+        })
+    );
+    assert!(
+        attempt
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("generation failed")
+    );
 }
 
 #[tokio::test]
@@ -23770,7 +24794,7 @@ async fn html_from_a_chat_completions_endpoint_fails_the_turn_naming_provider_an
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAi, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -23799,7 +24823,7 @@ async fn chat_completions_stream_at_a_responses_endpoint_fails_the_turn_naming_p
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -24510,6 +25534,184 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
     );
 }
 
+/// The client that sent a refused request learns what it became — the message
+/// as recorded, with its turn and cause — since no live event names a turn
+/// that ended before any reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_request_tells_its_client_what_was_recorded() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::new(MockStorage::new()),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+
+    let error = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello").with_client_id(Some(client_id)),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect_err("an unreadable agent configuration refuses the turn");
+
+    let settled = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::RequestRecorded {
+                session_id: settled_session,
+                client_id: settled_client,
+                message,
+            } => Some((settled_session, settled_client, message)),
+            _ => None,
+        })
+        .expect("the client learns what its request became");
+    assert_eq!((settled.0, settled.1), (session_id, Some(client_id)));
+    assert_eq!(settled.2.content, "Hello");
+    assert!(settled.2.turn_id.is_some());
+    assert_eq!(settled.2.failure_message, Some(error.to_string()));
+}
+
+/// A request admitted and then failed by its provider ends without a reply
+/// as well: its client learns the recorded message, turn and cause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
+    let (state, session_id) = make_state_with_session(vec![StreamChunk::Error {
+        message: "provider overloaded".to_string(),
+    }])
+    .await;
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello").with_client_id(Some(client_id)),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect("the provider's failure ends the turn, not the request");
+
+    let message = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::RequestRecorded {
+                client_id: settled,
+                message,
+                ..
+            } if settled == Some(client_id) => Some(message),
+            _ => None,
+        })
+        .expect("the client learns what its request became");
+    assert_eq!(message.content, "Hello");
+    assert!(message.turn_id.is_some());
+    assert!(
+        message
+            .failure_message
+            .as_deref()
+            .is_some_and(|cause| cause.contains("provider overloaded")),
+        "{:?}",
+        message.failure_message
+    );
+}
+
+/// A person's message refused at admission — here by an agent configuration
+/// file that cannot be read — reads after a reload as it did live: the
+/// message stays in the conversation, and its turn carries the cause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+
+    let error = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect_err("an unreadable agent configuration refuses the turn");
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let messages = state
+        .storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1, "the person's message is kept");
+    let view = crate::service::recorded_message_view(state.storage.as_ref(), messages[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(view.role, "user");
+    assert_eq!(view.content, "Hello");
+    assert_eq!(
+        view.turn_state,
+        Some(swage_protocol::client::conversation::TurnState::Failed)
+    );
+    assert_eq!(view.failure_message, Some(error.to_string()));
+    assert!(state.occupied_sessions().await.is_empty());
+
+    // Once the file is mended, the next turn's request leaves the refused
+    // input out: it never passed admission or the inbound hooks.
+    std::fs::remove_file(agent_dir.join("config.toml")).unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Hi".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]]);
+    let (state, _) = make_state_with_provider_and_root(
+        Arc::new(provider),
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Again"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .expect("the mended configuration admits the next turn");
+    let requests = captured.lock().unwrap();
+    let sent: Vec<String> = requests[0]
+        .messages
+        .iter()
+        .filter(|message| message.role() == Role::User)
+        .map(ChatMessage::text_content)
+        .collect();
+    assert!(sent.iter().any(|text| text.contains("Again")), "{sent:?}");
+    assert!(!sent.iter().any(|text| text.contains("Hello")), "{sent:?}");
+}
+
 #[tokio::test]
 async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
     for limit in [1, 2] {
@@ -24576,8 +25778,7 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
             None,
             None,
             None,
-            None,
-            None,
+            crate::turn::TurnAuthority::New(None),
             TurnAttendance::Unattended,
             DispatchContextComposition::default(),
             None,
@@ -25015,7 +26216,7 @@ async fn interrupt_policy_expiry_records_unexecuted_call_and_timeout_terminal_ev
     if !events.iter().any(|e| matches!(e, ServerEvent::ToolEnd { status, result, .. } if status == "expired" && result.to_string().contains("approval timed out"))) {
         failures.push("live ToolEnd must report approval timeout expiry");
     }
-    if events.iter().any(|e| matches!(e, ServerEvent::Cancelled {})) || !events.iter().any(|e| matches!(e, ServerEvent::Error { message, .. } if message.contains("approval timed out"))) {
+    if events.iter().any(|e| matches!(e, ServerEvent::Cancelled { .. })) || !events.iter().any(|e| matches!(e, ServerEvent::Error { message, .. } if message.contains("approval timed out"))) {
         failures.push("live terminal event must name approval timeout, never Stop");
     }
     if !replay.iter().filter_map(ChatMessage::tool_replay).flatten().any(|part| matches!(part,

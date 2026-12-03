@@ -30,6 +30,13 @@ fn repo_root() -> PathBuf {
 fn typescript_bindings_are_regenerated() {
     let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
 
+    use plugin::isolate::{
+        PluginCompletionReply, PluginCompletionRequest, PluginHandlerContext, ReplyControlInput,
+    };
+    PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
+    ReplyControlInput::export_all(&cfg).expect("export reply control input");
+    PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
+    PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
@@ -61,6 +68,7 @@ fn typescript_bindings_are_regenerated() {
     client::channel::ChannelLinkListResponse::export_all(&cfg).expect("export channel links");
     client::channel::ChannelLinkCodeListResponse::export_all(&cfg).expect("export channel codes");
     client::error::ApiErrorBody::export_all(&cfg).expect("export api error body");
+    client::host::HostSandboxResponse::export_all(&cfg).expect("export host sandbox");
     client::question::RememberedAnswerListResponse::export_all(&cfg)
         .expect("export remembered answers");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
@@ -123,6 +131,8 @@ fn typescript_bindings_are_regenerated() {
     client::conversation::ConversationThreadDetail::export_all(&cfg)
         .expect("export conversation thread");
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");
+    client::provider_account::TranslatedRequestEnvelope::export_all(&cfg)
+        .expect("export translated request envelope");
     client::turn::SubmitTurnRequest::export_all(&cfg).expect("export submit turn");
     client::turn::SubmitTurnResponse::export_all(&cfg).expect("export submit turn response");
     client::conversation::RecentSessionsQuery::export_all(&cfg)
@@ -294,6 +304,7 @@ fn surface_schemas() -> Vec<serde_json::Value> {
         schema::<channel::ChannelSurface>(),
         schema::<hosting::HostingSurface>(),
         schema::<plugin::PluginProcessSurface>(),
+        schema::<plugin::isolate::PluginIsolateSurface>(),
         schema::<plugin::provider::PluginProviderSurface>(),
     ]
 }
@@ -535,6 +546,11 @@ fn hosting_schema_is_regenerated() {
 fn plugin_process_schema_is_regenerated() {
     write_schema::<plugin::PluginProcessSurface>("plugin-process.json");
 }
+#[test]
+fn plugin_isolate_schema_is_regenerated() {
+    write_schema::<plugin::isolate::PluginIsolateSurface>("plugin-isolate.json");
+}
+
 #[test]
 fn plugin_provider_schema_is_regenerated() {
     write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");
