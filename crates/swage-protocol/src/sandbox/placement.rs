@@ -6,7 +6,11 @@
 //! u32, at most 64 KiB). Read exactly that length: the next byte after
 //! `Placed` carries the call listener via SCM_RIGHTS. One listening descriptor
 //! follows for each private bridge in the worker startup record, in order,
-//! each on its own SCM_RIGHTS byte. The connection then carries no messages.
+//! each on its own SCM_RIGHTS byte. The gateway sends no more bytes. For a
+//! Python or plugin process the supervisor ends its half with a single
+//! JSON ProcessExit document (at most MAX_FRAME_BYTES, terminated by EOF)
+//! after the program has exited and the placement has been cleaned up.
+//! EOF without that report means the outcome is unknown.
 //!
 //! Closing the connection releases the placement. EOF during preparation,
 //! a failed handoff and explicit close take the same cleanup path. The
@@ -50,20 +54,27 @@ impl PlacementRequest {
             SandboxNetwork::Open | SandboxNetwork::None => BTreeSet::new(),
         };
         WorkerStartup {
+            program: self.worker.clone(),
             settings: self.settings.clone(),
             bridges,
         }
     }
 }
 
-/// The call transport and installed entry point the supervisor prepares.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+/// The program to start inside the completed worker view.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlacementWorker {
     /// Tool IPC, including shell and native file operations.
     Tool,
-    Python,
-    Plugin,
+    /// Run the shipped worker.py bootstrap. Resolve the configured runtime
+    /// inside the read-only installation runtime visible to the tool account.
+    /// Omission selects the installation's default interpreter.
+    Python { runtime: Option<PathBuf> },
+    /// Use the command and arguments of this installed manifest revision.
+    /// The supervisor pins the package read-only in the worker view. The
+    /// name is a catalogue key and confers no right to project a host path.
+    Plugin { name: String, revision: u32 },
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -85,8 +96,19 @@ pub enum PlacementReply {
     Placed {
         placement_id: Uuid,
         tool_uid: u32,
+        /// PID of the launched call peer in the gateway's PID namespace.
+        /// The supervisor tracks this process through descriptor handoff.
+        worker_pid: std::num::NonZeroU32,
     },
     Refused {
         reason: String,
     },
+}
+
+/// The supervisor's observation of the worker program's termination.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProcessExit {
+    Exited { code: u8 },
+    Signalled { signal: std::num::NonZeroU8 },
 }

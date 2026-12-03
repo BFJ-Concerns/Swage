@@ -290,12 +290,19 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "worker_pid": {
+              "description": "PID of the launched call peer in the gateway's PID namespace.\nThe supervisor tracks this process through descriptor handoff.",
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
             }
           },
           "required": [
             "status",
             "placement_id",
-            "tool_uid"
+            "tool_uid",
+            "worker_pid"
           ],
           "type": "object"
         },
@@ -353,19 +360,62 @@
       "type": "object"
     },
     "PlacementWorker": {
-      "description": "The call transport and installed entry point the supervisor prepares.",
+      "description": "The program to start inside the completed worker view.",
       "oneOf": [
-        {
-          "enum": [
-            "python",
-            "plugin"
-          ],
-          "type": "string"
-        },
         {
           "const": "tool",
           "description": "Tool IPC, including shell and native file operations.",
           "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Run the shipped worker.py bootstrap. Resolve the configured runtime\ninside the read-only installation runtime visible to the tool account.\nOmission selects the installation's default interpreter.",
+          "properties": {
+            "python": {
+              "additionalProperties": false,
+              "properties": {
+                "runtime": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "python"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Use the command and arguments of this installed manifest revision.\nThe supervisor pins the package read-only in the worker view. The\nname is a catalogue key and confers no right to project a host path.",
+          "properties": {
+            "plugin": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "revision"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "plugin"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -375,6 +425,59 @@
         "egress_proxy"
       ],
       "type": "string"
+    },
+    "ProcessExit": {
+      "description": "The supervisor's observation of the worker program's termination.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "exited": {
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "exited"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "signalled": {
+              "additionalProperties": false,
+              "properties": {
+                "signal": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "signal"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "signalled"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ResolvedEffort": {
       "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
@@ -513,11 +616,15 @@
           "type": "array",
           "uniqueItems": true
         },
+        "program": {
+          "$ref": "#/$defs/PlacementWorker"
+        },
         "settings": {
           "$ref": "#/$defs/WorkerSettings"
         }
       },
       "required": [
+        "program",
         "settings",
         "bridges"
       ],
@@ -538,6 +645,9 @@
     "placement_request": {
       "$ref": "#/$defs/PlacementRequest"
     },
+    "process_exit": {
+      "$ref": "#/$defs/ProcessExit"
+    },
     "worker_startup": {
       "$ref": "#/$defs/WorkerStartup"
     }
@@ -545,6 +655,7 @@
   "required": [
     "placement_request",
     "placement_reply",
+    "process_exit",
     "worker_startup",
     "llm_request",
     "llm_response"

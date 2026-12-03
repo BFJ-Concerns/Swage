@@ -47,6 +47,7 @@ pub struct LlmResponse {
 pub struct SandboxSurface {
     placement_request: placement::PlacementRequest,
     placement_reply: placement::PlacementReply,
+    process_exit: placement::ProcessExit,
     worker_startup: worker::WorkerStartup,
     llm_request: LlmRequest,
     llm_response: LlmResponse,

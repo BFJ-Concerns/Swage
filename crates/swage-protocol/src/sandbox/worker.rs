@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::placement::PlacementWorker;
 use crate::client::settings::ToolConfig;
 
 /// Settings copied from the resolved turn before acquiring its worker.
@@ -33,6 +34,7 @@ impl WorkerSettings {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerStartup {
+    pub program: PlacementWorker,
     pub settings: WorkerSettings,
     /// Descriptor order after the call listener on the placement connection.
     pub bridges: BTreeSet<PrivateBridge>,

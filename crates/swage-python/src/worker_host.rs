@@ -22,6 +22,9 @@ use crate::worker_protocol::{
     ExecutePayload, HostToWorkerMessage, WorkerToHostMessage, WorkerToolError,
 };
 
+#[cfg(target_os = "linux")]
+pub mod leased;
+
 const BOOTSTRAP_SCRIPT: &str = include_str!("../resources/worker.py");
 
 // Bubblewrap's namespace child can block in setup before arming its own
@@ -231,16 +234,10 @@ impl PythonWorkerRuntime {
             .0;
 
             let mut transport = WorkerTransport::new(stream);
-            match transport
-                .receive_timeout(Duration::from_secs(self.config.startup_timeout_secs))
-                .await?
-            {
-                WorkerToHostMessage::Ready => Ok(transport),
-                WorkerToHostMessage::Error { message } => Err(PythonWorkerError::Protocol(message)),
-                other => Err(PythonWorkerError::Protocol(format!(
-                    "expected ready message, got {other:?}"
-                ))),
-            }
+            transport
+                .wait_for_ready(Duration::from_secs(self.config.startup_timeout_secs))
+                .await?;
+            Ok(transport)
         }
         .await;
 
@@ -566,7 +563,8 @@ async fn stop_worker_process(
     result.map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
 }
 
-struct WorkerTransport {
+/// The Python worker's line-framed call channel.
+pub struct WorkerTransport {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: BufWriter<tokio::net::unix::OwnedWriteHalf>,
 }
@@ -580,7 +578,7 @@ impl WorkerTransport {
         }
     }
 
-    async fn send(&mut self, message: &HostToWorkerMessage) -> Result<(), PythonWorkerError> {
+    pub async fn send(&mut self, message: &HostToWorkerMessage) -> Result<(), PythonWorkerError> {
         let mut line = serde_json::to_string(message)
             .map_err(|error| PythonWorkerError::Protocol(error.to_string()))?;
         line.push('\n');
@@ -594,7 +592,7 @@ impl WorkerTransport {
             .map_err(|error| PythonWorkerError::Protocol(error.to_string()))
     }
 
-    async fn receive(&mut self) -> Result<WorkerToHostMessage, PythonWorkerError> {
+    pub async fn receive(&mut self) -> Result<WorkerToHostMessage, PythonWorkerError> {
         let mut line = String::new();
         let bytes = self
             .reader
@@ -608,6 +606,16 @@ impl WorkerTransport {
         }
         serde_json::from_str(line.trim_end())
             .map_err(|error| PythonWorkerError::Protocol(error.to_string()))
+    }
+
+    async fn wait_for_ready(&mut self, timeout: Duration) -> Result<(), PythonWorkerError> {
+        match self.receive_timeout(timeout).await? {
+            WorkerToHostMessage::Ready => Ok(()),
+            WorkerToHostMessage::Error { message } => Err(PythonWorkerError::Protocol(message)),
+            other => Err(PythonWorkerError::Protocol(format!(
+                "expected ready message, got {other:?}"
+            ))),
+        }
     }
 
     // Worker messages are line-framed; dropping `read_until` preserves buffered

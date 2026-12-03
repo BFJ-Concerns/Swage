@@ -120,6 +120,41 @@ network. Keep the service guard with the lease through each call. A
 refusal, incomplete handoff, failed Ready or loss of the lease closes the
 descriptors and drops the guard, stopping the listener and its tunnels.
 
+## A Python process on the same lease
+
+For `{"python":{"runtime":null}}` as the placement's `worker`, the fixed
+unit entry point reads `WorkerStartup.program` inside the completed view.
+As the tool account it selects the installation's default interpreter,
+supplies the shipped `resources/worker.py` bootstrap on stdin and sets
+`SWAGE_PYTHON_WORKER_SOCKET=/run/swage/worker.sock`. An explicit runtime
+selects an interpreter or bundle in the installation's read-only runtime.
+An unavailable selection fails the acquire. Interpreter probes also run
+inside the placement. The program that connects is the process whose
+termination the supervisor reports. The supervisor tracks that process
+through handoff and supplies its PID in `Placed`. The gateway matches it
+against the kernel credentials on the call socket before reading Ready.
+
+The gateway's [Python adapter](../../swage-python/src/worker_host/leased.rs)
+takes the accepted call socket through its ordinary Ready exchange. The
+driver owns the returned handle while executing Python. Its lease identifies
+the placement and the kernel-reported peer PID for the record. Dropping the
+driver releases the placement even in the middle of a call. To stop it and
+observe the outcome, consume the lease with `cancel()`.
+
+The supervisor watches the program and the lease concurrently. Either
+program exit or gateway write-side EOF starts cgroup cleanup. Once the
+cgroup is empty and the placement resources are released, the supervisor
+writes the program's exit report (for example `{"exited":{"code":0}}`)
+on the control connection and closes it. A lost connection without a
+complete report leaves the exit status unknown.
+
+A plugin placement selects an installed name and revision. The unit runs
+the pinned manifest's command and arguments inside the view and supplies
+the same socket under `SWAGE_PLUGIN_SOCKET`. Its session driver keeps the
+lease alongside its existing request router. Reuse requires the same
+session, revision and effective placement policy. Session stop or a change
+of boundary releases the lease.
+
 ## A writable project with operator storage mounted inside it
 
 In this layout the host presents a project volume at `/srv/project` and a

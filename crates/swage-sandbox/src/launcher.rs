@@ -55,6 +55,8 @@
 //! Python and plugin workers take their own call transports into the same
 //! placement. Only the supervisor may provision a view or start system units.
 
+pub mod managed;
+
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
@@ -241,11 +243,17 @@ impl ToolPlacement {
     /// Filesystem isolation of the per-placement socket distinguishes workers
     /// that share that account.
     pub fn worker_transport(&self, stream: UnixStream, tool_uid: u32) -> io::Result<IpcTransport> {
+        self.worker_pid(&stream, tool_uid)?;
+        Ok(IpcTransport::new(stream))
+    }
+
+    fn worker_pid(&self, stream: &UnixStream, tool_uid: u32) -> io::Result<u32> {
+        let peer = stream.peer_cred()?;
         // SAFETY: geteuid takes no arguments and has no preconditions.
         let gateway_uid = unsafe { libc::geteuid() };
         if tool_uid == 0
             || tool_uid == gateway_uid
-            || stream.peer_cred()?.uid() != tool_uid
+            || peer.uid() != tool_uid
             || stream.local_addr()?.as_pathname() != Some(&self.directory().join("worker.sock"))
         {
             return Err(io::Error::new(
@@ -253,7 +261,10 @@ impl ToolPlacement {
                 "tool worker must connect as the installation's separate tool account",
             ));
         }
-        Ok(IpcTransport::new(stream))
+        peer.pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
+            .ok_or_else(|| io::Error::other("worker PID unavailable on the call socket"))
     }
 }
 
