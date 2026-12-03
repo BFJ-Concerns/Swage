@@ -96,10 +96,10 @@ async fn cancelling_a_parked_run_settles_journal_and_records_terminal_budget() {
         let topic = storage.general_scope().await.expect("topic");
         let source = format!(
             r#"
-            await agent("working segment", {{agent: "default"}});
+            await agent("working segment", {{agent: "gateway"}});
             await budgetSnapshot();
-            await agent("closing segment", {{agent: "default"}});
-            const held = await session({{agent: "default"}});
+            await agent("closing segment", {{agent: "gateway"}});
+            const held = await session({{agent: "gateway"}});
             return await wait({{ timerMs: {} }});
         "#,
             PARK_TIMER_THRESHOLD_MS + 1
@@ -236,7 +236,7 @@ async fn parked_cancellation_losing_to_a_wake_keeps_the_resumed_runs_account() {
     let topic = storage.general_scope().await.expect("topic");
     let source = r#"
         await awaitEvent({ kinds: ["operator.continue"] });
-        return await agent("finish after wake", { agent: "default", maxAttempts: 1 });
+        return await agent("finish after wake", { agent: "gateway", maxAttempts: 1 });
     "#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {

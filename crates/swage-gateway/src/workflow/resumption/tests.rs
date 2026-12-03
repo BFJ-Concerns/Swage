@@ -134,6 +134,7 @@ async fn the_wake_pass_resumes_interrupted_and_due_parked_runs() {
 async fn startup_recovery_redrives_a_continuation_after_its_worker_turn_was_orphaned() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
+    crate::turn::tests::register_test_agent(storage.as_ref(), "worker").await;
     let source = r#"
         const worker = agentStart("restate", { agent: "worker" });
         await worker.result;

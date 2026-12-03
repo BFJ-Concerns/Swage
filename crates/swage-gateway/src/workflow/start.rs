@@ -1,9 +1,11 @@
 //! Creating a run.
 //!
-//! Every way a run begins ends in `start_run`, which checks the budget and
-//! the arguments, writes the run record and hands it to engine supervision.
-//! The HTTP handlers for an inline and a saved run are here, with the saved
-//! workflow a step of the turn runs and waits for.
+//! A top-level run begins in `start_run`, which checks the budget and the
+//! arguments, writes the run record and hands it to engine supervision. The
+//! HTTP handlers for an inline and a saved run are here, with the saved
+//! workflow a step of the turn runs and waits for. A child run a script
+//! composes begins in `child_run`, its arguments checked by the same
+//! `check_workflow_arguments` before its call is journalled.
 
 use axum::extract::State;
 use serde_json::Value;
@@ -23,13 +25,16 @@ use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_id};
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
-fn validate_workflow_arguments(schema: Option<&Value>, args: &Value) -> Result<(), ApiError> {
+/// Whether `args` satisfy the arguments a workflow declares, checked before
+/// any run is created: by a top-level start, and by a script's
+/// `workflow()` call starting a child. The error names where the arguments
+/// break the schema.
+pub(super) fn check_workflow_arguments(schema: Option<&Value>, args: &Value) -> Result<(), String> {
     let Some(schema) = schema else {
         return Ok(());
     };
-    let validator = swage_core::json_schema_validator(schema).map_err(|error| {
-        ApiError::validation(format!("workflow argument schema is invalid: {error}"))
-    })?;
+    let validator = swage_core::json_schema_validator(schema)
+        .map_err(|error| format!("workflow argument schema is invalid: {error}"))?;
     validator.validate(args).map_err(|error| {
         let location = error.instance_path().to_string();
         let field = if location.is_empty() {
@@ -37,9 +42,7 @@ fn validate_workflow_arguments(schema: Option<&Value>, args: &Value) -> Result<(
         } else {
             &location
         };
-        ApiError::validation(format!(
-            "workflow arguments violate the declared schema at {field}: {error}"
-        ))
+        format!("workflow arguments violate the declared schema at {field}: {error}")
     })
 }
 
@@ -157,7 +160,7 @@ pub(super) async fn start_run(
     inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
-    validate_workflow_arguments(argument_schema.as_ref(), &args)?;
+    check_workflow_arguments(argument_schema.as_ref(), &args).map_err(ApiError::validation)?;
     // Each run owns a V8 isolate and an OS thread. Keep the default bound
     // explicit until workflow settings join the resolved configuration model.
     if state.active_workflow_runs.lock().await.len() >= 4 {
@@ -206,11 +209,9 @@ pub async fn start_inline_run(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
-    let task = swage_workflow::script_meta(&request.source)
-        .map_err(|error| {
-            ApiError::validation(format!("inline workflow has invalid metadata: {error}"))
-        })?
-        .task;
+    let meta = swage_workflow::script_meta(&request.source).map_err(|error| {
+        ApiError::validation(format!("inline workflow has invalid metadata: {error}"))
+    })?;
     Ok(Json(
         start_run(
             state,
@@ -219,8 +220,8 @@ pub async fn start_inline_run(
             None,
             None,
             request.source,
-            None,
-            task,
+            meta.argument_schema,
+            meta.task,
             request.args,
             request.budget.unwrap_or_default(),
             None,

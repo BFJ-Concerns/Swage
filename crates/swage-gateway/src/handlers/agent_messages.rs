@@ -30,11 +30,21 @@ pub async fn send_agent_message(
         .map_err(|e| ApiError::validation(e.to_string()))?;
     let topic_id = req.topic_id;
 
-    if kind == MessageKind::Delegate && topic_id.is_none() {
-        return Err(ApiError::validation(
-            "delegate messages require topic_id so execution uses the correct topic configuration"
-                .to_string(),
-        ));
+    if kind == MessageKind::Delegate {
+        let Some(topic_id) = topic_id else {
+            return Err(ApiError::validation(
+                "delegate messages require topic_id so execution uses the correct topic configuration"
+                    .to_string(),
+            ));
+        };
+        // A delegate runs its recipient, so the recipient is admitted as any
+        // named agent is, before the message is stored or any file is read.
+        crate::service::admit_named_agent(
+            state.storage.as_ref(),
+            &req.recipient_agent_id,
+            topic_id,
+        )
+        .await?;
     }
 
     // Durable messages are persisted first; delegate messages then start
@@ -109,11 +119,13 @@ async fn execute_external_delegate_message(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
 
-    let target_resolved = crate::turn::load_session_config(
+    let target_resolved = crate::turn::load_agent_config(
         &state,
         &topic.location(),
         &delegate_msg.recipient_agent_id,
+        topic_id,
     )
+    .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
     let mut bound_agent_ids = match sender_turn_id {
         Some(turn_id) => crate::turn::dispatch_bound_agent_ids_for_turn(&state, turn_id)
@@ -208,11 +220,16 @@ async fn execute_external_delegate_message(
     .map_err(|error| ApiError::internal(error.to_string()))?;
 
     let router = Arc::new(state.message_router());
+    // Served by the provider the target agent's catalogue entry names, as a
+    // delegation from a conversation is: two entries may share an upstream
+    // model id on two providers.
+    let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
+    let effort = crate::turn::default_delegated_effort(&target_resolved, provider.as_ref());
 
     let executor = DelegationExecutor {
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
-        provider: state.active_provider(),
+        provider,
         hook_registry: state.hook_registry.clone(),
         leak_detector: None,
         approval_registrar: Some(crate::turn::build_approval_registrar(
@@ -254,7 +271,7 @@ async fn execute_external_delegate_message(
             None,
             None,
             None,
-            None,
+            effort,
         )
         .await;
 

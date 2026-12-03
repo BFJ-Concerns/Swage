@@ -47,6 +47,23 @@ async fn workflow_tool_name_resolution_reaches_a_shipped_carried_workflow() {
     assert_eq!(run.script_version, Some(1));
     assert_eq!(run.carrying_skill.as_deref(), Some("research"));
     assert_eq!(run.source.as_deref(), Some(research_sweep_source()));
+
+    // Starting it activated the skill that carries it, and the result says so.
+    assert_eq!(started["activated_skill"], "research");
+    let active =
+        swage_storage::SkillActivationStore::list_active_skills(storage.as_ref(), session.id)
+            .await
+            .expect("active skills");
+    assert!(active.iter().any(|skill| skill.skill_name == "research"));
+
+    // A second start finds the skill already active and activates nothing.
+    let again = GatewayWorkflowLauncher::new(state.clone())
+        .start_by_name(session.id, "research-sweep", Value::Null, None, false)
+        .await
+        .expect("second start");
+    assert!(again["activated_skill"].is_null(), "{again}");
+    let again_id: Uuid = serde_json::from_value(again["id"].clone()).expect("run id");
+    wait_for_terminal(&state, again_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -356,4 +373,43 @@ async fn run_accounts_start_with_wait_returns_the_settled_run() {
             assert_eq!(result["workers_dispatched"], 0);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversations_inline_start_checks_its_header_schema() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, _) = scripted_state(&storage, vec![]);
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    let launcher = GatewayWorkflowLauncher::new(state);
+    let source = r#"export const meta = { argumentSchema: {"type":"object","required":["task"],"properties":{"task":{"type":"string"}}} }; return args.task;"#;
+
+    let error = launcher
+        .start_inline(
+            session.id,
+            source,
+            serde_json::json!({ "task": 42 }),
+            None,
+            true,
+        )
+        .await
+        .expect_err("arguments the header refuses must be rejected");
+    assert!(
+        error.contains("/task"),
+        "the refusal names the failing field: {error}"
+    );
+    let result = launcher
+        .start_inline(
+            session.id,
+            source,
+            serde_json::json!({ "task": "go" }),
+            None,
+            true,
+        )
+        .await
+        .expect("conforming arguments start");
+    assert_eq!(result["final_output"], "go");
 }

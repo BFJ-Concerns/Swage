@@ -724,6 +724,7 @@ async fn live_http_delegations_apply_call_scoped_context_composition() {
 
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
+    crate::support::register_agent(storage.as_ref(), "agent-b").await;
     let state = AppState::new_with_config_root(
         storage.clone() as Arc<dyn Storage>,
         storage.clone(),

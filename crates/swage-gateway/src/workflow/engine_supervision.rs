@@ -25,7 +25,7 @@ use super::handover::{degraded_failed_run_handover, durable_failed_agent_call_ha
 use super::held_worker::close_open_held_workers;
 use super::host::{ChannelWorkflowHost, HostCommandAdmission};
 use super::internal;
-use super::journal::is_positional_journal_entry;
+use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
 use super::run_projection::{budget_wire, run_wire};
 use super::worker_placement::runtime_worker_placement;
 
@@ -94,9 +94,10 @@ pub(super) async fn launch_existing_run(
     // halt; the park guard admits no in-flight work or armed timers, so a
     // park fires the halt with nothing else alive to cancel, while a real
     // run cancellation still reaches every in-flight call through the same
-    // token.
+    // token. The gateway's shutdown halts it too, synchronously, being its
+    // parent: see `AppState::workflow_shutdown`.
     let park = CancellationToken::new();
-    let halt = CancellationToken::new();
+    let halt = state.workflow_shutdown.child_token();
     {
         let cancellation = cancellation.clone();
         let park = park.clone();
@@ -124,16 +125,10 @@ pub(super) async fn launch_existing_run(
         .into_iter()
         .filter(is_positional_journal_entry)
         .collect::<Vec<_>>();
-    // These prefixes are produced by the budget-refusal paths in the host-command loop.
+    // Admission and budget refusals use no call allowance.
     let initial_agent_calls = replay
         .iter()
-        .filter(|entry| {
-            entry.kind == "agent_call"
-                && !entry.error_message.as_deref().is_some_and(|error| {
-                    error.starts_with("BudgetExceededError:")
-                        || error.starts_with("BudgetUsageUnavailableError:")
-                })
-        })
+        .filter(|entry| entry.kind == "agent_call" && !is_agent_call_admission_refusal(entry))
         .count() as u32;
     let initial_accounting = terminal_budget_accounting_from_journal(&replay, &run_budget);
     let initial_spent_tokens = initial_accounting.default.spent;
@@ -204,8 +199,13 @@ pub(super) async fn launch_existing_run(
     let terminal_budget_state_owner = state.clone();
     let run_id = record.id;
     let broadcast = state.broadcast.clone();
+    let shutdown = state.workflow_shutdown.clone();
     tokio::spawn(async move {
         let engine_result = result_rx.await;
+        // Read before the drain below: an engine that had already returned,
+        // an error included, ended on its own even if the gateway stops
+        // while its outstanding calls drain.
+        let halted_by_shutdown = shutdown.is_cancelled();
         // The engine drops its host sender before producing the result. Drain the
         // command loop so fire-and-forget log/phase records are durable before the
         // run becomes terminal and visible to trace readers.
@@ -227,6 +227,17 @@ pub(super) async fn launch_existing_run(
                 })
                 .await;
             let _ = broadcast.send(ServerEvent::WorkflowRunUpdated { run_id });
+            remove_active_workflow_generation(&active, run_id, &cancellation).await;
+            return;
+        }
+        // A run the gateway's shutdown halted has not ended: it stays
+        // `running`, its in-flight entries `started`, and the next start
+        // marks it interrupted and resumes it from the journal, as it would
+        // after a hard stop. A person's Stop, or an engine that returned
+        // before the gateway began stopping, still settles below.
+        if halted_by_shutdown && !cancellation.is_cancelled() && !matches!(engine_result, Ok(Ok(_)))
+        {
+            tracing::info!(%run_id, "workflow run left to resume after the gateway stopped");
             remove_active_workflow_generation(&active, run_id, &cancellation).await;
             return;
         }

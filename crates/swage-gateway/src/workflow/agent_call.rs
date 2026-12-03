@@ -372,7 +372,7 @@ async fn run_ephemeral_agent_call_with_admission(
     }
     let call_config = resolve_agent_call_config(state, topic_id, &request)
         .await
-        .map_err(|error| format!("AgentCallError: {error}"))?;
+        .map_err(|error| error.to_string())?;
     let inherited_workflow_call_tools = state
         .storage
         .get_workflow_run(run_id)
@@ -406,15 +406,11 @@ async fn run_ephemeral_agent_call_with_admission(
             "AgentCallError: {error}"
         )));
     }
-    // A named model the catalogue lacks reaches here only when its declared
-    // fallback will serve the call, and `call_config` then names neither.
-    if let Some(floor) = request.min_effort
-        && request.model.as_deref().is_none_or(|model| {
-            crate::turn::resolve_requested_turn_model(&call_config, model).is_ok()
-        })
-    {
-        refuse_below_effort_floor(state, &call_config, &request, floor).await?;
-    }
+    // Recheck against the launch configuration, which may differ from
+    // admission and also governs turns sent to an already open worker.
+    check_agent_effort_floor(state, &call_config, &request)
+        .await
+        .map_err(|error| error.to_string())?;
     // This identity deliberately cannot name an agent definition: definition
     // ids exclude underscores. Bare workflow workers therefore receive the
     // inherited session configuration, bounded by their dispatch ancestry,
@@ -951,14 +947,40 @@ async fn run_ephemeral_agent_call_with_admission(
 /// resolves here, as does any provider the budget does not split out.
 const FALLBACK_PROVIDER_ROUTE: &str = "default";
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AgentCallRouteError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("AgentCallError: {0}")]
+    Configuration(String),
+}
+
+impl From<GatewayError> for AgentCallRouteError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::ValidationError(_) => Self::Refused(format!("AgentCallError: {error}")),
+            _ => Self::Configuration(error.to_string()),
+        }
+    }
+}
+
+impl From<String> for AgentCallRouteError {
+    fn from(message: String) -> Self {
+        Self::Configuration(message)
+    }
+}
+
 /// Resolve the allowance route before admission and carry its provider id to
 /// settlement. A continued worker inherits its session's selected model.
 pub(super) async fn resolve_agent_budget_route(
     state: &AppState,
     topic_id: Uuid,
     request: &AgentCallRequest,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, AgentCallRouteError> {
     let config = resolve_agent_call_config(state, topic_id, request).await?;
+    if request.worker.is_none() {
+        check_agent_effort_floor(state, &config, request).await?;
+    }
     if let Some(route) = swage_config::resolve_provider_route(
         &config.models,
         &config.providers,
@@ -989,16 +1011,35 @@ pub(super) async fn resolve_agent_budget_route(
             request.model.as_deref().expect("checked above"),
         )
         .map(|_| None)
-        .map_err(|error| error.to_string());
+        .map_err(AgentCallRouteError::from);
     }
     Ok(Some(FALLBACK_PROVIDER_ROUTE.into()))
+}
+
+/// The agent a new workflow worker runs as. A script that names one names
+/// an agent as any caller does, admitted before its files are read; one that
+/// names none runs the workflow's own bare worker.
+pub(super) async fn admitted_call_agent(
+    state: &AppState,
+    topic_id: Uuid,
+    agent: Option<&str>,
+) -> Result<String, AgentCallRouteError> {
+    match agent {
+        Some(agent) => {
+            crate::service::admit_named_agent(state.storage.as_ref(), agent, topic_id)
+                .await
+                .map_err(AgentCallRouteError::from)?;
+            Ok(agent.to_owned())
+        }
+        None => Ok(BARE_WORKFLOW_AGENT_ID.to_owned()),
+    }
 }
 
 async fn resolve_agent_call_config(
     state: &AppState,
     topic_id: Uuid,
     request: &AgentCallRequest,
-) -> Result<swage_config::ResolvedConfig, String> {
+) -> Result<swage_config::ResolvedConfig, AgentCallRouteError> {
     let (agent_id, selected_model, task_id) = match request.session.as_ref() {
         Some(session_ref) => {
             let session = state
@@ -1016,10 +1057,7 @@ async fn resolve_agent_call_config(
             (session.agent_id, session.selected_model_id, task_id)
         }
         None => (
-            request
-                .agent
-                .clone()
-                .unwrap_or_else(|| BARE_WORKFLOW_AGENT_ID.to_string()),
+            admitted_call_agent(state, topic_id, request.agent.as_deref()).await?,
             request.model.clone(),
             request.task.clone(),
         ),
@@ -1030,31 +1068,12 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
+    let mut config = crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id)
+        .await
         .map_err(|error| error.to_string())?;
-    match crate::service::resolve_effective_agent_definition(
-        state.storage.as_ref(),
-        &agent_id,
-        topic_id,
-    )
-    .await
-    {
-        Ok(Some(definition)) => {
-            config = crate::turn::apply_agent_definition(config, &definition.definition);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(
-                %agent_id,
-                %error,
-                "failed to resolve the workflow agent definition for budget admission; using file config alone"
-            );
-        }
-    }
     if let Some(task_id) = task_id {
-        let definition = crate::service::resolve_task_definition(state.storage.as_ref(), &task_id)
-            .await
-            .map_err(|error| error.to_string())?;
+        let definition =
+            crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
     }
@@ -1064,20 +1083,24 @@ async fn resolve_agent_call_config(
     ))
 }
 
-/// Refuse a call that declares the least effort it accepts (`minEffort`)
-/// where the model it would run on would serve it below that: its effort
-/// clamped to a lower level the model does support, no effort set for it at
-/// all, or a model that takes no effort control. The refusal is the call's
-/// own failure, raised before a worker exists and journalled with the call.
-///
-/// `config` is the call's resolved configuration, its default model the one
-/// the call would run on.
-async fn refuse_below_effort_floor(
+/// Check whether the resolved model can serve the call's minimum effort.
+async fn check_agent_effort_floor(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     request: &AgentCallRequest,
-    floor: swage_core::Effort,
-) -> Result<(), WorkflowHostError> {
+) -> Result<(), AgentCallRouteError> {
+    let Some(floor) = request.min_effort else {
+        return Ok(());
+    };
+    // A missing named model has no effort to check here. Model resolution
+    // decides whether its declared fallback can serve the call.
+    if request
+        .model
+        .as_deref()
+        .is_some_and(|model| crate::turn::resolve_requested_turn_model(config, model).is_err())
+    {
+        return Ok(());
+    }
     let continued_session_metadata = match request.session.as_ref() {
         Some(session_ref) => state
             .storage
@@ -1093,7 +1116,7 @@ async fn refuse_below_effort_floor(
         None,
         config,
     )
-    .map_err(|error| format!("AgentCallError: {error}"))?;
+    .map_err(AgentCallRouteError::from)?;
     // The catalogue id, as a script names the model.
     let model = &config.models.default;
     let shortfall = match requested {
@@ -1116,7 +1139,7 @@ async fn refuse_below_effort_floor(
     };
     match shortfall {
         None => Ok(()),
-        Some(shortfall) => Err(WorkflowHostError::Message(format!(
+        Some(shortfall) => Err(AgentCallRouteError::Refused(format!(
             "EffortFloorError: the call accepts no effort below {floor} (minEffort), but {shortfall}"
         ))),
     }
