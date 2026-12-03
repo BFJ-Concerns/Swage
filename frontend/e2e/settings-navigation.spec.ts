@@ -150,3 +150,34 @@ for (const journey of saveJourneys) {
     }
   });
 }
+
+test("keeps explicit null metadata through an invalid edit, another save and reload", async ({ page }) => {
+  await page.goto("/settings/generation");
+  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  const metadata = page.getByRole("textbox", { name: "Metadata" });
+  await metadata.fill("null");
+
+  async function savedMetadata(): Promise<unknown> {
+    const response = await page.request.get("/api/settings");
+    expect(response.ok()).toBe(true);
+    const settings = await response.json() as SettingsResponse;
+    return settings.generation_presets["preset-1"]?.metadata;
+  }
+
+  await expect.poll(savedMetadata).toBeNull();
+  await metadata.fill("2");
+  await metadata.press("End");
+  await metadata.press("e");
+  await expect(metadata).toHaveValue("2e");
+  await expect(metadata).toHaveAttribute("aria-invalid", "true");
+  const updated = page.waitForResponse((response) => {
+    if (new URL(response.url()).pathname !== "/api/settings" || response.request().method() !== "PUT") return false;
+    return (response.request().postDataJSON() as SaveSettingsRequest).generation_presets["preset-1"]?.max_tokens === 2048;
+  });
+  await page.getByRole("spinbutton").first().fill("2048");
+  expect((await updated).ok()).toBe(true);
+  await expect.poll(savedMetadata).toBeNull();
+  await expect(metadata).toHaveValue("2e");
+  await page.reload();
+  await expect(metadata).toHaveValue("null");
+});

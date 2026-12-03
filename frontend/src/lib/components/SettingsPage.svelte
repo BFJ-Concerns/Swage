@@ -89,7 +89,6 @@
   let isPersisting = $state(false);
   let failedSave = $state<{ draft: string; message: string } | null>(null);
   const saveFailed = $derived(failedSave !== null);
-  const savedProviderIds = $derived(new Set(Object.keys(saved?.providers ?? {})));
 
   const refusals = $derived(settings && saved ? fieldRefusals(settings, saved) : {});
   const pendingRequest = $derived(settings && saved ? JSON.stringify(saveRequest(settings, saved)) : "");
@@ -102,6 +101,7 @@
   let metadataDrafts = $state<Record<string, string>>({});
   // Provider base URL text the page refuses, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
+  let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
   const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
@@ -147,7 +147,7 @@
     return nullableNumber(preset.max_tokens) == null
       && nullableNumber(preset.temperature) == null
       && (preset.stop_sequences ?? []).length === 0
-      && preset.metadata == null;
+      && preset.metadata === undefined;
   }
 
   // The gateway takes a token limit as an unsigned 32-bit whole number.
@@ -178,6 +178,11 @@
     return Number.isFinite(value) ? value : null;
   }
 
+  function presetWithSavedMetadata(id: string, preset: GenerationPresetConfig, last: SettingsResponse): GenerationPresetConfig {
+    if (!(id in metadataDrafts)) return preset;
+    return { ...preset, metadata: last.generation_presets[id]?.metadata };
+  }
+
   // The values the page refuses to send, each with what it says beside its
   // field. A refused field is sent as it was last saved, so it never blocks
   // a save of anything else.
@@ -189,7 +194,9 @@
     const fate = (ids: string[], kept: boolean) => kept ? (ids.length === 1 ? "it stays as last saved" : "they stay as last saved") : (ids.length === 1 ? "it is not saved" : "they are not saved");
     const named = (ids: string[]) => `${ids.length === 1 ? "Preset" : "Presets"} ${ids.join(", ")}`;
     const presetRefusals: string[] = [];
-    const emptied = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetEmptied(id, preset, last)).map(([id]) => id);
+    const emptied = Object.entries(current.generation_presets)
+      .filter(([id, preset]) => id.trim() && presetEmptied(id, presetWithSavedMetadata(id, preset, last), last))
+      .map(([id]) => id);
     for (const kept of [true, false]) {
       const ids = emptied.filter((id) => held(id) === kept);
       if (ids.length > 0) presetRefusals.push(`${named(ids)} ${ids.length === 1 ? "holds" : "hold"} no parameter, so ${fate(ids, kept)}: give ${ids.length === 1 ? "it" : "each"} one, or delete ${ids.length === 1 ? "it" : "them"}.`);
@@ -201,7 +208,7 @@
     }
     const waiting = Object.entries(current.models)
       .map(([id, model]) => [id, model.generation_preset] as const)
-      .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, current.generation_presets[binding], last) && !held(binding));
+      .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, presetWithSavedMetadata(binding, current.generation_presets[binding], last), last) && !held(binding));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
     // A refused search table is sent as it was last saved; only a refused
@@ -214,7 +221,8 @@
 
   function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
     const presets: SettingsPayload["generation_presets"] = {};
-    for (const [id, preset] of Object.entries(current.generation_presets)) {
+    for (const [id, draft] of Object.entries(current.generation_presets)) {
+      const preset = presetWithSavedMetadata(id, draft, last);
       if (!presetRefused(id, preset, last)) {
         presets[id] = { ...preset, max_tokens: nullableNumber(preset.max_tokens), temperature: nullableNumber(preset.temperature) };
       } else if (last.generation_presets[id]) {
@@ -225,9 +233,8 @@
   }
 
   // A model bound to a preset the save withholds is sent with the binding it
-  // was last saved with, unchanged, until that preset saves. A binding is
-  // never cleared on the person's behalf: one naming no preset is the
-  // gateway's to refuse, as the configuration loader refuses it.
+  // was last saved with, until the replacement saves. Deleting that saved
+  // preset clears its binding in the same request.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
     for (const [id, model] of Object.entries(current.models)) {
@@ -236,7 +243,9 @@
         models[id] = model;
         continue;
       }
-      models[id] = { ...model, generation_preset: last.models[id]?.generation_preset ?? null };
+      const previous = last.models[id]?.generation_preset;
+      const removed = previous && last.generation_presets[previous] && !presets[previous];
+      models[id] = { ...model, generation_preset: removed ? null : previous ?? null };
     }
     return models;
   }
@@ -252,7 +261,7 @@
         display_name: provider.display_name,
         protocol: provider.protocol,
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        base_url: provider.base_url,
+        base_url: id in baseUrlDrafts && last.providers[id] ? last.providers[id].base_url : provider.base_url,
         api_key_secret_ref: provider.api_key_secret_ref,
         api_key_env: provider.api_key_env,
         api_key: provider.api_key,
@@ -308,6 +317,7 @@
           provider.api_key_secret_ref = answered.api_key_secret_ref;
           provider.has_credential = answered.has_credential;
         }
+        if (sent.api_key?.trim()) providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
         if (sent.api_key) sent.api_key = "";
         sent.api_key_secret_ref = answered.api_key_secret_ref;
       }
@@ -612,7 +622,8 @@
       {#if tab === "providers"}
         <ProviderSettingsPanel
           bind:settings
-          {savedProviderIds}
+          savedProviders={saved?.providers ?? {}}
+          {providerCredentialRevisions}
           focusProvider={provider}
           {isPersisting}
           bind:error

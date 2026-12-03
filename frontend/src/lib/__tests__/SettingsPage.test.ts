@@ -395,10 +395,85 @@ describe("SettingsPage", () => {
     choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
     await flushUi();
     expect(offered()).not.toContain("Add catalogue-model");
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    await flushUi();
+    await vi.waitFor(() => expect(offered()).toContain("Add ledger-model"));
     expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ adapter: "ledger-provider/ledger" }));
     expect(offered()).toEqual(["Add ledger-model"]);
+  });
+
+  it("retries the first plugin listing from the Providers screen", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockRejectedValueOnce(new Error("503 Service Unavailable"))
+      .mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"])]);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+
+    expect(document.body.textContent).toContain("Could not list installed plugins");
+    buttonNamed("Retry").click();
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    expect(buttonContaining("Plugin adapter")).toBeDefined();
+  });
+
+  it("waits for the saved destination before discovering with a stored credential", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    let finishSave!: (value: SettingsResponse) => void;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(() => new Promise((resolve) => { finishSave = resolve; }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    vi.mocked(settingsApi.discoverModels).mockClear();
+
+    const baseUrl = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    const destination = "https://new-endpoint.example/v1";
+    type(baseUrl, destination);
+    await waitForSaveCall();
+    buttonNamed("Refresh").click();
+    await flushUi();
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+
+    const answer = configuredProvider("stored");
+    answer.providers.proxy.base_url = destination;
+    finishSave(answer);
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", "", expect.objectContaining({ base_url: destination })));
+  });
+
+  it("refreshes discovery after rotating a credential under the same reference", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).not.toBeNull();
+
+    vi.mocked(settingsApi.discoverModels).mockResolvedValue({
+      provider_id: "proxy", models: [{ id: "rotated", name: "Rotated", context_window: null }],
+    });
+    type(document.querySelector<HTMLInputElement>('input[type="password"]')!, "replacement");
+    await flushUi();
+    expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).toBeNull();
+    await vi.waitFor(() => expect(document.querySelector('button[title="Add Rotated"]')).not.toBeNull());
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ api_key_secret_ref: "secret:existing" }));
+  });
+
+  it("holds a blank plugin endpoint while other settings save", async () => {
+    const settings = configuredProvider();
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const tab = writable<"providers" | "automation">("providers");
+    const currentTab = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
+    await flushUi();
+    const baseUrl = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    type(baseUrl, "");
+    await flushUi();
+    expect(baseUrl.getAttribute("aria-invalid")).toBe("true");
+
+    tab.set("automation");
+    await flushUi();
+    type(document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!, "9");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy.base_url).toBe(settings.providers.proxy.base_url);
+    tab.set("providers");
+    await flushUi();
+    expect(document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')?.value).toBe("");
   });
 
   it("does not call an adapter missing when the installed plugins could not be listed", async () => {
@@ -694,10 +769,9 @@ describe("SettingsPage", () => {
     buttonNamed("Refresh").click();
     await flushUi();
 
-    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({
       plaintext_credentials: "refuse",
-    }));
-    await waitForSaveCall();
+    })));
     const provider = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(provider.plaintext_credentials).toBe("refuse");
     expect(provider.api_key_env).toBe("PROXY_KEY");
@@ -1501,6 +1575,47 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast" });
+  });
+
+  it("keeps the saved metadata while a number draft is invalid and another field saves", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [], metadata: { tier: "saved" } } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const metadata = document.querySelector<HTMLTextAreaElement>("textarea[id$='-metadata']")!;
+    for (const text of ["2", "2e"]) {
+      metadata.value = text;
+      metadata.dispatchEvent(new Event("input", { bubbles: true }));
+      await flushUi();
+    }
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "200");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].generation_presets.warm)
+      .toMatchObject({ max_tokens: 200, metadata: { tier: "saved" } });
+    expect(metadata.value).toBe("2e");
+  });
+
+  it("clears a deleted saved preset binding while its draft replacement is withheld", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [] } };
+    settings.models["proxy:MixedCase-Model"].generation_preset = "warm";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    buttonNamed("Duplicate").click();
+    await flushUi();
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "");
+    document.querySelector<HTMLButtonElement>(".model-row button:last-child")!.click();
+    buttonNamed("warm").click();
+    await flushUi();
+    buttonNamed("Delete").click();
+    await waitForSaveCall();
+
+    const payload = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(payload.generation_presets).toEqual({});
+    expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBeNull();
+    expect(document.querySelector(".model-row button.active")?.textContent).toBe("warm-copy");
   });
 
   it("saves preset metadata that holds null as written", async () => {

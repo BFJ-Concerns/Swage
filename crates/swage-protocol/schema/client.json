@@ -2638,7 +2638,9 @@
             "null"
           ]
         },
-        "metadata": true,
+        "metadata": {
+          "description": "Omission clears metadata. JSON null is a value in its own right."
+        },
         "stop_sequences": {
           "default": [],
           "items": {

@@ -2,7 +2,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
   import { listPlugins } from "../../api/plugins";
-  import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
+  import type { DiscoveredModel, ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
@@ -11,7 +11,8 @@
 
   interface Props {
     settings: SettingsResponse;
-    savedProviderIds: Set<string>;
+    savedProviders: SettingsResponse["providers"];
+    providerCredentialRevisions: Readonly<Record<string, number>>;
     // A provider to bring into view and select when the page opens.
     focusProvider?: string | null;
     isPersisting: boolean;
@@ -22,7 +23,8 @@
 
   let {
     settings = $bindable(),
-    savedProviderIds,
+    savedProviders,
+    providerCredentialRevisions,
     focusProvider = null,
     isPersisting,
     error = $bindable(),
@@ -40,12 +42,12 @@
   let secretsRequested = false;
   let secretsRequest = 0;
 
-  // SettingsPage replaces savedProviderIds after each successful save. Read
+  // SettingsPage replaces savedProviders after each successful save. Read
   // missing records then, rather than reacting to unsaved credential edits.
   $effect(() => {
-    const savedIds = savedProviderIds;
+    const savedIds = Object.keys(savedProviders);
     untrack(() => {
-      const hasMissingCredential = [...savedIds].some((id) => {
+      const hasMissingCredential = savedIds.some((id) => {
         const reference = settings.providers[id]?.api_key_secret_ref;
         return reference && !secrets.some((secret) => secret.reference === reference);
       });
@@ -127,42 +129,59 @@
 
   onDestroy(() => {
     discoveryRequest += 1;
-    clearTimeout(rediscovery);
     for (const poll of signInPolls.values()) clearTimeout(poll);
   });
 
   let discoveryRequest = 0;
   // The endpoint a discovery asked: its models belong to that endpoint alone,
   // so they are offered only while the provider still names it.
+  function discoveryFields(provider: ProviderSettings): string {
+    return JSON.stringify([
+      provider.protocol, provider.adapter ?? null, provider.base_url ?? null,
+      provider.api_key_secret_ref ?? null, provider.api_key_env ?? null, provider.plaintext_credentials ?? "warn",
+      provider.command ?? null, provider.state_dir ?? null,
+    ]);
+  }
+
+  function discoveryWaitingForSave(id: string): boolean {
+    const provider = settings.providers[id];
+    const saved = savedProviders[id];
+    if (!provider) return false;
+    if (provider.api_key?.trim()) return true;
+    if (saved) return discoveryFields(provider) !== discoveryFields(saved);
+    return Boolean(provider.api_key_secret_ref || provider.api_key_env || endpointHasCredentials(provider.base_url));
+  }
+
+  function endpointHasCredentials(baseUrl: string | null | undefined): boolean {
+    const url = baseUrl && URL.parse(baseUrl);
+    return Boolean(url && (url.username || url.password));
+  }
+
   function discoverySource(id: string): string {
     const provider = settings.providers[id];
-    return provider ? JSON.stringify([id, provider.protocol, provider.adapter ?? null, provider.base_url ?? null]) : "";
+    if (!provider || id in baseUrlDrafts || discoveryWaitingForSave(id)) return "";
+    if (provider.protocol === "codex" && savedProviders[id] && !codexModelsUsable(id)) return "";
+    return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0]);
   }
-  let discoveredFrom = $state("");
+  let discoveredFrom = $state<string | null>(null);
   const offeredModels = $derived(discoveredFrom === discoverySource(selectedProvider) ? discoveredModels : []);
-  // Changing the adapter or endpoint asks the new one, once the edit settles.
-  let rediscovery: ReturnType<typeof setTimeout> | undefined;
+  // Discover again after Settings accepts a changed endpoint or credential.
   $effect(() => {
     const source = discoverySource(selectedProvider);
     untrack(() => {
-      clearTimeout(rediscovery);
-      if (discoveredFrom && source && source !== discoveredFrom) rediscovery = setTimeout(() => void loadModels(), 400);
+      if (discoveredFrom !== null && source && source !== discoveredFrom) void loadModels();
     });
   });
 
   async function loadModels(): Promise<void> {
     const request = ++discoveryRequest;
+    const source = discoverySource(selectedProvider);
     discoveredModels = [];
-    discoveredFrom = discoverySource(selectedProvider);
-    if (!selectedProvider) return;
+    discoveredFrom = source;
+    if (!source) return;
     const provider = settings.providers[selectedProvider];
-    if (!provider) return;
-    if (provider.protocol === "codex" && savedProviderIds.has(selectedProvider) && !codexModelsUsable(selectedProvider)) {
-      return;
-    }
-    // Discovery from the form uses its current policy even before autosave.
     // Codex discovery for a saved provider uses its running sign-in state.
-    const discoveryDraft = provider.protocol === "codex" && savedProviderIds.has(selectedProvider)
+    const discoveryDraft = provider.protocol === "codex" && savedProviders[selectedProvider]
       ? undefined
       : {
           protocol: provider.protocol,
@@ -178,13 +197,13 @@
         };
     try {
       const response = await discoverModels(selectedProvider, modelQuery, discoveryDraft);
-      if (request !== discoveryRequest) return;
+      if (request !== discoveryRequest || source !== discoverySource(selectedProvider)) return;
       discoveredModels = response.models;
       error = null;
     } catch (err) {
       // Discovery failures are non-fatal — leave the chip row empty and
       // surface the error in the notice band so the user knows why.
-      if (request === discoveryRequest) {
+      if (request === discoveryRequest && source === discoverySource(selectedProvider)) {
         error = err instanceof Error ? err.message : "Failed to discover models.";
       }
     }
@@ -198,7 +217,7 @@
   }
 
   async function loadSignInState(id: string): Promise<void> {
-    if (settings.providers[id]?.protocol !== "codex" || !savedProviderIds.has(id)) return;
+    if (settings.providers[id]?.protocol !== "codex" || !savedProviders[id]) return;
     try {
       const state = await fetchProviderSignIn(id);
       signInByProvider[id] = state;
@@ -413,13 +432,16 @@
 <div class="provider-settings-surface">
   <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
+  {#if adapterListing === "failed"}
+    <p role="status">Could not list installed plugins. <button type="button" class="opt" onclick={() => void loadAdapters()}>Retry</button></p>
+  {/if}
 
 {#each providerIds as id, ix (id)}
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
-    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} onretryadapters={() => void loadAdapters()} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
-    defaultModel={settings.default_model} saved={savedProviderIds.has(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-    {deviceCode} selected={selectedProvider === id} query={modelQuery} discoveredModels={offeredModels} {addedModelIds} {isPersisting}
+    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)}
+    defaultModel={settings.default_model} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
+    {deviceCode} selected={selectedProvider === id} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} discoveredModels={offeredModels} {addedModelIds} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
     onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels} ondiscoveradd={addDiscoveredModel}
     onbegin={beginSignIn} oncheck={loadSignInState} oncopy={copyDeviceCode} onend={endSignIn}
