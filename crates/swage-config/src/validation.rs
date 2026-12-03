@@ -984,7 +984,9 @@ fn validate_toml_at_level(
         }
     }
 
-    problems.extend(validate_catalog_references(&table, file_path));
+    if *level == HierarchyLevel::Global {
+        problems.extend(validate_catalog_references(&table, file_path));
+    }
 
     problems
 }

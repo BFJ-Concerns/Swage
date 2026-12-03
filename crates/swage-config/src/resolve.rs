@@ -554,6 +554,50 @@ api_key = "x"
     }
 
     #[test]
+    fn a_topic_can_select_a_model_and_provider_inherited_from_the_install() {
+        let tmp = TempDir::new().unwrap();
+        build_fixture(
+            tmp.path(),
+            Some(
+                r#"
+[providers]
+default = "install"
+[providers.entries.install]
+protocol = "openai"
+[models]
+default = "shared"
+[models.entries.shared]
+provider_id = "install"
+model_id = "shared"
+"#,
+            ),
+            "project",
+            Some(
+                r#"
+[providers]
+default = "install"
+[providers.entries.local]
+protocol = "openai"
+[models]
+default = "shared"
+[models.entries.extra]
+provider_id = "local"
+model_id = "extra"
+"#,
+            ),
+            "bot",
+            None,
+        );
+        let scope = ScopeLocation::topic("project");
+        let resolved = load_resolved_config_from(tmp.path(), &scope, "bot").unwrap();
+
+        assert_eq!(resolved.providers.default, "install");
+        assert_eq!(resolved.models.default, "shared");
+        assert_eq!(resolved.models.entries["extra"].provider_id, "local");
+        assert_eq!(resolved.models.entries["shared"].provider_id, "install");
+    }
+
+    #[test]
     fn validation_errors_returned_as_config_error() {
         let tmp = TempDir::new().unwrap();
         build_fixture(
