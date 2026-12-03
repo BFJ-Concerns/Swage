@@ -94,13 +94,14 @@ impl SessionRunBounds {
     }
 }
 
-/// Run the saved workflow named `name` in the general scope with `args` and
-/// wait for its result: a turn-graph step filled by a workflow. The run is
+/// Run the saved workflow named `name`, found in the general scope, with
+/// `args` and wait for its result: a turn-graph step filled by a workflow. The run is
 /// an ordinary run — recorded, budgeted, inspectable — whose return value
 /// is the step's output; a run that does not complete within `wait`, or
 /// ends any other way, is the step's failure. A run for a session holds no
 /// more authority than a run that session dispatched, and a step abandoned
-/// before its run ends — the turn stopped — cancels the run.
+/// before its run ends — the turn stopped — cancels the run. A run for a
+/// session runs in that session's topic.
 pub(crate) async fn run_saved_workflow_for_slot(
     state: AppState,
     name: &str,
@@ -125,7 +126,10 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let workflow = resolve_workflow_by_id(&state, script.id, None)
         .await?
         .ok_or_else(|| format!("workflow '{name}' could not be resolved"))?;
-    let bounds = match session_id {
+    // A run for a session runs in that session's topic, so its workers and
+    // the bounds they inherit resolve against the same topic-specific
+    // definitions that govern the serving turn.
+    let (topic_id, bounds) = match session_id {
         Some(session_id) => {
             let session = state
                 .storage
@@ -133,13 +137,16 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {session_id} was not found"))?;
-            SessionRunBounds::of(&state, &session).await?
+            (
+                session.topic_id,
+                SessionRunBounds::of(&state, &session).await?,
+            )
         }
-        None => SessionRunBounds::default(),
+        None => (workflow.topic_id, SessionRunBounds::default()),
     };
     let run = start_run(
         state.clone(),
-        workflow.topic_id,
+        topic_id,
         session_id,
         workflow.script_version_id,
         workflow.inline_identity(),
@@ -164,6 +171,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let mut owned = OwnedRun {
         state: state.clone(),
         run_id: Some(run.id),
+        session_id,
     };
     let started = std::time::Instant::now();
     loop {
@@ -198,10 +206,12 @@ pub(crate) async fn run_saved_workflow_for_slot(
     }
 }
 
-/// A slot's run that has not ended, cancelled when the step lets go of it.
+/// A slot's run that has not ended, cancelled when the step lets go of it,
+/// whether its engine is running or it is parked awaiting a wake.
 struct OwnedRun {
     state: AppState,
     run_id: Option<Uuid>,
+    session_id: Option<Uuid>,
 }
 
 impl Drop for OwnedRun {
@@ -210,15 +220,17 @@ impl Drop for OwnedRun {
             return;
         };
         let state = self.state.clone();
+        let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
+            source: "turn graph step ended".into(),
+            session_id: self.session_id,
+            actor: None,
+            requested_at: chrono::Utc::now(),
+        };
         tokio::spawn(async move {
-            if let Some(token) = state
-                .active_workflow_runs
-                .lock()
-                .await
-                .get(&run_id)
-                .cloned()
+            if let Err(error) =
+                super::cancellation::cancel_workflow_run(&state, run_id, cancellation).await
             {
-                token.cancel();
+                tracing::warn!(%run_id, error = error.message(), "could not cancel an abandoned graph step's run");
             }
         });
     }

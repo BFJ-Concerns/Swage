@@ -66,7 +66,7 @@ async fn record_cancellation_request(
             entity_kind: "workflow_run".into(),
             entity_id: id.to_string(),
             event_kind: "cancellation_requested".into(),
-            summary: "Workflow cancellation requested through the API".into(),
+            summary: format!("Workflow cancellation requested ({})", cancellation.source),
             metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
         })
         .await
@@ -78,6 +78,25 @@ pub async fn cancel_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRun>, ApiError> {
+    let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: "API request".into(),
+        session_id: None,
+        actor: None,
+        requested_at: chrono::Utc::now(),
+    };
+    cancel_workflow_run(&state, id, cancellation)
+        .await
+        .map(Json)
+}
+
+/// Cancel run `id` for `cancellation`'s requester: a running run through its
+/// engine, a parked one in its record so the waker never relaunches it. A
+/// run already ended is returned as it stands.
+pub(crate) async fn cancel_workflow_run(
+    state: &AppState,
+    id: Uuid,
+    cancellation: swage_protocol::client::workflow::WorkflowRunCancellation,
+) -> Result<WorkflowRun, ApiError> {
     let run = state
         .storage
         .get_workflow_run(id)
@@ -85,19 +104,13 @@ pub async fn cancel_run(
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow run", id))?;
     if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
-        return Ok(Json(run_wire(run)?));
+        return run_wire(run);
     }
     if run.state == "interrupted" {
         return Err(ApiError::conflict(
             "interrupted workflow runs must resume before cancellation".into(),
         ));
     }
-    let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
-        source: "API request".into(),
-        session_id: None,
-        actor: None,
-        requested_at: chrono::Utc::now(),
-    };
     if run.state != "parked" {
         let active = state.active_workflow_runs.lock().await;
         let token = active
@@ -179,7 +192,7 @@ pub async fn cancel_run(
             interrupt_cut_short_worker_rounds(state.storage.as_ref(), id, &journal).await;
         }
         let budget = budget_wire(&run.budget);
-        if let Err(problem) = record_terminal_budget_from_journal(&state, id, &budget).await {
+        if let Err(problem) = record_terminal_budget_from_journal(state, id, &budget).await {
             tracing::warn!(%id, %problem, "could not record terminal budget audit entry");
         }
         // The parked cancellation claim also closed its open holds atomically.
@@ -197,9 +210,9 @@ pub async fn cancel_run(
                 run: cancelled.clone(),
             },
         });
-        return Ok(Json(cancelled));
+        return Ok(cancelled);
     }
-    Ok(Json(run_wire(run)?))
+    run_wire(run)
 }
 
 #[cfg(test)]

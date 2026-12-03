@@ -378,7 +378,17 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
 
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.expect("topic");
-    let mut new_session = swage_storage::fixtures::new_session(topic.id);
+    let survey = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Survey".into(),
+            slug: "survey".into(),
+        },
+    )
+    .await
+    .expect("topic");
+    // The serving conversation is in a topic; the scripts are general.
+    let mut new_session = swage_storage::fixtures::new_session(survey.id);
     new_session.metadata = Some(json!({
         "dispatch_bound_agent_ids": ["dispatcher"],
         "dispatch_bound_task_definition_ids": ["review"],
@@ -390,6 +400,10 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
         (
             "waiting-notes",
             "await wait({watches: [], timerMs: 30000}); return {summary: 'late'};",
+        ),
+        (
+            "parked-notes",
+            "await wait({watches: [], timerMs: 60000}); return {summary: 'late'};",
         ),
     ] {
         storage
@@ -417,8 +431,17 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
     .await
     .expect("slot run");
     assert_eq!(output, json!({"summary": "noted"}));
+    // The run is the serving topic's, so its workers resolve that topic's
+    // definitions, as the serving turn does.
+    assert!(
+        storage
+            .list_workflow_runs(topic.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let run = storage
-        .list_workflow_runs(topic.id)
+        .list_workflow_runs(survey.id)
         .await
         .unwrap()
         .remove(0);
@@ -447,11 +470,59 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
     .await;
     assert!(abandoned.is_err(), "{abandoned:?}");
     let waiting = storage
-        .list_workflow_runs(topic.id)
+        .list_workflow_runs(survey.id)
         .await
         .unwrap()
         .into_iter()
         .find(|candidate| candidate.id != run.id)
         .expect("the waiting run");
     wait_for_run_state(&storage, waiting.id, "cancelled").await;
+
+    // A run parked on a long wait has no engine to stop; the step's
+    // letting go cancels it in its record, so it never wakes.
+    let step = tokio::spawn(super::run_saved_workflow_for_slot(
+        state.clone(),
+        "parked-notes",
+        json!({}),
+        std::time::Duration::from_secs(600),
+        Some(session.id),
+        None,
+    ));
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(parked) = storage
+                .list_workflow_runs(survey.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.id != run.id && candidate.id != waiting.id)
+            {
+                return parked;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parked run starts");
+    wait_for_run_state(&storage, parked.id, "parked").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while state
+            .active_workflow_runs
+            .lock()
+            .await
+            .contains_key(&parked.id)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parked run's engine stops");
+    step.abort();
+    assert!(step.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_run_state(&storage, parked.id, "cancelled"),
+    )
+    .await
+    .expect("the parked run is cancelled");
 }
