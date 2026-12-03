@@ -50,6 +50,8 @@ use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
 
 use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerEvent};
 
+pub(crate) use delegation::admit_delegation;
+
 mod configuration;
 mod context;
 mod context_selection;
@@ -152,11 +154,7 @@ impl TurnAuthority {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TurnAttendance {
-    Attended,
-    Unattended,
-}
+pub(crate) use swage_tool::session_policy::TurnAttendance;
 
 // Because process_turn is spawned as a tokio task, it won't inherit the
 // HTTP request span. The instrument macro creates a self-contained "turn"
@@ -292,6 +290,18 @@ async fn coordinate_turn(
         client_id,
     } = input;
 
+    let cancel_token = match &authority {
+        Some(TurnAuthority::New(cancellation)) => cancellation.clone().unwrap_or_default(),
+        _ => held
+            .as_ref()
+            .map(|owner| owner.cancellation().clone())
+            .unwrap_or_default(),
+    };
+    let admission = state
+        .session_authority
+        .admit(session_id, cancel_token.clone())
+        .await;
+
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
         .storage
@@ -351,8 +361,17 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let (config, task_defines_output_retries) =
-        resolve_turn_admission_config(state, &scope, &session).await?;
+    let (config, task_defines_output_retries, browser) = {
+        let _settings = state.config_updates.lock().await;
+        let (config, output_retries) =
+            resolve_turn_admission_config(state, &scope, &session).await?;
+        let browser = state
+            .browser_runtime
+            .for_turn(session_id.to_string(), &config.runtime.tools.browser)
+            .await
+            .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+        (config, output_retries, Arc::new(browser))
+    };
 
     let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
         state,
@@ -400,10 +419,10 @@ async fn coordinate_turn(
         Some(TurnAuthority::Owned(_)) => unreachable!("the caller's own turn is held"),
         Some(TurnAuthority::Recorded(turn_id)) => {
             let claim = claim_session().await?;
-            *held = Some(claim.start(turn_id, CancellationToken::new()));
+            *held = Some(claim.start(turn_id, cancel_token.clone()));
             turn_id
         }
-        Some(TurnAuthority::New(cancellation)) => {
+        Some(TurnAuthority::New(_)) => {
             let claim = claim_session().await?;
             let turn_id = state
                 .storage
@@ -429,7 +448,7 @@ async fn coordinate_turn(
                 .await
                 .map_err(|error| map_turn_creation_error(error, session_id))?
                 .id;
-            *held = Some(claim.start(turn_id, cancellation.unwrap_or_default()));
+            *held = Some(claim.start(turn_id, cancel_token.clone()));
             turn_id
         }
     };
@@ -491,11 +510,6 @@ async fn coordinate_turn(
         }
     };
 
-    // Step 5: The token Stop and shutdown cancel, held with the session.
-    let cancel_token = held
-        .as_ref()
-        .map(|owner| owner.cancellation().clone())
-        .unwrap_or_default();
     // A turn is active execution: an archived session it lands on returns
     // to the recent list now, before anything else the turn does. Always
     // asked, not gated on the row read above — a sweep between that read
@@ -1196,7 +1210,6 @@ async fn coordinate_turn(
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
         effective_root: tool_root.path.clone(),
     });
-    assembly_report.effective_tool_permissions = Some(effective_tool_permissions_record(&config));
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.
@@ -1253,6 +1266,7 @@ async fn coordinate_turn(
     let dispatcher_build = match settle_turn_dispatcher(
         state,
         DispatcherSettlement {
+            browser,
             config: &config,
             agent_config: &agent_config,
             session_metadata: session.metadata.as_ref(),
@@ -1274,6 +1288,14 @@ async fn coordinate_turn(
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
     let dispatcher = dispatcher_build.dispatcher;
+    // What the turn's tools may do, as its dispatcher decides their calls,
+    // in both the stored report and the one the live event carries.
+    let effective_tool_permissions =
+        effective_tool_permissions_record(&config, &dispatcher.enforced_approvals());
+    report_json["effective_tool_permissions"] =
+        serde_json::to_value(&effective_tool_permissions)
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
 
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -1310,6 +1332,7 @@ async fn coordinate_turn(
             compaction_focus,
             event_tx,
             cancel_token,
+            admission: Arc::clone(&admission),
         },
     )
     .await?;
@@ -1393,7 +1416,7 @@ async fn coordinate_turn(
                 });
             }
         }
-        Ok(Err(error @ AgentError::ApprovalTimedOut)) => {
+        Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {
             let message = error.to_string();
             if let Some(reason) = projection::record_failure_explanation(
                 state,
@@ -1876,12 +1899,16 @@ mod output_scratch_regressions {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.sandbox.allow_degraded_execution = true;
+        // Without the sandbox, a workspace session asks before each command;
+        // nobody answers here.
+        config.permission_preset =
+            swage_protocol::client::permission::PermissionPreset::Unrestricted;
         config.runtime.tools.max_output_bytes = 4;
         config.runtime.tools.permissions.require_approval.clear();
         let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
             &config,
             storage.clone(),
-            None,
+            false,
             vec![],
         );
         let state = AppState::new_with_config_root(

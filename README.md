@@ -214,13 +214,14 @@ ran unconfined by choice rather than degraded:
 enabled = false
 ```
 
-By default, `shell`, `file_edit`, `file_write` and `python_execute` ask for
-your approval before each call in a session you are attending. Browser
-clicks, typing, selections and scrolling do not ask for approval by default.
-Scheduled, channel and delegated work runs on its grants alone.
-[Agents and permissions](docs/agents-and-permissions.md#sandbox-isolation)
-covers what the sandbox confines, how approvals work and how to change which
-tools ask.
+Each session runs under a permission preset, switched from the conversation:
+**Workspace** (the default) works inside the sandbox and asks before
+reaching beyond the workspace, **Read-only** refuses every change, and
+**Unrestricted** asks nothing and runs without the sandbox. No tool asks for
+approval by default; a `require_approval` list adds a review to the tools you
+name. Scheduled, channel and delegated work runs on its grants alone.
+[Agents and permissions](docs/agents-and-permissions.md#permission-presets)
+covers the presets, what the sandbox confines, and how approvals work.
 
 ### Optional capabilities
 

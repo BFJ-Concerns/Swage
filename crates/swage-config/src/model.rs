@@ -415,6 +415,7 @@ fn timer_for_kind(hitl: &HitlConfig, kind: QuestionKind) -> Option<&QuestionTime
         QuestionKind::Location => hitl.location.as_ref(),
         QuestionKind::Site => hitl.site.as_ref(),
         QuestionKind::Unsandboxed => hitl.unsandboxed.as_ref(),
+        QuestionKind::Unrestricted => hitl.unrestricted.as_ref(),
     }
 }
 
@@ -560,14 +561,16 @@ pub struct ResolvedConfig {
     /// Runtime metadata retained with the text, never reconstructed from it.
     #[serde(skip)]
     pub instruction_sources: Vec<HierarchyLevel>,
-    /// When true, the entire permission and approval system is bypassed:
-    /// tool allow/deny lists are ignored, `require_approval` gates do not
-    /// fire, and out-of-workspace location prompts are auto-approved. The
-    /// framework code stays in place; flipping this back to `false` (or
-    /// removing it from the config) restores normal enforcement. Mirrors
-    /// the spirit of Claude Code's `--dangerously-skip-permissions`.
+    /// Skip approval prompts for granted tools and out-of-workspace requests.
+    /// Tool grants and explicit denies still govern every call.
     #[serde(default)]
     pub dangerously_skip_permissions: bool,
+    /// The preset a new session in this scope starts under. A topic's
+    /// setting overlays the install's; a session keeps the preset it
+    /// started with, or the one the person switched it to, and a turn's
+    /// configuration carries its session's preset here.
+    #[serde(default)]
+    pub permission_preset: swage_protocol::client::permission::PermissionPreset,
 }
 
 impl ResolvedConfig {
@@ -1025,7 +1028,7 @@ timeout_policy = "reject"
     // --- ToolPermissionConfig tests ---
 
     #[test]
-    fn tool_permission_config_default_gates_high_risk_tools() {
+    fn tool_permission_config_default_grants_everything_and_asks_nothing() {
         let cfg = ToolPermissionConfig::default();
         assert_eq!(cfg.allow, vec!["*".to_string()]);
         assert!(cfg.deny.is_empty());
@@ -1079,12 +1082,9 @@ timeout_policy = "reject"
                 .expect("knowledge orientation curation bundle"),
             &vec!["knowledge_curate_orientation".to_string()]
         );
-        assert_eq!(
-            cfg.require_approval
-                .iter()
-                .map(RequireApprovalEntry::tool_name)
-                .collect::<Vec<_>>(),
-            vec!["shell", "file_edit", "file_write", "python_execute"]
+        assert!(
+            cfg.require_approval.is_empty(),
+            "nothing inside the workspace asks by default"
         );
     }
 
@@ -1245,17 +1245,6 @@ timeout_policy = "reject"
     }
 
     // --- require_approval field in ToolPermissionConfig tests ---
-
-    #[test]
-    fn tool_permission_config_require_approval_defaults_to_simple_entries() {
-        let cfg = ToolPermissionConfig::default();
-        assert!(!cfg.require_approval.is_empty());
-        assert!(
-            cfg.require_approval
-                .iter()
-                .all(|entry| matches!(entry, RequireApprovalEntry::Simple(_)))
-        );
-    }
 
     #[test]
     fn tool_permission_config_require_approval_simple_toml_round_trip() {

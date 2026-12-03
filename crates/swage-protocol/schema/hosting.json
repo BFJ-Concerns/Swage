@@ -206,6 +206,19 @@
             "reply_action"
           ],
           "type": "object"
+        },
+        {
+          "description": "A durable session decision that can be answered without a live waiter.",
+          "properties": {
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -1695,6 +1708,19 @@
           "properties": {
             "kind": {
               "const": "unsandboxed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Switching a session to the unrestricted preset, where it asks\nnothing and runs its commands without the sandbox.",
+          "properties": {
+            "kind": {
+              "const": "unrestricted",
               "type": "string"
             }
           },

@@ -731,6 +731,7 @@ export function createStreamingStore(
           break;
 
         case "approval_required": {
+          if ("session_id" in event) break;
           // Queue the question for the ApprovalCard behind any already
           // waiting, such as another reply action's: each waits for its own
           // answer, so none may be hidden by a later one.

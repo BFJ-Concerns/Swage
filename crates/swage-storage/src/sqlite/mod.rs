@@ -21,6 +21,7 @@ pub mod schedule;
 mod schema;
 pub mod secret;
 pub mod session;
+pub(super) mod session_question;
 pub mod session_variable;
 pub mod skill_activation;
 pub mod surface;

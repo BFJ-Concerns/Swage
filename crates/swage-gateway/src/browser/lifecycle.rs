@@ -82,14 +82,11 @@ impl BrowserRuntime {
                 name: "browser".into(),
                 message: "the gateway is stopping".into(),
             })?;
-        Ok(BrowserTurn {
-            host,
-            session_id,
-            page_idle: Duration::from_secs(resolved.page_idle_secs),
-            max_snapshot_bytes: resolved.max_snapshot_bytes,
-            screenshots: resolved.screenshots.clone(),
-            allow_hosts: resolved.allow_hosts.clone(),
-        })
+        Ok(BrowserTurn::new(host, session_id, resolved))
+    }
+
+    pub async fn host(&self) -> Option<Arc<BrowserHost>> {
+        self.current.lock().await.clone()
     }
 
     pub async fn sweep_idle(&self) {
@@ -111,7 +108,8 @@ impl BrowserRuntime {
 /// against the same allowed hosts as direct navigation. A changed allow-list
 /// invalidates cached site decisions before the next action uses the page.
 /// Snapshot rendering and its DOM fallback share the turn's byte limit.
-pub(crate) struct BrowserTurn {
+#[derive(Clone)]
+pub struct BrowserTurn {
     pub(super) host: Arc<BrowserHost>,
     pub(super) session_id: String,
     pub(super) page_idle: Duration,
@@ -121,6 +119,27 @@ pub(crate) struct BrowserTurn {
 }
 
 impl BrowserTurn {
+    pub fn new(host: Arc<BrowserHost>, session_id: String, resolved: &BrowserToolConfig) -> Self {
+        Self {
+            host,
+            session_id,
+            page_idle: Duration::from_secs(resolved.page_idle_secs),
+            max_snapshot_bytes: resolved.max_snapshot_bytes,
+            screenshots: resolved.screenshots.clone(),
+            allow_hosts: resolved.allow_hosts.clone(),
+        }
+    }
+
+    pub(crate) fn for_session(&self, session_id: &str) -> std::borrow::Cow<'_, Self> {
+        if self.session_id.is_empty() {
+            let mut turn = self.clone();
+            turn.session_id = session_id.to_owned();
+            std::borrow::Cow::Owned(turn)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     pub async fn screenshot_after_action(
         &self,
         tool_name: &str,
@@ -128,8 +147,6 @@ impl BrowserTurn {
         if self.screenshots == BrowserScreenshotPolicy::Off {
             return Ok(None);
         }
-        self.host
-            .capture_screenshot(&self.session_id, tool_name)
-            .await
+        self.capture_screenshot(tool_name).await
     }
 }

@@ -138,15 +138,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     let telegram = create_telegram_client(&config, &startup_secret_manager).await;
 
     // Step 6: Build the tool dispatch pipeline from the root selected above.
-    let browser_host_slot = Arc::new(std::sync::OnceLock::new());
     let tool_dispatcher = build_tool_dispatcher(
         &config,
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
-        &root,
-        &browser_host_slot,
         Vec::new(),
     );
-    let browser_host = browser_host_slot.get().cloned();
 
     // Step 7: Assemble application state, including the message router
     // and hooks that startup recovery and live turns share. No work starts yet.
@@ -162,7 +158,6 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         None,
         root,
     );
-    state.browser_host = browser_host_slot;
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
     // The token gate for this binding: a loopback binding is never gated; a
@@ -264,10 +259,15 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     }
 
     // Step 8b: Recover orphaned turns from a previous unclean shutdown.
-    match crate::shutdown::recover_orphaned_turns(
+    match crate::shutdown::recover_orphaned_turns_with_lifetime(
         &*state.storage,
         &*state.topic_store,
         &state.message_router(),
+        |scope, agent| {
+            crate::turn::load_session_config(&state, scope, agent)
+                .map(|config| config.runtime.communication.message_ttl_secs)
+                .map_err(|error| swage_core::StorageError::QueryFailed(error.to_string()))
+        },
     )
     .await
     {
@@ -379,6 +379,10 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         eprintln!("Failed to restore devices: {error}");
         std::process::exit(1);
     }
+    if let Err(error) = crate::question::deadline::restore_timers(&state).await {
+        eprintln!("Failed to restore question timers: {error}");
+        std::process::exit(1);
+    }
     let router = crate::server::build_router(state.clone());
     let background_shutdown = CancellationToken::new();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
@@ -449,20 +453,21 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             },
         )
     };
-    let browser_idle_handle = browser_host.clone().map(|browser_host| {
+    let browser_idle_handle = {
+        let browser_runtime = Arc::clone(&state.browser_runtime);
         crate::background_loop::spawn_periodic_loop(
             std::time::Duration::from_secs(30),
             background_shutdown.clone(),
             "browser idle sweep failed",
             move || {
-                let browser_host = Arc::clone(&browser_host);
+                let browser_runtime = Arc::clone(&browser_runtime);
                 async move {
-                    browser_host.sweep_idle().await;
+                    browser_runtime.sweep_idle().await;
                     Ok(())
                 }
             },
         )
-    });
+    };
 
     // Step 10: Bind the TCP listener.
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -535,9 +540,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         {
             warn!(%error, "background telegram polling loop did not shut down cleanly");
         }
-        if let Some(handle) = browser_idle_handle
-            && let Err(error) = handle.await
-        {
+        if let Err(error) = browser_idle_handle.await {
             warn!(%error, "background browser idle loop did not shut down cleanly");
         }
     }
@@ -546,9 +549,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }
     state.plugins.shutdown().await;
-    if let Some(browser_host) = browser_host {
-        browser_host.shutdown().await;
-    }
+    state.browser_runtime.shutdown().await;
     state.worktree_host.shutdown().await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.
@@ -903,28 +904,15 @@ pub fn workspace_tools(
 pub(crate) fn build_tool_dispatcher(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
-    config_root: &std::path::Path,
-    browser_host: &std::sync::OnceLock<Arc<crate::browser::BrowserHost>>,
     plugin_tools: Vec<Arc<dyn crate::tool::Tool>>,
 ) -> crate::tool::ToolDispatcher {
-    let browser_host = browser_host.get_or_init(|| {
-        crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
-            &config.runtime.tools.browser,
-            config_root,
-        ))
-    });
-    build_tool_dispatcher_with_browser(
-        config,
-        storage,
-        Some(Arc::clone(browser_host)),
-        plugin_tools,
-    )
+    build_tool_dispatcher_with_browser(config, storage, true, plugin_tools)
 }
 
 pub(crate) fn build_tool_dispatcher_with_browser(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
-    browser_host: Option<Arc<crate::browser::BrowserHost>>,
+    include_browser: bool,
     plugin_tools: Vec<Arc<dyn crate::tool::Tool>>,
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
@@ -998,9 +986,9 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         }),
     ]);
 
-    let base_tools = if let Some(browser_host) = browser_host {
+    let base_tools = if include_browser {
         let mut tools = base_tools;
-        tools.extend(browser_tools(browser_host));
+        tools.extend(browser_tools(None));
         tools
     } else {
         base_tools
@@ -3143,8 +3131,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
 
@@ -3168,8 +3154,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
         let registry = dispatcher.registry();
@@ -3194,8 +3178,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
         let registry = dispatcher.registry();
@@ -3265,8 +3247,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
 
@@ -3290,8 +3270,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &config,
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
 
@@ -3312,8 +3290,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &config,
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
 
@@ -3341,8 +3317,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
 
@@ -3359,8 +3333,6 @@ mod tests {
         let dispatcher = build_tool_dispatcher(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            std::path::Path::new(".swage"),
-            &std::sync::OnceLock::new(),
             Vec::new(),
         );
 
@@ -3407,7 +3379,7 @@ mod tests {
         let dispatcher = build_tool_dispatcher_with_browser(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
-            None,
+            false,
             vec![
                 Arc::new(PluginTool("shell")) as Arc<dyn crate::tool::Tool>,
                 Arc::new(PluginTool("browser_click")),

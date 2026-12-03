@@ -34,7 +34,8 @@ pub async fn list_approvals(
     }
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    let summaries = approvals
+    let summaries = crate::question::deadline::pending_questions(&state, approvals)
+        .await?
         .into_iter()
         .map(|a| ApprovalSummary {
             id: a.id,

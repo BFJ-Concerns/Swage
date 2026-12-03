@@ -344,6 +344,8 @@ mod tests {
 
     fn delegate_msg() -> NewAgentMessage {
         NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -359,6 +361,8 @@ mod tests {
         let storage = make_storage().await;
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "parent".into(),
                 recipient_agent_id: "child".into(),
                 kind: MessageKind::Delegate,
@@ -394,6 +398,8 @@ mod tests {
         // the first.
         let later = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "parent".into(),
                 recipient_agent_id: "child".into(),
                 kind: MessageKind::Delegate,
@@ -457,6 +463,8 @@ mod tests {
         let m1 = storage.create_agent_message(delegate_msg()).await.unwrap();
         let m2 = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Shutdown,
@@ -467,6 +475,8 @@ mod tests {
             .unwrap();
         let _m3 = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-c".into(),
                 kind: MessageKind::Delegate,
@@ -545,6 +555,8 @@ mod tests {
         // Delegate (origin).
         let _delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -557,6 +569,8 @@ mod tests {
         // Result correlated to the delegate.
         let _result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-b".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -569,6 +583,8 @@ mod tests {
         // Cancel also correlated.
         let _cancel = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Cancel,
@@ -585,13 +601,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn expire_stale_messages_transitions_to_failed() {
         let storage = make_storage().await;
-        let _msg = storage.create_agent_message(delegate_msg()).await.unwrap();
-
-        // Zero-duration TTL forces immediate expiry.
-        let expired = storage
-            .expire_stale_messages(std::time::Duration::from_secs(0))
+        let _msg = storage
+            .create_agent_message(NewAgentMessage {
+                lifetime_secs: 0,
+                ..delegate_msg()
+            })
             .await
             .unwrap();
+
+        // Zero-duration TTL forces immediate expiry.
+        let expired = storage.expire_due_messages().await.unwrap();
         assert_eq!(expired, 1);
 
         let updated = storage.get_agent_message(_msg.id).await.unwrap().unwrap();
@@ -602,7 +621,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn expire_skips_already_delivered() {
         let storage = make_storage().await;
-        let msg = storage.create_agent_message(delegate_msg()).await.unwrap();
+        let msg = storage
+            .create_agent_message(NewAgentMessage {
+                lifetime_secs: 0,
+                ..delegate_msg()
+            })
+            .await
+            .unwrap();
 
         // Mark as delivered first.
         storage
@@ -611,10 +636,7 @@ mod tests {
             .unwrap();
 
         // Expiry should not affect delivered messages.
-        let expired = storage
-            .expire_stale_messages(std::time::Duration::from_secs(0))
-            .await
-            .unwrap();
+        let expired = storage.expire_due_messages().await.unwrap();
         assert_eq!(expired, 0);
     }
 
@@ -624,6 +646,8 @@ mod tests {
 
         let result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-b".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -641,6 +665,8 @@ mod tests {
 
         let result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,

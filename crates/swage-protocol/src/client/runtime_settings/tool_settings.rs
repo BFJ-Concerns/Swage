@@ -208,18 +208,9 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
     ])
 }
 
-/// Tools that run commands or code or write files, and so prompt before each
-/// call in an attended session. Unattended sessions run on their grants alone.
-pub fn default_high_risk_tool_approvals() -> Vec<RequireApprovalEntry> {
-    ["shell", "file_edit", "file_write", "python_execute"]
-        .into_iter()
-        .map(|tool| RequireApprovalEntry::Simple(tool.to_string()))
-        .collect()
-}
-
 declare_section! {
-    /// Which tools an agent may call. With nothing configured at any level,
-    /// tools are broadly available and the high-risk ones ask first.
+    /// Which tools an agent may call and which granted tools ask for review.
+    /// The session's preset decides what asks at the workspace boundary.
     ///
     /// `allow` and `deny` replace an inherited list; `bundles` merge by
     /// name. The same shape narrows an agent or task definition's grants,
@@ -256,6 +247,6 @@ declare_section! {
         /// with `tool` and its own `timeout` and `timeout_policy`.
         #[serde(default)]
         #[ts(optional, as = "Option<_>")]
-        require_approval: Vec<RequireApprovalEntry> = default_high_risk_tool_approvals(),
+        require_approval: Vec<RequireApprovalEntry> = Vec::new(),
     } update ToolPermissionUpdate / PartialToolPermissionUpdate
 }

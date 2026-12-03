@@ -129,6 +129,18 @@ pub async fn recover_orphaned_turns(
     topic_store: &dyn TopicStore,
     router: &MessageRouter,
 ) -> Result<usize, StorageError> {
+    recover_orphaned_turns_with_lifetime(storage, topic_store, router, |_, _| {
+        Ok(swage_config::CommunicationConfig::default().message_ttl_secs)
+    })
+    .await
+}
+
+pub(crate) async fn recover_orphaned_turns_with_lifetime(
+    storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
+    router: &MessageRouter,
+    lifetime: impl Fn(&swage_core::ScopeLocation, &str) -> Result<u64, StorageError>,
+) -> Result<usize, StorageError> {
     let mut recovered_turns = 0;
     let mut seen_turn_ids = HashSet::new();
     // Parents cut off while waiting on a delegated child: interrupted like
@@ -202,7 +214,8 @@ pub async fn recover_orphaned_turns(
     }
 
     for (session, parent) in delegating_parents {
-        resume_delegating_parent(storage, router, &session, &parent).await?;
+        resume_delegating_parent(storage, topic_store, router, &session, &parent, &lifetime)
+            .await?;
     }
 
     Ok(recovered_turns)
@@ -234,9 +247,11 @@ async fn incomplete_account(storage: &dyn Storage, child: &Turn) -> Result<Strin
 /// conversation's continuation with its original attendance and destinations.
 async fn resume_delegating_parent(
     storage: &dyn Storage,
+    topic_store: &dyn TopicStore,
     router: &MessageRouter,
     session: &Session,
     parent: &Turn,
+    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> Result<u64, StorageError>,
 ) -> Result<(), StorageError> {
     for child in storage.list_child_turns(parent.id).await? {
         let Some(delegate) = storage
@@ -302,8 +317,20 @@ async fn resume_delegating_parent(
         payload["parent_session_id"] = serde_json::json!(session.id);
         payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
         payload["parent_turn_id"] = serde_json::json!(parent.id);
+        let scope = match delegate.topic_id {
+            Some(id) => topic_store
+                .get(id)
+                .await?
+                .ok_or_else(|| {
+                    StorageError::QueryFailed(format!("delegation topic {id} no longer exists"))
+                })?
+                .location(),
+            None => swage_core::ScopeLocation::General,
+        };
         router
             .send_message(NewAgentMessage {
+                topic_id: delegate.topic_id,
+                lifetime_secs: lifetime(&scope, &child.agent_id)?,
                 sender_agent_id: child.agent_id,
                 recipient_agent_id: parent.agent_id.clone(),
                 kind: MessageKind::Result,
@@ -412,18 +439,9 @@ pub struct ApprovalRecoveryCounts {
     pub orphaned_cleaned: u64,
 }
 
-/// Settle every question left open when the gateway stopped.
-///
-/// Called during startup — before the server begins accepting connections.
-/// A question is waited on by its turn's gate in the gateway process, so no
-/// question outlives a restart: each pending one is marked Expired, with a
-/// reason that says whether its timer had run out during the downtime or
-/// the gateway restarted before anyone answered it, and its turn is
-/// Interrupted. Left pending, it would be offered to a person whose answer
-/// nothing is waiting for.
-///
-/// Also calls `cleanup_orphaned_approvals` to handle approvals whose turns
-/// were deleted while the gateway was offline.
+/// Expire questions whose turn or reply action stopped with the gateway,
+/// interrupt any waiting turn and clean up questions whose parent was lost.
+/// A session question remains pending across a restart until its deadline.
 ///
 /// Errors during individual approval/turn updates are logged and skipped
 /// (fail-open) — a single storage problem should not prevent the rest of
@@ -432,6 +450,8 @@ pub struct ApprovalRecoveryCounts {
 pub async fn recover_expired_approvals(
     storage: &dyn Storage,
 ) -> Result<ApprovalRecoveryCounts, StorageError> {
+    use swage_protocol::client::question::QuestionOwner;
+
     let mut counts = ApprovalRecoveryCounts::default();
 
     let pending = storage.list_all_pending().await?;
@@ -439,6 +459,24 @@ pub async fn recover_expired_approvals(
 
     for approval in pending {
         let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
+        if let QuestionOwner::Session(session_id) = approval.owner {
+            match storage
+                .refresh_session_question(session_id, approval.id)
+                .await
+            {
+                Ok(swage_storage::model::SessionQuestionResult::ExpiredNow) => {
+                    match approval.timeout_policy {
+                        ApprovalTimeoutPolicy::Reject => counts.rejected_by_timeout += 1,
+                        ApprovalTimeoutPolicy::Interrupt => counts.interrupted_by_timeout += 1,
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(approval_id = %approval.id, %error, "failed to expire a session question during startup recovery")
+                }
+            }
+            continue;
+        }
         let reason = if timed_out {
             "approval timed out during gateway downtime"
         } else {
@@ -468,25 +506,24 @@ pub async fn recover_expired_approvals(
         }
         // A reply action's question has no turn to settle: the control's
         // request ended with the gateway.
-        let Some(turn_id) = approval.owner.turn_id() else {
-            counts.unanswered_at_restart += u64::from(!timed_out);
-            continue;
-        };
-
         // Both policies result in Interrupted at startup — no live agent
         // exists to consume a rejection, so Processing would orphan the turn
         // permanently (blocking the conversation with TurnInProgress).
-        let target_state = TurnState::Interrupted;
-
-        if let Err(e) = storage.update_turn_state(turn_id, target_state).await {
+        if let QuestionOwner::Turn(turn_id) = approval.owner
+            && let Err(e) = storage
+                .update_turn_state(turn_id, TurnState::Interrupted)
+                .await
+        {
             warn!(
                 approval_id = %approval.id,
-                turn_id = %turn_id,
+                %turn_id,
                 policy = ?approval.timeout_policy,
                 error = %e,
-                "failed to set turn to Interrupted after approval timeout"
+                "failed to interrupt the turn whose question expired"
             );
-        } else if !timed_out {
+            continue;
+        }
+        if !timed_out {
             counts.unanswered_at_restart += 1;
         } else {
             match approval.timeout_policy {
@@ -852,6 +889,8 @@ mod tests {
             // child's turn, as the executor writes them.
             let delegate = storage
                 .create_agent_message(NewAgentMessage {
+                    topic_id: None,
+                    lifetime_secs: 86_400,
                     sender_agent_id: "lead".to_string(),
                     recipient_agent_id: agent.to_string(),
                     kind: MessageKind::Delegate,
@@ -908,6 +947,8 @@ mod tests {
                 // not yet claimed: the record of its fate already.
                 storage
                     .create_agent_message(NewAgentMessage {
+                        topic_id: None,
+                        lifetime_secs: 86_400,
                         sender_agent_id: "scout".to_string(),
                         recipient_agent_id: "lead".to_string(),
                         kind: MessageKind::Result,
@@ -1138,6 +1179,8 @@ mod tests {
         .unwrap();
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: parent.agent_id.clone(),
                 recipient_agent_id: agent.to_string(),
                 kind: MessageKind::Delegate,
@@ -1366,6 +1409,8 @@ mod tests {
             .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "gateway".into(),
                 recipient_agent_id: "worker".into(),
                 kind: MessageKind::Delegate,
@@ -1598,6 +1643,8 @@ mod tests {
             delegated_child(&storage, topic.id, &parent, "scout", TurnState::Completed).await;
         let delivered = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "scout".to_string(),
                 recipient_agent_id: "lead".to_string(),
                 kind: MessageKind::Result,
@@ -1900,6 +1947,8 @@ mod tests {
         .unwrap();
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "lead".to_string(),
                 recipient_agent_id: "worker".to_string(),
                 kind: MessageKind::Delegate,
@@ -1989,6 +2038,8 @@ mod tests {
             if let Some((parent_agent, _, _)) = tiers.last() {
                 storage
                     .create_agent_message(NewAgentMessage {
+                        topic_id: None,
+                        lifetime_secs: 86_400,
                         sender_agent_id: parent_agent.to_string(),
                         recipient_agent_id: agent.to_string(),
                         kind: MessageKind::Delegate,

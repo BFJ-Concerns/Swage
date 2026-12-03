@@ -8,11 +8,13 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use swage_core::extract_tool_result_metadata;
+use swage_protocol::client::question::QuestionSubject;
 use swage_python::worker_protocol::WorkerToolError;
 use swage_storage::model::NewToolCall;
 use swage_storage::store::Storage;
 use swage_tool::context::{SerializableToolContext, ToolContext};
 use swage_tool::dispatch::ToolDispatcher;
+use swage_tool::question::{AskQuestion, ToolQuestion};
 
 use crate::tool_executor::GatewayToolContext;
 use crate::websocket::ServerEvent;
@@ -28,6 +30,10 @@ pub struct NestedToolRuntime {
     /// private places (`tool::workspace::private_places`) as they do for the
     /// turn's own calls.
     app_state: Option<crate::state::AppState>,
+    /// The question gate of the `python_execute` call running the program:
+    /// a nested call that needs an answer asks through it, as the model's
+    /// own call would. Absent where nobody can be asked.
+    questions: Option<Arc<dyn AskQuestion>>,
     position_counter: AtomicI32,
 }
 
@@ -48,8 +54,15 @@ impl NestedToolRuntime {
             parent_call_id,
             base_context,
             app_state: None,
+            questions: None,
             position_counter: AtomicI32::new(0),
         }
+    }
+
+    /// Ask the nested calls' questions through the running call's gate.
+    pub fn with_questions(mut self, questions: Option<Arc<dyn AskQuestion>>) -> Self {
+        self.questions = questions;
+        self
     }
 
     /// Run the nested calls in this gateway.
@@ -128,11 +141,26 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             turn_id: Some(self.turn_id),
             ..self.base_context.clone()
         };
-        let gateway_ctx =
-            GatewayToolContext::new(&ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
-                .with_app_state(self.app_state.clone());
-        let dispatched =
-            dispatch_on_behalf(&self.dispatcher, tool_name, arguments, &gateway_ctx).await;
+        let agent_id = ctx.agent_id().to_owned();
+
+        // Nested native file tools run on the gateway through a no-strategy
+        // dispatcher. Their wire context has no attachment authority, so check
+        // the gateway's stored permissions before entering that dispatcher.
+        let gateway_ctx = self.gateway_context(&ctx);
+        let dispatched = match crate::tool::workspace::require_native_file_write_access(
+            tool_name,
+            &arguments,
+            &gateway_ctx,
+            false,
+        )
+        .await
+        {
+            Ok(()) => {
+                self.dispatch_reviewed(&ctx, tool_name, arguments, &agent_id)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // The settlement is the second half of a constitutive record
@@ -306,6 +334,214 @@ async fn dispatch_on_behalf_with(
 }
 
 impl NestedToolRuntime {
+    fn gateway_context(
+        &self,
+        ctx: &SerializableToolContext,
+    ) -> crate::tool_executor::GatewayToolContext {
+        crate::tool_executor::GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
+            .with_app_state(self.app_state.clone())
+            .with_questions(self.questions.clone())
+    }
+
+    /// Run a nested call through the turn's gates, settling each question it
+    /// raises as the model's own call would: a review the session already
+    /// answered passes, and otherwise the person is asked through the
+    /// running call; a location the session has answered for, or that its
+    /// preset allows unanswered, is reached, and otherwise asked about. A
+    /// question nobody can answer, or a refusal, ends the call.
+    async fn dispatch_reviewed(
+        &self,
+        ctx: &SerializableToolContext,
+        tool_name: &str,
+        arguments: Value,
+        agent_id: &str,
+    ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+        let mut reached = ctx.clone();
+        let mut opened: Vec<std::path::PathBuf> = Vec::new();
+        let mut reviewed = false;
+        loop {
+            let gateway_ctx = self.gateway_context(&reached);
+            let result = if reviewed {
+                self.dispatcher
+                    .dispatch_approved(tool_name, arguments.clone(), &gateway_ctx, agent_id)
+                    .await
+            } else {
+                self.dispatcher
+                    .dispatch(tool_name, arguments.clone(), &gateway_ctx, agent_id)
+                    .await
+            };
+            match result {
+                Err(swage_core::ToolError::RequiresApproval {
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                }) if !reviewed => {
+                    let subject = QuestionSubject::ToolCall {
+                        tool: tool_name.to_string(),
+                    };
+                    if !self.answered(ctx, &subject).await {
+                        (&gateway_ctx as &dyn ToolContext)
+                            .ask(ToolQuestion {
+                                subject,
+                                tool_name: tool_name.to_string(),
+                                arguments: arguments.clone(),
+                                prompt: format!(
+                                    "Approval required to execute tool: {tool_name} (nested tool call)"
+                                ),
+                                context: None,
+                                timeout_secs,
+                                timeout_policy,
+                            })
+                            .await?;
+                    }
+                    reviewed = true;
+                }
+                Err(swage_core::ToolError::RequiresLocationApproval {
+                    name,
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    // A location an answer here already opened and still refused
+                    // is not asked about again; a private place inside a granted
+                    // one is, like any other.
+                }) if !opened.iter().any(|root| {
+                    use std::path::Path;
+                    swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                        root,
+                        Path::new(&path),
+                        within_private.as_deref().map(Path::new),
+                    )
+                }) =>
+                {
+                    let refusal = swage_core::ToolError::RequiresLocationApproval {
+                        name,
+                        path: path.clone(),
+                        access,
+                        holds: holds.clone(),
+                        within_private: within_private.clone(),
+                        timeout_secs,
+                        timeout_policy: timeout_policy.clone(),
+                    };
+                    let root = self
+                        .reach_location(
+                            ctx,
+                            &gateway_ctx,
+                            tool_name,
+                            &arguments,
+                            &path,
+                            access,
+                            holds,
+                            within_private,
+                            (timeout_secs, timeout_policy),
+                        )
+                        .await?;
+                    match root {
+                        Some(root) => {
+                            opened.push(root.clone());
+                            reached.allowed_paths.push(root);
+                        }
+                        None => return Err(refusal),
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Whether an answer the session keeps covers `subject`.
+    async fn answered(&self, ctx: &SerializableToolContext, subject: &QuestionSubject) -> bool {
+        match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
+            (Some(state), Ok(session_id)) => {
+                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                    .await
+                    .cover(subject)
+            }
+            _ => false,
+        }
+    }
+
+    /// The root through which a nested call reaches `path`: an answer the
+    /// session already gave; the location itself where the preset allows
+    /// unanswered reach, recorded first; or the person's answer to the
+    /// question, asked through the running call. `None` where the preset
+    /// refuses the reach.
+    #[allow(clippy::too_many_arguments)]
+    async fn reach_location(
+        &self,
+        ctx: &SerializableToolContext,
+        gateway_ctx: &crate::tool_executor::GatewayToolContext,
+        tool_name: &str,
+        arguments: &Value,
+        path: &str,
+        access: swage_protocol::client::question::LocationAccess,
+        holds: Option<String>,
+        within_private: Option<String>,
+        (timeout_secs, timeout_policy): (Option<u64>, Option<swage_core::ApprovalTimeoutPolicy>),
+    ) -> Result<Option<std::path::PathBuf>, swage_core::ToolError> {
+        use swage_tool::session_policy::Reach;
+        if let (Some(state), Ok(session_id)) = (&self.app_state, Uuid::parse_str(ctx.session_id()))
+            && let Some(root) = crate::question::remembered_location_root(
+                state,
+                session_id,
+                std::path::Path::new(path),
+                access,
+                within_private.as_deref().map(std::path::Path::new),
+            )
+            .await
+        {
+            return Ok(Some(root));
+        }
+        let Some(policy) = self.dispatcher.call_policy() else {
+            return Ok(None);
+        };
+        let subject = QuestionSubject::Location {
+            path: path.to_string(),
+            access,
+        };
+        match policy.session.unanswered((), subject, policy.attendance) {
+            Reach::AllowAndRecord((), subject) => {
+                let recorded = crate::question::record_unanswered_reach(
+                    self.storage.as_ref(),
+                    crate::question::UnansweredReach {
+                        session_id: Uuid::parse_str(ctx.session_id()).ok(),
+                        owner: swage_protocol::client::question::QuestionOwner::Turn(self.turn_id),
+                        tool: tool_name,
+                        parent_call_id: Some(&self.parent_call_id),
+                        subject: &subject,
+                        reached: format!("{access} {path}"),
+                        policy: &policy.session,
+                    },
+                )
+                .await;
+                Ok(recorded.then(|| std::path::PathBuf::from(path)))
+            }
+            Reach::Ask(subject) => {
+                let prompt = match holds {
+                    Some(holds) => {
+                        format!("Approval required to {access} location: {path}\n\n{holds}")
+                    }
+                    None => format!("Approval required to {access} location: {path}"),
+                };
+                (gateway_ctx as &dyn ToolContext)
+                    .ask(ToolQuestion {
+                        subject,
+                        tool_name: tool_name.to_string(),
+                        arguments: arguments.clone(),
+                        prompt,
+                        context: None,
+                        timeout_secs,
+                        timeout_policy,
+                    })
+                    .await?;
+                Ok(Some(std::path::PathBuf::from(path)))
+            }
+            Reach::Granted(()) | Reach::Refuse(_) => Ok(None),
+        }
+    }
+
     /// Settle the call's row and tell the client it ended. The settlement's
     /// failure is returned, never dropped: the caller decides what a call
     /// with no recorded outcome means to the model.
@@ -535,6 +771,81 @@ mod tests {
             "{}",
             write.message
         );
+
+        // Two separately remembered writable places can both be reached by
+        // one ordinary edit. Neither is in the starting Python context.
+        let second = dir.join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("notes.txt"), "reference").unwrap();
+        for allowed in [&outside, &second] {
+            storage
+                .remember_answer(
+                    RememberedAnswer {
+                        subject: QuestionSubject::Location {
+                            path: allowed.to_string_lossy().into_owned(),
+                            access: LocationAccess::Write,
+                        },
+                        remembered_for: RememberedFor::Session { session_id },
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let changes: Vec<_> = [&outside, &second]
+            .map(|directory| {
+                json!({
+                    "path": directory.join("notes.txt"),
+                    "edits": [{"type": "replace", "old_text": "reference", "new_text": "edited"}],
+                })
+            })
+            .into();
+        runtime()
+            .dispatch_tool("file_edit", json!({ "changes": changes }))
+            .await
+            .expect("both remembered write grants reach the nested edit");
+        for directory in [&outside, &second] {
+            assert_eq!(
+                std::fs::read_to_string(directory.join("notes.txt")).unwrap(),
+                "edited"
+            );
+        }
+
+        // Opening a parent on retry still leaves a separately masked
+        // descendant to be resolved by its own answer.
+        let outside_note = dir.join("parent.txt");
+        let private_note = data_root.join("private-note.txt");
+        for path in [&outside_note, &private_note] {
+            std::fs::write(path, "reference").unwrap();
+        }
+        for allowed in [dir.as_path(), &data_root] {
+            storage
+                .remember_answer(
+                    RememberedAnswer {
+                        subject: QuestionSubject::Location {
+                            path: allowed.to_string_lossy().into_owned(),
+                            access: LocationAccess::Write,
+                        },
+                        remembered_for: RememberedFor::Session { session_id },
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let changes = [&outside_note, &private_note].map(|path| {
+            json!({
+                "path": path,
+                "edits": [{"type": "replace", "old_text": "reference", "new_text": "edited"}],
+            })
+        });
+        runtime()
+            .dispatch_tool("file_edit", json!({ "changes": changes }))
+            .await
+            .expect("the separately answered private path also reaches the nested edit");
+        for path in [&outside_note, &private_note] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "edited");
+        }
 
         // A placed worker's directory is its whole filesystem authority: its
         // program's calls reach no location the session was allowed.

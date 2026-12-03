@@ -10,7 +10,6 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -90,6 +89,8 @@ async fn delegate_and_receive_result() {
     // Send a Delegate — should be persisted with pending status.
     let delegate = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -115,6 +116,8 @@ async fn delegate_and_receive_result() {
     // Send a correlated Result back.
     let result_msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-b".into(),
             recipient_agent_id: "agent-a".into(),
             kind: MessageKind::Result,
@@ -237,6 +240,8 @@ async fn store_and_forward_delivers_on_instantiation() {
     // Send a Delegate to agent-b (not running).
     let msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -275,6 +280,8 @@ async fn notify_not_persisted_when_target_offline() {
     // Send a Notify to agent-b (not running).
     let msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Notify,
@@ -373,6 +380,8 @@ async fn hook_blocks_message_send() {
 
     let result = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -404,6 +413,8 @@ async fn delegation_to_nonexistent_agent_fails() {
     // Send a Delegate to a non-existent agent.
     let msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-nonexistent".into(),
             kind: MessageKind::Delegate,
@@ -447,6 +458,8 @@ async fn cancel_interrupts_active_delegation() {
     // Create a Delegate in the correlation chain.
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -458,6 +471,8 @@ async fn cancel_interrupts_active_delegation() {
 
     // Build a Cancel message referencing the Delegate.
     let cancel = swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
         id: Uuid::new_v4(),
         sender_agent_id: "agent-a".into(),
         recipient_agent_id: "agent-b".into(),
@@ -493,6 +508,8 @@ async fn message_expiry_transitions_to_failed() {
     // Create a Delegate message.
     let msg = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 0,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -504,12 +521,7 @@ async fn message_expiry_transitions_to_failed() {
     assert_eq!(msg.status, MessageStatus::Pending);
 
     // Expire with zero TTL — forces immediate expiry.
-    let expired = swage_agent::expiry::expire_stale_messages(
-        &(storage.clone() as Arc<dyn Storage>),
-        Duration::from_secs(0),
-    )
-    .await
-    .unwrap();
+    let expired = storage.expire_due_messages().await.unwrap();
     assert_eq!(expired, 1);
 
     let updated = storage.get_agent_message(msg.id).await.unwrap().unwrap();

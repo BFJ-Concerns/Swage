@@ -286,32 +286,57 @@ turns.
 
 ## Tool permission model
 
-### Permission bypass
+### Permission presets
 
-The top-level `dangerously_skip_permissions = true` setting bypasses this
-permission model rather than participating in its resolution rules. If it is
-enabled in either the session-resolved configuration or the gateway's startup
-configuration, the effective tool policy becomes wildcard allow with no
-denies or approval requirements. The turn also auto-approves the remaining
-tool, location, and hook gates, including prompts for out-of-workspace
-locations. The deny, allow, and approval guarantees below apply only while
-this setting is false in both configurations.
+Every session runs under one of three presets. The grants still decide which
+tools a session may call; a preset decides how those granted calls are
+reviewed and confined.
+
+- **Workspace** (the default) runs commands inside the per-turn sandbox and
+  asks before the agent reaches a location outside its workspace or opens a
+  site the browser has not been allowed, including one a page redirects
+  to or a form submits to; once allowed, the page's own request goes on. Where the sandbox is off, each call that can change something — a
+  command, Python, a file edit, a browser action — asks first.
+- **Read-only** refuses every call that would change something — file edits,
+  commands, browser actions — and any location outside the workspace or new
+  site. Calls that only read, browsing allowed sites included, still run.
+- **Unrestricted** asks nothing and runs commands without the sandbox. A
+  location or site it reaches without asking is still recorded in the audit
+  trail.
+
+A new session takes its scope's default: `permission_preset` in a topic's
+configuration over the install's, which can also be set under **Settings →
+Security**. The session keeps that preset when the default later changes.
+Switch a session from the **Preset** control in the conversation's session
+bar. A switch to unrestricted waits on a question, shown by the same card as
+every other question and to every client the conversation is open in, until
+you answer it; "don't ask again" is remembered like any other answer. Each
+switch, and each refusal, is recorded in the audit trail. After a switch, a
+browser page the session left open is held to the new preset: a site it
+opened under the old one is decided again, unless the browser's allowed
+sites or a remembered answer cover it.
+
+### Skipping questions
+
+Setting `dangerously_skip_permissions = true` in the session or gateway
+startup configuration answers every question — approvals, locations, sites
+and hooks — without asking. The grants still apply: the dispatcher keeps the
+agent's allow list, bundles and explicit denies, and a read-only session
+still refuses changes.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`), denies none, and
-requires approval for four tools: `shell`, `file_edit`, `file_write` and
-`python_execute`. In an attended session each call to one of these pauses
-until you approve or reject it. A Python program's own calls to these tools
-through the `swage` module run under the answer given for the `python_execute`
-call that runs it and do not ask again. Browser actions do not require approval by
-default. This default is defined in `ToolPermissionConfig::default()` and
-applies unless a config
-file replaces the approval list — a `require_approval` list in a global,
-topic or agent config file replaces the default list rather than adding to
-it, so `require_approval = []` turns the prompts off. An agent definition's
-permission overlay narrows grants only; an explicit `require_approval`
-field is refused before saving.
+A fresh configuration allows all tools (`allow: ["*"]`), denies none and
+requires approval for none: inside the workspace, the sandbox and the preset
+decide what runs. A `require_approval` list adds a review to a granted tool
+— an attended session pauses each call until you approve or reject it. A
+Python program's own calls through the `swage` module meet the same review:
+a call that needs one asks its own question, and where nobody can be asked
+it is refused. This
+default is defined in `ToolPermissionConfig::default()`; a `require_approval`
+list in a global, topic or agent config file replaces it rather than adding
+to it. An agent definition's permission overlay narrows grants only; an
+explicit `require_approval` field is refused before saving.
 
 ### Resolution order
 
@@ -383,7 +408,10 @@ Dispatch-bound intersection also handles approval requirements:
 After all bounds are applied, the gateway produces an
 `effective_tool_permissions_record` — a JSON object listing the effective
 allow, deny, and require_approval sets with all bundle labels expanded to
-concrete tool names. This record is attached to the delegated assembly report
+concrete tool names. The require_approval set is the tools whose calls the
+turn actually asks about under its session preset: none under unrestricted
+or with questions skipped, and every tool that can change something in a
+workspace session running without the sandbox. This record is attached to the delegated assembly report
 and emitted as part of the `ContextAssembled` event for audit and inspection.
 It is not injected into the child's model context — enforcement is handled at
 the dispatch and permission seam (`check_permission`), not via prompt text.

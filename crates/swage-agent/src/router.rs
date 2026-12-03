@@ -62,9 +62,9 @@ impl MessageRouter {
         if msg.kind == MessageKind::Notify {
             let now = chrono::Utc::now();
             return Ok(AgentMessage {
-                id: Uuid::new_v4(),
                 topic_id: msg.topic_id,
                 expires_at_ms: None,
+                id: Uuid::new_v4(),
                 sender_agent_id: msg.sender_agent_id,
                 recipient_agent_id: msg.recipient_agent_id,
                 kind: msg.kind,
@@ -175,6 +175,8 @@ mod tests {
 
     fn delegate_msg() -> NewAgentMessage {
         NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -196,6 +198,8 @@ mod tests {
         let router = make_router().await;
         let msg = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Notify,
@@ -215,6 +219,8 @@ mod tests {
         let router = make_router().await;
         let result = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-b".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,

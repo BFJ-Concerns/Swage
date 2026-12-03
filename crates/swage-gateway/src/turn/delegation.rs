@@ -43,9 +43,9 @@ struct DelegatedSelection {
 }
 
 struct ResolvedNamedChild {
-    session_id: Uuid,
     thread_id: Uuid,
     metadata: serde_json::Value,
+    session: swage_storage::Session,
 }
 
 /// Look up a child this session has delegated to under `name`, validate its
@@ -109,11 +109,12 @@ async fn resolve_named_child(
         )));
     }
     Ok(Some(ResolvedNamedChild {
-        session_id,
         thread_id,
         metadata: child_session
             .metadata
+            .clone()
             .unwrap_or_else(|| serde_json::json!({})),
+        session: child_session,
     }))
 }
 
@@ -786,17 +787,17 @@ fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChanne
     })
 }
 
-/// Signal the session an approval's turn belongs to.
+/// Signal the session where the question was asked.
 fn announce_approval_session(state: &AppState, approval_id: Uuid) {
     let state = state.clone();
     tokio::spawn(async move {
-        let session_id = async {
-            let approval = state.storage.get_approval(approval_id).await.ok()??;
-            crate::question::owner_session_id(state.storage.as_ref(), &approval.owner)
-                .await
-                .ok()?
-        }
-        .await;
+        let session_id = state
+            .storage
+            .get_approval(approval_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|approval| approval.session_id);
         match session_id {
             Some(session_id) => {
                 crate::service::announce_session_updated(&state.broadcast, session_id)
@@ -868,6 +869,27 @@ impl GatewayDelegationHandler {
     }
 }
 
+pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
+    Arc::new(move |session_id, preset, stop| {
+        let state = state.clone();
+        Box::pin(async move {
+            let admission = state.session_authority.admit(session_id, stop).await;
+            let session = state
+                .storage
+                .get_session(session_id)
+                .await?
+                .ok_or(AgentError::SessionNotFound(session_id))?;
+            if session.permission_preset != Some(preset) {
+                return Err(AgentError::InvalidConfig(
+                    "the delegated session's permission preset changed while starting its turn"
+                        .into(),
+                ));
+            }
+            Ok(Box::new(admission) as Box<dyn Send + Sync>)
+        })
+    })
+}
+
 fn delegate_message_payload(
     composition: DispatchContextComposition,
     task: &str,
@@ -911,19 +933,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         let active_workspace_attachment_id =
             sender_filesystem_authority.active_workspace_attachment_id;
         let sender_session_id = sender_filesystem_authority.session_id;
-        let depth_limit =
-            match self.depth_limit {
-                Some(limit) => limit,
-                None => load_session_config(&self.state, &topic.location(), sender_agent_id)
-                    .map_err(|error| {
-                        AgentError::InvalidConfig(format!(
-                            "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
-                        ))
-                    })?
-                    .runtime
-                    .sessions
-                    .max_delegation_depth,
-            };
+        let sender_config = load_session_config(&self.state, &topic.location(), sender_agent_id)
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let depth_limit = self
+            .depth_limit
+            .unwrap_or(sender_config.runtime.sessions.max_delegation_depth);
         let child_depth = self.depth + 1;
         let child_handler = Self {
             state: self.state.clone(),
@@ -1009,13 +1023,23 @@ impl DelegationHandler for GatewayDelegationHandler {
             None => composition,
         };
 
-        let target_resolved =
+        let (target_resolved, browser) = {
+            let _settings = self.state.config_updates.lock().await;
+            let target_resolved =
             load_session_config(&self.state, &topic.location(), target_agent_id).map_err(|error| {
                 AgentError::InvalidConfig(format!(
                     "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
                     topic.slug
                 ))
             })?;
+            let browser = self
+                .state
+                .browser_runtime
+                .for_turn(String::new(), &target_resolved.runtime.tools.browser)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            (target_resolved, browser)
+        };
         let target_resolved = match crate::service::resolve_effective_agent_definition(
             self.state.storage.as_ref(),
             target_agent_id,
@@ -1061,6 +1085,18 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
+        // A continued child runs under its own session's preset, as every
+        // session does: the one it started with, or the one it was switched
+        // to since. Its configuration and its dispatcher both follow.
+        if let Some(existing) = existing_named_child.as_ref() {
+            target_resolved.permission_preset = crate::permission_preset::settle(
+                self.state.storage.as_ref(),
+                &existing.session,
+                target_resolved.permission_preset,
+            )
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let retain_effort = fixed_selection.is_some();
         let mut selection = match fixed_selection {
             Some(selection) => selection,
@@ -1293,6 +1329,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_dispatcher_build = build_gateway_dispatcher_for_unattended_execution(
             &self.state,
             GatewayDispatcherRequest {
+                browser: Some(Arc::new(browser)),
                 config: &effective_target_resolved,
                 agent_config: &target_agent_config,
                 session_metadata: Some(&session_metadata),
@@ -1346,7 +1383,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 }
             };
             Some(DelegatedChildContinuation {
-                session_id: existing.session_id,
+                session_id: existing.session.id,
                 thread_id: existing.thread_id,
                 history,
             })
@@ -1356,6 +1393,7 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let router = Arc::new(self.state.message_router());
         let executor = DelegationExecutor {
+            admission: Some(admit_delegation(self.state.clone())),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
             storage: self.state.storage.clone(),
             provider: child_provider,
@@ -1375,7 +1413,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_agent_id.to_string(),
                 tool_root,
                 silent_ws_tx,
-                effective_tool_permissions_record(&effective_target_resolved),
+                effective_tool_permissions_record(
+                    &effective_target_resolved,
+                    &target_dispatcher.enforced_approvals(),
+                ),
                 composition.clone(),
                 target_dispatcher.offered(),
             ),
@@ -1398,6 +1439,8 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let delegate_msg = match router
             .send_message(NewAgentMessage {
+                topic_id: (!topic.is_general).then_some(topic.id),
+                lifetime_secs: sender_config.runtime.communication.message_ttl_secs,
                 sender_agent_id: sender_agent_id.to_string(),
                 recipient_agent_id: target_agent_id.to_string(),
                 kind: swage_core::MessageKind::Delegate,
@@ -1848,6 +1891,8 @@ mod settlement_tests {
             state
                 .storage
                 .create_agent_message(swage_storage::NewAgentMessage {
+                    topic_id: None,
+                    lifetime_secs: 86_400,
                     sender_agent_id: "gateway".into(),
                     recipient_agent_id: "parent".into(),
                     kind: swage_core::MessageKind::Result,

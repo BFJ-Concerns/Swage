@@ -1173,8 +1173,6 @@ pub(crate) fn refresh_tool_dispatcher(state: &AppState) {
     let dispatcher = crate::startup::build_tool_dispatcher(
         &config,
         state.storage.clone(),
-        &state.config_root,
-        &state.browser_host,
         state.plugins.tools(),
     );
     state.replace_tool_dispatcher(dispatcher);

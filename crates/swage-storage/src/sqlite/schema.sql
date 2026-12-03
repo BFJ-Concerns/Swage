@@ -93,7 +93,8 @@ CREATE TABLE sessions (
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',
     origin_source_id TEXT,
-    archived_at TEXT
+    archived_at TEXT,
+    permission_preset TEXT
 );
 
 CREATE INDEX idx_sessions_topic_id ON sessions(topic_id);
@@ -401,12 +402,15 @@ CREATE TABLE active_skills (
 
 CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
-    -- What is waiting for the answer: a model turn, or one invocation of a
-    -- plugin's control on a stored reply (QuestionOwner, client/question.rs).
-    -- Exactly one owner is set; the question goes with it.
-    turn_id         TEXT REFERENCES turns(id) ON DELETE CASCADE,
-    reply_message_id    TEXT REFERENCES messages(id) ON DELETE CASCADE,
-    reply_invocation_id TEXT,
+    -- QuestionOwner in its protocol representation. Each parent key follows
+    -- its own lifetime, including a reply that has no originating turn.
+    owner           TEXT NOT NULL CHECK (json_valid(owner)),
+    turn_id         TEXT GENERATED ALWAYS AS (json_extract(owner, '$.turn_id'))
+                    REFERENCES turns(id) ON DELETE CASCADE,
+    reply_message_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.reply_action.message_id'))
+                    REFERENCES messages(id) ON DELETE CASCADE,
+    owner_session_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.session_id'))
+                    REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
@@ -424,9 +428,17 @@ CREATE TABLE approval_requests (
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
     decided_at      TEXT,
-    CHECK ((turn_id IS NULL) <> (reply_message_id IS NULL)),
-    CHECK ((reply_message_id IS NULL) = (reply_invocation_id IS NULL))
+    CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
+    CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
 );
+
+-- Resolve the session from the owner for listings, answer scopes and audit.
+CREATE VIEW session_questions AS
+    SELECT a.*, COALESCE(a.owner_session_id, th.session_id) AS session_id
+    FROM approval_requests a
+    LEFT JOIN turns t ON t.id = a.turn_id
+    LEFT JOIN messages m ON m.id = a.reply_message_id
+    LEFT JOIN threads th ON th.id = COALESCE(t.thread_id, m.thread_id);
 
 CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
 
@@ -532,28 +544,18 @@ CREATE TRIGGER trg_approval_asked_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            COALESCE(
-                (
-                    SELECT th.session_id
-                    FROM turns t
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE t.id = NEW.turn_id
-                ),
-                (
-                    SELECT th.session_id
-                    FROM messages m
-                    INNER JOIN threads th ON th.id = m.thread_id
-                    WHERE m.id = NEW.reply_message_id
-                )
-            ),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
             'approval',
             NEW.id,
             'question_asked',
             'question asked: ' || json_extract(NEW.subject, '$.kind'),
             json_object(
-                'turn_id', NEW.turn_id,
-                'reply_message_id', NEW.reply_message_id,
-                'reply_invocation_id', NEW.reply_invocation_id,
+                'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
                 'agent_id', NEW.agent_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
@@ -562,6 +564,7 @@ CREATE TRIGGER trg_approval_asked_audit
                 'tool_arguments', json(NEW.tool_arguments),
                 'hook_name', NEW.hook_name,
                 'prompt', NEW.prompt,
+                'context', json(NEW.context),
                 'timeout_at', NEW.timeout_at,
                 'timeout_policy', NEW.timeout_policy
             ),
@@ -577,20 +580,7 @@ CREATE TRIGGER trg_approval_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            COALESCE(
-                (
-                    SELECT th.session_id
-                    FROM turns t
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE t.id = NEW.turn_id
-                ),
-                (
-                    SELECT th.session_id
-                    FROM messages m
-                    INNER JOIN threads th ON th.id = m.thread_id
-                    WHERE m.id = NEW.reply_message_id
-                )
-            ),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
             'approval',
             NEW.id,
             'state_transition',
@@ -598,9 +588,12 @@ CREATE TRIGGER trg_approval_state_audit
             json_object(
                 'from_state', OLD.state,
                 'to_state', NEW.state,
-                'turn_id', NEW.turn_id,
-                'reply_message_id', NEW.reply_message_id,
-                'reply_invocation_id', NEW.reply_invocation_id,
+                'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
@@ -619,18 +612,7 @@ CREATE TRIGGER trg_remembered_answer_audit
             COALESCE(
                 NEW.session_id,
                 (
-                    SELECT th.session_id
-                    FROM approval_requests a
-                    INNER JOIN turns t ON t.id = a.turn_id
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE a.id = NEW.approval_id
-                ),
-                (
-                    SELECT th.session_id
-                    FROM approval_requests a
-                    INNER JOIN messages m ON m.id = a.reply_message_id
-                    INNER JOIN threads th ON th.id = m.thread_id
-                    WHERE a.id = NEW.approval_id
+                    SELECT session_id FROM session_questions WHERE id = NEW.approval_id
                 )
             ),
             'remembered_answer',
@@ -646,6 +628,11 @@ CREATE TRIGGER trg_remembered_answer_audit
                 'subject', json(NEW.subject),
                 'session_id', NEW.session_id,
                 'topic_id', NEW.topic_id,
+                'remembered_for', json(CASE
+                    WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
+                    WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)
+                    ELSE json_object('scope', 'everywhere')
+                END),
                 'approval_id', NEW.approval_id
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')

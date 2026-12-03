@@ -205,6 +205,11 @@ pub fn build_router(state: AppState) -> Router {
             post(workflow::resume_run),
         )
         .route(
+            "/api/conversations/{id}/permission-preset",
+            get(handlers::conversations::get_permission_preset)
+                .put(handlers::conversations::switch_permission_preset),
+        )
+        .route(
             "/api/conversations/{id}/branches",
             get(handlers::conversations::list_conversation_branches)
                 .post(handlers::conversations::create_conversation_branch),

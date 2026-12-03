@@ -4057,6 +4057,7 @@ impl SessionStore for MockStorage {
             metadata: session.metadata,
             selected_model_id: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
+            permission_preset: None,
         };
         self.db.lock().await.sessions.insert(s.id, s.clone());
         Ok(s)
@@ -4317,6 +4318,40 @@ impl SessionStore for MockStorage {
             })?;
         session.selected_model_id = selected_model_id;
         session.updated_at = chrono::Utc::now();
+        Ok(session.clone())
+    }
+
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.permission_preset = Some(preset);
+        Ok(session.clone())
+    }
+
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.permission_preset.get_or_insert(preset);
         Ok(session.clone())
     }
 
@@ -6449,13 +6484,64 @@ impl SkillActivationStore for MockStorage {
 
 #[async_trait]
 impl ApprovalStore for MockStorage {
+    async fn decide_session_question(
+        &self,
+        _session_id: Uuid,
+        _id: Uuid,
+        _decision: swage_storage::model::SessionQuestionDecision,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        unimplemented!("session decisions require SQLite in these tests")
+    }
+
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_storage::model::SessionQuestionResult;
+
+        let mut db = self.db.lock().await;
+        let Some(question) = db.approvals.get_mut(&id).filter(|question| {
+            question.owner == QuestionOwner::Session(session_id)
+                && question.state == ApprovalState::Pending
+        }) else {
+            return Ok(SessionQuestionResult::Closed);
+        };
+        let now = chrono::Utc::now();
+        if question.timeout_at.is_some_and(|deadline| deadline <= now) {
+            question.state = ApprovalState::Expired;
+            question.decided_at = Some(now);
+            question.decision_reason = Some("question timed out".into());
+            return Ok(SessionQuestionResult::ExpiredNow);
+        }
+        Ok(SessionQuestionResult::InTime(()))
+    }
+
     async fn create_approval(
         &self,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        let session_id = match approval.owner {
+            QuestionOwner::Session(id) => Some(id),
+            QuestionOwner::Turn(id) => db
+                .turns
+                .get(&id)
+                .and_then(|turn| db.threads.get(&turn.thread_id))
+                .map(|thread| thread.session_id),
+            QuestionOwner::ReplyAction(action) => db
+                .messages
+                .iter()
+                .find(|m| m.id == action.message_id)
+                .and_then(|m| db.threads.get(&m.thread_id))
+                .map(|thread| thread.session_id),
+        };
         let approval_req = ApprovalRequest {
             id: Uuid::new_v4(),
             owner: approval.owner,
+            session_id,
             agent_id: approval.agent_id,
             subject: approval.subject,
             offered: approval.offered,
@@ -6471,11 +6557,7 @@ impl ApprovalStore for MockStorage {
             decided_at: None,
             created_at: chrono::Utc::now(),
         };
-        self.db
-            .lock()
-            .await
-            .approvals
-            .insert(approval_req.id, approval_req.clone());
+        db.approvals.insert(approval_req.id, approval_req.clone());
         Ok(approval_req)
     }
 
@@ -6570,11 +6652,7 @@ impl ApprovalStore for MockStorage {
         let expired_ids: Vec<_> = db
             .approvals
             .iter()
-            .filter(|(_, a)| {
-                a.owner
-                    .turn_id()
-                    .is_some_and(|turn_id| !db.turns.contains_key(&turn_id))
-            })
+            .filter(|(_, a)| matches!(a.owner, swage_protocol::client::question::QuestionOwner::Turn(id) if !db.turns.contains_key(&id)))
             .map(|(id, _)| *id)
             .collect();
         let count = expired_ids.len() as u64;
@@ -6633,11 +6711,13 @@ impl ApprovalStore for MockStorage {
         Ok(self.db.lock().await.remembered_answers.clone())
     }
 
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
         let mut db = self.db.lock().await;
-        let kept = db.remembered_answers.len();
-        db.remembered_answers.retain(|answer| answer.id != id);
-        Ok(db.remembered_answers.len() < kept)
+        let position = db
+            .remembered_answers
+            .iter()
+            .position(|answer| answer.id == id);
+        Ok(position.map(|index| db.remembered_answers.remove(index).answer))
     }
 }
 
@@ -7475,7 +7555,10 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         }
 
         let now = chrono::Utc::now();
+        let expires_at_ms = Some(msg.expires_at_ms(now)?);
         let record = AgentMessage {
+            topic_id: msg.topic_id,
+            expires_at_ms,
             id: Uuid::new_v4(),
             sender_agent_id: msg.sender_agent_id,
             recipient_agent_id: msg.recipient_agent_id,
@@ -7594,10 +7677,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         messages.sort_by_key(|message| message.created_at);
         Ok(messages)
     }
-    async fn expire_stale_messages(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Result<u64, StorageError> {
+    async fn expire_due_messages(&self) -> Result<u64, StorageError> {
         let now = chrono::Utc::now();
         let mut db = self.db.lock().await;
         let mut expired = 0;
@@ -7605,10 +7685,10 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
             if message.status != swage_core::MessageStatus::Pending {
                 continue;
             }
-            let Ok(age) = now.signed_duration_since(message.created_at).to_std() else {
-                continue;
-            };
-            if age > max_age {
+            if message
+                .expires_at_ms
+                .is_some_and(|deadline| deadline <= now.timestamp_millis())
+            {
                 message.status = swage_core::MessageStatus::Failed;
                 message.failure_reason = Some("delivery timeout".into());
                 message.delivered_at = None;
@@ -8033,6 +8113,9 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
     let _guard = SwageHomeGuard::isolate();
     let mut config = codex_turn_config();
     config.sandbox.enabled = true;
+    // A read-only session keeps Codex's own sandbox read-only, whatever the
+    // grants would otherwise open.
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
     assert!(!config.sandbox.allow_degraded_execution);
     let (mut state, session_id) = make_state_with_config(Vec::new(), config).await;
 
@@ -9591,6 +9674,8 @@ async fn delegated_result_delivery_failure_clears_active_turn() {
     let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "researcher".into(),
             recipient_agent_id: "gateway".into(),
             kind: swage_core::MessageKind::Result,
@@ -9696,6 +9781,76 @@ async fn session_variable_read_failure_clears_active_turn() {
     let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
     assert_eq!(turns[0].state, TurnState::Failed);
     assert_subsequent_turn_is_not_blocked(&state, session_id).await;
+}
+
+#[tokio::test]
+async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    state
+        .storage
+        .set_session_permission_preset(session_id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![]);
+    state.replace_provider(Arc::new(provider));
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "Read the workspace".to_owned(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        ),
+    )
+    .await
+    .expect("the read-only turn must settle without waiting for an answer")
+    .expect_err("the failed sandbox must block execution");
+    assert!(
+        error
+            .to_string()
+            .contains("injected dispatcher build failure")
+    );
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ServerEvent::Error { code, .. } if code == "sandbox_unavailable"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::ApprovalRequired { .. }))
+    );
+    assert!(state.storage.list_all_pending().await.unwrap().is_empty());
+    assert!(captured.lock().unwrap().is_empty());
+    assert!(
+        state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .is_some()
+    );
+
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
 }
 
 #[tokio::test]
@@ -16248,6 +16403,8 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
     } else {
         let cancel = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "gateway".to_string(),
                 recipient_agent_id: "agent-b".to_string(),
                 kind: swage_core::MessageKind::Cancel,
@@ -19198,6 +19355,8 @@ fn sandbox_config_skips_missing_trusted_workspace_paths() {
     let agent_config = AgentConfig::new("agent")
         .with_workspace(&working_directory, vec![working_directory.clone()]);
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -19458,6 +19617,8 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
     // The grant's own route: a trusted workspace at `~/.ssh` held read-only
     // reopens it read-only beside its mask, and writes nothing.
     let read_only_policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: false,
@@ -20007,6 +20168,8 @@ fn worker_placement_replaces_other_filesystem_authority() {
     let agent_config =
         AgentConfig::new("worker").with_workspace(&placement, vec![placement.clone()]);
     let mut policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -20106,6 +20269,8 @@ fn agent_workspace_uses_active_workspace_and_attachment_grants() {
     std::fs::create_dir_all(&attachment_workspace).unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -20809,6 +20974,8 @@ fn operator_guidance_reads_global_before_trusted_workspace() {
     std::fs::write(workspace.path().join("AGENTS.md"), "WORKSPACE GUIDANCE").unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), true)),
         ..Default::default()
     };
@@ -20833,6 +21000,8 @@ fn operator_guidance_ignores_untrusted_workspace() {
     std::fs::write(workspace.path().join("AGENTS.md"), "MUST NOT APPEAR").unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), false)),
         ..Default::default()
     };
@@ -20854,6 +21023,8 @@ fn operator_guidance_absent_files_contribute_nothing() {
     let workspace = tempfile::tempdir().unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(workspace.path(), true)),
         ..Default::default()
     };
@@ -20872,6 +21043,8 @@ fn operator_guidance_includes_trusted_attachments_once() {
     std::fs::write(attachment.path().join("AGENTS.md"), "ATTACHED").unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         active_workspace: Some(guidance_workspace(active.path(), true)),
         attachments: vec![
             guidance_workspace(active.path(), true),
@@ -21444,7 +21617,8 @@ async fn assembly_report_persisted_as_context_snapshot() {
     assert_eq!(
         parsed["effective_tool_permissions"],
         serde_json::to_value(crate::turn::effective_tool_permissions_record(
-            &state.active_config()
+            &state.active_config(),
+            &[]
         ))
         .unwrap(),
         "an ordinary turn's diagnostics must record what its tools may do"
@@ -22863,6 +23037,8 @@ fn approval_events_routed_to_ws_tx_not_broadcast() {
 #[test]
 fn delegation_result_renders_response_and_structured_output() {
     let message = swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
         id: Uuid::new_v4(),
         sender_agent_id: "researcher".into(),
         recipient_agent_id: "gateway".into(),
@@ -22889,6 +23065,8 @@ fn delegation_result_renders_response_and_structured_output() {
 #[test]
 fn delegation_result_renders_failure_and_unknown_shapes() {
     let base = |payload| swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
         id: Uuid::new_v4(),
         sender_agent_id: "researcher".into(),
         recipient_agent_id: "gateway".into(),
@@ -23969,8 +24147,12 @@ async fn operation_outcome_turn(
     Vec<ServerEvent>,
     Vec<CompletionRequest>,
 ) {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.permissions.require_approval.clear();
+    // Host tools run unsandboxed here; an unrestricted session runs them
+    // without asking.
+    let config = swage_config::ResolvedConfig {
+        permission_preset: swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        ..Default::default()
+    };
     Box::pin(operation_outcome_turn_with_config(
         calls,
         config,
@@ -25698,11 +25880,7 @@ async fn settlement_empty_optional_targets_are_validation_failures() {
             "an omitted optional target represented by null must reach gateway validation: {error}"
         );
     }
-    let host = crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
-        &Default::default(),
-        std::path::Path::new("/unused"),
-    ));
-    let scroll = crate::tool::browser::browser_tools(host)
+    let scroll = crate::tool::browser::browser_tools(None)
         .into_iter()
         .find(|tool| tool.name() == "browser_scroll")
         .unwrap();
@@ -26294,6 +26472,8 @@ async fn orientation_environment_includes_subdirectory_placement_with_its_write_
     let topic = storage.general_scope().await.unwrap();
     let mut session = storage.create_session(new_session(topic.id)).await.unwrap();
     let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
         attachments: vec![TrustedWorkspacePath {
             path: parent,
             is_trusted: true,
@@ -26693,6 +26873,99 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         );
         assert_eq!(snapshot["selection"]["effort"]["requested"], "low");
     }
+}
+
+/// A named child continued after its session was switched runs under the
+/// preset it was switched to: switched to read-only, its next acting call
+/// is refused, not run under the configuration's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
+    let _home = SwageHomeGuard::isolate();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+    let DelegationBoundsFixture {
+        state,
+        storage,
+        topic,
+        parent_turn,
+        ..
+    } = delegation_bounds_state(
+        vec![
+            delegation_answer(),
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "acting".into(),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({"agent_id": "b", "message": "go"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            delegation_answer(),
+        ],
+        config,
+    )
+    .await;
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let delegate = |message: &'static str| {
+        handler.handle_delegation(
+            "a",
+            message,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            message,
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+    };
+    delegate("first").await.unwrap();
+    let child = storage
+        .list_sessions_by_agent_id("a")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the named child's session");
+    assert_eq!(
+        child.permission_preset,
+        Some(swage_protocol::client::permission::PermissionPreset::Unrestricted),
+        "the child stores the preset used by its first turn"
+    );
+    storage
+        .set_session_permission_preset(
+            child.id,
+            swage_protocol::client::permission::PermissionPreset::ReadOnly,
+        )
+        .await
+        .unwrap();
+    delegate("second").await.unwrap();
+
+    let thread = storage.list_by_session(child.id).await.unwrap()[0].id;
+    let turns = storage.list_turns_by_thread(thread).await.unwrap();
+    assert_eq!(turns.len(), 2);
+    let calls = storage.list_tool_calls_by_turn(turns[1].id).await.unwrap();
+    let acting = calls
+        .iter()
+        .find(|call| call.call_id == "acting")
+        .expect("the continued child's acting call is recorded");
+    assert_eq!(acting.status.as_deref(), Some("error"), "{acting:?}");
+    assert!(
+        acting
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains("read-only")),
+        "{acting:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27702,6 +27975,8 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
     let result = |payload: serde_json::Value| async {
         storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "worker".to_string(),
                 recipient_agent_id: "lead".to_string(),
                 kind: MessageKind::Result,
@@ -27785,6 +28060,8 @@ async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
     let (sibling_thread, sibling_turn) = threads[1];
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "lead".to_string(),
             recipient_agent_id: "scout".to_string(),
             kind: MessageKind::Delegate,
@@ -27795,6 +28072,8 @@ async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
         .unwrap();
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "scout".to_string(),
             recipient_agent_id: "lead".to_string(),
             kind: MessageKind::Result,
@@ -27929,6 +28208,8 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         .unwrap();
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "lead".to_string(),
             recipient_agent_id: "scout".to_string(),
             kind: MessageKind::Delegate,
@@ -27939,6 +28220,8 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         .unwrap();
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "scout".to_string(),
             recipient_agent_id: "lead".to_string(),
             kind: MessageKind::Result,
@@ -28045,6 +28328,8 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
     let (other_session, other_thread, other_turn) = sessions[1];
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "lead".to_string(),
             recipient_agent_id: "scout".to_string(),
             kind: MessageKind::Delegate,
@@ -28055,6 +28340,8 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
         .unwrap();
     let result = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "scout".to_string(),
             recipient_agent_id: "lead".to_string(),
             kind: MessageKind::Result,

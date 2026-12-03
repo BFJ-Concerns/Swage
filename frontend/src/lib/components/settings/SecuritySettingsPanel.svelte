@@ -6,6 +6,7 @@
   import type { RequireApprovalEntry } from "../../protocol/RequireApprovalEntry";
   import type { AccessGateMode } from "../../protocol/AccessGateMode";
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
+  import type { PermissionPreset } from "../../protocol/PermissionPreset";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
@@ -18,6 +19,7 @@
   let approvalMode = $state("inherit");
   let approvals = $state<RequireApprovalEntry[]>([]);
   let access = $state("inherit");
+  let presetDefault = $state("inherit");
   let busy = $state(false);
   let loadError = $state<string | null>(null);
   let saveError = $state<string | null>(null);
@@ -27,6 +29,11 @@
     open: "Open, as the host reaches it",
     none: "None",
     proxy: "Through the recording proxy",
+  };
+  const PRESET_LABELS: Record<PermissionPreset, string> = {
+    workspace: "Workspace — asks only at the boundary, sandboxed",
+    read_only: "Read-only — reads and browses, never acts",
+    unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
   // The place, in the page's order of security requests, of the reading
@@ -58,6 +65,7 @@
       approvals = own.require_approval ?? value.effective.require_approval;
     }
     if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
+    if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
   }
   async function reload(): Promise<void> {
     const asked = securityRequestOrder();
@@ -95,6 +103,7 @@
     if (edited.has("sandbox_enabled")) overrides.sandbox_enabled = sandbox === "inherit" ? null : sandbox === "on";
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
     if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
+    if (edited.has("permission_preset")) overrides.permission_preset = presetDefault === "inherit" ? null : presetDefault as PermissionPreset;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
     try {
       const before = latestSecurityRequest();
@@ -125,10 +134,12 @@
   {#if saveError}<p role="alert">{saveError}</p>{/if}
   {#if security}
     <div aria-label="Effective security checks">
+      <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
       <p>Sandbox: {security.effective.sandbox_enabled ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
       <p>Approval prompts: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
+      {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>
     <div aria-label="Relaxed checks">
       {#each security.relaxed as entry (entry.check)}
@@ -137,6 +148,14 @@
     </div>
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy}>
+        <label>Preset new sessions start under
+          <select aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
+            <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
+            {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
+              <option {value}>{label}</option>
+            {/each}
+          </select>
+        </label>
         <label>Sandbox
           <select aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => edited.add("sandbox_enabled")}>
             <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>

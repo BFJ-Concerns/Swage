@@ -306,15 +306,76 @@ changes apply to new turns.
 
 ## Tool permission model
 
-### Permission bypass
+### Permission presets
 
-`dangerously_skip_permissions = true` is a top-level escape hatch from this
-permission model, not another layer within it. If either the session-resolved
-configuration or the gateway's startup configuration enables it,
-`build_permission_config` returns wildcard allow with no denies or approval
-requirements. The turn also pre-approves all remaining tool, location, and
-hook gates, including out-of-workspace location prompts. The resolution rules
-below apply only while this setting is false in both configurations.
+`PermissionPreset` (`swage-protocol/src/client/permission.rs`) is one of
+`workspace` (default), `read_only` or `unrestricted`. The scope default is
+`permission_preset` at the top level of the configuration, a topic's over
+the install's. A session stores its own in `sessions.permission_preset`,
+settled from the scope default the first time the session is resolved
+(`swage-gateway/src/permission_preset.rs`) and kept thereafter; the turn's
+resolved config carries the session's preset.
+
+`SessionPolicy` (`swage-tool/src/session_policy.rs`) applies it to every
+call after the grants, through the `TurnCallPolicy` attached to the main,
+plugin and nested Python dispatchers:
+
+- A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
+  `python_execute`). Read-only refuses anything but `Observe`.
+- Workspace asks per call for every `Act` and `Run` tool — anything that
+  can change state outside the conversation — when the turn is unsandboxed.
+- Unrestricted turns the sandbox off for the turn (recorded as
+  `SandboxDisabled`) and allows unanswered location reach, writing a
+  `reach_allowed_unanswered` audit event for each.
+- A browser call decides a new site through `SessionPolicy::site`
+  (`tool/browser.rs`): a host in the browser's `allow_hosts`, or one a
+  remembered answer covers, opens; otherwise an attended workspace turn asks
+  a `site` question, read-only and unattended turns refuse, and unrestricted
+  opens it and records `reach_allowed_unanswered`. The browser host holds
+  every top-level document request a page makes — the address, a redirect,
+  a form submission, a navigation on load (`browser/mod.rs`, Fetch
+  interception) — unsent until its host is configured or decided. While a
+  browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
+  held request is decided by that call as above and then goes on unchanged,
+  a POST with its body included, or fails. With no call running, an
+  undecided host is refused and reported with the next observation. A
+  decided host is kept for the page only while later calls run under the
+  same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
+  switch forgets them (`forget_sites`), so a changed preset or attendance
+  decides each site again; configured hosts and remembered answers still
+  open without asking. Each hop also meets the address checks. A remote device that runs the browser
+  itself is not consulted.
+- Read-only refuses reach beyond the workspace before the judge runs.
+- A nested Python call meets the gates a model's own call meets
+  (`tool/nested_tool_runtime.rs`): grants and the read-only refusal, then a
+  `tool_call` or `location` question of its own, raised through the turn's
+  question gate (`ToolContext::ask`). Unattended turns, and turns that skip
+  questions, have no gate, so the call is refused where it would have
+  asked.
+- The Codex harness (`codex/mod.rs`) follows the preset within the grants:
+  read-only runs its sandbox read-only and declines every command and file
+  change it asks to make; workspace writes within the workspace where a
+  write-capable tool is granted without asking; unrestricted runs it
+  without its sandbox (`danger-full-access`) under the same condition.
+
+`GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
+A switch to unrestricted without a remembered answer raises a question the
+session owns (`QuestionOwner::Session`, subject `unrestricted`, scopes
+`once`, `everywhere`) and returns `confirmation_required` with its
+`approval_id`; the read returns the same while it is open, and survives a
+restart. It is answered through `POST /api/approvals/{id}` like any other
+question: an allowing answer makes the switch (`permission_preset::decide`),
+a refusal changes nothing and is recorded by the question's own state
+change, and a switch to another preset meanwhile withdraws it. Each switch
+is recorded with entity kind `session_permission_preset`, carrying the
+confirming `approval_id`.
+
+### Skipping questions
+
+Setting `dangerously_skip_permissions = true` in the session or gateway
+startup configuration answers every question — approvals, locations, sites
+and hooks — without asking. Grants, bundles, explicit denies and the
+read-only refusal still apply.
 
 ### Resolution order
 
@@ -343,11 +404,10 @@ The file-config default (`ToolPermissionConfig::default()` in
 
 - `allow: ["*"]` — all tools permitted
 - `deny: []`
-- Four high-risk tools gated behind `require_approval`:
-  `shell`, `file_edit`, `file_write`, `python_execute`. Browser actions do not
-  require approval by default. A `require_approval` list at any configuration
-  level replaces this list (`merge.rs`), so
-  `require_approval = []` removes the prompts.
+- `require_approval: []` — nothing asks by default; the sandbox and the
+  session's preset decide what runs inside the workspace. A
+  `require_approval` list at any configuration level replaces this list
+  (`merge.rs`).
 - Default bundles: `browsing`, `browser_actions`, `scheduling`,
   `session-authoring`, `definition-authoring`, `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
@@ -397,7 +457,13 @@ preventing a shared bundle label from smuggling a wider definition):
 ### Audit record
 
 `effective_tool_permissions_record` produces a JSON object with all bundle
-labels expanded to concrete tool names:
+labels expanded to concrete tool names. Its `require_approval` is the
+dispatcher's own account (`ToolDispatcher::enforced_approvals`, shared with
+the security record's approval list): each registered tool whose call the
+turn's call policy reviews, with its timer, and each configured entry for a
+tool not registered where a call would be reviewed. A preset that asks
+nothing, skipped questions or an unattended turn leaves it empty; an
+unsandboxed workspace turn lists every acting tool:
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }
@@ -659,10 +725,13 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
+| `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
 (`handle_approval_gate`), and `unsandboxed` by `turn/sandbox_approval.rs`,
-which reads its remembered answer before it asks. Nothing raises `site`.
+which reads its remembered answer before it asks. `site` is raised by
+`browser_navigate`, `unrestricted` by a preset switch, and a running tool
+may raise `tool_call`, `location` or `site` through `ToolContext::ask`.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the

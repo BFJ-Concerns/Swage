@@ -346,14 +346,9 @@ pub async fn operator_search(
 
     if matches_kind(kind_filter, "approval") {
         for approval in state.storage.list_approvals().await? {
-            let session_id =
-                crate::question::owner_session_id(state.storage.as_ref(), &approval.owner).await?;
+            let session_id = approval.session_id;
             let topic_id = match session_id {
-                Some(session_id) => state
-                    .storage
-                    .get_session(session_id)
-                    .await?
-                    .map(|session| session.topic_id),
+                Some(id) => state.storage.get_session(id).await?.map(|s| s.topic_id),
                 None => None,
             };
             if !matches_optional_session(session_filter, session_id) {

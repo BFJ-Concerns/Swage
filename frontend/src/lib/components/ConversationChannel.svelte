@@ -12,6 +12,7 @@
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
   import MessageInput from "./MessageInput.svelte";
+  import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
   import type { ConnectionStore } from "../stores/connection";
   import type { ConversationStore } from "../stores/conversations";
@@ -158,6 +159,7 @@
     </select>
     {#if activeConversation}
       <span class="agent-label">Agent: <span aria-label="Session agent">{sessionAgentLabel}</span></span>
+      <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} />
     {/if}
     <div class="creation-controls" role="group" aria-label="New conversation">
       <button class="new-session" aria-label="New conversation" onclick={() => onNewConversation?.()}>+ New</button>
@@ -227,6 +229,7 @@
   }
 
   .session-bar {
+    position: relative;
     flex: none;
     display: flex;
     align-items: center;

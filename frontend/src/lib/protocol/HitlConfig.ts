@@ -37,4 +37,8 @@ site?: QuestionTimerConfig | null,
 /**
  * The timer for the question whether to run without the sandbox.
  */
-unsandboxed?: QuestionTimerConfig | null, };
+unsandboxed?: QuestionTimerConfig | null,
+/**
+ * The timer for switching to unrestricted.
+ */
+unrestricted?: QuestionTimerConfig | null, };

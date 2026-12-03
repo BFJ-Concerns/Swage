@@ -357,8 +357,6 @@ pub async fn save_settings(
     let tool_dispatcher = crate::startup::build_tool_dispatcher(
         &runtime_config,
         state.storage.clone(),
-        &state.config_root,
-        &state.browser_host,
         state.plugins.tools(),
     );
     // Keep observed speech failures until the voice configuration changes or a
@@ -379,6 +377,13 @@ pub async fn save_settings(
         )
         .await
     };
+    state
+        .browser_runtime
+        .apply_launch(crate::browser::BrowserConfig::from_tool_config(
+            &runtime_config.runtime.tools.browser,
+            &state.config_root,
+        ))
+        .await;
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.replace_voice_provider(voice_provider);
 

@@ -19,7 +19,6 @@ pub use tool_settings::{
     PartialPythonExecuteToolConfig, PartialSearchProviderConfig, PartialToolPermissionConfig,
     PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy, SearchBackend,
     SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
-    default_high_risk_tool_approvals,
 };
 
 use super::settings::{
@@ -548,6 +547,8 @@ runtime_settings! {
         site: Option<QuestionTimerConfig> = None,
         /// The timer for the question whether to run without the sandbox.
         unsandboxed: Option<QuestionTimerConfig> = None,
+        /// The timer for switching to unrestricted.
+        unrestricted: Option<QuestionTimerConfig> = None,
     }
 
     /// Messaging between agents: what a delegation carries and how long a

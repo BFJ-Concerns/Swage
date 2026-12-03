@@ -161,7 +161,10 @@ const KNOWN_SECTIONS: &[&str] = &[
 
 /// Top-level scalar keys (i.e. fields that live above any [section] header).
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
-const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[("dangerously_skip_permissions", "boolean")];
+const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[
+    ("dangerously_skip_permissions", "boolean"),
+    ("permission_preset", "string"),
+];
 
 /// Valid field names for each known section.
 fn known_fields_for(section: &str) -> &'static [&'static str] {

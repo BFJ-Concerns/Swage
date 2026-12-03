@@ -90,6 +90,7 @@ pub struct AppState {
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     /// The session claim held from the pending turn's creation through terminal delivery.
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
+    pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
     /// In-memory liveness evidence for workflow workers which have not yet
@@ -104,7 +105,7 @@ pub struct AppState {
     /// schema validation, execution, and leak detection for every tool call.
     pub tool_dispatcher: Arc<ToolDispatcher>,
     /// The browser process and profile outlive replaceable tool dispatchers.
-    pub(crate) browser_host: Arc<std::sync::OnceLock<Arc<crate::browser::BrowserHost>>>,
+    pub(crate) browser_runtime: Arc<crate::browser::lifecycle::BrowserRuntime>,
     /// Records the timestamp of the last significant gateway activity.
     ///
     /// Used by operator and presence surfaces to report how recently the
@@ -343,6 +344,12 @@ impl AppState {
                 }
             });
         }
+        let browser_runtime = Arc::new(crate::browser::lifecycle::BrowserRuntime::new(
+            crate::browser::BrowserConfig::from_tool_config(
+                &config.runtime.tools.browser,
+                &config_root,
+            ),
+        ));
         Self {
             #[cfg(feature = "test-fixtures")]
             test_root: None,
@@ -357,6 +364,7 @@ impl AppState {
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
+            session_authority: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
@@ -391,7 +399,7 @@ impl AppState {
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
-            browser_host: Arc::default(),
+            browser_runtime,
             codex_supervisor,
             worktree_host: Arc::new(crate::worktree::WorktreeHost::new(
                 crate::worktree::WorktreeConfig {
@@ -508,6 +516,11 @@ impl AppState {
     pub fn host_sandbox(&self) -> &crate::host_sandbox::HostSandbox {
         self.host_sandbox_finding
             .get_or_init(crate::host_sandbox::HostSandbox::probe)
+    }
+
+    #[doc(hidden)]
+    pub async fn browser_host_for_tests(&self) -> Option<Arc<crate::browser::BrowserHost>> {
+        self.browser_runtime.host().await
     }
 
     pub fn active_config(&self) -> ResolvedConfig {
