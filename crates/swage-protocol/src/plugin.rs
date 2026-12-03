@@ -11,6 +11,7 @@
 //! name and payload the plugin isolate's door takes, and is answered under
 //! the same grants.
 
+pub mod isolate;
 pub mod provider;
 
 use schemars::JsonSchema;

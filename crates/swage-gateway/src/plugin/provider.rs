@@ -1,8 +1,9 @@
 //! An installed plugin's model provider, as a configured provider entry
 //! reaches it.
 //!
-//! A `plugin` provider entry names its adapter as `<plugin>/<provider>`.
-//! The plugin's isolate translates: it reads the endpoint's model listing
+//! A `plugin` provider entry addresses a shared adapter as
+//! `providers.<function>` or a package-specific adapter as
+//! `<plugin>/<provider>`. The serving isolate translates: it reads the endpoint's model listing
 //! into the catalogue Settings offers, turns each round's request into the
 //! endpoint's body and the endpoint's answer back into ordered output.
 //! Everything else is the gateway's, as for a built-in adapter: the address
@@ -10,9 +11,9 @@
 //! system, the request is sent by [`swage_provider::TranslatedProvider`]
 //! under the turn's cancellation, and the body sent is the one recorded.
 //!
-//! The adapter is looked up at each call, so an upgrade, a reload after a
-//! termination or a change of enablement takes effect at the next round
-//! without rebuilding the provider. Enablement is read for the topic of the
+//! Each round binds the route and both translations to one serving
+//! revision. Upgrades, isolate restarts and enablement changes are read
+//! at admission to the next round. Enablement is read for the topic of the
 //! session the round serves — its own answer where it gave one, the
 //! install's otherwise — as for the plugin's tools, slots and hooks. A
 //! plugin not installed, not serving or not enabled there serves nothing
@@ -23,14 +24,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::{CompletionRequest, ProviderError};
-use swage_plugin::{PluginError, PluginRuntime, ProviderDeclaration};
+use swage_plugin::{PluginError, PluginHost, PluginRuntime, ProviderDeclaration};
 use swage_protocol::client::settings::DiscoveredModel;
 use swage_protocol::plugin::provider::ProviderReply;
-use swage_provider::EndpointTranslator;
+use swage_provider::{EndpointRound, EndpointTranslator};
 use swage_storage::store::Storage;
-use uuid::Uuid;
 
-use super::{Execution, PluginService};
+use super::{
+    Execution, PluginService,
+    function::{Function, FunctionKind},
+    invocation::PluginInvocations,
+    secrets::SecretOnlyHost,
+};
+use swage_config::model::ExperimentationConfig;
 
 tokio::task_local! {
     /// The plugin whose invocation is waiting on the completion being
@@ -49,182 +55,285 @@ pub(crate) async fn completion_for_plugin<F: std::future::Future>(
     WAITING_PLUGIN.scope(plugin.to_owned(), completion).await
 }
 
-/// The adapter a `plugin` provider entry names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A configured provider function or a package-private adapter.
 pub struct AdapterRef {
-    pub plugin: String,
-    pub provider: String,
-}
-
-impl AdapterRef {
-    /// Read `<plugin>/<provider>`; configuration validation refuses any
-    /// other form, so `None` here is an entry that did not validate.
-    pub fn parse(adapter: &str) -> Option<Self> {
-        let (plugin, provider) = adapter.split_once('/')?;
-        (!plugin.is_empty() && !provider.is_empty()).then(|| Self {
-            plugin: plugin.to_owned(),
-            provider: provider.to_owned(),
-        })
-    }
-
-    fn label(&self) -> String {
-        format!("{}/{}", self.plugin, self.provider)
-    }
-}
-
-impl PluginService {
-    /// The isolate and declaration serving `adapter` for a session in
-    /// `topic_id` (none: the install's scope), when its plugin is installed,
-    /// serving, enabled there, and declares it.
-    pub fn provider_adapter(
-        &self,
-        adapter: &AdapterRef,
-        topic_id: Option<Uuid>,
-    ) -> Option<(Arc<PluginRuntime>, ProviderDeclaration)> {
-        let Execution::Isolate(runtime) = self.execution_of(&adapter.plugin, topic_id)? else {
-            return None;
-        };
-        let declaration = self
-            .read()
-            .get(&adapter.plugin)?
-            .manifest
-            .provides
-            .providers
-            .iter()
-            .find(|declared| declared.name == adapter.provider)?
-            .clone();
-        Some((runtime, declaration))
-    }
-
-    /// The declaration of `adapter` while its plugin is installed and
-    /// declares it, whatever its enablement: the route a request would take.
-    fn provider_declaration(&self, adapter: &AdapterRef) -> Option<ProviderDeclaration> {
-        self.read()
-            .get(&adapter.plugin)?
-            .manifest
-            .provides
-            .providers
-            .iter()
-            .find(|declared| declared.name == adapter.provider)
-            .cloned()
-    }
-}
-
-/// Translates through an installed plugin's isolate.
-pub struct PluginEndpointTranslator {
-    plugins: Arc<PluginService>,
-    storage: Arc<dyn Storage>,
-    adapter: AdapterRef,
+    function: Function,
     label: String,
 }
 
-impl PluginEndpointTranslator {
-    pub fn new(
-        plugins: Arc<PluginService>,
-        storage: Arc<dyn Storage>,
-        adapter: AdapterRef,
-    ) -> Self {
-        let label = adapter.label();
-        Self {
-            plugins,
-            storage,
-            adapter,
-            label,
-        }
+impl AdapterRef {
+    pub fn parse(adapter: &str) -> Option<Self> {
+        let function = if let Some((plugin, provider)) = adapter.split_once('/') {
+            if plugin.is_empty() || provider.is_empty() || provider.contains('/') {
+                return None;
+            }
+            Function::private(FunctionKind::Provider, provider, plugin)
+        } else {
+            let provider = adapter
+                .strip_prefix("providers.")
+                .filter(|name| !name.is_empty())?;
+            Function::shared(FunctionKind::Provider, provider)
+        };
+        Some(Self {
+            function,
+            label: adapter.to_owned(),
+        })
     }
 
-    /// The isolate serving this round, enabled for the topic of the session
-    /// the round serves; a call made for no session reads the install's
-    /// answer.
-    async fn runtime(&self) -> Result<Arc<PluginRuntime>, ProviderError> {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+struct ServingAdapter {
+    storage: Arc<dyn Storage>,
+    owner: String,
+    revision: u32,
+    session_id: Option<uuid::Uuid>,
+    invocations: PluginInvocations,
+    declares_secrets: bool,
+    declaration: ProviderDeclaration,
+    runtime: Arc<PluginRuntime>,
+    label: String,
+}
+
+impl AdapterRef {
+    async fn resolve(
+        &self,
+        plugins: &PluginService,
+        storage: Arc<dyn Storage>,
+        invocations: &PluginInvocations,
+        config: &ExperimentationConfig,
+        topic_config: Option<&TopicExperimentation>,
+        attribution: Option<swage_provider::attribution::CompletionAttribution>,
+    ) -> Result<ServingAdapter, ProviderError> {
+        let unavailable = || ProviderError::InvalidConfig {
+            message: format!(
+                "The provider adapter '{}' must be installed, serving and enabled for {}",
+                self.label,
+                if attribution.is_some() {
+                    "this session's topic"
+                } else {
+                    "the installation"
+                }
+            ),
+        };
+        let session = if let Some(attribution) = attribution {
+            Some(
+                storage
+                    .get_session(attribution.session_id)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?,
+            )
+        } else {
+            None
+        };
+        let scoped_config = match (topic_config, &session) {
+            (Some(topic_config), Some(session)) => Some(topic_config.resolve(session).await?),
+            _ => None,
+        };
+        let topic_id = session.as_ref().map(|session| session.topic_id);
+        let config = scoped_config.as_ref().unwrap_or(config);
+        let binding = plugins
+            .scoped_functions(topic_id)
+            .select(
+                plugins,
+                storage.as_ref(),
+                config,
+                &self.function,
+                attribution.map(|scope| scope.session_id),
+                attribution.and_then(|scope| scope.turn_id),
+            )
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        let (runtime, declaration, declares_secrets) = binding
+            .resolve(plugins, |function, manifest, execution| {
+                let Execution::Isolate(runtime) = execution else {
+                    return None;
+                };
+                let declaration = manifest
+                    .provides
+                    .providers
+                    .iter()
+                    .find(|declaration| declaration.name == function.name)?;
+                Some((
+                    Arc::clone(runtime),
+                    declaration.clone(),
+                    !manifest.secrets.is_empty(),
+                ))
+            })
+            .ok_or_else(unavailable)?;
+
         if WAITING_PLUGIN
-            .try_with(|waiting| *waiting == self.adapter.plugin)
+            .try_with(|waiting| *waiting == binding.owner)
             .unwrap_or(false)
         {
             return Err(ProviderError::InvalidConfig {
                 message: format!(
-                    "the plugin '{}' asked for this completion, so its own adapter '{}' cannot \
-                     serve it: the plugin handles one call at a time and is still waiting on \
-                     this one",
-                    self.adapter.plugin, self.label
+                    "The plugin that asked for this completion cannot serve it through its own adapter '{}'",
+                    self.label
                 ),
             });
         }
-        let topic_id = match swage_provider::attribution::current_attribution() {
-            Some(attribution) => self
-                .storage
-                .get_session(attribution.session_id)
-                .await
-                .map_err(|error| ProviderError::InvalidConfig {
-                    message: format!(
-                        "the topic of the session this round serves could not be read, so \
-                         the plugin '{}' is not used: {error}",
-                        self.adapter.plugin
-                    ),
-                })?
-                .map(|session| session.topic_id),
-            None => None,
-        };
-        self.plugins
-            .provider_adapter(&self.adapter, topic_id)
-            .map(|(runtime, _)| runtime)
-            .ok_or_else(|| unavailable(&self.adapter))
-    }
-
-    /// A failed translation, its termination recorded where the isolate
-    /// hit a limit.
-    async fn failed(&self, step: &str, error: PluginError) -> ProviderError {
-        record_if_terminated(self.storage.as_ref(), &self.adapter, step, &error).await;
-        ProviderError::ProviderAnomaly(format!(
-            "the adapter '{}' could not {step}: {error}",
-            self.label
-        ))
-    }
-}
-
-/// Record a termination at the isolate's heap or time limit while the
-/// adapter was translating `step`, as for any other door into the plugin,
-/// attributed to the session the call serves where there is one.
-async fn record_if_terminated(
-    storage: &dyn Storage,
-    adapter: &AdapterRef,
-    step: &str,
-    error: &PluginError,
-) {
-    if let PluginError::Terminated(termination) = error {
-        super::record_termination(
+        Ok(ServingAdapter {
             storage,
-            swage_provider::attribution::current_attribution()
-                .map(|attribution| attribution.session_id),
-            &adapter.plugin,
-            &adapter.provider,
-            termination.reason(),
-            serde_json::json!({ "provider": adapter.provider, "step": step }),
-        )
-        .await;
+            owner: binding.owner,
+            revision: binding.revision,
+            session_id: attribution.map(|scope| scope.session_id),
+            invocations: invocations.clone(),
+            declares_secrets,
+            declaration,
+            runtime,
+            label: self.label.clone(),
+        })
     }
 }
 
-fn unavailable(adapter: &AdapterRef) -> ProviderError {
-    ProviderError::InvalidConfig {
-        message: format!(
-            "the plugin '{}' that serves provider '{}' is not installed, serving and enabled \
-             for this session's topic",
-            adapter.plugin, adapter.provider
-        ),
+pub(crate) struct PluginEndpointTranslator {
+    plugins: Arc<PluginService>,
+    storage: Arc<dyn Storage>,
+    adapter: AdapterRef,
+    experimentation: ExperimentationConfig,
+    topic_config: Option<TopicExperimentation>,
+    invocations: PluginInvocations,
+}
+
+struct TopicExperimentation {
+    root: std::path::PathBuf,
+    topics: Arc<dyn swage_storage::TopicStore>,
+    install: Arc<swage_config::ResolvedConfig>,
+}
+
+impl TopicExperimentation {
+    async fn resolve(
+        &self,
+        session: &swage_storage::Session,
+    ) -> Result<ExperimentationConfig, ProviderError> {
+        let unavailable = || ProviderError::InvalidConfig {
+            message: "The conversation's experimentation settings could not be read".to_owned(),
+        };
+        let topic = self
+            .topics
+            .get(session.topic_id)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        crate::turn::load_session_config_from_root(
+            &self.root,
+            self.install.as_ref().clone(),
+            &topic.location(),
+            &session.agent_id,
+        )
+        .map(|config| config.experimentation)
+        .map_err(|_| unavailable())
+    }
+}
+
+impl PluginEndpointTranslator {
+    pub(crate) fn new(
+        state: &crate::state::AppState,
+        adapter: AdapterRef,
+        config: &swage_config::ResolvedConfig,
+        resolve_topic: bool,
+    ) -> Self {
+        // The install-wide chain also serves callers that carry session
+        // attribution without building a provider from their turn config.
+        let topic_config = (resolve_topic && adapter.function.private_to.is_none()).then(|| {
+            TopicExperimentation {
+                root: state.config_root.clone(),
+                topics: Arc::clone(&state.topic_store),
+                install: Arc::new(config.clone()),
+            }
+        });
+        Self {
+            plugins: Arc::clone(&state.plugins),
+            storage: Arc::clone(&state.storage),
+            adapter,
+            experimentation: config.experimentation.clone(),
+            topic_config,
+            invocations: state.plugin_invocations.clone(),
+        }
     }
 }
 
 #[async_trait]
 impl EndpointTranslator for PluginEndpointTranslator {
     fn label(&self) -> &str {
-        &self.label
+        self.adapter.label()
     }
 
-    fn completion_path(&self) -> Option<String> {
-        self.plugins
-            .provider_declaration(&self.adapter)
-            .map(|declaration| declaration.completion_path)
+    fn completion_path_hint(&self) -> Option<String> {
+        // A shared adapter's route is known only once this round binds.
+        let owner = self.adapter.function.private_to.as_ref()?;
+        let installed = self.plugins.read();
+        let plugin = installed.get(owner)?;
+        Function::provided_by(&plugin.manifest)
+            .any(|function| function == self.adapter.function)
+            .then_some(())?;
+        plugin
+            .manifest
+            .provides
+            .providers
+            .iter()
+            .find(|declaration| declaration.name == self.adapter.function.name)
+            .map(|declaration| declaration.completion_path.clone())
+    }
+
+    async fn bind(self: Arc<Self>) -> Result<Arc<dyn EndpointRound>, ProviderError> {
+        let adapter = self
+            .adapter
+            .resolve(
+                &self.plugins,
+                Arc::clone(&self.storage),
+                &self.invocations,
+                &self.experimentation,
+                self.topic_config.as_ref(),
+                swage_provider::attribution::current_attribution(),
+            )
+            .await?;
+        Ok(Arc::new(adapter))
+    }
+}
+
+impl ServingAdapter {
+    fn host(&self) -> Result<Option<Arc<dyn PluginHost>>, ProviderError> {
+        if !self.declares_secrets {
+            return Ok(None);
+        }
+        let lifetime = self
+            .invocations
+            .begin(&self.owner, self.revision, self.session_id)
+            .map_err(|error| ProviderError::ProviderAnomaly(error.message))?;
+        Ok(Some(Arc::new(SecretOnlyHost {
+            storage: self.storage.clone(),
+            lifetime,
+        })))
+    }
+
+    async fn failed(&self, step: &str, error: PluginError) -> ProviderError {
+        if let PluginError::Terminated(termination) = &error {
+            super::record_termination(
+                self.storage.as_ref(),
+                swage_provider::attribution::current_attribution()
+                    .map(|attribution| attribution.session_id),
+                &self.owner,
+                &self.declaration.name,
+                termination.reason(),
+                serde_json::json!({ "provider": self.declaration.name, "step": step }),
+            )
+            .await;
+        }
+        tracing::warn!(plugin = %self.owner, %error, step, "provider adapter failed");
+        ProviderError::ProviderAnomaly(format!("The adapter '{}' could not {step}", self.label))
+    }
+}
+
+#[async_trait]
+impl EndpointRound for ServingAdapter {
+    fn completion_path(&self) -> &str {
+        &self.declaration.completion_path
     }
 
     async fn prepare(
@@ -233,9 +342,8 @@ impl EndpointTranslator for PluginEndpointTranslator {
         request: &CompletionRequest,
     ) -> Result<Value, ProviderError> {
         match self
-            .runtime()
-            .await?
-            .provider_request(&self.adapter.provider, default_model, request)
+            .runtime
+            .provider_request(&self.declaration.name, default_model, request, self.host()?)
             .await
         {
             Ok(body) => Ok(body),
@@ -245,9 +353,8 @@ impl EndpointTranslator for PluginEndpointTranslator {
 
     async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError> {
         match self
-            .runtime()
-            .await?
-            .provider_reply(&self.adapter.provider, answer)
+            .runtime
+            .provider_reply(&self.declaration.name, answer, self.host()?)
             .await
         {
             Ok(reply) => Ok(reply),
@@ -260,19 +367,26 @@ impl EndpointTranslator for PluginEndpointTranslator {
 /// the declared listing route under `base_url`, with the provider's
 /// credential where it has one, and hand the document to the isolate.
 pub async fn discover_models(
-    plugins: &PluginService,
-    storage: &dyn Storage,
+    state: &crate::state::AppState,
     adapter: &AdapterRef,
+    experimentation: &ExperimentationConfig,
     base_url: &str,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>, ProviderError> {
-    let (runtime, declaration) = plugins
-        .provider_adapter(adapter, None)
-        .ok_or_else(|| unavailable(adapter))?;
+    let serving = adapter
+        .resolve(
+            &state.plugins,
+            state.storage.clone(),
+            &state.plugin_invocations,
+            experimentation,
+            None,
+            None,
+        )
+        .await?;
     let url = format!(
         "{}/{}",
         base_url.trim_end_matches('/'),
-        declaration.models_path
+        serving.declaration.models_path
     );
     let mut get = reqwest::Client::new()
         .get(&url)
@@ -294,15 +408,13 @@ pub async fn discover_models(
     let listing: Value = response.json().await.map_err(|error| {
         ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
     })?;
-    match runtime.provider_models(&adapter.provider, &listing).await {
+    match serving
+        .runtime
+        .provider_models(&serving.declaration.name, &listing, serving.host()?)
+        .await
+    {
         Ok(models) => Ok(models),
-        Err(error) => {
-            record_if_terminated(storage, adapter, "read the model listing", &error).await;
-            Err(ProviderError::InvalidResponse(format!(
-                "the adapter '{}' could not read the model listing: {error}",
-                adapter.label()
-            )))
-        }
+        Err(error) => Err(serving.failed("read the model listing", error).await),
     }
 }
 

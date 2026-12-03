@@ -168,13 +168,63 @@ pub enum HookMode {
     Veto,
 }
 
-/// A plugin's hook attached at a point.
+impl HookMode {
+    /// Whether a manifest declaration covers all actions allowed by this attachment.
+    pub fn accepts_declaration(self, declared: &str) -> bool {
+        match declared {
+            "observe" => self == Self::Observe,
+            "rewrite" => matches!(self, Self::Observe | Self::Rewrite),
+            "veto" => true,
+            _ => false,
+        }
+    }
+}
+
+/// One position in the ordered hook chain at a point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct HookAttachment {
     pub point: HookPoint,
+    /// The package to run for a direct attachment, or the default for a shared function.
     pub plugin: String,
+    /// The most the selected hook may do at this position.
     pub mode: HookMode,
+    /// A function name unique at this point, matching `[a-z][a-z0-9_]*`.
+    /// Omit it to attach the named plugin directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+}
+
+impl HookAttachment {
+    /// The location both the default package and its alternatives declare in
+    /// `variant_of`. Each provides a hook at this point whose declared mode
+    /// covers the attachment's mode.
+    ///
+    /// For example, a graph can attach these two hooks in order:
+    ///
+    /// ```json
+    /// [
+    ///   {"point":"message_inbound","mode":"rewrite","function":"trim","plugin":"trim-basic"},
+    ///   {"point":"message_inbound","mode":"observe","plugin":"message-counter"}
+    /// ]
+    /// ```
+    ///
+    /// Both `trim-basic` and `trim-unicode` declare
+    /// `variant_of = "hooks.message_inbound.trim"` and provide a
+    /// `message_inbound` hook in rewrite or veto mode. One runs in rewrite
+    /// mode. The counter sees the message it leaves.
+    ///
+    /// A fresh draw chooses among serving packages enabled for the topic.
+    /// With experimentation off globally or at this location, it uses
+    /// `plugin` as the default. A session keeps its recorded choice across
+    /// turns. If the selected package is disabled for the topic, skip this
+    /// attachment, record the skip and pass the event to the next hook.
+    /// Enabling the package again resumes the recorded choice.
+    pub fn variant_location(&self) -> Option<String> {
+        self.function
+            .as_ref()
+            .map(|name| format!("hooks.{}.{name}", self.point.as_str()))
+    }
 }
 
 /// A sub-path that runs beside the live path from one of its steps — a

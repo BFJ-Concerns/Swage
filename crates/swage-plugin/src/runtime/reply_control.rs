@@ -2,20 +2,10 @@
 
 use std::sync::Arc;
 
-use serde::Serialize;
 use swage_protocol::client::plugin::{PluginReplyControl, ReplyControlResult};
-use uuid::Uuid;
+pub use swage_protocol::plugin::isolate::ReplyControlInput;
 
 use super::{InvocationContext, InvocationKind, PluginError, PluginHost, PluginRuntime};
-
-/// Input assembled by the gateway for the enabled revision. Only `text`
-/// comes from the submitted form. Settings belong to the serving plugin.
-#[derive(Debug, Serialize)]
-pub struct ReplyControlInput {
-    pub message_id: Uuid,
-    pub content: String,
-    pub text: Option<String>,
-}
 
 impl PluginRuntime {
     /// The gateway supplies the control from the active manifest and the
@@ -38,7 +28,8 @@ impl PluginRuntime {
                 InvocationKind::ReplyControl,
                 &control.name,
                 input,
-                Some((context, host)),
+                Some(context),
+                Some(host),
             )
             .await?;
         serde_json::from_value(result).map_err(|error| {

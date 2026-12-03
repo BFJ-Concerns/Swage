@@ -24,7 +24,10 @@ const response: TurnGraphResponse = {
       revision: 1,
       graph: {
         steps: [shipped.steps[0], { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } }],
-        hooks: [{ point: "tool_call", plugin: "guard", mode: "veto" }],
+        hooks: [
+          { point: "tool_call", plugin: "guard", mode: "veto" },
+          { point: "message_inbound", function: "normalise", plugin: "basic-normaliser", mode: "rewrite" },
+        ],
         branches: [{ id: "trial", from: "succession", steps: [{ id: "trial-succession", slot: "succession", filler: { kind: "builtin" } }] }],
       },
       activation: "active",
@@ -63,7 +66,7 @@ describe("TurnGraphPanel", () => {
         return jsonResponse({
           from: 0, to: 1, steps_added: [], steps_removed: [], steps_reordered: [],
           steps_refilled: [{ id: "succession", before: { kind: "builtin" }, after: { kind: "plugin", name: "summariser" } }],
-          hooks_attached: [{ point: "tool_call", plugin: "guard", mode: "veto" }], hooks_detached: [], hooks_reordered: false,
+          hooks_attached: response.revisions[1].graph.hooks, hooks_detached: [], hooks_reordered: false,
           branches_added: [{ id: "trial", from: "succession", steps: [] }], branches_removed: [],
         });
       }
@@ -83,11 +86,13 @@ describe("TurnGraphPanel", () => {
     expect(list.textContent).toContain("Failed: step 'succession' is used twice");
     await vi.waitFor(() => expect(list.textContent).toContain("succession: the kernel's own → plugin summariser"));
     expect(list.textContent).toContain("hook guard at tool_call (veto)");
+    expect(list.textContent).toContain("hook normalise (default basic-normaliser) at message_inbound (rewrite)");
     expect(list.textContent).toContain("branch trial from succession");
 
     const detail = document.querySelector('[aria-label="Revision 1 details"]')!;
     expect(detail.textContent).toContain("succession: plugin summariser");
     expect(detail.textContent).toContain("guard at tool_call — veto");
+    expect(detail.textContent).toContain("normalise (default basic-normaliser) at message_inbound — rewrite");
     expect(detail.textContent).toContain("a shadow, recorded and never served");
     expect(detail.querySelector("button.btn")).toBeNull();
 

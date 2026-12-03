@@ -430,7 +430,6 @@ pub async fn save_settings(
         state.storage.clone(),
         &state.config_root,
         &state.browser_host,
-        state.plugins.tools(),
     );
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
@@ -539,7 +538,7 @@ pub async fn discover_models(
                 .and_then(crate::plugin::provider::AdapterRef::parse)
                 .ok_or_else(|| {
                     ApiError::validation(
-                        "a plugin provider names its adapter as '<plugin>/<provider>'".to_owned(),
+                        "a plugin provider names its adapter as 'providers.<function>' or '<plugin>/<provider>'".to_owned(),
                     )
                 })?;
             let base_url = provider
@@ -568,9 +567,9 @@ pub async fn discover_models(
             .await
             .map_err(ApiError::validation)?;
             crate::plugin::provider::discover_models(
-                &state.plugins,
-                state.storage.as_ref(),
+                state,
                 &adapter,
+                &state.active_config().experimentation,
                 base_url,
                 api_key.as_deref(),
             )

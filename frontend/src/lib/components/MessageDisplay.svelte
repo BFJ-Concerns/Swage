@@ -241,17 +241,16 @@
   // listed the replies show none, and the reason goes to the console.
   let replyControls = $state<AvailableReplyControl[]>([]);
   let replyControlsGeneration = 0;
-  const conversationTopic = $derived(store?.activeConversation?.topic_id ?? null);
   const conversationInView = $derived(store?.activeConversation?.id ?? null);
 
   $effect(() => {
     const generation = ++replyControlsGeneration;
-    const topic = conversationTopic;
-    if (conversationInView === null) {
-      replyControls = [];
-      return;
-    }
-    void listReplyControls(topic)
+    const conversation = conversationInView;
+    // A moved conversation can retain its ID and have different offers.
+    void store?.activeConversation?.topic_id;
+    replyControls = [];
+    if (conversation === null) return;
+    void listReplyControls(conversation)
       .then((controls) => {
         if (generation === replyControlsGeneration) replyControls = controls;
       })

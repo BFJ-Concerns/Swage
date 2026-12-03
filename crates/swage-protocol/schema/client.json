@@ -2567,12 +2567,21 @@
       "type": "object"
     },
     "HookAttachment": {
-      "description": "A plugin's hook attached at a point.",
+      "description": "One position in the ordered hook chain at a point.",
       "properties": {
+        "function": {
+          "description": "A function name unique at this point, matching `[a-z][a-z0-9_]*`.\nOmit it to attach the named plugin directly.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "mode": {
-          "$ref": "#/$defs/HookMode"
+          "$ref": "#/$defs/HookMode",
+          "description": "The most the selected hook may do at this position."
         },
         "plugin": {
+          "description": "The package to run for a direct attachment, or the default for a shared function.",
           "type": "string"
         },
         "point": {
@@ -2638,6 +2647,25 @@
       },
       "required": [
         "source_path"
+      ],
+      "type": "object"
+    },
+    "InvokeOfferedReplyControlRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "binding"
       ],
       "type": "object"
     },
@@ -3558,6 +3586,27 @@
       ],
       "type": "object"
     },
+    "OfferedReplyControl": {
+      "description": "A reply control offered to a conversation, with an opaque binding to its serving revision.",
+      "properties": {
+        "binding": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "control": {
+          "$ref": "#/$defs/PluginReplyControl"
+        },
+        "function": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "function",
+        "binding",
+        "control"
+      ],
+      "type": "object"
+    },
     "OrientationCardResult": {
       "properties": {
         "authored_by": {
@@ -3863,13 +3912,21 @@
       "type": "object"
     },
     "PluginSecret": {
-      "description": "A secret a plugin declares it holds.",
+      "description": "A declared secret as shown for the listed revision. Settings selects a\nheld secret by its ID from the governed secret inventory.",
       "properties": {
         "description": {
           "type": "string"
         },
         "name": {
           "type": "string"
+        },
+        "secret_id": {
+          "description": "The held secret granted to this declaration, if bound.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4083,7 +4140,7 @@
           "type": "array"
         },
         "variant_of": {
-          "description": "The function this plugin is a variant of, when it declares one — a\nslot's, as `slot.<slot>`, makes it a candidate at that step's draw.",
+          "description": "The function this plugin is a variant of, when it declares one — a\nslot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as\n`providers.<name>`, or a reply control's as `reply_controls.<name>`.",
           "type": [
             "string",
             "null"
@@ -4539,7 +4596,7 @@
       "properties": {
         "adapter": {
           "default": null,
-          "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+          "description": "A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.",
           "type": [
             "string",
             "null"
@@ -5369,6 +5426,20 @@
       ],
       "type": "object"
     },
+    "ReplyControlOffers": {
+      "properties": {
+        "controls": {
+          "items": {
+            "$ref": "#/$defs/OfferedReplyControl"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "controls"
+      ],
+      "type": "object"
+    },
     "ReplyControlResult": {
       "additionalProperties": false,
       "description": "Plain-text feedback from the control's handler after its action finishes.",
@@ -5565,7 +5636,7 @@
       "properties": {
         "adapter": {
           "default": null,
-          "description": "For a `plugin` provider, the adapter as `<plugin>/<provider>`.",
+          "description": "A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.",
           "type": [
             "string",
             "null"
@@ -7721,6 +7792,62 @@
         "max_delegation_depth"
       ],
       "type": "object"
+    },
+    "SetPluginSecretBinding": {
+      "description": "Change one declaration on the revision shown in Settings. A grant can\nselect an active global secret or one scoped to this plugin. Each change\nand its audit record commit together. A new revision starts unbound.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "grant",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "secret_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "revision",
+            "name",
+            "secret_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "revision",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SettingsResponse": {
       "properties": {
@@ -12851,6 +12978,9 @@
     "install_plugin_request": {
       "$ref": "#/$defs/InstallPluginRequest"
     },
+    "invoke_offered_reply_control": {
+      "$ref": "#/$defs/InvokeOfferedReplyControlRequest"
+    },
     "invoke_reply_control": {
       "$ref": "#/$defs/InvokeReplyControlRequest"
     },
@@ -12953,6 +13083,9 @@
     "rename_surface_request": {
       "$ref": "#/$defs/RenameSurfaceRequest"
     },
+    "reply_control_offers": {
+      "$ref": "#/$defs/ReplyControlOffers"
+    },
     "reply_control_result": {
       "$ref": "#/$defs/ReplyControlResult"
     },
@@ -12994,6 +13127,9 @@
     },
     "server_event": {
       "$ref": "#/$defs/ServerEvent"
+    },
+    "set_plugin_secret_binding": {
+      "$ref": "#/$defs/SetPluginSecretBinding"
     },
     "settings": {
       "$ref": "#/$defs/SettingsResponse"
@@ -13200,7 +13336,10 @@
     "plugin_list",
     "install_plugin_request",
     "plugin_enablement_request",
+    "set_plugin_secret_binding",
     "plugin_settings_section_values",
+    "reply_control_offers",
+    "invoke_offered_reply_control",
     "invoke_reply_control",
     "reply_control_result",
     "turn_graph",

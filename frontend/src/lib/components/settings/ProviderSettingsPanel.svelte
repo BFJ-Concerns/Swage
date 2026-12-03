@@ -79,10 +79,19 @@
 
   async function loadAdapters(): Promise<void> {
     try {
-      adapters = (await listPlugins()).flatMap((plugin) => (plugin.provides.providers ?? []).map((provider) => ({
-        value: `${plugin.name}/${provider}`,
-        label: `${provider} — ${plugin.name}`,
-      })));
+      const choices = new Map<string, ProviderAdapterChoice>();
+      for (const plugin of await listPlugins()) {
+        for (const provider of plugin.provides.providers ?? []) {
+          const location = `providers.${provider}`;
+          const shared = plugin.variant_of === location;
+          const value = shared ? location : `${plugin.name}/${provider}`;
+          choices.set(value, {
+            value,
+            label: shared ? provider : `${provider} — ${plugin.name}`,
+          });
+        }
+      }
+      adapters = [...choices.values()];
     } catch {
       // Without the plugin list there is nothing to choose; a configured
       // plugin provider still shows the adapter it names.

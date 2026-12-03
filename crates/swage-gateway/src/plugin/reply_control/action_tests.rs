@@ -297,12 +297,24 @@ const PERSISTENT_MANIFEST: &str = r#"
     [[provides.reply_controls]]
     name = "summarise"
     label = "Summarise"
+
+    [[provides.reply_controls]]
+    name = "second_summary"
+    label = "Summarise again"
 "#;
 
 const PERSISTENT_SCRIPT: &str = r#"
     swage.provide.replyControl("summarise", async ({ content }) => {
       const reply = await swage.complete({ messages: [{ role: "user", content }] });
       return { message: reply.content };
+    });
+    swage.provide.replyControl("second_summary", async ({ content }) => {
+      try {
+        await swage.complete({ messages: [{ role: "user", content }] });
+      } catch (error) {
+        return { message: error.name };
+      }
+      return { message: "second finished" };
     });
     swage.provide.replyControl("write_then_read", async ({ content }) => {
       let wrote = "no";
@@ -488,6 +500,118 @@ async fn a_failed_reply_completion_is_recorded_with_its_action() {
     let completion = recorded_completion(&fixture, "failed").await;
     assert_eq!(completion["outcome"], "failed");
     assert_eq!(completion["error"]["kind"], "ProviderError");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_reply_completions_name_the_control_and_the_action() {
+    use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture
+        .state
+        .replace_provider(Arc::new(OpenAiProvider::from_config(
+            ProviderConfig::keyless(
+                "model",
+                format!("http://{}/v1", endpoint.local_addr().unwrap()),
+            ),
+        )));
+    let first = tokio::spawn({
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
+        async move { invoke(&state, call).await }
+    });
+    let (connection, _) = timeout(Duration::from_secs(5), endpoint.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::spawn({
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "second_summary", 1, None);
+        async move { invoke(&state, call).await }
+    });
+    let (first_start, second_start, attempt) = timeout(Duration::from_secs(5), async {
+        loop {
+            let events = fixture
+                .storage
+                .list_audit_events_by_session(fixture.session_id)
+                .await
+                .unwrap();
+            let started = |control: &str| {
+                events.iter().find(|event| {
+                    event.event_kind == "plugin_reply_control_started"
+                        && event.metadata["control"] == control
+                })
+            };
+            if let (Some(first), Some(second)) = (started("summarise"), started("second_summary")) {
+                let attempt = events
+                    .iter()
+                    .find(|event| event.event_kind == "plugin_completion_started");
+                break (
+                    first.metadata.clone(),
+                    second.metadata.clone(),
+                    attempt.map(|event| event.metadata.clone()),
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The running completion uses the captured provider. The queued control
+    // will catch a failure from the replacement when the isolate reaches it.
+    fixture.state.replace_provider(Arc::new(
+        crate::turn::tests::MockProvider::with_failing_completions(Vec::new()),
+    ));
+    use tokio::io::AsyncWriteExt;
+    let mut connection = connection;
+    connection
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    drop(connection);
+    assert!(
+        timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let fallback = timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fallback.message, "ProviderError");
+
+    let attempt = attempt.expect("an in-flight completion has an account");
+    assert_eq!(attempt["function"], "summarise");
+    assert_eq!(attempt["invocation_id"], first_start["invocation_id"]);
+    let events = fixture
+        .storage
+        .list_audit_events_by_session(fixture.session_id)
+        .await
+        .unwrap();
+    for start in [first_start, second_start] {
+        let settled = events
+            .iter()
+            .find(|event| {
+                event.event_kind == "plugin_completion"
+                    && event.metadata["invocation_id"] == start["invocation_id"]
+            })
+            .expect("the completion is recorded against its action");
+        assert_eq!(settled.metadata["function"], start["control"]);
+        assert_eq!(settled.metadata["function_kind"], "reply_control");
+        assert_eq!(settled.metadata["outcome"], "failed");
+        if start["control"] == "summarise" {
+            assert_eq!(settled.metadata["call_id"], attempt["call_id"]);
+        }
+    }
 }
 
 /// The action and its account outlive the request that started it: with
@@ -817,9 +941,10 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         fixture
             .state
             .plugin_invocations
-            .begin("reply-notes", Some(fixture.session_id))
+            .begin("reply-notes", 1, Some(fixture.session_id))
             .unwrap(),
         &reply,
+        "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
     ));
@@ -995,6 +1120,11 @@ async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        question.prompt.starts_with("Write then read — "),
+        "{}",
+        question.prompt
+    );
     assert!(
         question.timeout_at.is_none(),
         "the question waits until answered"

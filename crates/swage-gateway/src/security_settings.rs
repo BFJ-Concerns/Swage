@@ -503,7 +503,9 @@ fn available_tools(state: &AppState) -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
+    tools.extend(state.plugins.serving_tool_names());
     tools.sort();
+    tools.dedup();
     tools
 }
 
