@@ -59,6 +59,7 @@ fn worker_placement_directory(placement: &ResolvedWorkerPlacement) -> ResolvedWo
         can_write: placement.can_write,
         authority_path: placement.authority_path.clone().into(),
         authority_context_id: placement.authority_context_id,
+        workspace_grant: None,
     }
 }
 

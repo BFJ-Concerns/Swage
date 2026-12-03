@@ -225,6 +225,7 @@ pub(crate) async fn create_channel_link_with_code(
             active_workspace_attachment_id: None,
         })
         .await?;
+    crate::permission_preset::bind_new_topic_session(state, &session, &topic).await?;
     state
         .storage
         .create(NewThread {

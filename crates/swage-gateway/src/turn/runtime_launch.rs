@@ -245,6 +245,9 @@ pub(super) async fn launch_turn_runtime(
             )))
             .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
             .context_transfer_config(config.runtime.communication.context_transfer.clone());
+        if let Some(journal) = crate::question::journal(state) {
+            agent_builder = agent_builder.approval_journal(journal);
+        }
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);
         }

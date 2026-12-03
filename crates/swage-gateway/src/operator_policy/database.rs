@@ -21,6 +21,13 @@ use uuid::Uuid;
 
 use super::OperatorPolicyStore;
 
+mod directories;
+mod issued_questions;
+
+pub(crate) use issued_questions::IssuedQuestions;
+
+pub(crate) use directories::{ChangeWorkspaceGrant, NewWorkspaceGrant};
+
 pub(crate) struct AuthorityDatabase {
     connection: Mutex<Connection>,
 }
@@ -68,6 +75,7 @@ impl AuthorityDatabase {
                  id TEXT PRIMARY KEY,
                  session TEXT NOT NULL REFERENCES session_authority(session),
                  open INTEGER NOT NULL CHECK (open IN (0, 1)),
+                 place TEXT NOT NULL,
                  record TEXT NOT NULL
              ) STRICT;
              CREATE UNIQUE INDEX IF NOT EXISTS one_preset_confirmation
@@ -79,6 +87,8 @@ impl AuthorityDatabase {
                  created TEXT NOT NULL
              ) STRICT;",
         ))?;
+        sqlite(connection.execute_batch(directories::WORKSPACE_SCHEMA))?;
+        sqlite(connection.execute_batch(issued_questions::SCHEMA))?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -99,6 +109,15 @@ impl AuthorityDatabase {
         session: &Session,
         default: PermissionPreset,
     ) -> io::Result<PermissionPreset> {
+        self.initialise_placed(session, default, None)
+    }
+
+    pub(crate) fn initialise_placed(
+        &self,
+        session: &Session,
+        default: PermissionPreset,
+        placement: Option<&crate::turn::ResolvedWorkerDirectory>,
+    ) -> io::Result<PermissionPreset> {
         let mut connection = self.connection()?;
         let transaction =
             sqlite(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -113,6 +132,7 @@ impl AuthorityDatabase {
             ],
         ))?;
         let preset = bound_preset(&transaction, session)?.ok_or_else(unbound)?;
+        directories::initialise_directory(&transaction, session, placement)?;
         sqlite(transaction.commit())?;
         Ok(preset)
     }
@@ -177,11 +197,17 @@ impl AuthorityDatabase {
     pub(crate) fn create_confirmation(
         &self,
         session: &Session,
+        place: QuestionPlace,
         request: NewApprovalRequest,
     ) -> io::Result<ApprovalRequest> {
         if request.owner != QuestionOwner::Session(session.id)
             || request.subject != QuestionSubject::Unrestricted
             || request.agent_id != session.agent_id
+            || place.session_id != session.id
+            || place
+                .topic_id
+                .is_some_and(|topic| topic != session.topic_id)
+            || request.offered != request.subject.offered_scopes(&place)
         {
             return Err(unbound());
         }
@@ -194,30 +220,14 @@ impl AuthorityDatabase {
         {
             return Ok(existing);
         }
-        let question = ApprovalRequest {
-            id: Uuid::new_v4(),
-            owner: request.owner,
-            session_id: Some(session.id),
-            agent_id: request.agent_id,
-            subject: request.subject,
-            offered: request.offered,
-            tool_name: request.tool_name,
-            tool_arguments: request.tool_arguments,
-            hook_name: request.hook_name,
-            prompt: request.prompt,
-            context: request.context,
-            state: ApprovalState::Pending,
-            timeout_at: request.timeout_at,
-            timeout_policy: request.timeout_policy,
-            decision_reason: None,
-            created_at: Utc::now(),
-            decided_at: None,
-        };
+        let question = issued_request(session.id, request);
         sqlite(transaction.execute(
-            "INSERT INTO preset_confirmations(id, session, open, record) VALUES (?1, ?2, 1, ?3)",
+            "INSERT INTO preset_confirmations(id, session, open, place, record)
+             VALUES (?1, ?2, 1, ?3, ?4)",
             params![
                 question.id.to_string(),
                 session.id.to_string(),
+                encode(&place)?,
                 encode(&question)?
             ],
         ))?;
@@ -230,7 +240,6 @@ impl AuthorityDatabase {
     pub(crate) fn decide_confirmation(
         &self,
         session: &Session,
-        place: &QuestionPlace,
         id: Uuid,
         allowed: Option<AnswerScope>,
         reason: Option<String>,
@@ -250,17 +259,18 @@ impl AuthorityDatabase {
             return Ok(SessionQuestionResult::ExpiredNow);
         }
         if let Some(scope) = allowed {
-            if !question.offered.contains(&scope)
-                || place.session_id != session.id
-                || place
-                    .topic_id
-                    .is_some_and(|topic| topic != session.topic_id)
-            {
+            if !question.offered.contains(&scope) {
                 return Err(unbound());
             }
             if !scope.is_once() {
-                let answer = RememberedAnswer::given(question.subject.clone(), scope, place)
-                    .ok_or_else(unbound)?;
+                let place: String = sqlite(transaction.query_row(
+                    "SELECT place FROM preset_confirmations WHERE id = ?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                ))?;
+                let answer =
+                    RememberedAnswer::given(question.subject.clone(), scope, &decode(&place)?)
+                        .ok_or_else(unbound)?;
                 write_answer(&transaction, &answer, Some(id))?;
             }
             write_preset(&transaction, session.id, PermissionPreset::Unrestricted)?;
@@ -271,14 +281,6 @@ impl AuthorityDatabase {
         write_confirmation(&transaction, &question)?;
         sqlite(transaction.commit())?;
         Ok(SessionQuestionResult::InTime(()))
-    }
-
-    pub(crate) fn remember(
-        &self,
-        answer: &RememberedAnswer,
-        approval: Option<Uuid>,
-    ) -> io::Result<()> {
-        write_answer(&*self.connection()?, answer, approval)
     }
 
     pub(crate) fn answers(&self) -> io::Result<Vec<StoredRememberedAnswer>> {
@@ -306,6 +308,28 @@ impl AuthorityDatabase {
                 .optional(),
         )?;
         answer.map(|answer| decode(&answer)).transpose()
+    }
+}
+
+fn issued_request(session: Uuid, request: NewApprovalRequest) -> ApprovalRequest {
+    ApprovalRequest {
+        id: Uuid::new_v4(),
+        owner: request.owner,
+        session_id: Some(session),
+        agent_id: request.agent_id,
+        subject: request.subject,
+        offered: request.offered,
+        tool_name: request.tool_name,
+        tool_arguments: request.tool_arguments,
+        hook_name: request.hook_name,
+        prompt: request.prompt,
+        context: request.context,
+        state: ApprovalState::Pending,
+        timeout_at: request.timeout_at,
+        timeout_policy: request.timeout_policy,
+        decision_reason: None,
+        created_at: Utc::now(),
+        decided_at: None,
     }
 }
 

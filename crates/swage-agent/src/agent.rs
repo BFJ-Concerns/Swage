@@ -607,6 +607,7 @@ mod approval_tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: Some(registrar),
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -1158,6 +1159,7 @@ mod approval_tests {
                 hook_registry: None,
                 leak_detector: None,
                 approval_registrar: None,
+                approval_journal: None,
                 request_judge: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -1463,6 +1465,7 @@ mod compaction_caller_tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -1655,6 +1658,7 @@ pub struct Agent {
     /// Callback to register a oneshot channel for HITL approval decisions.
     /// When set, the agent can pause tool execution and wait for human review.
     pub(crate) approval_registrar: Option<ApprovalChannelRegistrar>,
+    pub(crate) approval_journal: Option<Arc<dyn crate::approval::ApprovalJournal>>,
 
     /// Who answers for a request beyond the session's grants (crate::judge):
     /// alone when no person is watching, and first when one is, the person
@@ -4089,6 +4093,28 @@ impl Agent {
 // ---------------------------------------------------------------------------
 
 impl Agent {
+    async fn get_question(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::ApprovalRequest>, swage_core::StorageError> {
+        match &self.approval_journal {
+            Some(journal) => journal.get(id).await,
+            None => self.storage.get_approval(id).await,
+        }
+    }
+
+    async fn update_question(
+        &self,
+        id: Uuid,
+        state: swage_storage::ApprovalState,
+        reason: Option<&str>,
+    ) -> Result<bool, swage_core::StorageError> {
+        match &self.approval_journal {
+            Some(journal) => journal.update(id, state, reason).await,
+            None => self.storage.update_approval_state(id, state, reason).await,
+        }
+    }
+
     async fn resume_after_approval_decision(
         &self,
         approval_id: Uuid,
@@ -4097,15 +4123,13 @@ impl Agent {
         reason: Option<&str>,
     ) -> Result<bool, AgentError> {
         if !self
-            .storage
-            .update_approval_state(approval_id, state.clone(), reason)
+            .update_question(approval_id, state.clone(), reason)
             .await?
         {
             // The gateway settles human decisions before delivering them.
             // A timeout or conflicting decision must never resume the gate.
             let matches_decision = self
-                .storage
-                .get_approval(approval_id)
+                .get_question(approval_id)
                 .await?
                 .is_some_and(|approval| approval.state == state);
             let awaiting = self
@@ -4131,13 +4155,12 @@ impl Agent {
         reason: &str,
         cancelled: bool,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
-        self.storage
-            .update_approval_state(
-                approval_id,
-                swage_storage::model::ApprovalState::Expired,
-                Some(reason),
-            )
-            .await?;
+        self.update_question(
+            approval_id,
+            swage_storage::model::ApprovalState::Expired,
+            Some(reason),
+        )
+        .await?;
         self.storage
             .update_turn_state(
                 turn_id,
@@ -4234,22 +4257,27 @@ impl Agent {
         let offered = subject.offered_scopes(&self.question_place(execution));
 
         // 1. Create the approval request record in storage.
-        let approval = self
-            .storage
-            .create_approval(NewApprovalRequest {
-                owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
-                agent_id: self.config.agent_id.clone(),
-                subject: subject.clone(),
-                offered: offered.clone(),
-                tool_name: tool_name.clone(),
-                tool_arguments: tool_arguments.clone(),
-                hook_name: hook_name.clone(),
-                prompt: prompt.clone(),
-                context: context.clone(),
-                timeout_at,
-                timeout_policy: timeout_policy.clone(),
-            })
-            .await?;
+        let request = NewApprovalRequest {
+            owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
+            agent_id: self.config.agent_id.clone(),
+            subject: subject.clone(),
+            offered: offered.clone(),
+            tool_name: tool_name.clone(),
+            tool_arguments: tool_arguments.clone(),
+            hook_name: hook_name.clone(),
+            prompt: prompt.clone(),
+            context: context.clone(),
+            timeout_at,
+            timeout_policy: timeout_policy.clone(),
+        };
+        let approval = match &self.approval_journal {
+            Some(journal) => {
+                journal
+                    .issue(self.question_place(execution), request)
+                    .await?
+            }
+            None => self.storage.create_approval(request).await?,
+        };
 
         // 2. Transition turn to AwaitingApproval.
         self.storage
@@ -4261,8 +4289,7 @@ impl Agent {
         let Some(ref registrar) = self.approval_registrar else {
             // No approval channel infrastructure — treat as rejection.
             let _ = self
-                .storage
-                .update_approval_state(
+                .update_question(
                     approval.id,
                     ApprovalState::Rejected,
                     Some("no approval channel configured"),
@@ -4328,8 +4355,7 @@ impl Agent {
         // polled again; that committed answer owns the gate.
         let gate_result = if matches!(gate_result, GateResult::Timeout)
             && !self
-                .storage
-                .update_approval_state(
+                .update_question(
                     approval.id,
                     ApprovalState::Expired,
                     Some("approval timed out"),
@@ -4887,6 +4913,7 @@ mod judge_seam_tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: judge,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),

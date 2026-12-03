@@ -344,9 +344,13 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
 ) -> (AgentConfig, ResolvedToolRoot) {
-    let workspace_policy =
-        load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
-            .await;
+    let workspace_policy = load_trusted_workspace_policy(
+        &state.storage,
+        state.operator_policy.as_deref(),
+        topic.id,
+        active_workspace_attachment_id,
+    )
+    .await;
     let (tool_root, mut allowed_paths) = resolve_agent_tool_root_from_policy(
         &state.config_root,
         &workspace_policy,

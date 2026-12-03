@@ -581,8 +581,17 @@ async fn workspace_attachment_access(
         .await
         .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?
         .ok_or_else(|| failure("Cannot check workspace write access: session is missing".into()))?;
+    let policy = gateway
+        .app_state()
+        .and_then(|state| state.operator_policy.as_deref());
+    if let Some(policy) = policy {
+        policy
+            .database
+            .active_workspace(&session)
+            .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?;
+    }
     let attachments =
-        crate::turn::load_workspace_attachment_access(gateway.storage(), session.topic_id)
+        crate::turn::load_workspace_attachment_access(gateway.storage(), policy, session.topic_id)
             .await
             .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?;
     Ok(attachments)
@@ -616,7 +625,7 @@ fn require_attachment_write_access(
     {
         return Err(failure(format!(
             "Permission denied: workspace '{}' has read-only access: {}",
-            access.attachment.label,
+            access.label,
             path.display()
         )));
     }
@@ -646,8 +655,7 @@ pub(crate) async fn require_native_file_write_access(
         let path = normalise_path(&path);
         if device_owned
             && !attachments.iter().any(|access| {
-                path.starts_with(&access.grant.path)
-                    || path.starts_with(Path::new(&access.attachment.path))
+                path.starts_with(&access.grant.path) || path.starts_with(&access.declared_path)
             })
         {
             // This path belongs to the paired machine. Only its receiver

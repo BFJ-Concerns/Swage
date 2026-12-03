@@ -27,6 +27,28 @@ pub type ApprovalChannelRegistrar = Arc<
         + Sync,
 >;
 
+/// The host's approval journal when its decision records need separate custody.
+#[async_trait::async_trait]
+pub trait ApprovalJournal: Send + Sync {
+    async fn issue(
+        &self,
+        place: QuestionPlace,
+        request: swage_storage::NewApprovalRequest,
+    ) -> Result<swage_storage::ApprovalRequest, swage_core::StorageError>;
+
+    async fn get(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::ApprovalRequest>, swage_core::StorageError>;
+
+    async fn update(
+        &self,
+        id: Uuid,
+        state: swage_storage::ApprovalState,
+        reason: Option<&str>,
+    ) -> Result<bool, swage_core::StorageError>;
+}
+
 /// Removes a gate's registration when its wait and storage settlement end.
 #[derive(Default)]
 pub struct ApprovalChannelRegistration {

@@ -279,6 +279,15 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 
     // Step 6: Build the tool dispatch pipeline from the root selected above.
     let browser_host_slot = Arc::new(std::sync::OnceLock::new());
+    #[cfg(target_os = "linux")]
+    if let Some(policy) = &operator_policy {
+        let browser =
+            crate::browser::BrowserConfig::from_tool_config(&config.runtime.tools.browser, &root);
+        let host = crate::browser::BrowserHost::with_operator_policy(browser, Some(policy.clone()));
+        browser_host_slot
+            .set(host)
+            .unwrap_or_else(|_| unreachable!("new browser slot"));
+    }
     let tool_dispatcher = build_tool_dispatcher(
         &config,
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,

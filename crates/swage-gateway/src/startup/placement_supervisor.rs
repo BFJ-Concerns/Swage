@@ -1,11 +1,12 @@
 //! Launch an installed gateway on the listener held by the system manager.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::net::{IpAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{
-    DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown,
+    DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ struct Installation {
     operator_gid: u32,
     operator_home: PathBuf,
     operator_state_home: Option<PathBuf>,
+    #[serde(default)]
+    chromium: ChromiumPrograms,
     data_directory: PathBuf,
     runtime_directory: PathBuf,
     tool_uid: u32,
@@ -39,6 +42,14 @@ struct Installation {
     uplink: Option<Uplink>,
     #[serde(default)]
     control_aliases: Vec<IpAddr>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChromiumPrograms {
+    default: Option<PathBuf>,
+    #[serde(default)]
+    named: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -214,11 +225,77 @@ impl Installation {
         let slot = OperatorPairings::installation_slot(&directory, &self.data_directory)?
             .with_extension("policy");
         self.provision_private_directory(&slot)?;
+        self.provision_chromium(&slot)?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(slot)?;
         Ok(Some(directory))
+    }
+
+    fn provision_chromium(&self, policy: &Path) -> io::Result<()> {
+        use crate::operator_policy::host_program::named_slot;
+        let catalogue = policy.join("host-programs");
+        let chromium = catalogue.join("chromium");
+        self.provision_private_directory(&catalogue)?;
+        self.provision_private_directory(&chromium)?;
+        let mut programs = BTreeMap::new();
+        for (name, entry) in &self.chromium.named {
+            programs.insert(named_slot(name), self.verify_host_executable(entry)?);
+        }
+        if let Some(entry) = &self.chromium.default {
+            programs.insert("default".to_owned(), self.verify_host_executable(entry)?);
+        }
+        // This private directory is projected exclusively from the installation
+        // catalogue. Removing a role from the service configuration removes
+        // its executable at the next generation.
+        for entry in fs::read_dir(&chromium)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_symlink() {
+                return Err(refused("host program catalogue contains an invalid slot"));
+            }
+            fs::remove_file(entry.path())?;
+        }
+        for (slot, entry) in programs {
+            symlink(entry, chromium.join(slot))?;
+        }
+        Ok(())
+    }
+
+    fn verify_host_executable(&self, entry: &Path) -> io::Result<PathBuf> {
+        if !entry.is_absolute() {
+            return Err(refused("a host program needs an absolute installed entry"));
+        }
+        let path = entry.canonicalize()?;
+        let file = owned_file(&path)?;
+        let metadata = file.metadata()?;
+        if metadata.mode() & 0o111 == 0 {
+            return Err(refused("a host program slot needs an executable file"));
+        }
+        for parent in path.ancestors().skip(1) {
+            let metadata = fs::symlink_metadata(parent)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(refused("a host program has a replaceable ancestor"));
+            }
+        }
+        for (backing, visible) in self
+            .exports
+            .iter()
+            .map(|export| (&export.backing, &export.visible))
+            .chain(
+                self.managed_exports
+                    .iter()
+                    .map(|export| (&export.backing, &export.visible)),
+            )
+        {
+            if fs::metadata(backing)?.dev() == metadata.dev()
+                || path.starts_with(backing.canonicalize()?)
+                || path.starts_with(visible.canonicalize()?)
+            {
+                return Err(refused("a host program overlaps a tool export"));
+            }
+        }
+        Ok(path)
     }
 
     fn provision_private_directory(&self, path: &Path) -> io::Result<()> {

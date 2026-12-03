@@ -172,14 +172,9 @@ async fn handle_connection(
     // implementation used list_pending_by_agent which leaked approvals from
     // other sessions sharing the same agent_id.
     let pending = async {
-        let pending = state
-            .storage
-            .list_pending_by_session(session_id)
+        let pending = crate::question::pending(&state, Some(session_id), None)
             .await
             .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
-        let pending =
-            crate::question::with_protected_confirmations(&state, pending, Some(session_id), None)
-                .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
         crate::question::deadline::pending_questions(&state, pending).await
     }
     .await;

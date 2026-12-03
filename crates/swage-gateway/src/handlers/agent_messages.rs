@@ -185,6 +185,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            worker_placement: None,
             tool_surface: None,
             config: &effective_target_resolved,
             agent_config: &target_agent_config,
@@ -212,7 +213,14 @@ async fn execute_external_delegate_message(
     let router = Arc::new(state.message_router());
 
     let executor = DelegationExecutor {
-        admission: Some(crate::turn::admit_delegation(state.clone())),
+        approval_journal: crate::question::journal(&state),
+        admission: Some(crate::turn::admit_delegation(
+            state.clone(),
+            topic_id,
+            delegate_msg.recipient_agent_id.clone(),
+            None,
+            false,
+        )),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
         provider: state.active_provider(),

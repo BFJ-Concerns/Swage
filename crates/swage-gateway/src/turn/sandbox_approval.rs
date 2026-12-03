@@ -80,11 +80,12 @@ pub(super) async fn request_sandbox_degradation_approval(
     {
         return Ok(SandboxDegradationApproval::Approved);
     }
-    let offered =
-        subject.offered_scopes(&crate::question::question_place(state, session_id).await?);
-    let approval = state
-        .storage
-        .create_approval(NewApprovalRequest {
+    let place = crate::question::question_place(state, session_id).await?;
+    let offered = subject.offered_scopes(&place);
+    let approval = crate::question::issue(
+        state,
+        place,
+        NewApprovalRequest {
             owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
             agent_id: agent_id.to_owned(),
             subject: subject.clone(),
@@ -96,8 +97,9 @@ pub(super) async fn request_sandbox_degradation_approval(
             context: Some(context.clone()),
             timeout_at,
             timeout_policy: timeout_policy.clone(),
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     state
         .storage
@@ -146,14 +148,13 @@ pub(super) async fn request_sandbox_degradation_approval(
 
     let outcome = match wait_result {
         ApprovalWait::Decision(decision) if decision.is_approved() => {
-            state
-                .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Approved,
-                    decision.reason.as_deref(),
-                )
-                .await?;
+            crate::question::update_issued_state(
+                state,
+                approval.id,
+                ApprovalState::Approved,
+                decision.reason.as_deref(),
+            )
+            .await?;
             let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
                 approval_id: approval.id,
                 decision: "approved".to_string(),
@@ -163,14 +164,13 @@ pub(super) async fn request_sandbox_degradation_approval(
             SandboxDegradationApproval::Approved
         }
         ApprovalWait::Decision(decision) => {
-            state
-                .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Rejected,
-                    decision.reason.as_deref(),
-                )
-                .await?;
+            crate::question::update_issued_state(
+                state,
+                approval.id,
+                ApprovalState::Rejected,
+                decision.reason.as_deref(),
+            )
+            .await?;
             let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
                 approval_id: approval.id,
                 decision: "rejected".to_string(),
@@ -180,14 +180,13 @@ pub(super) async fn request_sandbox_degradation_approval(
             SandboxDegradationApproval::Rejected
         }
         ApprovalWait::Timeout => {
-            state
-                .storage
-                .update_approval_state(
-                    approval.id,
-                    ApprovalState::Expired,
-                    Some("approval timed out"),
-                )
-                .await?;
+            crate::question::update_issued_state(
+                state,
+                approval.id,
+                ApprovalState::Expired,
+                Some("approval timed out"),
+            )
+            .await?;
             let _ = ws_tx.send(ServerEvent::ApprovalExpired {
                 approval_id: approval.id,
                 timeout_policy: timeout_policy.to_string(),
@@ -199,10 +198,13 @@ pub(super) async fn request_sandbox_degradation_approval(
             }
         }
         ApprovalWait::Cancelled => {
-            state
-                .storage
-                .update_approval_state(approval.id, ApprovalState::Expired, Some("turn cancelled"))
-                .await?;
+            crate::question::update_issued_state(
+                state,
+                approval.id,
+                ApprovalState::Expired,
+                Some("turn cancelled"),
+            )
+            .await?;
             SandboxDegradationApproval::Cancelled
         }
     };

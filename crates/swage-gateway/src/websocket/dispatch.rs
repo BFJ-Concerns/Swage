@@ -431,6 +431,16 @@ pub(crate) async fn dispatch_client_message(
                 }
             };
 
+            if state.operator_policy.is_some() && approval.session_id != Some(session_id) {
+                let _ = tx.send(ServerEvent::ApprovalDecisionError {
+                    approval_id: approval_uuid,
+                    error: "not_found".to_string(),
+                    message: "No approval request found with that ID.".to_string(),
+                    current_state: None,
+                });
+                return;
+            }
+
             let Ok(decision_value) = ApprovalDecisionValue::from_str(&decision) else {
                 tracing::error!(%session_id, %approval_uuid, decision = %decision, "invalid approval decision after validation");
                 let _ = tx.send(ServerEvent::Error {

@@ -105,8 +105,18 @@ async fn refresh(
 }
 
 pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::StorageError> {
-    let ordinary = state.storage.list_all_pending().await?;
-    for question in super::with_protected_confirmations(state, ordinary, None, None)? {
+    if let Some(policy) = &state.operator_policy {
+        for question in policy.database.pending_issued(None)? {
+            super::update_issued_state(
+                state,
+                question.id,
+                swage_storage::ApprovalState::Expired,
+                Some("the gateway restarted before the question was answered"),
+            )
+            .await?;
+        }
+    }
+    for question in super::pending(state, None, None).await? {
         arm(state, &question);
     }
     Ok(())

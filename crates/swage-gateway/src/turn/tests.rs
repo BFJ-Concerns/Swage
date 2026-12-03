@@ -21209,7 +21209,8 @@ async fn operator_guidance_honours_trust_from_stored_attachments() {
             .await
             .unwrap();
 
-        let policy = load_trusted_workspace_policy(&storage, topic_id, Some(attachment.id)).await;
+        let policy =
+            load_trusted_workspace_policy(&storage, None, topic_id, Some(attachment.id)).await;
         rules_by_trust.push(operator_guidance_rules(None, &policy));
     }
 
@@ -21257,7 +21258,7 @@ async fn active_workspace_file_access_tracks_trust_and_revocation() {
             .unwrap();
         assert_eq!(stored.permissions, vec!["read", "write"]);
         for selected in [None, Some(attachment.id)] {
-            let policy = load_trusted_workspace_policy(&storage, topic_id, selected).await;
+            let policy = load_trusted_workspace_policy(&storage, None, topic_id, selected).await;
             let (root, paths) = agent_workspace_from_policy(
                 config_root.path(),
                 &policy,
@@ -26757,6 +26758,7 @@ async fn orientation_environment_carries_every_readable_workspace_from_resolved_
     }
     let policy = load_trusted_workspace_policy(
         &(storage as Arc<dyn swage_storage::store::Storage>),
+        None,
         topic.id,
         None,
     )

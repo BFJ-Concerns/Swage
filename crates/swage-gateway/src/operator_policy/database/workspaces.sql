@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS workspace_grants (
     attachment TEXT PRIMARY KEY NOT NULL,
     topic TEXT NOT NULL,
     root TEXT NOT NULL,
+    label TEXT NOT NULL,
     grant_id TEXT UNIQUE,
     can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
     can_write INTEGER NOT NULL CHECK (can_write IN (0, 1)),
@@ -32,4 +33,12 @@ CREATE TABLE IF NOT EXISTS session_directories (
         OR (kind = 'workspace_worker' AND active_attachment IS NULL AND source_grant IS NOT NULL
                                       AND relative_directory IS NOT NULL
                                       AND dispatch_context IS NOT NULL AND max_write IS NOT NULL))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS named_workers (
+    parent TEXT NOT NULL REFERENCES session_authority(session),
+    name TEXT NOT NULL,
+    child TEXT NOT NULL REFERENCES session_authority(session),
+    thread TEXT NOT NULL,
+    PRIMARY KEY (parent, name)
 ) STRICT;

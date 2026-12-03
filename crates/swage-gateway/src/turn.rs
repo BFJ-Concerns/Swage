@@ -526,6 +526,7 @@ async fn coordinate_turn(
     // hook sees, so it is resolved before the first hook runs.
     let workspace_policy = load_trusted_workspace_policy(
         &state.storage,
+        state.operator_policy.as_deref(),
         topic_id,
         session.active_workspace_attachment_id,
     )

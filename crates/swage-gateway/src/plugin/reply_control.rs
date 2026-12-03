@@ -97,12 +97,18 @@ async fn load_session(
     state: &AppState,
     id: Uuid,
 ) -> Result<swage_storage::Session, ReplyControlError> {
-    state
+    let mut session = state
         .storage
         .get_session(id)
         .await
         .map_err(|error| ReplyControlError::Internal(error.to_string()))?
-        .ok_or_else(|| ReplyControlError::NotFound("conversation", id.to_string()))
+        .ok_or_else(|| ReplyControlError::NotFound("conversation", id.to_string()))?;
+    if state.operator_policy.is_some() {
+        crate::turn::reauthorise_worker_placement_for_turn(state, &mut session)
+            .await
+            .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    }
+    Ok(session)
 }
 
 fn function_id(function: &Function) -> String {
@@ -568,6 +574,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
+                worker_placement: None,
                 tool_surface: None,
                 config,
                 agent_config,

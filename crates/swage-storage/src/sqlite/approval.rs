@@ -212,12 +212,8 @@ fn store_remembered_answer(
     )
 }
 
-#[async_trait]
-impl ApprovalStore for SqliteStorage {
-    async fn create_approval(
-        &self,
-        mut approval: NewApprovalRequest,
-    ) -> Result<ApprovalRequest, StorageError> {
+impl SqliteStorage {
+    fn mask_approval_request(&self, approval: &mut NewApprovalRequest) {
         self.mask(&mut approval.prompt);
         if let Some(arguments) = approval.tool_arguments.as_mut() {
             self.mask_json(arguments);
@@ -225,63 +221,142 @@ impl ApprovalStore for SqliteStorage {
         if let Some(context) = approval.context.as_mut() {
             self.mask_json(context);
         }
+    }
+}
 
+struct ApprovalStatus<'a> {
+    state: ApprovalState,
+    created_at: DateTime<Utc>,
+    decided_at: Option<DateTime<Utc>>,
+    reason: Option<&'a str>,
+}
+
+impl ApprovalStatus<'_> {
+    fn pending(now: DateTime<Utc>) -> Self {
+        Self {
+            state: ApprovalState::Pending,
+            created_at: now,
+            decided_at: None,
+            reason: None,
+        }
+    }
+}
+
+fn insert_approval(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    approval: &NewApprovalRequest,
+    status: ApprovalStatus<'_>,
+) -> rusqlite::Result<()> {
+    let ApprovalStatus {
+        state,
+        created_at,
+        decided_at,
+        reason: decision_reason,
+    } = status;
+    let now_str = created_at.to_rfc3339();
+    let subject_text = to_json_text(&approval.subject)?;
+    let offered_text = to_json_text(&approval.offered)?;
+    let state_str = state.to_string();
+    let timeout_at_str = approval.timeout_at.map(|at| at.to_rfc3339());
+    let timeout_policy_str = approval.timeout_policy.to_string();
+
+    // Serialise optional JSON fields to text.
+    let tool_arguments_text = approval
+        .tool_arguments
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(ParseError(e.to_string())))
+        })?;
+
+    let context_text = approval
+        .context
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(ParseError(e.to_string())))
+        })?;
+
+    conn.execute(
+        "INSERT INTO approval_requests
+         (id, owner, agent_id, subject, offered, tool_name, tool_arguments,
+          hook_name, prompt, context, state, timeout_at, timeout_policy, created_at, decision_reason, decided_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET state = excluded.state,
+             decided_at = excluded.decided_at, decision_reason = excluded.decision_reason
+         WHERE approval_requests.state = 'pending' AND excluded.state <> 'pending' ",
+        params![
+            id.to_string(),
+            to_json_text(&approval.owner)?,
+            &approval.agent_id,
+            &subject_text,
+            &offered_text,
+            &approval.tool_name,
+            &tool_arguments_text,
+            &approval.hook_name,
+            &approval.prompt,
+            &context_text,
+            &state_str,
+            &timeout_at_str,
+            &timeout_policy_str,
+            &now_str,
+            decision_reason,
+            decided_at.map(|at| at.to_rfc3339()),
+        ],
+    )?;
+    Ok(())
+}
+
+#[async_trait]
+impl ApprovalStore for SqliteStorage {
+    async fn create_approval(
+        &self,
+        mut approval: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        self.mask_approval_request(&mut approval);
         self.with_conn(move |conn| {
             let id = Uuid::new_v4();
             let now = Utc::now();
-            let now_str = now.to_rfc3339();
-            let subject_text = to_json_text(&approval.subject)?;
-            let offered_text = to_json_text(&approval.offered)?;
-            let state_str = ApprovalState::Pending.to_string();
-            let timeout_at_str = approval.timeout_at.map(|at| at.to_rfc3339());
-            let timeout_policy_str = approval.timeout_policy.to_string();
-
-            // Serialise optional JSON fields to text.
-            let tool_arguments_text = approval
-                .tool_arguments
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|e| {
-                    rusqlite::Error::ToSqlConversionFailure(Box::new(ParseError(e.to_string())))
-                })?;
-
-            let context_text = approval
-                .context
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|e| {
-                    rusqlite::Error::ToSqlConversionFailure(Box::new(ParseError(e.to_string())))
-                })?;
-
-            conn.execute(
-                "INSERT INTO approval_requests
-                 (id, owner, agent_id, subject, offered, tool_name, tool_arguments,
-                  hook_name, prompt, context, state, timeout_at, timeout_policy, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    id.to_string(),
-                    to_json_text(&approval.owner)?,
-                    &approval.agent_id,
-                    &subject_text,
-                    &offered_text,
-                    &approval.tool_name,
-                    &tool_arguments_text,
-                    &approval.hook_name,
-                    &approval.prompt,
-                    &context_text,
-                    &state_str,
-                    &timeout_at_str,
-                    &timeout_policy_str,
-                    &now_str,
-                ],
-            )?;
+            insert_approval(conn, id, &approval, ApprovalStatus::pending(now))?;
 
             conn.query_row(
                 &format!("SELECT {APPROVAL_COLUMNS} FROM session_questions WHERE id = ?1"),
                 params![id.to_string()],
                 row_to_approval,
+            )
+        })
+        .await
+    }
+
+    async fn project_issued_approval(&self, record: ApprovalRequest) -> Result<(), StorageError> {
+        let mut approval = NewApprovalRequest {
+            owner: record.owner,
+            agent_id: record.agent_id,
+            subject: record.subject,
+            offered: record.offered,
+            tool_name: record.tool_name,
+            tool_arguments: record.tool_arguments,
+            hook_name: record.hook_name,
+            prompt: record.prompt,
+            context: record.context,
+            timeout_at: record.timeout_at,
+            timeout_policy: record.timeout_policy,
+        };
+        self.mask_approval_request(&mut approval);
+        self.with_conn(move |conn| {
+            insert_approval(
+                conn,
+                record.id,
+                &approval,
+                ApprovalStatus {
+                    state: record.state,
+                    created_at: record.created_at,
+                    decided_at: record.decided_at,
+                    reason: record.decision_reason.as_deref(),
+                },
             )
         })
         .await

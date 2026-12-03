@@ -44,6 +44,35 @@ pub(crate) async fn settle(
     Ok(stored.permission_preset.unwrap_or(default))
 }
 
+pub(crate) async fn bind_new_topic_session(
+    state: &AppState,
+    session: &Session,
+    topic: &swage_storage::Topic,
+) -> Result<(), GatewayError> {
+    if let Some(policy) = &state.operator_policy {
+        if session.topic_id != topic.id {
+            return Err(GatewayError::ConfigError(
+                "the new session has a different topic".into(),
+            ));
+        }
+        let config = crate::turn::load_session_config(
+            state,
+            topic.id,
+            &topic.location(),
+            &session.agent_id,
+        )?;
+        policy
+            .database
+            .initialise(session, config.permission_preset)
+            .map_err(authority_read_error)?;
+    }
+    Ok(())
+}
+
+fn authority_read_error(error: std::io::Error) -> GatewayError {
+    GatewayError::ConfigError(error.to_string())
+}
+
 pub(crate) async fn settle_in_scope(
     state: &AppState,
     session: &Session,
@@ -52,8 +81,9 @@ pub(crate) async fn settle_in_scope(
     if let Some(policy) = &state.operator_policy {
         return policy
             .database
-            .initialise(session, default)
-            .map_err(|error| GatewayError::ConfigError(error.to_string()));
+            .preset(session)
+            .map_err(authority_read_error)?
+            .ok_or_else(|| GatewayError::ConfigError("session has no protected preset".into()));
     }
     settle(state.storage.as_ref(), session, default).await
 }
@@ -64,16 +94,8 @@ pub(crate) async fn session_preset(
     state: &AppState,
     session: &Session,
 ) -> Result<PermissionPreset, GatewayError> {
-    let stored = if let Some(policy) = &state.operator_policy {
-        policy
-            .database
-            .preset(session)
-            .map_err(|error| GatewayError::ConfigError(error.to_string()))?
-    } else {
-        session.permission_preset
-    };
-    if let Some(preset) = stored {
-        return Ok(preset);
+    if state.operator_policy.is_some() || session.permission_preset.is_some() {
+        return settle_in_scope(state, session, PermissionPreset::default()).await;
     }
     let topic =
         state
@@ -206,12 +228,10 @@ pub(crate) async fn decide(
     if let Some(policy) = &state.operator_policy {
         let session = read_session(state, session_id).await?;
         let prior = session_preset(state, &session).await?;
-        let place = question_place(state, session_id).await?;
         match policy
             .database
             .decide_confirmation(
                 &session,
-                &place,
                 question.id,
                 approved.then_some(decision.scope),
                 decision.reason,
@@ -384,7 +404,7 @@ async fn ask_confirmation(
     let question = if let Some(policy) = &state.operator_policy {
         policy
             .database
-            .create_confirmation(session, request)
+            .create_confirmation(session, place, request)
             .map_err(authority_error)?
     } else {
         state

@@ -157,6 +157,7 @@ pub(super) async fn session_tool_surface(
 }
 
 pub(crate) struct GatewayDispatcherRequest<'a> {
+    pub(crate) worker_placement: Option<&'a super::ResolvedWorkerDirectory>,
     pub(crate) tool_surface: Option<SessionToolSurface>,
     pub(crate) config: &'a swage_config::ResolvedConfig,
     pub(crate) agent_config: &'a AgentConfig,
@@ -1532,6 +1533,7 @@ pub(crate) async fn build_gateway_dispatcher(
     request: GatewayDispatcherRequest<'_>,
 ) -> Result<GatewayDispatcherBuild, swage_core::SandboxError> {
     let GatewayDispatcherRequest {
+        worker_placement,
         tool_surface,
         config,
         agent_config,
@@ -1609,6 +1611,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 config: config.clone(),
                 agent_config: agent_config.clone(),
                 session_metadata: session_metadata.cloned(),
+                worker_placement: worker_placement.cloned(),
                 topic_id,
                 active_workspace_attachment_id,
                 session_id,
@@ -2405,6 +2408,7 @@ mod tests {
         let build = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                worker_placement: None,
                 config: &config,
                 agent_config: &agent_config,
                 session_metadata: None,
@@ -2489,6 +2493,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                worker_placement: None,
                 tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,
@@ -2688,6 +2693,7 @@ mod tests {
             let build = build_gateway_dispatcher(
                 &state,
                 GatewayDispatcherRequest {
+                    worker_placement: None,
                     tool_surface: None,
                     config: &config,
                     agent_config: &agent_config,
@@ -2805,6 +2811,7 @@ mod tests {
         )
         .unwrap();
         PolicySource {
+            worker_placement: None,
             state: state.clone(),
             config,
             agent_config,
@@ -3001,6 +3008,7 @@ mod tests {
         build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                worker_placement: None,
                 tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,
@@ -3050,6 +3058,7 @@ mod tests {
         let result = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                worker_placement: None,
                 tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,

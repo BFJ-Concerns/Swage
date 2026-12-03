@@ -75,6 +75,7 @@ pub(super) async fn settle_turn_dispatcher(
     let dispatcher_build = match build_gateway_dispatcher(
         state,
         GatewayDispatcherRequest {
+            worker_placement: None,
             tool_surface: Some(tool_surface.clone()),
             config,
             agent_config,
@@ -225,6 +226,7 @@ pub(super) async fn settle_turn_dispatcher(
                 build_gateway_dispatcher(
                     state,
                     GatewayDispatcherRequest {
+                        worker_placement: None,
                         tool_surface: Some(tool_surface.clone()),
                         config: &unsandboxed_config,
                         agent_config,

@@ -56,9 +56,12 @@ use swage_protocol::client::security_settings::SettingsScope;
 use crate::access_gate::operator::OperatorAuthority;
 
 mod database;
+pub(crate) mod host_program;
 mod layers;
 
-pub(crate) use database::AuthorityDatabase;
+pub(crate) use database::{
+    AuthorityDatabase, ChangeWorkspaceGrant, IssuedQuestions, NewWorkspaceGrant,
+};
 pub(crate) use layers::PolicyLayer;
 
 pub(crate) struct OperatorPolicy {
@@ -368,7 +371,7 @@ mod tests {
             owner: QuestionOwner::Session(session.id),
             agent_id: session.agent_id.clone(),
             subject: QuestionSubject::Unrestricted,
-            offered: vec![AnswerScope::Once, AnswerScope::Session],
+            offered: QuestionSubject::Unrestricted.offered_scopes(&place),
             tool_name: None,
             tool_arguments: None,
             hook_name: None,
@@ -379,18 +382,12 @@ mod tests {
         };
         let confirmation = policy
             .database
-            .create_confirmation(&session, request)
+            .create_confirmation(&session, place, request)
             .unwrap();
         assert!(
             policy
                 .database
-                .decide_confirmation(
-                    &session,
-                    &place,
-                    confirmation.id,
-                    Some(AnswerScope::Everywhere),
-                    None
-                )
+                .decide_confirmation(&session, confirmation.id, Some(AnswerScope::Topic), None)
                 .is_err()
         );
         assert_eq!(
@@ -403,9 +400,8 @@ mod tests {
                 .database
                 .decide_confirmation(
                     &session,
-                    &place,
                     confirmation.id,
-                    Some(AnswerScope::Session),
+                    Some(AnswerScope::Everywhere),
                     None
                 )
                 .unwrap(),
@@ -433,13 +429,181 @@ mod tests {
                 .database
                 .decide_confirmation(
                     &session,
-                    &place,
                     confirmation.id,
-                    Some(AnswerScope::Session),
+                    Some(AnswerScope::Everywhere),
                     None
                 )
                 .unwrap(),
             SessionQuestionResult::Closed
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_keeps_its_grant_generation_when_the_operator_relinks() {
+        let (_installation, pairings, data, path) = fixture();
+        let store =
+            OperatorPolicyStore::from_supervisor(&pairings, &data, File::open(&path).unwrap())
+                .unwrap();
+        let policy = OperatorPolicy::open(store).unwrap();
+        let ordinary = SqliteStorage::in_memory().unwrap();
+        let topic = ordinary.general_scope().await.unwrap();
+        let session = ordinary
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let attachment = Uuid::new_v4();
+        let project = data.join("project");
+        let directory = project.join("child");
+        policy
+            .database
+            .attach(NewWorkspaceGrant {
+                id: attachment,
+                topic: topic.id,
+                root: project.to_str().unwrap(),
+                label: "Fixture project",
+                trusted: true,
+                permissions: &["read".into(), "write".into()],
+                default: true,
+                active_session: None,
+            })
+            .unwrap();
+        let (grant, root, can_write) = policy
+            .database
+            .workspace_grant_for(topic.id, &directory)
+            .unwrap()
+            .unwrap();
+        let placement = crate::turn::ResolvedWorkerDirectory {
+            path: directory.clone(),
+            can_write,
+            authority_path: root,
+            authority_context_id: Uuid::new_v4(),
+            workspace_grant: Some(grant),
+        };
+        policy
+            .database
+            .initialise_placed(&session, PermissionPreset::Workspace, Some(&placement))
+            .unwrap();
+        assert_eq!(
+            policy.database.session_worker_directory(&session).unwrap(),
+            Some(placement)
+        );
+
+        let renamed = data.join("moved");
+        policy
+            .database
+            .change_workspace(
+                topic.id,
+                attachment,
+                ChangeWorkspaceGrant::Relink(renamed.to_str().unwrap()),
+            )
+            .unwrap();
+        assert!(
+            policy
+                .database
+                .workspace_grant_for(topic.id, &directory)
+                .unwrap()
+                .is_none()
+        );
+        let (replacement, _, _) = policy
+            .database
+            .workspace_grant_for(topic.id, &renamed)
+            .unwrap()
+            .unwrap();
+        assert_ne!(replacement, grant);
+        assert!(policy.database.session_worker_directory(&session).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn issued_question_closes_and_remembers_its_verified_subject_together() {
+        use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
+        use swage_protocol::client::question::LocationAccess;
+
+        let (_installation, pairings, data, path) = fixture();
+        let store =
+            OperatorPolicyStore::from_supervisor(&pairings, &data, File::open(&path).unwrap())
+                .unwrap();
+        let policy = OperatorPolicy::open(store).unwrap();
+        let ordinary = SqliteStorage::in_memory().unwrap();
+        let topic = ordinary.general_scope().await.unwrap();
+        let session = ordinary
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        policy
+            .database
+            .initialise(&session, PermissionPreset::Workspace)
+            .unwrap();
+        let place = QuestionPlace {
+            session_id: session.id,
+            topic_id: None,
+        };
+        let subject = QuestionSubject::Location {
+            path: data.join("fixture").to_str().unwrap().into(),
+            access: LocationAccess::Read,
+        };
+        let question = policy
+            .database
+            .issue(
+                &session,
+                place,
+                NewApprovalRequest {
+                    owner: QuestionOwner::Turn(Uuid::new_v4()),
+                    agent_id: session.agent_id.clone(),
+                    offered: subject.offered_scopes(&place),
+                    subject: subject.clone(),
+                    tool_name: Some("file_read".into()),
+                    tool_arguments: Some(serde_json::json!({"path": "fixture"})),
+                    hook_name: None,
+                    prompt: "Read the fixture file?".into(),
+                    context: None,
+                    timeout_at: None,
+                    timeout_policy: Default::default(),
+                },
+            )
+            .unwrap();
+        let decision = ApprovalDecision {
+            decision: ApprovalDecisionValue::Approved,
+            scope: AnswerScope::Session,
+            reason: None,
+        };
+        let database = &policy.database;
+        assert!(
+            database
+                .decide(None, session.id, question.id, &decision)
+                .is_err()
+        );
+        let operator = proof().await;
+        assert!(matches!(
+            database
+                .decide(Some(&operator), Uuid::new_v4(), question.id, &decision)
+                .unwrap(),
+            SessionQuestionResult::Closed
+        ));
+        assert!(database.answers().unwrap().is_empty());
+        let SessionQuestionResult::InTime(settled) = database
+            .decide(Some(&operator), session.id, question.id, &decision)
+            .unwrap()
+        else {
+            panic!("the issued question should settle");
+        };
+        assert_eq!(settled.state, ApprovalState::Approved);
+        assert_eq!(
+            database
+                .issued(session.id, question.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Approved
+        );
+        let answers = database.answers().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].answer.subject, subject);
+        assert_eq!(answers[0].approval_id, Some(question.id));
+        assert!(matches!(
+            database
+                .decide(Some(&operator), session.id, question.id, &decision)
+                .unwrap(),
+            SessionQuestionResult::Closed
+        ));
     }
 }

@@ -27,20 +27,9 @@ pub async fn list_approvals(
     State(state): State<AppState>,
     Query(query): Query<ApprovalListQuery>,
 ) -> Result<Json<ApprovalListResponse>, ApiError> {
-    let approvals = if let Some(ref agent_id) = query.agent_id {
-        state.storage.list_pending_by_agent(agent_id).await
-    } else {
-        state.storage.list_all_pending().await
-    }
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    let approvals = crate::question::with_protected_confirmations(
-        &state,
-        approvals,
-        None,
-        query.agent_id.as_deref(),
-    )
-    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let approvals = crate::question::pending(&state, None, query.agent_id.as_deref())
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     let summaries = crate::question::deadline::pending_questions(&state, approvals)
         .await?
         .into_iter()

@@ -66,6 +66,7 @@ impl SandboxGrants {
 /// What a turn's sandbox policy is derived from, owned so that the turn can
 /// derive it again while it runs.
 pub(super) struct PolicySource {
+    pub(super) worker_placement: Option<super::ResolvedWorkerDirectory>,
     pub(super) state: AppState,
     pub(super) config: swage_config::ResolvedConfig,
     pub(super) agent_config: AgentConfig,
@@ -83,10 +84,55 @@ impl PolicySource {
     /// The locations the record grants the turn now, with the access each
     /// is granted for. Every grant a sandboxed command is to see joins the
     /// policy here.
-    async fn workspace_policy(&self) -> TrustedWorkspacePolicy {
+    async fn workspace_policy(&self) -> Result<TrustedWorkspacePolicy, swage_core::SandboxError> {
+        let mut metadata = self.session_metadata.clone();
+        let mut active_attachment = self.active_workspace_attachment_id;
+        let refused = |message| swage_core::SandboxError::Unavailable { message };
+        if let Some(authority) = &self.state.operator_policy {
+            if let Some(placement) = &self.worker_placement {
+                let topic = self
+                    .topic_id
+                    .ok_or_else(|| refused("worker has no authorised topic".into()))?;
+                let writable = authority
+                    .database
+                    .worker_workspace_write(topic, placement)
+                    .map_err(|error| refused(error.to_string()))?;
+                metadata = Some(serde_json::json!({
+                    (super::WORKER_PLACEMENT_CWD_METADATA_KEY): placement.path,
+                    (super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY): writable,
+                }));
+            } else if let Some(id) = self.session_id {
+                let mut session = self
+                    .state
+                    .storage
+                    .get_session(id)
+                    .await
+                    .map_err(|error| refused(error.to_string()))?
+                    .ok_or_else(|| refused("session no longer exists".into()))?;
+                if self.topic_id != Some(session.topic_id)
+                    || self.agent_config.agent_id != session.agent_id
+                {
+                    return Err(refused(
+                        "session scope changed while acquiring tools".into(),
+                    ));
+                }
+                super::reauthorise_worker_placement_for_turn(&self.state, &mut session)
+                    .await
+                    .map_err(|error| refused(error.to_string()))?;
+                active_attachment = session.active_workspace_attachment_id;
+                metadata = session.metadata;
+            }
+        }
+
         let attachments = match self.topic_id {
             Some(topic_id) => {
-                match load_workspace_attachment_access(&self.state.storage, topic_id).await {
+                match load_workspace_attachment_access(
+                    &self.state.storage,
+                    self.state.operator_policy.as_deref(),
+                    topic_id,
+                )
+                .await
+                {
                     Ok(access) => Some(access),
                     Err(error) => {
                         tracing::warn!(%topic_id, %error, "cannot read the topic's attachments; remembered locations are mounted read-only");
@@ -99,23 +145,14 @@ impl PolicySource {
         let attachments_known = attachments.is_some();
         let mut policy = TrustedWorkspacePolicy::from_attachments(
             attachments.unwrap_or_default(),
-            self.active_workspace_attachment_id,
+            active_attachment,
         );
-        apply_worker_placement_permission(
-            &mut policy,
-            &self.agent_config,
-            self.session_metadata.as_ref(),
-        );
+        apply_worker_placement_permission(&mut policy, &self.agent_config, metadata.as_ref());
         let answers =
             crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
                 .await;
-        grant_remembered_locations(
-            &mut policy,
-            &answers,
-            self.session_metadata.as_ref(),
-            attachments_known,
-        );
-        policy
+        grant_remembered_locations(&mut policy, &answers, metadata.as_ref(), attachments_known);
+        Ok(policy)
     }
 
     /// What the turn's commands may reach as the record stands: the one
@@ -123,7 +160,7 @@ impl PolicySource {
     /// every change.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
-        let workspace_policy = self.workspace_policy().await;
+        let workspace_policy = self.workspace_policy().await?;
         let mut sandbox = build_sandbox_config(
             &self.agent_config,
             Some(&workspace_policy),
@@ -390,7 +427,7 @@ impl TurnSandbox {
         use swage_protocol::client::question::LocationAccess;
 
         let roots = PolicyRoots::from_environment(&self.source.state.config_root)?;
-        let mut workspace = self.source.workspace_policy().await;
+        let mut workspace = self.source.workspace_policy().await?;
         // The context starts with the turn's original roots. Only answers
         // added for this call can extend the policy read from storage now.
         workspace.remembered_locations.extend(
@@ -725,6 +762,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                worker_placement: None,
                 tool_surface: None,
                 config: &config,
                 agent_config: &agent_config,
@@ -841,6 +879,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                worker_placement: None,
                 state: state.clone(),
                 config,
                 agent_config,
@@ -942,6 +981,7 @@ mod tests {
             .unwrap();
             let sandbox = TurnSandbox::start(
                 PolicySource {
+                    worker_placement: None,
                     state: state.clone(),
                     config,
                     agent_config,
@@ -1018,6 +1058,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                worker_placement: None,
                 state: state.clone(),
                 config,
                 agent_config,

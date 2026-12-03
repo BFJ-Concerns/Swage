@@ -804,7 +804,7 @@ async fn validate_gate(
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-    if scheduled_session_workspace(&state.storage, &probe)
+    if scheduled_session_workspace(&state.storage, state.operator_policy.as_deref(), &probe)
         .await?
         .is_none()
     {
@@ -1827,6 +1827,7 @@ fn gate_observation_path_is_relative(path: &str) -> bool {
 /// or the fresh session's topic default.
 async fn scheduled_session_workspace(
     storage: &Arc<dyn Storage>,
+    authority: Option<&crate::operator_policy::OperatorPolicy>,
     schedule: &Schedule,
 ) -> Result<Option<std::path::PathBuf>, GatewayError> {
     let (topic_id, attachment_id) = match &schedule.session_policy {
@@ -1835,7 +1836,13 @@ async fn scheduled_session_workspace(
         {
             Some(session) => (
                 Some(session.topic_id),
-                session.active_workspace_attachment_id,
+                match authority {
+                    Some(policy) => policy
+                        .database
+                        .active_workspace(&session)
+                        .map_err(|error| GatewayError::ConfigError(error.to_string()))?,
+                    None => session.active_workspace_attachment_id,
+                },
             ),
             None => (None, None),
         },
@@ -1843,7 +1850,9 @@ async fn scheduled_session_workspace(
     let Some(topic_id) = topic_id else {
         return Ok(None);
     };
-    let policy = crate::turn::load_trusted_workspace_policy(storage, topic_id, attachment_id).await;
+    let policy =
+        crate::turn::load_trusted_workspace_policy(storage, authority, topic_id, attachment_id)
+            .await;
     Ok(policy
         .active_workspace
         .filter(|workspace| workspace.can_read)
@@ -1913,6 +1922,7 @@ async fn digest_transition_hook(storage: &Arc<dyn Storage>, schedule_id: Uuid) {
 /// Read the gate's state digest and acknowledge the workflow endings it includes.
 async fn read_gate_state_digest(
     storage: &Arc<dyn Storage>,
+    authority: Option<&crate::operator_policy::OperatorPolicy>,
     schedule: &Schedule,
 ) -> Result<GateStateDigest, GatewayError> {
     let runs = storage.list_schedule_runs(schedule.id).await?;
@@ -2021,7 +2031,7 @@ async fn read_gate_state_digest(
         .unwrap_or_default();
     let mut observations = Vec::with_capacity(declared.len());
     if !declared.is_empty() {
-        let workspace = scheduled_session_workspace(storage, schedule).await?;
+        let workspace = scheduled_session_workspace(storage, authority, schedule).await?;
         for observation in declared {
             let swage_storage::GateObservation::File { path } = observation;
             observations.push(match &workspace {
@@ -2081,7 +2091,8 @@ async fn run_gate_check(
                 ))
             })?;
 
-    let digest = read_gate_state_digest(&state.storage, schedule).await?;
+    let digest =
+        read_gate_state_digest(&state.storage, state.operator_policy.as_deref(), schedule).await?;
     let prompt = build_gate_prompt(schedule, gate, &digest);
     let response = crate::startup::catalogue_entry_provider(state, &config, &entry_key)
         .await
@@ -2534,7 +2545,7 @@ mod tests {
             .await
             .expect("pending run");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule)
+        let digest = read_gate_state_digest(&dyn_storage, None, &schedule)
             .await
             .expect("digest");
 
@@ -2725,7 +2736,7 @@ mod tests {
             .await
             .expect("schedule");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule)
+        let digest = read_gate_state_digest(&dyn_storage, None, &schedule)
             .await
             .expect("digest");
         let statuses: Vec<(&str, FileObservationStatus)> = digest
@@ -2784,7 +2795,7 @@ mod tests {
             .delete_workspace_attachment(attachment.id)
             .await
             .expect("detach");
-        let digest = read_gate_state_digest(&dyn_storage, &bare)
+        let digest = read_gate_state_digest(&dyn_storage, None, &bare)
             .await
             .expect("digest");
         assert!(digest.observations.iter().all(|observation| {
@@ -2893,7 +2904,9 @@ mod tests {
             .unwrap()
             .insert(schedule.id, ending.id);
         let storage: Arc<dyn Storage> = storage;
-        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
+        let digest = read_gate_state_digest(&storage, None, &schedule)
+            .await
+            .unwrap();
         let count = digest
             .open_workflow_runs
             .iter()
@@ -2986,7 +2999,7 @@ mod tests {
             .await
             .expect("schedule");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule)
+        let digest = read_gate_state_digest(&dyn_storage, None, &schedule)
             .await
             .expect("digest");
 
@@ -3001,7 +3014,7 @@ mod tests {
             serde_json::json!(ended.id),
             "the gate must discover unseen endings"
         );
-        let next = read_gate_state_digest(&dyn_storage, &schedule)
+        let next = read_gate_state_digest(&dyn_storage, None, &schedule)
             .await
             .expect("next digest");
         assert!(

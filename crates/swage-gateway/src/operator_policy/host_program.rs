@@ -40,15 +40,9 @@ impl OperatorPolicyStore {
                     .and_then(|browser| browser.binary_path.flatten()),
             ),
         };
-        let slot = selection.map_or_else(
-            || "default".to_owned(),
-            |name| {
-                Sha256::digest(name.as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect()
-            },
-        );
+        let slot = selection
+            .as_deref()
+            .map_or_else(|| "default".to_owned(), named_slot);
         let target = std::fs::read_link(
             self.pinned_directory()
                 .join("host-programs")
@@ -83,4 +77,11 @@ impl OperatorPolicyStore {
     pub(crate) fn driven_browser_home(&self) -> PathBuf {
         self.path.join("driven-browser")
     }
+}
+
+pub(crate) fn named_slot(name: &str) -> String {
+    Sha256::digest(name.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

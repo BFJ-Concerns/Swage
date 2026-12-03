@@ -285,15 +285,16 @@ impl ConversationService {
         &self,
         session: &swage_storage::model::Session,
     ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
-        let preset = if let Some(policy) = &self.operator_policy {
-            policy
+        if let Some(policy) = &self.operator_policy {
+            return policy
                 .database
                 .preset(session)
                 .map_err(|error| GatewayError::ConfigError(error.to_string()))?
-        } else {
-            session.permission_preset
-        };
-        if let Some(preset) = preset {
+                .ok_or_else(|| {
+                    GatewayError::ConfigError("session has no protected preset".into())
+                });
+        }
+        if let Some(preset) = session.permission_preset {
             return Ok(preset);
         }
         let topic =
@@ -384,6 +385,11 @@ impl ConversationService {
                 .await?;
         }
 
+        let default = config
+            .map(|config| config.permission_preset)
+            .unwrap_or_default();
+        let permission_preset = self.settle_preset(&session, default).await?;
+
         // Create the conversation's root thread. Additional branch threads may
         // be added later under the same session.
         self.storage
@@ -392,10 +398,6 @@ impl ConversationService {
                 agent_id,
             })
             .await?;
-        let default = config
-            .map(|config| config.permission_preset)
-            .unwrap_or_default();
-        let permission_preset = self.settle_preset(&session, default).await?;
         self.open_default_surfaces(session.id).await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
@@ -672,6 +674,11 @@ impl ConversationService {
                 .await?;
         }
 
+        let default = config
+            .map(|config| config.permission_preset)
+            .unwrap_or_default();
+        let permission_preset = self.settle_preset(&session, default).await?;
+
         // Create the default thread for the new session.
         self.storage
             .create(NewThread {
@@ -679,10 +686,6 @@ impl ConversationService {
                 agent_id: agent_id.to_string(),
             })
             .await?;
-        let default = config
-            .map(|config| config.permission_preset)
-            .unwrap_or_default();
-        let permission_preset = self.settle_preset(&session, default).await?;
         if person_opened {
             self.open_default_surfaces(session.id).await?;
         }
@@ -931,6 +934,12 @@ impl ConversationService {
         &self,
         topic_id: Uuid,
     ) -> Result<Option<Uuid>, GatewayError> {
+        if let Some(policy) = &self.operator_policy {
+            return policy
+                .database
+                .default_workspace(topic_id)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()));
+        }
         Ok(self
             .storage
             .list_workspace_attachments_by_topic(topic_id)
