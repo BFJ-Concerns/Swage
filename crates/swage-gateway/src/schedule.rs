@@ -1178,7 +1178,7 @@ async fn run_body(
     // right now.
     let (session_id, agent_id, input) = match &schedule.session_policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {
-            let service = ConversationService::for_state(&state);
+            let service = ConversationService::for_state(state);
             let conversation = service
                 .create_session_in_topic_for_agent(
                     topic_id.expect("stored fresh policy has a scope id"),

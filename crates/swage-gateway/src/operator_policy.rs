@@ -274,9 +274,11 @@ mod tests {
             0o600
         );
 
-        let mut ordinary = swage_config::ResolvedConfig::default();
-        ordinary.permission_preset = PermissionPreset::Unrestricted;
-        ordinary.dangerously_skip_permissions = true;
+        let mut ordinary = swage_config::ResolvedConfig {
+            permission_preset: PermissionPreset::Unrestricted,
+            dangerously_skip_permissions: true,
+            ..Default::default()
+        };
         ordinary.sandbox.enabled = false;
         ordinary.runtime.tools.max_output_bytes = 1234;
         store

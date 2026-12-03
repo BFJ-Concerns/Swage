@@ -21,7 +21,7 @@ pub async fn exec(startup: WorkerStartup) -> io::Error {
     } else {
         None
     };
-    let bridge = egress.as_ref().map(|(_, bridge)| bridge.clone());
+    let bridge = egress.as_ref().map(|(_, bridge)| *bridge);
     // Keep the helper until exec succeeds. It remains in the unit's cgroup
     // and retains the private bridge after the program replaces this process.
     match startup.program {

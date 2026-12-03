@@ -20,7 +20,7 @@ impl CodexPlacement {
     /// Own the supervisor's verified copy for the whole gateway generation.
     pub fn new(runtime: tempfile::TempDir, state: PathBuf, ids: WorkerIdMap) -> Self {
         Self {
-            runtime: runtime,
+            runtime,
             state,
             ids,
             app_server: Mutex::new(None),

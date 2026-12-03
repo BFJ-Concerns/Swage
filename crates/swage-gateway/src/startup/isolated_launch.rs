@@ -620,8 +620,8 @@ fn checked(command: &mut HostCommand) -> io::Result<String> {
     let output = command.stdin(Stdio::null()).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "{:?}: {}",
-            command.get_program(),
+            "{}: {}",
+            command.get_program().display(),
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }

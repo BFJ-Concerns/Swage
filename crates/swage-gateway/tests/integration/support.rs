@@ -168,19 +168,23 @@ pub async fn fixture_operator() -> swage_gateway::access_gate::operator::Operato
         .header(swage_client::pairing::operator::HEADER, TEST_OPERATOR)
         .extension(OperatorPairing::for_credential(TEST_OPERATOR))
         .body(())
-        .unwrap()
+        .expect("build the fixture operator request")
         .into_parts();
     OperatorAuthority::from_request_parts(&mut parts, &())
         .await
-        .unwrap()
+        .expect("extract the fixture operator authority")
 }
 
 pub fn operator_socket_request(url: &str) -> tungstenite::handshake::client::Request {
     use tungstenite::client::IntoClientRequest;
-    let mut request = url.into_client_request().unwrap();
+    let mut request = url
+        .into_client_request()
+        .expect("build the fixture WebSocket request");
     request.headers_mut().insert(
         swage_client::pairing::operator::HEADER,
-        TEST_OPERATOR.parse().unwrap(),
+        TEST_OPERATOR
+            .parse()
+            .expect("encode the fixture operator header"),
     );
     request
 }

@@ -94,8 +94,8 @@ async fn supervised_placement(addr: SocketAddr) -> std::io::Result<Option<Superv
                 None
             };
             let isolated = if let Ok(origin) = std::env::var("SWAGE_ISOLATED_ORIGIN") {
-                if !swage_client::pairing::isolated_endpoint(&origin)
-                    .is_some_and(|(_, socket)| socket == addr)
+                if swage_client::pairing::isolated_endpoint(&origin)
+                    .is_none_or(|(_, socket)| socket != addr)
                     || policy_directory.is_none()
                 {
                     return Err(std::io::Error::other("invalid isolated origin handoff"));

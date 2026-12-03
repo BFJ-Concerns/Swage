@@ -163,6 +163,8 @@ async fn authenticate(
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     tokio_tungstenite::accept_hdr_async_with_config(
         stream,
+        // tungstenite's header callback fixes the rejection type.
+        #[allow(clippy::result_large_err)]
         |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
             let bearer = request.headers().get(http::header::AUTHORIZATION);
             if request.uri().path() == "/"

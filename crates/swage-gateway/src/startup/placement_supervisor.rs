@@ -540,7 +540,7 @@ impl CodexInstallation {
             copy.flush()?;
             copy.rewind()?;
             let mut hash = Sha256::new();
-            let mut buffer = [0; 32 * 1024];
+            let mut buffer = vec![0; 32 * 1024];
             loop {
                 let length = copy.read(&mut buffer)?;
                 if length == 0 {

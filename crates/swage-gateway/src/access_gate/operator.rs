@@ -212,16 +212,22 @@ impl OperatorAuthority {
 impl<S: Send + Sync> FromRequestParts<S> for OperatorAuthority {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Self::presented(parts).ok_or_else(Self::unpaired)
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Self::presented(parts).ok_or_else(Self::unpaired))
     }
 }
 
 impl<S: Send + Sync> OptionalFromRequestParts<S> for OperatorAuthority {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Option<Self>, Self::Rejection> {
-        Ok(Self::presented(parts))
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Option<Self>, Self::Rejection>> + Send {
+        std::future::ready(Ok(Self::presented(parts)))
     }
 }
 
