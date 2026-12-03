@@ -1,5 +1,8 @@
 //! Gateway policy adapter for Codex App Server turns.
 
+#[cfg(target_os = "linux")]
+mod executor;
+
 use std::collections::HashMap;
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -143,6 +146,8 @@ pub async fn sign_out(state: &AppState) -> Result<ProviderSignInState, String> {
 
 #[derive(Clone)]
 pub struct CodexTurnRequest {
+    #[cfg(target_os = "linux")]
+    pub(crate) turn_sandbox: Option<Arc<crate::turn::sandbox_policy::TurnSandbox>>,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     pub turn_id: Uuid,
@@ -244,7 +249,67 @@ async fn run_turn_inner(
                 "Codex App Server unavailable: {error}"
             )))
         })?;
-    let client = handle.client;
+    #[cfg(target_os = "linux")]
+    if let Some(placement) = handle.placement_id {
+        let cancellation = request.cancellation.clone();
+        let session_turn = request.turn_id;
+        let session_thread = request.thread_id;
+        let executor = match executor::Executor::register(&handle.client, placement, &request).await
+        {
+            Err(AgentError::Cancelled) => {
+                return cancel_turn(&state, session_turn, session_thread).await;
+            }
+            result => result?,
+        };
+        return tokio::select! {
+            biased;
+            result = run_bound_turn(&state, request, &handle.client, Some(&executor)) => result,
+            () = executor.ended() => {
+                if cancellation.is_cancelled() {
+                    cancel_turn(&state, session_turn, session_thread).await
+                } else {
+                    Err(executor::unavailable("the protected Codex workspace placement ended"))
+                }
+            }
+        };
+    }
+    run_bound_turn(
+        &state,
+        request,
+        &handle.client,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn cancel_turn(
+    state: &AppState,
+    turn_id: Uuid,
+    thread_id: Uuid,
+) -> Result<OutboundMessage, AgentError> {
+    state
+        .storage
+        .update_turn_state(turn_id, TurnState::Cancelled)
+        .await?;
+    state
+        .storage
+        .update_state(thread_id, ThreadState::Idle)
+        .await?;
+    Err(AgentError::Cancelled)
+}
+
+async fn run_bound_turn(
+    state: &AppState,
+    request: CodexTurnRequest,
+    client: &AppServerClient,
+    #[cfg(target_os = "linux")] executor: Option<&executor::Executor>,
+) -> Result<OutboundMessage, AgentError> {
+    #[cfg(target_os = "linux")]
+    let protected = executor.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let protected = false;
     let mut notifications = client.subscribe();
     let mut server_requests = client.subscribe_requests();
 
@@ -272,10 +337,13 @@ async fn run_turn_inner(
     let codex_thread_id =
         match stored_thread_id.filter(|_| stored_tools_json.as_deref() == Some(&tools_json)) {
             Some(thread_id) => {
-                let resume_request = json!({
+                let mut resume_request = json!({
                     "threadId": thread_id,
                     "developerInstructions": developer_instructions,
                 });
+                if protected {
+                    resume_request["cwd"] = json!("/work");
+                }
                 let _ = request.event_tx.send(AgentEvent::ProviderRequestPrepared {
                     turn_id: request.turn_id,
                     round: 0,
@@ -302,7 +370,7 @@ async fn run_turn_inner(
                 thread_id
             }
             None => {
-                let start_request = json!({
+                let mut start_request = json!({
                     "model": request.model,
                     "sandbox": sandbox_mode(&request.permissions, preset),
                     "approvalPolicy": "on-request",
@@ -311,6 +379,11 @@ async fn run_turn_inner(
                     "ephemeral": false,
                     "dynamicTools": tools,
                 });
+                if protected {
+                    start_request["cwd"] = json!("/work");
+                    start_request["environments"] = json!([]);
+                    start_request["sandbox"] = json!("read-only");
+                }
                 let _ = request.event_tx.send(AgentEvent::ProviderRequestPrepared {
                     turn_id: request.turn_id,
                     round: 0,
@@ -364,6 +437,16 @@ async fn run_turn_inner(
         preset,
         &request.agent_config.allowed_paths,
     );
+    #[cfg(target_os = "linux")]
+    let sandbox_policy = if let Some(executor) = executor {
+        if executor.writable_workspace {
+            json!({"type":"workspaceWrite","writableRoots":["/work"],"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true})
+        } else {
+            json!({"type":"readOnly","networkAccess":false})
+        }
+    } else {
+        sandbox_policy
+    };
     let validator = request
         .agent_config
         .output_schema
@@ -399,6 +482,10 @@ async fn run_turn_inner(
             "outputSchema": request.agent_config.output_schema,
         });
         add_codex_effort(&mut provider_request, request.effort.as_ref());
+        #[cfg(target_os = "linux")]
+        if let Some(executor) = executor {
+            executor.bind_turn(&mut provider_request);
+        }
         let _ = request.event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: request.turn_id,
             round,
@@ -423,6 +510,11 @@ async fn run_turn_inner(
             .or_else(|| turn_response.get("turnId"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        if protected && codex_turn_id.is_none() {
+            return Err(provider_error(ClientError::Malformed(
+                "turn/start omitted its turn id".into(),
+            )));
+        }
         let mut active_items = HashMap::<String, Value>::new();
         let mut tool_tasks = JoinSet::new();
         loop {
@@ -460,6 +552,9 @@ async fn run_turn_inner(
                             return Err(error);
                         }
                     };
+                    if protected && !belongs_to_turn(&incoming.params, &codex_thread_id, codex_turn_id.as_deref()) {
+                        continue;
+                    }
                     if incoming.method == "item/tool/call" {
                         tool_count += 1;
                         attempt_tool_count += 1;
@@ -480,7 +575,7 @@ async fn run_turn_inner(
                             .await;
                         });
                     } else {
-                        handle_approval(&state, &client, &request, incoming, &active_items).await;
+                        handle_approval(state, client, &request, incoming, &active_items).await;
                     }
                 }
                 incoming = notifications.recv() => {
@@ -498,6 +593,9 @@ async fn run_turn_inner(
                             return Err(error);
                         }
                     };
+                    if protected && !belongs_to_turn(&incoming.params, &codex_thread_id, codex_turn_id.as_deref()) {
+                        continue;
+                    }
                     match incoming.method.as_str() {
                         "item/started" | "item/updated" => {
                             let item = incoming.params.get("item").cloned().unwrap_or_else(|| incoming.params.clone());
@@ -751,6 +849,17 @@ fn render_context(messages: &[ChatMessage]) -> String {
         .map(|message| format!("{:?}: {}", message.role(), message.text_content()))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn belongs_to_turn(params: &Value, thread: &str, turn: Option<&str>) -> bool {
+    params.get("threadId").and_then(Value::as_str) == Some(thread)
+        && turn.is_some_and(|id| {
+            params
+                .get("turnId")
+                .or_else(|| params.pointer("/turn/id"))
+                .and_then(Value::as_str)
+                == Some(id)
+        })
 }
 
 /// Codex writes only where the session's preset allows changes and a
@@ -1257,6 +1366,8 @@ mod tests {
         });
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let request = CodexTurnRequest {
+            #[cfg(target_os = "linux")]
+            turn_sandbox: None,
             session_id,
             thread_id: thread.id,
             turn_id: turn.id,

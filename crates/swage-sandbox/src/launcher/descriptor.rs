@@ -11,6 +11,7 @@ use tokio::net::UnixStream;
 /// The byte accompanying SCM_RIGHTS on the supervisor's stream.
 const LISTENER: u8 = b'L';
 const POLICY_DIRECTORY: u8 = b'P';
+const CODEX_RELAY: u8 = b'C';
 
 // The kernel aligns cmsghdr to a machine word. Leave room for a second
 // descriptor so a malformed offer can be received and closed.
@@ -22,6 +23,21 @@ pub async fn receive(supervisor: &UnixStream) -> io::Result<OwnedFd> {
 
 pub(super) async fn receive_policy_directory(supervisor: &UnixStream) -> io::Result<OwnedFd> {
     receive_marked(supervisor, POLICY_DIRECTORY).await
+}
+
+pub(super) async fn receive_codex_relay(supervisor: &UnixStream) -> io::Result<OwnedFd> {
+    receive_marked(supervisor, CODEX_RELAY).await
+}
+
+pub(super) async fn send_codex_relay(
+    socket: &UnixStream,
+    listener: &impl AsRawFd,
+) -> io::Result<()> {
+    socket
+        .async_io(Interest::WRITABLE, || {
+            send_once(socket.as_raw_fd(), CODEX_RELAY, &[listener.as_raw_fd()])
+        })
+        .await
 }
 
 async fn receive_marked(supervisor: &UnixStream, marker: u8) -> io::Result<OwnedFd> {

@@ -98,6 +98,14 @@ impl AppServerClient {
         self.server_requests.subscribe()
     }
 
+    pub(crate) fn disconnect(&self) {
+        self.closed.cancel();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
     pub async fn closed(&self) {
         self.closed.cancelled().await;
     }
@@ -108,8 +116,13 @@ impl AppServerClient {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        self.write(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
-            .await?;
+        if let Err(error) = self
+            .write(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+            .await
+        {
+            self.pending.lock().await.remove(&id);
+            return Err(error);
+        }
         match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ClientError::Closed),
@@ -146,10 +159,15 @@ impl AppServerClient {
         let mut frame =
             serde_json::to_vec(value).map_err(|error| ClientError::Malformed(error.to_string()))?;
         frame.push(b'\n');
-        let mut writer = self.writer.lock().await;
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
-        Ok(())
+        tokio::select! {
+            biased;
+            () = self.closed() => Err(ClientError::Closed),
+            result = async {
+                let mut writer = self.writer.lock().await;
+                writer.write_all(&frame).await?;
+                writer.flush().await
+            } => Ok(result?),
+        }
     }
 
     fn spawn_reader<R>(&self, stdout: R)
@@ -162,9 +180,15 @@ impl AppServerClient {
         let closed = self.closed.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    () = closed.cancelled() => break,
+                    line = lines.next_line() => line,
+                };
+                let Ok(Some(line)) = line else { break };
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                    tracing::warn!(frame = %line, "ignoring malformed app-server frame");
+                    tracing::warn!("ignoring malformed app-server frame");
                     continue;
                 };
                 if let Some(id) = frame.get("id").and_then(Value::as_u64)

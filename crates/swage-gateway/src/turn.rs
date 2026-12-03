@@ -68,7 +68,7 @@ mod projection;
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
-mod sandbox_policy;
+pub(crate) mod sandbox_policy;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
@@ -1355,6 +1355,8 @@ async fn coordinate_turn(
             requested_effort,
             agent_call_scope,
             sandbox_guard: &sandbox_guard,
+            #[cfg(target_os = "linux")]
+            turn_sandbox: dispatcher_build.turn_sandbox,
             report_json: &mut report_json,
             ws_tx: &ws_tx,
             user_message: before_inbound.canonical_content.clone(),

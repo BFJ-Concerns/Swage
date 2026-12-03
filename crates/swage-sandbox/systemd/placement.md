@@ -46,14 +46,46 @@ An installation can set `operator_state_home` to an existing canonical
 state directory. The supervisor provisions the installation's policy
 directory in it and hands an open directory descriptor to the gateway
 with the reserved listener. The gateway applies that store's security
-overrides and uses its private database for preset confirmations. Use
-the same state home for the installation's local CLI.
+overrides and uses its private database for preset confirmations. Once the
+worker unit and the directory handoff are verified, the gateway serves pairing
+codes over the installation's private Unix socket. Use the same state home
+for the installation's local CLI. Run `swage gateway pair` there to obtain a
+one-time code for the browser or another client.
 
 The state directory and the managed export trees must be disjoint.
 Direct exports use a different backing filesystem from the state
 directory. The supervisor checks the existing ancestors and the mode
 and ownership of the installation directories before giving the
 gateway the descriptor.
+
+## Codex runtime
+
+An installation with private operator state can also install
+`swage-codex-app-server@.service` with a separate unprivileged `swage-codex`
+account. Register the trusted distribution in the supervisor's configuration.
+The manifest lists the SHA-256 digest of each executable, helper and library
+the release needs. Use the applicable lower-case digests from the installed
+release.
+
+```toml
+[codex]
+directory = "/opt/swage/codex"
+service_uid = 62002
+service_gid = 62002
+
+[codex.sha256]
+"bin/codex" = "<digest>"
+"bin/codex-exec-server" = "<digest>"
+"bin/codex-code-mode-host" = "<digest>"
+```
+
+The supervisor verifies a private copy and mounts it read-only. It gives the
+App Server its own namespace and id-maps the installation's persistent
+`codex-state` directory into it. Account and model-list requests use this
+service. Each turn and its retries bind a separate leased workspace
+executor, using a bearer on a relay in the App Server's private loopback.
+Installations without that runtime report Codex as unavailable. Provider
+configuration cannot launch a host command on a supervised gateway.
 
 ## Placement request
 

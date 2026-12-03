@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use swage_protocol::sandbox::placement::ProcessExit;
+use swage_protocol::sandbox::placement::{PlacementWorker, ProcessExit};
 use swage_protocol::sandbox::worker::WorkerStartup;
 use tokio::net::UnixListener;
 
@@ -103,6 +103,53 @@ fn parse_exit(output: &str) -> io::Result<Option<ProcessExit>> {
     }
 }
 
+/// Check the installed unit's effective settings, including drop-ins. A
+/// template that cannot preserve custody is unusable even on relaxed turns.
+pub fn verify_worker_unit(unit: &str, placement: &ToolPlacement) -> io::Result<()> {
+    let directory = placement.directory();
+    let root = directory.join("root");
+    let net = directory.join("net");
+    let required = [
+        ("LoadState", "loaded"),
+        ("RootDirectory", root.to_str().expect("placement root")),
+        (
+            "NetworkNamespacePath",
+            net.to_str().expect("placement namespace"),
+        ),
+        ("PrivatePIDs", "yes"),
+        ("PrivateIPC", "yes"),
+        ("PrivateDevices", "yes"),
+        ("NoNewPrivileges", "yes"),
+        ("BindLogSockets", "no"),
+        ("CapabilityBoundingSet", ""),
+        ("AmbientCapabilities", ""),
+        ("KillMode", "control-group"),
+    ];
+    let output = std::process::Command::new("/usr/bin/systemctl")
+        .args(["--system", "show", "--all"])
+        .args(required.iter().map(|(key, _)| format!("--property={key}")))
+        .args(["--", unit])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            "the system manager could not read the installed worker unit",
+        ));
+    }
+    let output = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    let settings: BTreeMap<_, _> = output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for (key, expected) in required {
+        if settings.get(key).copied() != Some(expected) {
+            return Err(io::Error::other(format!(
+                "the installed worker unit has an invalid {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn main_pid(unit: &str) -> io::Result<NonZeroU32> {
     let output = std::process::Command::new("/usr/bin/systemctl")
         .args([
@@ -192,11 +239,17 @@ pub async fn start_tool_unit<View: Send + 'static>(
             bind_worker_socket(&directory.join(bridge.socket_name()), tool_uid, tool_gid)?;
         bridges.insert(bridge, listener);
     }
+    let unit = if matches!(startup.program, PlacementWorker::CodexAppServer) {
+        placement.codex_app_server_unit()
+    } else {
+        placement.relaxed_worker_unit()
+    };
     // The task owns cleanup until start has settled. Cancellation can drop
     // its result, but cannot send stop before the start job was submitted.
     tokio::task::spawn_blocking(move || {
+        verify_worker_unit(&unit, &placement)?;
         let resources = ToolUnit {
-            unit: placement.relaxed_worker_unit(),
+            unit,
             view: Some(view),
         };
         let status = std::process::Command::new("/usr/bin/systemctl")
@@ -220,6 +273,7 @@ pub async fn start_tool_unit<View: Send + 'static>(
             worker_pid,
             listener,
             bridges,
+            codex_relay: None,
             resources,
             process: Some(process),
         })

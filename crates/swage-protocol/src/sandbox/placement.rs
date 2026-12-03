@@ -6,8 +6,10 @@
 //! u32, at most 64 KiB). Read exactly that length: the next byte after
 //! `Placed` carries the call listener via SCM_RIGHTS. One listening descriptor
 //! follows for each private bridge in the worker startup record, in order,
-//! each on its own SCM_RIGHTS byte. The gateway sends no more bytes. For a
-//! Python or plugin process the supervisor ends its half with a single
+//! each on its own SCM_RIGHTS byte. A Codex executor also receives a relay
+//! listener on its App Server’s private loopback after those descriptors.
+//! The gateway sends no more bytes. For a managed process the supervisor
+//! ends its half with a single
 //! JSON ProcessExit document (at most MAX_FRAME_BYTES, terminated by EOF)
 //! after the program has exited and the placement has been cleaned up.
 //! EOF without that report means the outcome is unknown.
@@ -83,6 +85,12 @@ pub enum PlacementWorker {
     /// The supervisor pins the package read-only in the worker view. The
     /// name is a catalogue key and confers no right to project a host path.
     Plugin { name: String, revision: u32 },
+    /// The shared service gets its trusted runtime, private state and egress
+    /// from the installation. It accepts no workspace or tool grants.
+    CodexAppServer,
+    /// A turn's private executor. The placement identifies the live service
+    /// whose namespace receives the gateway's relay listener.
+    CodexExecutor { app_server: Uuid },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

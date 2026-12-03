@@ -119,6 +119,11 @@ impl OperatorPolicyStore {
         Ok(Self { directory, path })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn codex_state_dir(&self) -> PathBuf {
+        self.path.join("codex-state")
+    }
+
     /// Open in the gateway's verified namespace. Keep this database and its
     /// journals separate from the grantable instance database.
     pub(crate) fn authority_database(&self) -> PathBuf {

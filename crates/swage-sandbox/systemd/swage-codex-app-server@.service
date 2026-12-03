@@ -1,0 +1,31 @@
+[Unit]
+Description=Swage Codex App Server %i
+AssertPathIsMountPoint=/run/swage-launch/%i/root
+AssertPathIsMountPoint=/run/swage-launch/%i/net
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+User=swage-codex
+Group=swage-codex
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivatePIDs=yes
+PrivateIPC=yes
+PrivateDevices=yes
+BindLogSockets=no
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NetworkNamespacePath=/run/swage-launch/%i/net
+RootDirectory=/run/swage-launch/%i/root
+WorkingDirectory=/work
+BindReadOnlyPaths=/run/swage-launch/%i/worker.sock:/run/swage/worker.sock
+BindReadOnlyPaths=/run/swage-launch/%i/startup.json:/run/swage/startup.json
+ExecStart=/usr/bin/env -i HOME=/var/lib/swage-codex PATH=/usr/bin:/bin /usr/bin/swage --leased-tool-worker
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+KillMode=control-group

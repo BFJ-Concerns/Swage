@@ -334,17 +334,7 @@ impl AppState {
             topic_store.clone(),
             Arc::clone(&plugins),
         ));
-        let mut codex_runtime_events = codex_supervisor.subscribe_runtime();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let audit_storage = storage.clone();
-            runtime.spawn(async move {
-                while let Ok(event) = codex_runtime_events.recv().await {
-                    if let Err(error) = record_codex_runtime_event(&audit_storage, event).await {
-                        tracing::warn!(%error, "failed to record Codex runtime lifecycle");
-                    }
-                }
-            });
-        }
+        observe_codex_runtime(&codex_supervisor, &storage);
         let browser_runtime = Arc::new(crate::browser::lifecycle::BrowserRuntime::new(
             crate::browser::BrowserConfig::from_tool_config(
                 &config.runtime.tools.browser,
@@ -415,6 +405,16 @@ impl AppState {
             #[cfg(test)]
             test_sandbox_enabled: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn use_installed_codex(
+        &mut self,
+        client: swage_sandbox::launcher::PlacementClient,
+        state_dir: Option<PathBuf>,
+    ) {
+        self.codex_supervisor = AppServerSupervisor::installed(client, state_dir);
+        observe_codex_runtime(&self.codex_supervisor, &self.storage);
     }
 
     #[cfg(test)]
@@ -678,6 +678,20 @@ impl AppState {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .map(|runtime| runtime.communication.clone())
+    }
+}
+
+fn observe_codex_runtime(supervisor: &AppServerSupervisor, storage: &Arc<dyn Storage>) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let mut events = supervisor.subscribe_runtime();
+        let storage = storage.clone();
+        runtime.spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let Err(error) = record_codex_runtime_event(&storage, event).await {
+                    tracing::warn!(%error, "failed to record Codex runtime lifecycle");
+                }
+            }
+        });
     }
 }
 

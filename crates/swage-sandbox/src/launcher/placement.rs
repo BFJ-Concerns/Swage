@@ -97,12 +97,42 @@ impl PlacementClient {
         egress: Option<EgressSetup>,
         git: Option<GitBridge>,
     ) -> io::Result<ManagedProcess> {
-        if matches!(request.worker, PlacementWorker::Tool) {
+        if matches!(
+            request.worker,
+            PlacementWorker::Tool | PlacementWorker::CodexExecutor { .. }
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a runtime process is required",
             ));
         }
+        self.acquire_managed(request, egress, git)
+            .await
+            .map(|(process, _)| process)
+    }
+
+    pub async fn acquire_codex_executor(
+        &self,
+        request: &PlacementRequest,
+        egress: Option<EgressSetup>,
+        git: Option<GitBridge>,
+    ) -> io::Result<(ManagedProcess, tokio::net::TcpListener)> {
+        if !matches!(request.worker, PlacementWorker::CodexExecutor { .. }) {
+            return Err(io::Error::other(
+                "the Codex relay requires an executor placement",
+            ));
+        }
+        let (process, relay) = self.acquire_managed(request, egress, git).await?;
+        let relay = relay.ok_or_else(|| io::Error::other("the Codex relay is missing"))?;
+        Ok((process, relay))
+    }
+
+    async fn acquire_managed(
+        &self,
+        request: &PlacementRequest,
+        egress: Option<EgressSetup>,
+        git: Option<GitBridge>,
+    ) -> io::Result<(ManagedProcess, Option<tokio::net::TcpListener>)> {
         require_git_handoff(request, &git)?;
         let acquire = async {
             let (placement, supervisor, tool_uid, worker_pid, proxy) =
@@ -110,10 +140,26 @@ impl PlacementClient {
             let (calls, proxy, git) = placement
                 .take_worker(&supervisor, tool_uid, (proxy, git))
                 .await?;
+            let relay = if matches!(request.worker, PlacementWorker::CodexExecutor { .. }) {
+                let relay = std::net::TcpListener::from(
+                    super::descriptor::receive_codex_relay(&supervisor).await?,
+                );
+                if !relay.local_addr()?.ip().is_loopback()
+                    || super::socket_option(&relay, libc::SO_ACCEPTCONN)? == 0
+                {
+                    return Err(io::Error::other(
+                        "the Codex relay is not a loopback listener",
+                    ));
+                }
+                relay.set_nonblocking(true)?;
+                Some(tokio::net::TcpListener::from_std(relay)?)
+            } else {
+                None
+            };
             let mut process =
                 placement.managed_process(supervisor, calls, tool_uid, worker_pid, proxy)?;
             process.lease.retain_git(git);
-            Ok(process)
+            Ok((process, relay))
         };
         tokio::time::timeout(Duration::from_secs(30), acquire)
             .await

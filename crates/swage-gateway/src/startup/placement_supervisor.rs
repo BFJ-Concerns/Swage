@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use swage_protocol::client::question::LocationAccess;
 use swage_sandbox::launcher::supervisor::{
-    GatewayGeneration, ManagedExport, OpenToolNetwork, PlacementExports, RegisteredExport,
-    RegisteredToolWorker, ToolSubnets, WorkerIdMap,
+    CodexPlacement, GatewayGeneration, ManagedExport, OpenToolNetwork, PlacementExports,
+    RegisteredExport, RegisteredToolWorker, ToolSubnets, WorkerIdMap,
 };
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -31,6 +32,7 @@ struct Installation {
     operator_state_home: Option<PathBuf>,
     #[serde(default)]
     chromium: ChromiumPrograms,
+    codex: Option<CodexInstallation>,
     data_directory: PathBuf,
     runtime_directory: PathBuf,
     tool_uid: u32,
@@ -42,6 +44,16 @@ struct Installation {
     uplink: Option<Uplink>,
     #[serde(default)]
     control_aliases: Vec<IpAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexInstallation {
+    directory: PathBuf,
+    /// Every file in the pinned distribution, keyed by its relative path.
+    sha256: BTreeMap<PathBuf, String>,
+    service_uid: u32,
+    service_gid: u32,
 }
 
 #[derive(Default, Deserialize)]
@@ -102,8 +114,27 @@ pub async fn run(config: &Path) -> io::Result<()> {
     let installation: Installation = toml::from_str(&config_text).map_err(io::Error::other)?;
     let directory = prepare_directory()?;
     let _lock = lock_directory(directory)?;
-    let policy_directory = installation.policy_directory()?;
-    let tools = Arc::new(installation.tool_worker()?);
+    let policy_path = installation.policy_directory()?;
+    let policy_directory = policy_path
+        .as_ref()
+        .map(|path| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(path)
+        })
+        .transpose()?;
+    let codex = installation.codex_placement(directory, policy_path.as_deref())?;
+    let codex_enabled = codex.is_some();
+    if policy_path.is_some() {
+        use swage_sandbox::launcher::{ToolPlacement, supervisor::verify_worker_unit};
+        let probe = ToolPlacement::new(uuid::Uuid::nil());
+        verify_worker_unit(&probe.relaxed_worker_unit(), &probe)?;
+        if codex_enabled {
+            verify_worker_unit(&probe.codex_app_server_unit(), &probe)?;
+        }
+    }
+    let tools = Arc::new(installation.tool_worker(codex)?);
     let (origins, origin_path) = Endpoint::bind(directory, "supervisor.sock", &installation)?;
     let (placements, placement_path) = Endpoint::bind(directory, "placement.sock", &installation)?;
     let excluded = installation
@@ -140,6 +171,9 @@ pub async fn run(config: &Path) -> io::Result<()> {
             .env("XDG_STATE_HOME", state_home)
             .env(super::POLICY_DIRECTORY_ENV, "1");
     }
+    if codex_enabled {
+        command.env(super::CODEX_INSTALLED_ENV, "1");
+    }
     let mut child = command.spawn()?;
     let pid = child
         .id()
@@ -174,7 +208,7 @@ pub async fn run(config: &Path) -> io::Result<()> {
 }
 
 impl Installation {
-    fn policy_directory(&self) -> io::Result<Option<File>> {
+    fn policy_directory(&self) -> io::Result<Option<PathBuf>> {
         use swage_client::pairing::operator::{DIRECTORY, OperatorPairings};
 
         let Some(state_home) = &self.operator_state_home else {
@@ -227,11 +261,7 @@ impl Installation {
         self.provision_private_directory(&slot)?;
         self.provision_chromium(&slot)?;
         self.provision_git(&slot)?;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(slot)?;
-        Ok(Some(directory))
+        Ok(Some(slot))
     }
 
     fn provision_chromium(&self, policy: &Path) -> io::Result<()> {
@@ -339,7 +369,39 @@ impl Installation {
         Ok(())
     }
 
-    fn tool_worker(&self) -> io::Result<RegisteredToolWorker> {
+    fn codex_placement(
+        &self,
+        launch_directory: &Path,
+        policy: Option<&Path>,
+    ) -> io::Result<Option<Arc<CodexPlacement>>> {
+        let Some(installation) = &self.codex else {
+            return Ok(None);
+        };
+        let policy = policy.ok_or_else(|| refused("Codex needs private operator state"))?;
+        if self.uplink.is_none()
+            || [0, self.operator_uid, self.tool_uid].contains(&installation.service_uid)
+            || [0, self.operator_gid, self.tool_gid].contains(&installation.service_gid)
+        {
+            return Err(refused(
+                "Codex needs its own non-root account and private uplink",
+            ));
+        }
+        let state = policy.join("codex-state");
+        self.provision_private_directory(&state)?;
+        let runtime = installation.pin_distribution(launch_directory)?;
+        Ok(Some(Arc::new(CodexPlacement::new(
+            runtime,
+            state,
+            WorkerIdMap {
+                operator_uid: self.operator_uid,
+                operator_gid: self.operator_gid,
+                tool_uid: installation.service_uid,
+                tool_gid: installation.service_gid,
+            },
+        ))))
+    }
+
+    fn tool_worker(&self, codex: Option<Arc<CodexPlacement>>) -> io::Result<RegisteredToolWorker> {
         if self.operator_uid == 0
             || self.operator_gid == 0
             || self.tool_uid == 0
@@ -440,7 +502,84 @@ impl Installation {
             plugins: self.data_directory.join(crate::plugin::PLUGINS_DIR),
             ids,
             open_network,
+            codex,
         })
+    }
+}
+
+impl CodexInstallation {
+    fn pin_distribution(&self, launch_directory: &Path) -> io::Result<tempfile::TempDir> {
+        use std::io::{Seek, Write};
+        use std::path::Component;
+
+        if !self.directory.is_absolute()
+            || ["bin/codex", "bin/codex-exec-server"]
+                .iter()
+                .any(|entry| !self.sha256.contains_key(Path::new(entry)))
+        {
+            return Err(refused(
+                "the Codex distribution must name both installed entry points",
+            ));
+        }
+        let runtime = tempfile::Builder::new()
+            .prefix("codex-runtime-")
+            .tempdir_in(launch_directory)?;
+        for (relative, digest) in &self.sha256 {
+            if relative.as_os_str().is_empty()
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+                || digest.len() != 64
+            {
+                return Err(refused("invalid Codex distribution manifest entry"));
+            }
+            let mut source = owned_file(&self.directory.join(relative))?;
+            let destination = runtime.path().join(relative);
+            fs::create_dir_all(destination.parent().expect("runtime entry parent"))?;
+            let mut copy = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(destination)?;
+            io::copy(&mut source, &mut copy)?;
+            copy.flush()?;
+            copy.rewind()?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 32 * 1024];
+            loop {
+                let length = copy.read(&mut buffer)?;
+                if length == 0 {
+                    break;
+                }
+                hash.update(&buffer[..length]);
+            }
+            let pinned: String = hash
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if !pinned.eq_ignore_ascii_case(digest) {
+                return Err(refused(
+                    "the pinned Codex file does not match its installation digest",
+                ));
+            }
+            let mode = if source.metadata()?.mode() & 0o111 != 0 {
+                0o555
+            } else {
+                0o444
+            };
+            if matches!(
+                relative.to_str(),
+                Some("bin/codex" | "bin/codex-exec-server")
+            ) && mode != 0o555
+            {
+                return Err(refused("the pinned Codex entry point is not executable"));
+            }
+            copy.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o555))?;
+        Ok(runtime)
     }
 }
 

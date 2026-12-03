@@ -74,6 +74,8 @@ pub(crate) async fn shutdown_sandbox_guard(guard: &Option<SandboxGuard>, context
 pub(crate) struct GatewayDispatcherBuild {
     pub(crate) dispatcher: ToolDispatcher,
     pub(crate) sandbox_guard: Option<SandboxGuard>,
+    #[cfg(target_os = "linux")]
+    pub(crate) turn_sandbox: Arc<TurnSandbox>,
     pub(crate) isolation: ExecutionIsolation,
     pub(crate) delegated_tools: Option<DelegatedTools>,
 }
@@ -1762,6 +1764,8 @@ pub(crate) async fn build_gateway_dispatcher(
     Ok(GatewayDispatcherBuild {
         dispatcher,
         sandbox_guard,
+        #[cfg(target_os = "linux")]
+        turn_sandbox,
         isolation,
         delegated_tools,
     })

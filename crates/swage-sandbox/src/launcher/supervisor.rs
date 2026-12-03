@@ -20,15 +20,17 @@ use super::ToolPlacement;
 use super::descriptor;
 use super::placement::{read_frame, write_frame};
 
+mod codex;
 mod network;
 mod view;
 mod worker;
 
+pub use codex::CodexPlacement;
 use network::OpenNetworkLease;
 pub use network::{OpenToolNetwork, ToolSubnets};
 pub use view::{ManagedExport, PlacementExports, RegisteredExport, RegisteredView, WorkerIdMap};
 use worker::WorkerProcess;
-pub use worker::{ToolUnit, start_tool_unit};
+pub use worker::{ToolUnit, start_tool_unit, verify_worker_unit};
 
 /// Installation-owned inputs for a worker whose grants are independent
 /// registered exports.
@@ -38,6 +40,7 @@ pub struct RegisteredToolWorker {
     pub plugins: PathBuf,
     pub ids: WorkerIdMap,
     pub open_network: Option<Arc<OpenToolNetwork>>,
+    pub codex: Option<Arc<CodexPlacement>>,
 }
 
 impl RegisteredToolWorker {
@@ -104,11 +107,25 @@ impl RegisteredToolWorker {
     async fn prepare(
         self: Arc<Self>,
         request: PlacementRequest,
-    ) -> io::Result<PreparedPlacement<ToolUnit<RegisteredView<Option<OpenNetworkLease>>>>> {
+    ) -> io::Result<PreparedPlacement<ToolUnit<PlacementView>>> {
         let placement = ToolPlacement::new(uuid::Uuid::new_v4());
-        let tool_uid = self.ids.tool_uid;
-        let tool_gid = self.ids.tool_gid;
-        let (placement, view, startup) = tokio::task::spawn_blocking(move || {
+        let service = matches!(request.worker, PlacementWorker::CodexAppServer);
+        let codex = match request.worker {
+            PlacementWorker::CodexAppServer | PlacementWorker::CodexExecutor { .. } => {
+                Some(self.codex.clone().ok_or_else(|| {
+                    io::Error::other("the installation has no protected Codex runtime")
+                })?)
+            }
+            _ => None,
+        };
+        let ids = if service {
+            codex.as_ref().expect("App Server runtime").ids
+        } else {
+            self.ids
+        };
+        let tool_uid = ids.tool_uid;
+        let tool_gid = ids.tool_gid;
+        let (placement, view, startup, codex_relay) = tokio::task::spawn_blocking(move || {
             let startup = request.worker_startup();
             let namespace = network::private_loopback()?;
             let network = match request.network {
@@ -127,18 +144,48 @@ impl RegisteredToolWorker {
                 &request,
                 &self.exports,
                 &self.runtime,
-                &self.ids,
+                &ids,
                 &namespace,
                 network,
             )?;
             if let PlacementWorker::Plugin { name, revision } = &startup.program {
                 view.mount_plugin(&self.plugins, name, *revision)?;
             }
-            Ok::<_, io::Error>((placement, view, startup))
+            let mut registration = None;
+            let mut codex_relay = None;
+            if let Some(codex) = &codex {
+                view.mount_codex(
+                    codex.runtime(),
+                    service.then_some((codex.state.as_path(), &ids)),
+                )?;
+                match request.worker {
+                    PlacementWorker::CodexAppServer => {
+                        registration = Some(codex.register(placement.id(), namespace)?);
+                    }
+                    PlacementWorker::CodexExecutor { app_server } => {
+                        codex_relay = Some(codex.relay(app_server)?);
+                    }
+                    _ => unreachable!("Codex runtime requested by a different worker"),
+                }
+            }
+            let resources = PlacementView {
+                _view: view,
+                _registration: registration,
+                _codex: codex,
+            };
+            Ok::<_, io::Error>((placement, resources, startup, codex_relay))
         })
         .await??;
-        start_tool_unit(placement, tool_uid, tool_gid, startup, view).await
+        let mut prepared = start_tool_unit(placement, tool_uid, tool_gid, startup, view).await?;
+        prepared.codex_relay = codex_relay;
+        Ok(prepared)
     }
+}
+
+struct PlacementView {
+    _view: RegisteredView<Option<OpenNetworkLease>>,
+    _registration: Option<codex::CodexRegistration>,
+    _codex: Option<Arc<CodexPlacement>>,
 }
 
 /// Identity of the gateway process that the supervisor launched. The pidfd
@@ -227,6 +274,7 @@ pub struct PreparedPlacement<Resources> {
     pub worker_pid: NonZeroU32,
     pub listener: UnixListener,
     pub bridges: BTreeMap<PrivateBridge, UnixListener>,
+    codex_relay: Option<TcpListener>,
     pub resources: Resources,
     process: Option<WorkerProcess>,
 }
@@ -245,6 +293,7 @@ where
     let request: PlacementRequest = read_frame(&mut stream).await?;
     let managed = !matches!(request.worker, PlacementWorker::Tool);
     let expected_bridges = request.worker_startup().bridges;
+    let needs_codex_relay = matches!(request.worker, PlacementWorker::CodexExecutor { .. });
     let mut unexpected = [0; 1];
     let prepared = tokio::select! {
         biased;
@@ -258,6 +307,7 @@ where
         worker_pid,
         listener,
         bridges,
+        codex_relay,
         resources,
         process,
     } = match prepared {
@@ -272,7 +322,10 @@ where
             .await;
         }
     };
-    if !bridges.keys().copied().eq(expected_bridges) || (managed && process.is_none()) {
+    if !bridges.keys().copied().eq(expected_bridges)
+        || (managed && process.is_none())
+        || codex_relay.is_some() != needs_codex_relay
+    {
         return write_frame(
             &mut stream,
             &PlacementReply::Refused {
@@ -294,6 +347,9 @@ where
     drop(listener);
     for listener in bridges.into_values() {
         descriptor::send(&stream, &listener).await?;
+    }
+    if let Some(relay) = codex_relay {
+        descriptor::send_codex_relay(&stream, &relay).await?;
     }
     if let Some(process) = process.filter(|_| managed) {
         tokio::select! {
@@ -448,6 +504,7 @@ mod tests {
                     worker_pid: NonZeroU32::MIN,
                     listener,
                     bridges: BTreeMap::new(),
+                    codex_relay: None,
                     resources,
                     process: None,
                 })
@@ -492,6 +549,7 @@ mod tests {
                     worker_pid: NonZeroU32::MIN,
                     listener,
                     bridges: BTreeMap::from([(bridge, egress), (PrivateBridge::Git, git)]),
+                    codex_relay: None,
                     resources: (),
                     process: None,
                 })

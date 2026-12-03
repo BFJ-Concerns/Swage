@@ -3512,12 +3512,14 @@ version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "swage-protocol",
  "swage-sandbox",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

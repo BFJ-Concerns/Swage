@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use swage_protocol::client::question::LocationAccess;
-use swage_protocol::sandbox::placement::{PlacementGrant, PlacementRequest};
+use swage_protocol::sandbox::placement::{PlacementGrant, PlacementRequest, PlacementWorker};
 
 use crate::launcher::ToolPlacement;
 
@@ -101,6 +101,48 @@ impl<Network> RegisteredView<Network> {
         )
     }
 
+    pub(super) fn mount_codex(
+        &self,
+        runtime: &Path,
+        state: Option<(&Path, &WorkerIdMap)>,
+    ) -> io::Result<()> {
+        let root = self.directory.join("root");
+        let runtime_target = root.join("opt/swage/codex");
+        fs::create_dir_all(&runtime_target)?;
+        mount(
+            runtime,
+            &runtime_target,
+            &["--bind", "-o", "ro,nosuid,nodev"],
+        )?;
+        if let Some((state, ids)) = state {
+            let state_target = root.join("var/lib/swage-codex");
+            fs::create_dir_all(&state_target)?;
+            let user_map = format!("{}:{}:1", ids.operator_uid, ids.tool_uid);
+            let group_map = format!("{}:{}:1", ids.operator_gid, ids.tool_gid);
+            mount(
+                &fd_path(&directory_handle(state)?),
+                &state_target,
+                &[
+                    "--internal-only",
+                    "--no-canonicalize",
+                    "--no-mtab",
+                    "--bind",
+                    "--map-users",
+                    "0:0:1",
+                    "--map-users",
+                    &user_map,
+                    "--map-groups",
+                    "0:0:1",
+                    "--map-groups",
+                    &group_map,
+                    "-o",
+                    "rw,nosuid,nodev,noexec",
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Assemble the fixed runtime, exact registered grants and /work alias.
     /// The network argument carries the independently provisioned namespace
     /// and its lifetime guard.
@@ -136,6 +178,7 @@ impl<Network> RegisteredView<Network> {
         validate_ids(ids)?;
         validate_namespace(namespace)?;
         validate_grants(request)?;
+        let service = matches!(request.worker, PlacementWorker::CodexAppServer);
         let mut direct = Vec::new();
         let mut mediated = BTreeMap::<usize, Vec<PlacementGrant>>::new();
         for grant in &request.grants {
@@ -319,12 +362,21 @@ impl<Network> RegisteredView<Network> {
         }
 
         let relative = worker_relative(&request.working_directory)?;
+        if service {
+            fs::create_dir(root.join("work"))?;
+        }
         let work = pin_directory(&root, relative)?;
         if let Some(directory) = &request.settings.tool_output_directory {
             let output = worker_relative(directory)?;
             pin_directory(&root, output)?;
         }
-        if managed_work {
+        if service {
+            mount(
+                &root.join("work"),
+                &root.join("work"),
+                &["--bind", "-o", "ro,nosuid,nodev,noexec"],
+            )?;
+        } else if managed_work {
             // A single mount gives both spellings the same rename domain.
             symlink(&request.working_directory, root.join("work"))?;
         } else {
@@ -487,6 +539,19 @@ fn plan_direct(
 }
 
 fn validate_grants(request: &PlacementRequest) -> io::Result<()> {
+    if matches!(request.worker, PlacementWorker::CodexAppServer) {
+        if request.working_directory != Path::new("/work")
+            || !request.grants.is_empty()
+            || request.settings.tool_output_directory.is_some()
+            || request.git.is_some()
+            || request.network != swage_protocol::client::settings::SandboxNetwork::Open
+        {
+            return Err(refused(
+                "the App Server accepts only installation-owned reach",
+            ));
+        }
+        return Ok(());
+    }
     let mut grants = BTreeMap::new();
     for grant in &request.grants {
         let path = worker_relative(&grant.path)?;
@@ -526,6 +591,8 @@ fn validate_mount_destination(path: &Path) -> io::Result<()> {
             "sys",
             "run",
             "home/tool",
+            "opt/swage/codex",
+            "var/lib/swage-codex",
             "usr",
         ]
         .iter()

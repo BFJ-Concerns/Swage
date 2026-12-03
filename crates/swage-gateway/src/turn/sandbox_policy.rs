@@ -29,9 +29,9 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission, build_sandbox_config,
@@ -45,8 +45,14 @@ use super::{
 /// Counts the changes made to what sandbox policies are derived from. One
 /// count serves the whole gateway: a change names no session, and a turn it
 /// does not touch derives the policy it already has.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SandboxGrants(Arc<AtomicU64>);
+#[derive(Debug, Clone)]
+pub(crate) struct SandboxGrants(Arc<watch::Sender<u64>>);
+
+impl Default for SandboxGrants {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
 
 impl SandboxGrants {
     /// Say that the record now holds something a sandbox policy is derived
@@ -55,11 +61,12 @@ impl SandboxGrants {
     /// waits on it goes on: that turn's next tool call then runs under the
     /// policy the record gives.
     pub(crate) fn changed(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     fn revision(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        *self.0.borrow()
     }
 }
 
@@ -369,8 +376,9 @@ impl TurnSandbox {
         let grants = source.state.sandbox_grants.clone();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
-        let requested = super::workspace::session_policy(&source.config, &source.state.config)
-            .requests_sandbox();
+        let requested =
+            super::workspace::session_policy(&source.config, &source.state.active_config())
+                .requests_sandbox();
         if !requested {
             return Ok(Self {
                 source,
@@ -459,6 +467,52 @@ impl TurnSandbox {
             egress: self.egress.clone(),
             git,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn acquire_codex_executor(
+        &self,
+        app_server: Uuid,
+        model_can_write: bool,
+        call: &dyn swage_tool::context::ToolContext,
+    ) -> std::io::Result<(
+        swage_sandbox::launcher::managed::ManagedProcess,
+        tokio::net::TcpListener,
+        watch::Receiver<u64>,
+        bool,
+    )> {
+        use swage_protocol::{
+            client::question::LocationAccess, sandbox::placement::PlacementWorker,
+        };
+        let changes = self.grants.0.subscribe();
+        let mut placement = self
+            .worker_placement(call)
+            .await
+            .map_err(std::io::Error::other)?;
+        placement.request.worker = PlacementWorker::CodexExecutor { app_server };
+        let writable_workspace = model_can_write
+            && placement.request.grants.iter().any(|grant| {
+                grant.access == LocationAccess::Write
+                    && placement.request.working_directory.starts_with(&grant.path)
+            });
+        if !writable_workspace {
+            for grant in &mut placement.request.grants {
+                grant.access = LocationAccess::Read;
+            }
+            placement.request.settings.tool_output_directory = None;
+            placement.request.git = None;
+            placement.git = None;
+        }
+        let (process, relay) = placement
+            .client
+            .acquire_codex_executor(&placement.request, placement.egress, placement.git)
+            .await?;
+        if changes.has_changed().map_err(std::io::Error::other)? {
+            return Err(std::io::Error::other(
+                "workspace authority changed during placement",
+            ));
+        }
+        Ok((process, relay, changes, writable_workspace))
     }
 
     #[cfg(target_os = "linux")]

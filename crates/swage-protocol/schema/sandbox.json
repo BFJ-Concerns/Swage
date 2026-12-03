@@ -610,6 +610,34 @@
             "plugin"
           ],
           "type": "object"
+        },
+        {
+          "const": "codex_app_server",
+          "description": "The shared service gets its trusted runtime, private state and egress\nfrom the installation. It accepts no workspace or tool grants.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A turn's private executor. The placement identifies the live service\nwhose namespace receives the gateway's relay listener.",
+          "properties": {
+            "codex_executor": {
+              "additionalProperties": false,
+              "properties": {
+                "app_server": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "app_server"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "codex_executor"
+          ],
+          "type": "object"
         }
       ]
     },

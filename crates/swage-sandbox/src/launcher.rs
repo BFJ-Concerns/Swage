@@ -196,6 +196,10 @@ impl ToolPlacement {
         format!("swage-relaxed-worker@{}.service", self.0)
     }
 
+    pub fn codex_app_server_unit(&self) -> String {
+        format!("swage-codex-app-server@{}.service", self.0)
+    }
+
     /// Adopt a listener from the supervisor that provisioned this placement.
     ///
     /// The supervisor holds the placement while this control connection is

@@ -33,6 +33,13 @@ pub async fn exec(startup: WorkerStartup) -> io::Error {
             Ok(mut command) => command.exec(),
             Err(error) => error,
         },
+        PlacementWorker::CodexAppServer => {
+            swage_codex::protected::exec_app_server(Path::new(WorkerStartup::CALL_SOCKET))
+        }
+        PlacementWorker::CodexExecutor { .. } => swage_codex::protected::exec_workspace_executor(
+            Path::new(WorkerStartup::CALL_SOCKET),
+            bridge,
+        ),
         PlacementWorker::Tool => io::Error::other("expected a leased runtime process"),
     }
 }

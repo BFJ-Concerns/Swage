@@ -46,6 +46,8 @@ pub(crate) fn gateway_bind_address(
 pub(crate) const SUPERVISOR_SOCKET_ENV: &str = "SWAGE_SUPERVISOR_SOCKET";
 #[cfg(target_os = "linux")]
 pub(crate) const POLICY_DIRECTORY_ENV: &str = "SWAGE_POLICY_DIRECTORY";
+#[cfg(target_os = "linux")]
+pub(crate) const CODEX_INSTALLED_ENV: &str = "SWAGE_CODEX_INSTALLED";
 
 #[cfg(target_os = "linux")]
 struct SupervisedPlacement {
@@ -319,19 +321,42 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
                 ),
             );
         }
+        if let Some(client) = &placement_client {
+            let state_dir = operator_policy.as_ref().and_then(|policy| {
+                std::env::var_os(CODEX_INSTALLED_ENV).map(|_| policy.store.codex_state_dir())
+            });
+            state.use_installed_codex(client.clone(), state_dir);
+        }
         state.placement_client = placement_client;
         state.operator_policy = operator_policy;
     }
     // The token gate for this binding: a loopback binding is never gated; a
     // private-network binding asks every request from beyond loopback for the
     // token in the data root, generated now if absent.
-    state.access_gate = Arc::new(
+    let access_gate =
         crate::access_gate::AccessGate::for_binding(&state.config_root, &config.server.host)
             .unwrap_or_else(|error| {
                 eprintln!("Failed to read or create the gateway token: {error}");
                 std::process::exit(1);
-            }),
-    );
+            });
+    #[cfg(target_os = "linux")]
+    let (operator_bootstrap, access_gate) = if state.operator_policy.is_some() {
+        use crate::access_gate::bootstrap::OperatorBootstrap;
+        use swage_client::pairing::operator::{OperatorPairings, state_home};
+        let (bootstrap, gate) = state_home()
+            .and_then(|home| OperatorPairings::open(&home))
+            .and_then(|pairings| {
+                OperatorBootstrap::bind(&pairings, &state.config_root, access_gate)
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("Failed to start private operator pairing: {error}");
+                std::process::exit(1);
+            });
+        (Some(bootstrap), gate)
+    } else {
+        (None, access_gate)
+    };
+    state.access_gate = Arc::new(access_gate);
     // Whether this machine can run the sandbox, found once, before any turn
     // reads it; the trail gains a record when the finding differs from the
     // last one recorded.
@@ -509,10 +534,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     // registering it as file-backed secrets brings the harness's own tokens
     // under governance — audited resolution and redaction — without moving
     // them. Registration precedes sign-in, so the store need not exist yet.
-    if let Err(error) = state
-        .secret_manager
-        .register_codex_auth_store(&state.codex_supervisor.state_dir())
-        .await
+    if let Some(state_dir) = state.codex_supervisor.state_dir()
+        && let Err(error) = state
+            .secret_manager
+            .register_codex_auth_store(&state_dir)
+            .await
     {
         eprintln!("Failed to register the Codex auth store as governed secrets: {error}");
         std::process::exit(1);
@@ -653,6 +679,10 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 
     // Step 12: Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
+    #[cfg(target_os = "linux")]
+    let bootstrap_task = operator_bootstrap.map(|bootstrap| {
+        tokio::spawn(bootstrap.serve(Arc::clone(&state.access_gate), background_shutdown.clone()))
+    });
     let state_for_shutdown = state.clone();
     axum::serve(
         listener,
@@ -675,6 +705,15 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     {
         state.stop_agent_message_expiry();
         background_shutdown.cancel();
+        #[cfg(target_os = "linux")]
+        if let Some(task) = bootstrap_task
+            && let Err(error) = task
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|result| result)
+        {
+            warn!(%error, "operator pairing socket did not shut down cleanly");
+        }
         for (name, handle) in [
             ("schedule", schedule_handle),
             ("workflow wake", workflow_wake_handle),
@@ -702,6 +741,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     }
     state.plugins.shutdown().await;
     state.browser_runtime.shutdown().await;
+    state.codex_supervisor.shutdown().await;
     state.worktree_host.shutdown().await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.

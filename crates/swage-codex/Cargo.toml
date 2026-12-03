@@ -14,6 +14,8 @@ path = "src/bin/fake-app-server.rs"
 required-features = ["fake-app-server"]
 
 [dependencies]
+swage-protocol = { path = "../swage-protocol" }
+uuid = { workspace = true }
 swage-sandbox = { path = "../swage-sandbox" }
 tokio = { workspace = true }
 tokio-util = "0.7"
