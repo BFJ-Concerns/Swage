@@ -16,6 +16,7 @@
 //! The proxy owns neither decision nor record: the gateway supplies both —
 //! today an allow-list and the request judge, recorded as audit events.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -104,23 +105,17 @@ pub struct EgressSetup {
 /// the task serving it. Dropping the proxy stops the task and removes the
 /// socket.
 pub struct EgressProxy {
+    _service: EgressService,
     socket: SocketManager,
-    accept_task: JoinHandle<()>,
-    /// Flipped when the proxy is dropped; every connection task watches it
-    /// and stops, so no accepted connection outlives the sandbox.
-    closing: tokio::sync::watch::Sender<bool>,
 }
 
 impl EgressProxy {
     /// Bind the proxy's socket and start serving it.
     pub fn start(setup: EgressSetup) -> Result<Self, SandboxError> {
         let (socket, listener) = SocketManager::create("swage-egress")?;
-        let (closing, closed) = tokio::sync::watch::channel(false);
-        let accept_task = tokio::spawn(accept_loop(listener, setup, closed));
         Ok(Self {
+            _service: EgressService::serve(listener, setup),
             socket,
-            accept_task,
-            closing,
         })
     }
 
@@ -130,7 +125,40 @@ impl EgressProxy {
     }
 }
 
-impl Drop for EgressProxy {
+/// Serves one turn's egress policy and recorder on an already bound listener.
+/// The lease owner drops this guard to stop accepting and end active tunnels.
+pub struct EgressService {
+    accept_task: JoinHandle<()>,
+    closing: tokio::sync::watch::Sender<bool>,
+}
+
+impl EgressService {
+    /// Adopt the egress descriptor following the call listener in a proxy
+    /// placement. The gateway holds this service alongside the worker lease.
+    pub fn for_placement(
+        descriptor: std::os::fd::OwnedFd,
+        placement_directory: &Path,
+        setup: EgressSetup,
+    ) -> io::Result<Self> {
+        let listener = crate::private_bridge::take_listener(
+            descriptor,
+            placement_directory,
+            swage_protocol::sandbox::worker::PrivateBridge::EgressProxy,
+        )?;
+        Ok(Self::serve(listener, setup))
+    }
+
+    fn serve(listener: UnixListener, setup: EgressSetup) -> Self {
+        let (closing, closed) = tokio::sync::watch::channel(false);
+        let accept_task = tokio::spawn(accept_loop(listener, setup, closed));
+        Self {
+            accept_task,
+            closing,
+        }
+    }
+}
+
+impl Drop for EgressService {
     fn drop(&mut self) {
         self.accept_task.abort();
         let _ = self.closing.send(true);
@@ -480,35 +508,24 @@ impl EgressBridge {
 /// as they would in a sandbox with no network.
 pub fn start_egress_bridge() -> Option<EgressBridge> {
     let socket = PathBuf::from(std::env::var_os(EGRESS_SOCKET_ENV)?);
+    match listen_for_egress(socket) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            tracing::warn!(%error, "egress bridge could not start; the sandbox has no network route");
+            None
+        }
+    }
+}
+
+/// Start the worker's HTTP bridge in its private network namespace.
+pub(crate) fn listen_for_egress(socket: PathBuf) -> io::Result<EgressBridge> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", EGRESS_BRIDGE_PORT))
-        .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
-        .and_then(|listener| {
-            listener.set_nonblocking(true)?;
-            Ok(listener)
-        });
-    let listener = match listener {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::warn!(%error, "egress bridge could not listen on loopback; the sandbox has no network route");
-            return None;
-        }
-    };
-    let address = match listener.local_addr() {
-        Ok(address) => address,
-        Err(error) => {
-            tracing::warn!(%error, "egress bridge address unavailable");
-            return None;
-        }
-    };
-    let listener = match tokio::net::TcpListener::from_std(listener) {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::warn!(%error, "egress bridge listener could not join the runtime");
-            return None;
-        }
-    };
+        .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     tokio::spawn(bridge_loop(listener, socket));
-    Some(EgressBridge { address })
+    Ok(EgressBridge { address })
 }
 
 async fn bridge_loop(listener: tokio::net::TcpListener, socket: PathBuf) {

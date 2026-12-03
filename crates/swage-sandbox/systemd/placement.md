@@ -2,15 +2,20 @@
 
 The gateway sends a [PlacementRequest](../../swage-protocol/src/sandbox/placement.rs)
 on a fresh, private connection to the root supervisor. Only the gateway
-generation the supervisor launched can acquire a placement. A request for
-the tool IPC worker might carry this payload:
+generation the supervisor launched can acquire a placement. This request places
+a tool IPC worker with recorded network access.
 
 ```json
 {
   "worker": "tool",
   "working_directory": "/srv/project",
   "grants": [{"path": "/srv/project", "access": "write"}],
-  "network": "open"
+  "network": "proxy",
+  "settings": {
+    "shell_timeout_secs": 12,
+    "max_output_bytes": 4096,
+    "tool_output_directory": null
+  }
 }
 ```
 
@@ -18,12 +23,60 @@ The supervisor builds `root`, `net` and the worker endpoint under its own
 `/run/swage-launch/<uuid>`. It selects the unit, tool UID and root-owned
 runtime from installation state. The tool UID differs from root, the gateway
 and the operator and runs without capabilities or operator groups. It sends the placed reply and the listening
-descriptor only after the view is complete and the worker started. The open
+descriptors only after the view is complete and the worker started. The open
 control connection owns the lease, including while waiting for worker Ready.
 A cancelled acquire closes that same connection. On release, stop and reap
 the whole worker cgroup before dismantling its resources. Keep each partial
 acquisition on the same cleanup path. The ID identifies the placement in
 the record; it grants no right to join or release one.
+
+## Supplying this worker's settings and egress
+
+At acquire, the gateway constructs `WorkerSettings::from_turn` with the
+effective tool configuration and the projected output directory for this
+turn. An output directory must already be writable in the view. The
+gateway keeps its session policy, provider configuration and credentials.
+
+For the request above, `request.worker_startup()` yields the settings and
+one bridge, `egress_proxy`. Before launching the unit, the supervisor writes
+that value as JSON at `WorkerStartup::PATH` in the private root, readable by
+the worker. The file and its parent are root-owned and read-only to the
+worker. The placement's network has only private loopback. The supervisor
+binds a Unix stream listener beside `worker.sock` at `egress.sock`,
+sets its group to the tool group and its mode to 0660, and mounts that
+socket alone at
+`PrivateBridge::EgressProxy.worker_path()` inside the view.
+
+The unit starts the installed `swage --leased-tool-worker` in `/work`.
+It reads the startup record before Ready. Here shell commands get 12
+seconds, shell and file output are capped at 4096 bytes, and the shell's
+HTTP proxy points to the worker's loopback bridge.
+
+On the authenticated lease connection, the supervisor sends `Placed`,
+the call listener, then the egress listener. Each descriptor occupies one
+SCM_RIGHTS message with the existing listener marker. Both ends derive the
+sequence from the same request. Open and None send only the call listener.
+The gateway takes all descriptors with MSG_CMSG_CLOEXEC under the acquire
+deadline before waiting for Ready. The second descriptor starts the
+gateway’s egress service.
+
+```rust
+let egress = EgressService::for_placement(
+    descriptor::receive(&supervisor).await?,
+    &placement.directory(),
+    turn_egress,
+)?;
+```
+
+Here `turn_egress` is the gateway's `EgressSetup` for the requesting
+session and turn. The service checks the listener's kind and placement
+pathname. A command connects to loopback, the bridge forwards to
+`/run/swage/egress.sock`, and the gateway proxy decides and records the
+destination before forwarding. Operator control destinations must be
+excluded at the proxy's outbound connection as well as in the worker's
+network. Keep the service guard with the lease through each call. A
+refusal, incomplete handoff, failed Ready or loss of the lease closes the
+descriptors and drops the guard, stopping the listener and its tunnels.
 
 ## A writable project with operator storage mounted inside it
 
