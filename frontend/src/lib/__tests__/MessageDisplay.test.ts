@@ -16,7 +16,7 @@
  *   - Live tool calls without result have isLive=true (pulse indicator)
  *   - Live tool calls with a result have isLive=false (no pulse)
  */
-import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, onTestFinished, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { compile } from "svelte/compiler";
 vi.mock("../api/turns", () => ({
@@ -1359,21 +1359,27 @@ describe("branching from a message", () => {
   });
 });
 
-describe("assistant message width", () => {
-  // Vitest mounts a component without its stylesheet, so compile the
-  // component's own CSS under the scoping class the mounted markup carries and
-  // apply it; getComputedStyle then resolves the cascade over the rendered
-  // elements. jsdom computes no layout, so these are constraints, not pixels.
+describe("assistant message width", { timeout: 15_000 }, () => {
+  const fixtureScope = "svelte-message-width-fixture";
+  let scopedCss: string;
+
+  beforeAll(() => {
+    // Vitest mounts the markup without the stylesheet. Compile the production
+    // selectors once and bind them to the scope on each rendered component.
+    const { css } = compile(messageDisplaySource, {
+      filename: "MessageDisplay.svelte",
+      css: "external",
+      cssHash: () => fixtureScope,
+    });
+    scopedCss = css!.code;
+  });
+
   function applyComponentStyles() {
     const scope = [...document.querySelector(".message-display")!.classList].find((name) =>
       name.startsWith("svelte-"),
     )!;
-    const { css } = compile(messageDisplaySource, {
-      filename: "MessageDisplay.svelte",
-      css: "external",
-      cssHash: () => scope,
-    });
-    const style = renderedStyles(css!.code);
+    // jsdom resolves the cascade over the rendered elements without laying them out.
+    const style = renderedStyles(scopedCss.replaceAll(fixtureScope, scope));
     onTestFinished(() => style.remove());
   }
 

@@ -267,39 +267,92 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
     assert_eq!(resumed.args, first.args);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn inline_launch_refuses_unavailable_role_before_the_first_call() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_model_role_metadata_is_checked_before_persisting_a_run() {
+    use crate::workflow::test_support::{WorkflowTestApi, wait_for_terminal};
+
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.expect("topic");
-    let error = start_inline_run(
-        State(state),
-        Path(topic.id),
-        Json(StartInlineWorkflowRunRequest {
-            source: r#"
-                export const meta = {
-                    description: "A draft with a reviewer" /* } */,
-                    // Required before the draft runs.
-                    /* model roles follow */ modelRoles /* choices */ : {"reviewer":{"defaultModel":"missing-review-model"}}
-                };
-                log("before the first call");
-                await agent('write a draft');
-                return await agent('review it', {model: workerModel('reviewer')});
-            "#
-            .into(),
-            args: serde_json::Value::Null,
-            budget: None,
-        }),
-    )
-    .await
-    .expect_err("refuse before starting any worker");
-    assert!(error.message().contains("reviewer"), "{error}");
-    assert!(
-        storage
-            .list_workflow_runs(topic.id)
-            .await
-            .unwrap()
-            .is_empty()
+    let mut config = state.active_config();
+    config.models.default = "key-general".into();
+    config.set_default_model_id("general-wire".into());
+    state.replace_runtime(
+        crate::test_support::with_mock_provider_entries(config),
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
     );
+    let api = WorkflowTestApi::start(state.clone()).await;
+    let url = format!(
+        "http://{}/api/topics/{}/workflow-runs",
+        api.address, topic.id
+    );
+    let request = |source: &str| StartInlineWorkflowRunRequest {
+        source: source.into(),
+        args: serde_json::Value::Null,
+        budget: None,
+    };
+    let client = reqwest::Client::new();
+    let source = r#"
+        export const meta = {
+            description: "A draft with a reviewer" /* } */,
+            // Required before the draft runs.
+            /* model roles follow */ MODEL_ROLES /* choices */ : {"reviewer":{"defaultModel":"REVIEW_KEY"}}
+        };
+        log("before the first call");
+        return workerModel("reviewer");
+    "#;
+    for (key, expected) in [
+        (
+            "'modelRoles'",
+            "expected a bare ASCII identifier or a double-quoted JSON string",
+        ),
+        ("modelRoles", "unknown model 'missing-review-model'"),
+        (r#""modelRoles""#, "unknown model 'missing-review-model'"),
+    ] {
+        let source = source
+            .replace("MODEL_ROLES", key)
+            .replace("REVIEW_KEY", "missing-review-model");
+        let response = client
+            .post(&url)
+            .json(&request(&source))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains(expected),
+            "{body}"
+        );
+    }
+    let listing: swage_protocol::client::workflow::WorkflowRunListResponse = client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listing.runs.is_empty());
+
+    for key in ["modelRoles", r#""modelRoles""#] {
+        let source = source
+            .replace("MODEL_ROLES", key)
+            .replace("REVIEW_KEY", "key-general");
+        let started = api.start_inline(topic.id, request(&source)).await;
+        assert_eq!(started.models.roles["reviewer"], "key-general");
+        wait_for_terminal(&state, started.id).await;
+        let detail = api.detail(started.id).await;
+        assert_eq!(detail.run.state, WorkflowRunState::Completed);
+        assert_eq!(detail.run.models.roles["reviewer"], "key-general");
+        assert_eq!(
+            detail.run.final_output,
+            Some(serde_json::json!("key-general"))
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

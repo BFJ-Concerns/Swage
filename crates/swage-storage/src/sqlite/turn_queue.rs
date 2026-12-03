@@ -332,8 +332,8 @@ impl TurnQueueStore for SqliteStorage {
                 let message_id = Uuid::new_v4();
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -345,6 +345,7 @@ impl TurnQueueStore for SqliteStorage {
                         recorded_at.to_rfc3339(),
                         encode_attachments(&item.attachments)?,
                         item.origin.as_str(),
+                        item.client_id.map(|id| id.to_string()),
                     ],
                 )?;
                 let source = crate::turn_input_account::QueuedInputSource::from(item);
@@ -359,6 +360,7 @@ impl TurnQueueStore for SqliteStorage {
                 )?;
                 messages.push(Message {
                     id: message_id,
+                    client_id: item.client_id,
                     thread_id,
                     attachments: item.attachments.clone(),
                     turn_id: Some(turn_id),
@@ -1029,6 +1031,30 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        drop(reopened);
+        let reopened = SqliteStorage::open(&database).unwrap();
+        let recorded = crate::store::MessageStore::list_messages_by_thread(&reopened, thread_id)
+            .await
+            .unwrap();
+        let [message] = recorded.as_slice() else {
+            panic!("the drain should have recorded one request");
+        };
+        assert_eq!(message.client_id, held.client_id);
+        assert_eq!(
+            message.history,
+            crate::model::MessageHistory::TranscriptOnly
+        );
+
+        let accounts = reopened.turn_input_accounts(drained.turn.id).await.unwrap();
+        let [account] = accounts.as_slice() else {
+            panic!("the drain should have accounted for one input");
+        };
+        assert_eq!(account.message_id, message.id);
+        assert_eq!(account.source.client_id, held.client_id);
+        assert_eq!(
+            account.outcome,
+            crate::turn_input_account::InputOutcome::AwaitingAdmission
+        );
         assert_eq!(
             (listed, drained.attended),
             (vec![held], false),

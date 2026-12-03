@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { defineConfig } from "@playwright/test";
 import { scratchParent } from "./e2e/scratch-root.mjs";
 
-const gatewayPort = Number(process.env.SWAGE_E2E_GATEWAY_PORT ?? "33100");
 const resultsDir = process.env.SWAGE_E2E_RESULTS_DIR
   ?? join(scratchParent, "swage-browser-e2e-results");
 
@@ -25,7 +24,6 @@ export default defineConfig({
   reporter: "line",
   outputDir: resultsDir,
   use: {
-    baseURL: `http://127.0.0.1:${gatewayPort}`,
     browserName: "chromium",
     headless: true,
     launchOptions: { env: browserEnvironment },
@@ -33,7 +31,9 @@ export default defineConfig({
   },
   webServer: {
     command: "node e2e/run-stack.mjs",
-    url: `http://127.0.0.1:${gatewayPort}/api/health`,
+    // Playwright uses this captured address as its baseURL fixture.
+    wait: { stdout: /^Swage E2E gateway ready at (?<PLAYWRIGHT_TEST_BASE_URL>http:\/\/127\.0\.0\.1:\d+)$/m },
+    gracefulShutdown: { signal: "SIGTERM", timeout: 15_000 },
     timeout: 120_000,
     reuseExistingServer: false,
   },

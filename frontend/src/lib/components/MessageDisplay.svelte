@@ -663,6 +663,10 @@
       </div>
     {/if}
 
+    {#if store?.historyRecoveryIncomplete}
+      <p class="interrupted-notice" role="status">Could not recover the complete conversation. The messages and queue shown may be incomplete.</p>
+    {/if}
+
     <!-- ---- Turn error: shown inline after any partial response ---- -->
     {#if turnError && !recordedFailure}
       {@render failureNotice(turnError.message, undefined, null, liveInterruption)}

@@ -352,7 +352,6 @@ async fn drain_claimed(
                     &ServerEvent::QueuedMessageSent {
                         session_id,
                         queued_id: input.id,
-                        client_id: input.client_id,
                         message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
                     },
                 )
@@ -1620,11 +1619,7 @@ mod tests {
         let recorded: Vec<(Uuid, String, Option<String>, Option<TurnStateView>)> = events
             .iter()
             .filter_map(|event| match event {
-                ServerEvent::RequestRecorded {
-                    client_id: None,
-                    message,
-                    ..
-                } => Some((
+                ServerEvent::RequestRecorded { message, .. } => Some((
                     message.id,
                     message.content.clone(),
                     message.failure_message.clone(),
@@ -1835,11 +1830,7 @@ mod tests {
         let recorded: Vec<(Uuid, String, Option<String>)> = events
             .iter()
             .filter_map(|event| match event {
-                ServerEvent::RequestRecorded {
-                    client_id: None,
-                    message,
-                    ..
-                } => Some((
+                ServerEvent::RequestRecorded { message, .. } => Some((
                     message.id,
                     message.content.clone(),
                     message.failure_message.clone(),

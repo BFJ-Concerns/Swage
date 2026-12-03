@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
-use swage_core::{StorageError, compact_tool_result_for_model};
+use swage_core::StorageError;
 
 use crate::model::{NewToolCall, ToolCallRecord};
 use crate::sqlite::SqliteStorage;
@@ -26,23 +26,16 @@ fn row_to_tool_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCallRecord>
 
     // SQLite stores booleans as integers; map 0/1 back to bool.
     let truncated_int: i64 = row.get(10)?;
-    let arguments: String = row.get(5)?;
-    let result: Option<String> = row.get(6)?;
-    let status: Option<String> = row.get(8)?;
-    let model_result = row
-        .get::<_, Option<String>>(7)?
-        .or_else(|| compact_result_from_raw(result.as_deref(), status.as_deref()));
-
     Ok(ToolCallRecord {
         id: parse_uuid(&id)?,
         turn_id: parse_uuid(&turn_id)?,
         agent_id: row.get(2)?,
         call_id: row.get(3)?,
         tool: row.get(4)?,
-        arguments,
-        result,
-        model_result,
-        status,
+        arguments: row.get(5)?,
+        result: row.get(6)?,
+        model_result: row.get(7)?,
+        status: row.get(8)?,
         duration_ms: row.get(9)?,
         truncated: truncated_int != 0,
         total_bytes: row.get(11)?,
@@ -64,10 +57,6 @@ fn row_to_tool_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCallRecord>
             })
             .transpose()?,
     })
-}
-
-fn compact_result_from_raw(result: Option<&str>, status: Option<&str>) -> Option<String> {
-    result.map(|result| compact_tool_result_for_model(result, status != Some("success")))
 }
 
 fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {

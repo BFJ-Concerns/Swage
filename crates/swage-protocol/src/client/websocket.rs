@@ -173,8 +173,6 @@ pub enum ServerEvent {
     QueuedMessageSent {
         session_id: Uuid,
         queued_id: Uuid,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
     /// The saved request and its turn state. The view adopts it when the
@@ -182,8 +180,6 @@ pub enum ServerEvent {
     /// the originating client ID if present, or by the saved message ID.
     RequestRecorded {
         session_id: Uuid,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        client_id: Option<Uuid>,
         message: super::conversation::MessageView,
     },
     /// Messages the conversation no longer holds — queued input an inbound
