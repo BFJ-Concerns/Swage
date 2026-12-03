@@ -74,6 +74,7 @@ import type { TurnContextResponse } from "./TurnContextResponse";
 import type { TurnGraphDiff } from "./TurnGraphDiff";
 import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
+import type { TurnListResponse } from "./TurnListResponse";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { WorkflowRun } from "./WorkflowRun";
@@ -223,6 +224,16 @@ export async function getPermissionPreset(id: string): Promise<PermissionPresetR
 /** Switch the preset a conversation runs under, or say what confirms the switch. */
 export async function switchPermissionPreset(id: string, body: SwitchPermissionPresetRequest): Promise<PermissionPresetResponse> {
   return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
+}
+
+/** List turns in a conversation thread, optionally filtered by state or agent. */
+export async function listConversationTurns(id: string, threadId?: string, state?: string, agentId?: string): Promise<TurnListResponse> {
+  const query = new URLSearchParams();
+  if (threadId !== undefined) query.set("thread_id", threadId);
+  if (state !== undefined) query.set("state", state);
+  if (agentId !== undefined) query.set("agent_id", agentId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<TurnListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/turns${suffix}`);
 }
 
 /** List a conversation's branches: the sibling threads taken from earlier messages. */

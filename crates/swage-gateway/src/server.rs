@@ -96,6 +96,10 @@ async fn registered_value_masking_middleware(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
     if !path.starts_with("/api/")
+        || response
+            .extensions()
+            .get::<crate::answer_masking::MaskedContextReport>()
+            .is_some()
         || owned_text
         || !is_json
         || state
@@ -506,7 +510,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/turns/{id}", get(handlers::turns::get_turn))
         // Turn listing per conversation.
         .route(
-            "/api/conversations/{id}/turns",
+            swage_protocol::client::routes::CONVERSATION_TURNS_PATH,
             get(handlers::turns::list_turns),
         )
         // Agent messaging — send and query inter-agent messages.
