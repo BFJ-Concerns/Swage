@@ -229,7 +229,7 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        crate::workflow::test_support::fallback_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -242,8 +242,15 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         } catch (error) {
             if (error.name !== "AgentCallError") throw error;
         }
+        try {
+            await agent("select the over-budget model", {model: "pinned"});
+            throw new Error("the over-budget call was admitted");
+        } catch (error) {
+            if (error.name !== "BudgetExceededError") throw error;
+        }
         await agent(`make the lead decision from ${JSON.stringify(grounding)}`, {
             agent: "gateway",
+            model: "fallback",
             label: "lead segment 3",
             maxAttempts: 1,
         });
@@ -255,7 +262,17 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         Json(StartInlineWorkflowRunRequest {
             source: source.into(),
             args: Value::Null,
-            budget: None,
+            budget: Some(WorkflowBudget {
+                per_route: [(
+                    "primary-route".into(),
+                    swage_protocol::client::workflow::WorkflowRouteBudget {
+                        max_total_tokens: Some(0),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
         }),
     )
     .await

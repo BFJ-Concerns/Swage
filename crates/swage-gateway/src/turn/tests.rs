@@ -3149,10 +3149,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Option<swage_storage::WorkflowRunRecord>, StorageError> {
         unimplemented!()
     }
-    async fn fail_workflow_journal_entry(
+    async fn fail_workflow_journal_entry_with_request(
         &self,
         _: Uuid,
         _: &str,
+        _: Option<serde_json::Value>,
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }

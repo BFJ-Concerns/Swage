@@ -373,7 +373,7 @@ async fn run_ephemeral_agent_call_with_admission(
     }
     let call_config = resolve_agent_call_config(state, topic_id, &request)
         .await
-        .map_err(|error| format!("AgentCallError: {error}"))?;
+        .map_err(|error| error.to_string())?;
     let inherited_workflow_call_tools = state
         .storage
         .get_workflow_run(run_id)
@@ -955,9 +955,18 @@ const FALLBACK_PROVIDER_ROUTE: &str = "default";
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AgentCallRouteError {
     #[error("{0}")]
-    NamedAgentRefused(String),
-    #[error("{0}")]
+    Refused(String),
+    #[error("AgentCallError: {0}")]
     Configuration(String),
+}
+
+impl From<GatewayError> for AgentCallRouteError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::ValidationError(_) => Self::Refused(format!("AgentCallError: {error}")),
+            _ => Self::Configuration(error.to_string()),
+        }
+    }
 }
 
 impl From<String> for AgentCallRouteError {
@@ -1004,7 +1013,7 @@ pub(super) async fn resolve_agent_budget_route(
             request.model.as_deref().expect("checked above"),
         )
         .map(|_| None)
-        .map_err(|error| AgentCallRouteError::Configuration(error.to_string()));
+        .map_err(AgentCallRouteError::from);
     }
     Ok(Some(FALLBACK_PROVIDER_ROUTE.into()))
 }
@@ -1021,14 +1030,7 @@ pub(super) async fn admitted_call_agent(
         Some(agent) => {
             crate::service::admit_named_agent(state.storage.as_ref(), agent, topic_id)
                 .await
-                .map_err(|error| {
-                    let message = format!("AgentCallError: {error}");
-                    if matches!(error, GatewayError::ValidationError(_)) {
-                        AgentCallRouteError::NamedAgentRefused(message)
-                    } else {
-                        AgentCallRouteError::Configuration(message)
-                    }
-                })?;
+                .map_err(AgentCallRouteError::from)?;
             Ok(agent.to_owned())
         }
         None => Ok(BARE_WORKFLOW_AGENT_ID.to_owned()),
@@ -1072,9 +1074,8 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?;
     if let Some(task_id) = task_id {
-        let definition = crate::service::resolve_task_definition(state.storage.as_ref(), &task_id)
-            .await
-            .map_err(|error| error.to_string())?;
+        let definition =
+            crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
     }

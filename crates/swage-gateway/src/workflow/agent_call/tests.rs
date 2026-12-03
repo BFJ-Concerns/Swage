@@ -3408,3 +3408,5 @@ async fn assert_named_call_replays_after_definition_deletion(source: &str) {
     );
     assert_eq!(provider.requests.lock().expect("requests").len(), 1);
 }
+
+mod refusals;

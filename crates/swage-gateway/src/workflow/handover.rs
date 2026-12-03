@@ -12,7 +12,7 @@ use swage_storage::Storage;
 use uuid::Uuid;
 
 use super::ending::author_error_sentence;
-use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
+use super::journal::{has_workflow_worker, is_positional_journal_entry};
 
 #[derive(Clone, Copy)]
 pub(super) struct FailedAgentCallRef {
@@ -41,11 +41,7 @@ async fn failed_agent_call_handover(
     let call_error = failed_call.error_message.as_deref()?;
     let previous_agent_call_seq = journal
         .iter()
-        .filter(|entry| {
-            entry.kind == "agent_call"
-                && entry.seq < failed_call.seq
-                && !is_agent_call_admission_refusal(entry)
-        })
+        .filter(|entry| entry.seq < failed_call.seq && has_workflow_worker(entry))
         .map(|entry| entry.seq)
         .max();
     let events = storage

@@ -115,6 +115,27 @@ async function render(detail: WorkflowRunDetailResponse): Promise<void> {
 }
 
 describe("WorkflowRunDetail", () => {
+  it("shows a refused call and its reason when no workers were dispatched", () => {
+    const detail = runWith(baseCall);
+    detail.journal[0] = {
+      ...detail.journal[0],
+      status: "failed",
+      label: "Unavailable reviewer",
+      agent_call: null,
+      error_message: "AgentCallError: no agent definition named 'reviewer'",
+    };
+    component = mount(WorkflowRunDetail, {
+      target: document.body,
+      props: { detail, loadState: "loaded", errorMessage: "" },
+    });
+
+    expect(document.body.textContent).toContain("This run dispatched no workers.");
+    expect(document.body.textContent).toContain("Calls refused before dispatch");
+    expect(document.body.textContent).toContain("Unavailable reviewer");
+    expect(document.body.textContent).toContain("no agent definition named 'reviewer'");
+    expect(document.body.textContent).not.toContain("failed before usage was reported");
+  });
+
   it("renders liveness and provider times locally while retaining exact stamps", async () => {
     const started = "2026-10-01T19:28:49.393288230Z";
     const ended = "2026-10-01T19:28:50.893288230Z";

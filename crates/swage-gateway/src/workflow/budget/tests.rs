@@ -1444,24 +1444,6 @@ async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
         agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("must not execute".into())
     };
-    let request_json = serde_json::to_value(&request).expect("request");
-    let refused = storage
-        .create_workflow_journal_intent(NewWorkflowJournalIntent {
-            run_id: run.id,
-            seq: 0,
-            kind: "agent_call".into(),
-            args_hash: journal_args_hash(&request_json),
-            request: request_json,
-            effect_kind: None,
-            idempotency_key: None,
-            target_kind: None,
-        })
-        .await
-        .expect("refused intent");
-    storage
-        .fail_workflow_journal_entry(refused.id, "BudgetExceededError: agent call limit reached")
-        .await
-        .expect("refuse call");
     storage
         .update_workflow_run_state(run.id, "interrupted", None, None, None)
         .await
@@ -1481,6 +1463,20 @@ async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
+    super::record_agent_budget_refusal(
+        &state,
+        run.id,
+        0,
+        &request,
+        "BudgetExceededError: agent call limit reached",
+    )
+    .await
+    .expect("refuse call");
+    let refused = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal")
+        .remove(0);
     let _resumed = resume_run(State(state.clone()), Path(run.id))
         .await
         .expect("resume");
@@ -3955,17 +3951,19 @@ async fn an_unknown_model_fails_as_its_own_error_on_a_spent_fallback_ledger() {
         provider.requests.lock().expect("requests").is_empty(),
         "model resolution must fail before a provider request"
     );
-    assert_eq!(
-        storage
-            .list_workflow_journal(run_id)
-            .await
-            .expect("journal")
-            .iter()
-            .filter(|entry| entry.kind == "agent_call")
-            .count(),
-        1,
-        "the unknown-model call must not create a journal entry"
-    );
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let [completed, refused] = journal.as_slice() else {
+        panic!("expected the completed call and the model refusal");
+    };
+    assert_eq!(completed.status, "completed");
+    assert_eq!(refused.seq, 1);
+    assert!(crate::workflow::journal::is_agent_call_admission_refusal(
+        refused
+    ));
+    assert_eq!(refused.error_message.as_deref(), Some(error.as_str()));
 }
 
 /// Holds its first call open until released, so a test can settle a call

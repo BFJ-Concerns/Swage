@@ -263,7 +263,6 @@ pub(super) async fn record_terminal_budget(
         };
     }
 
-    // Script commands occupy dense sequence numbers for positional replay.
     // Reserve the largest SQLite-safe value for this out-of-band terminal
     // audit record so a recovered incomplete run can continue its script
     // sequence without colliding with the already-recorded balance.

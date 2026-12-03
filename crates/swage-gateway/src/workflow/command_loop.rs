@@ -40,7 +40,10 @@ use super::held_worker::{
 };
 use super::hold::{replay_has_answered_concurrent_hold, settle_answered_hold};
 use super::host::{HostCommand, HostCommandAdmission};
-use super::journal::{is_agent_call_admission_refusal, record_agent_call_refusal, recorded_call};
+use super::journal::{
+    is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
+    settle_agent_call_refusal,
+};
 use super::parking::RunParking;
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
@@ -357,7 +360,7 @@ async fn run_host_commands_inner(
                 // Replay check like every other journalled command: a resumed
                 // script re-emits its logs, and the recorded row already
                 // holds them — re-inserting would collide on (run_id, seq).
-                if replay.get(current_seq as usize).is_some() {
+                if journal_entry_at(&replay, current_seq).is_some() {
                     continue;
                 }
                 if let Ok(intent) = state
@@ -415,7 +418,7 @@ async fn run_host_commands_inner(
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
                 let request = serde_json::json!({"action": "list"});
                 let hash = journal_args_hash(&request);
-                let existing = replay.get(current_seq as usize);
+                let existing = journal_entry_at(&replay, current_seq);
                 let result = if let Some(entry) = existing {
                     if entry.kind != "worker_placement" || entry.args_hash != hash {
                         Err("NondeterministicReplayError".into())
@@ -458,7 +461,7 @@ async fn run_host_commands_inner(
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
                 let request = serde_json::json!({"action": "captured_sources"});
                 let hash = journal_args_hash(&request);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "captured_sources" || entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -513,18 +516,22 @@ async fn run_host_commands_inner(
                         })
                 });
                 let current_seq = seq.load(Ordering::SeqCst);
-                let existing_call = replay.get(current_seq as usize);
+                let existing_call = journal_entry_at(&replay, current_seq);
                 let mut call_reservation = 0;
                 let mut route_call_uses_closing_partition = false;
                 let request_json =
                     serde_json::to_value(&request).expect("agent request serialises");
                 let request_hash = journal_args_hash(&request_json);
-                let matching_call = existing_call.filter(|entry| {
-                    matches!(entry.kind.as_str(), "agent_call" | "wind_down")
-                        && entry.args_hash == request_hash
-                });
+                // Leave an occupied position available to its own command
+                // before consulting the current agent or model catalogue.
+                if existing_call.is_some_and(|entry| entry.args_hash != request_hash) {
+                    let _ = reply.send(Err(WorkflowHostError::Message(
+                        "NondeterministicReplayError".into(),
+                    )));
+                    continue;
+                }
                 if let Some(entry) =
-                    matching_call.filter(|entry| is_agent_call_admission_refusal(entry))
+                    existing_call.filter(|entry| is_agent_call_admission_refusal(entry))
                 {
                     seq.fetch_add(1, Ordering::SeqCst);
                     let error = entry
@@ -534,64 +541,64 @@ async fn run_host_commands_inner(
                     let _ = reply.send(Err(WorkflowHostError::Message(error)));
                     continue;
                 }
-                let recorded_route = matching_call
+                let recorded_route = existing_call
+                    .filter(|entry| matches!(entry.kind.as_str(), "agent_call" | "wind_down"))
                     .and_then(|entry| entry.request.get("provider_route"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let settled_call = matching_call.is_some_and(|entry| {
+                let settled_call = existing_call.is_some_and(|entry| {
                     entry.kind == "agent_call"
                         && matches!(entry.status.as_str(), "completed" | "failed")
                 });
-                // Settled calls replay their recorded outcome, even when
-                // the journal has no admission route and the agent has gone.
-                let budget_route = if settled_call || recorded_route.is_some() {
+                // A settled call replays without consulting the live catalogue.
+                // An unfinished ordinary call needs a usable target even when
+                // the journal already names the route used by its budget.
+                let recheck_admission = existing_call
+                    .is_some_and(|entry| entry.kind == "agent_call" && entry.status == "started")
+                    && request.worker.is_none();
+                let budget_route = if settled_call
+                    || (recorded_route.is_some() && !recheck_admission)
+                {
                     recorded_route
                 } else {
                     match resolve_agent_budget_route(&state, topic_id, &request).await {
-                        Ok(route) => route,
-                        Err(error) => {
-                            let named_agent_refused =
-                                matches!(error, AgentCallRouteError::NamedAgentRefused(_));
-                            let error = format!("AgentCallError: {error}");
-                            let result = if named_agent_refused && existing_call.is_none() {
-                                // The script can catch this refusal and issue
-                                // another call. Persist the outcome first so
-                                // replay takes the same branch after a change
-                                // to the agent catalogue.
-                                let mut refused_request = request_json;
-                                refused_request["admission_refused"] = Value::Bool(true);
-                                match record_agent_call_refusal(
-                                    &state,
-                                    run_id,
-                                    current_seq,
-                                    refused_request,
-                                    request_hash,
-                                    &error,
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        seq.fetch_add(1, Ordering::SeqCst);
-                                        Err(error)
-                                    }
-                                    Err(storage_error) => Err(storage_error),
+                        Ok(route) => recorded_route.or(route),
+                        Err(AgentCallRouteError::Refused(error))
+                            if existing_call.is_none_or(|entry| entry.kind == "agent_call") =>
+                        {
+                            let recorded = match existing_call {
+                                Some(entry) => {
+                                    settle_agent_call_refusal(&state, entry, &error).await
                                 }
-                            } else {
-                                Err(error)
+                                None => {
+                                    record_agent_call_refusal(
+                                        &state,
+                                        run_id,
+                                        current_seq,
+                                        request_json,
+                                        request_hash,
+                                        &error,
+                                    )
+                                    .await
+                                }
                             };
+                            let result = recorded.map_or_else(Err, |_| {
+                                if existing_call.is_some() {
+                                    // This intent was counted when replay loaded it.
+                                    agent_calls.fetch_sub(1, Ordering::SeqCst);
+                                }
+                                seq.fetch_add(1, Ordering::SeqCst);
+                                Err(error)
+                            });
                             let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(WorkflowHostError::Message(error.to_string())));
                             continue;
                         }
                     }
                 };
-                // A caught argument mismatch leaves the occupied position
-                // available to the call that matches its recorded arguments.
-                if existing_call.is_some_and(|entry| entry.args_hash != request_hash) {
-                    let _ = reply.send(Err(WorkflowHostError::Message(
-                        "NondeterministicReplayError".into(),
-                    )));
-                    continue;
-                }
                 let route_limit = budget_route
                     .as_ref()
                     .and_then(|route| budget.per_route.get(route).cloned());
@@ -1003,7 +1010,7 @@ async fn run_host_commands_inner(
                         }
                     };
                     let hash = request_hash;
-                    let existing = replay.get(current_seq as usize);
+                    let existing = journal_entry_at(&replay, current_seq);
                     let failed_replay = existing.is_some_and(|entry| entry.status == "failed");
                     let route_admission = RouteAdmission {
                         budget: Arc::clone(&admission_budget),
@@ -1257,7 +1264,7 @@ async fn run_host_commands_inner(
                         }
                     };
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
-                let existing = replay.get(current_seq as usize).cloned();
+                let existing = journal_entry_at(&replay, current_seq).cloned();
                 let state = state.clone();
                 let work = parking.begin_work();
                 let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
@@ -1365,7 +1372,7 @@ async fn run_host_commands_inner(
                 // intent is written here, in the loop, so timer_entries is
                 // populated before any ConfirmTimer can arrive.
                 let (entry_id, effective_ms) =
-                    match replay.get(current_seq as usize) {
+                    match journal_entry_at(&replay, current_seq) {
                         Some(entry) if entry.args_hash != hash => {
                             let _ = reply.send(Err("NondeterministicReplayError".into()));
                             continue;
@@ -1514,7 +1521,7 @@ async fn run_host_commands_inner(
                     "action": "post", "kind": event.kind, "payload": event.payload,
                 });
                 let hash = journal_args_hash(&request_json);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -1576,7 +1583,7 @@ async fn run_host_commands_inner(
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
                 let request_json = serde_json::json!({"action": "await", "kinds": kinds});
                 let hash = journal_args_hash(&request_json);
-                let existing = replay.get(current_seq as usize).cloned();
+                let existing = journal_entry_at(&replay, current_seq).cloned();
                 if existing
                     .as_ref()
                     .is_some_and(|entry| entry.args_hash != hash)
@@ -1751,7 +1758,7 @@ async fn run_host_commands_inner(
                     "action": "raise", "content": content, "verdicts": verdicts,
                 });
                 let hash = journal_args_hash(&request_json);
-                let existing = replay.get(current_seq as usize).cloned();
+                let existing = journal_entry_at(&replay, current_seq).cloned();
                 if existing
                     .as_ref()
                     .is_some_and(|entry| entry.args_hash != hash)
@@ -1942,7 +1949,7 @@ async fn run_host_commands_inner(
                 let mut request_json = serde_json::to_value(&selection).expect("event selection");
                 request_json["action"] = serde_json::json!("deliver");
                 let hash = journal_args_hash(&request_json);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -1993,7 +2000,7 @@ async fn run_host_commands_inner(
                 let current_seq = seq.load(Ordering::SeqCst);
                 // A refused open leaves no row. The next recorded open may
                 // belong to a later request naming a different agent.
-                let open = match replay.get(current_seq as usize) {
+                let open = match journal_entry_at(&replay, current_seq) {
                     Some(entry)
                         if entry.kind == "worker"
                             && entry.request.get("action").and_then(Value::as_str)
@@ -2045,7 +2052,7 @@ async fn run_host_commands_inner(
                 });
                 let hash = journal_args_hash(&request);
                 seq.fetch_add(1, Ordering::SeqCst);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -2114,7 +2121,7 @@ async fn run_host_commands_inner(
                     "action": "close", "worker_id": worker_id, "closed_by": "script",
                 });
                 let hash = journal_args_hash(&request);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -2167,7 +2174,7 @@ async fn run_host_commands_inner(
                     "action": "staleness", "worker_id": worker_id,
                 });
                 let hash = journal_args_hash(&request);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -2221,7 +2228,7 @@ async fn run_host_commands_inner(
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
                 let request_json = serde_json::json!({ "budget": "snapshot" });
                 let hash = journal_args_hash(&request_json);
-                let result = match replay.get(current_seq as usize) {
+                let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.args_hash != hash => {
                         Err("NondeterministicReplayError".into())
                     }
@@ -2382,7 +2389,7 @@ async fn run_host_commands_inner(
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
                 let request_json = serde_json::to_value(&request).expect("gate request serialises");
                 let hash = journal_args_hash(&request_json);
-                let existing = replay.get(current_seq as usize).cloned();
+                let existing = journal_entry_at(&replay, current_seq).cloned();
                 let state = state.clone();
                 let work = parking.begin_work();
                 let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
@@ -2461,7 +2468,7 @@ async fn run_host_commands_inner(
                 let hash = journal_args_hash(&request_json);
                 let current_seq = seq.fetch_add(1, Ordering::SeqCst);
                 let current_effect = effect_seq.load(Ordering::SeqCst);
-                let existing = replay.get(current_seq as usize);
+                let existing = journal_entry_at(&replay, current_seq);
                 let result = if let Some(entry) = existing {
                     if entry.args_hash != hash {
                         Err("NondeterministicReplayError".into())

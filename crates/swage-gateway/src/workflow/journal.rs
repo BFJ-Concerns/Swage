@@ -92,6 +92,39 @@ pub(super) fn is_agent_call_admission_refusal(entry: &WorkflowJournalRecord) -> 
         && entry.request["admission_refused"] == Value::Bool(true)
 }
 
+/// A refusal to redispatch can be recorded on a call whose earlier attempt ran.
+pub(super) fn has_workflow_worker(entry: &WorkflowJournalRecord) -> bool {
+    entry.kind == "agent_call"
+        && (!is_agent_call_admission_refusal(entry) || entry.dispatch_attempts.is_some())
+}
+
+fn refused_request(mut request: Value) -> Value {
+    request["admission_refused"] = Value::Bool(true);
+    request
+}
+
+pub(super) async fn settle_agent_call_refusal(
+    state: &AppState,
+    entry: &WorkflowJournalRecord,
+    error: &str,
+) -> Result<(), String> {
+    let turns = agent_call_attempt_turns(entry)?;
+    interrupt_outstanding_rounds(state.storage.as_ref(), turns.into_iter().flatten())
+        .await
+        .map_err(|problem| problem.to_string())?;
+    let entry = state
+        .storage
+        .fail_workflow_journal_entry_with_request(
+            entry.id,
+            error,
+            Some(refused_request(entry.request.clone())),
+        )
+        .await
+        .map_err(|problem| problem.to_string())?;
+    state.broadcast_terminal_workflow_entry(&entry);
+    Ok(())
+}
+
 pub(super) async fn record_agent_call_refusal(
     state: &AppState,
     run_id: Uuid,
@@ -107,7 +140,7 @@ pub(super) async fn record_agent_call_refusal(
                 seq,
                 kind: "agent_call".into(),
                 args_hash,
-                request,
+                request: refused_request(request),
                 effect_kind: None,
                 idempotency_key: None,
                 target_kind: None,
@@ -341,7 +374,13 @@ pub(super) fn journal_wire(
         (_, "failed") => WorkflowJournalEntryStatus::Failed,
         (_, other) => return Err(format!("unknown workflow entry status: {other}")),
     };
-    let attempts = if kind == WorkflowJournalEntryKind::AgentCall {
+    let has_worker = has_workflow_worker(&entry);
+    let worker_termination = if is_agent_call_admission_refusal(&entry) {
+        WorkflowWorkerTermination::Unsettled
+    } else {
+        termination
+    };
+    let attempts = if has_worker {
         recorded_dispatch_attempts(&entry)?
     } else {
         None
@@ -376,7 +415,7 @@ pub(super) fn journal_wire(
         .map_err(|error| error.to_string())?
         .map(workflow_worker_liveness_wire)
         .transpose()?;
-    let agent_call = if entry.kind == "agent_call" {
+    let agent_call = if has_worker {
         let agent_result = result.as_ref().and_then(|result| match result {
             WorkflowJournalResult::AgentCall {
                 session_id,
@@ -464,7 +503,7 @@ pub(super) fn journal_wire(
                 _ => None,
             }),
             usage,
-            termination: termination.clone(),
+            termination: worker_termination,
             dispatch,
             provider_rounds,
         })
@@ -644,6 +683,18 @@ pub(super) fn is_positional_journal_entry(entry: &WorkflowJournalRecord) -> bool
     entry.kind != "terminal_budget"
 }
 
+/// Entries are ordered by sequence. A queued call may have no row yet when a
+/// later parallel command records its outcome.
+pub(super) fn journal_entry_at(
+    replay: &[WorkflowJournalRecord],
+    seq: u64,
+) -> Option<&WorkflowJournalRecord> {
+    replay
+        .binary_search_by_key(&seq, |entry| entry.seq)
+        .ok()
+        .map(|index| &replay[index])
+}
+
 /// The journal row that governs a call at `seq`, if this call has one.
 ///
 /// A rejected author error journals nothing and consumes no sequence number,
@@ -656,9 +707,7 @@ pub(super) fn recorded_call<'a>(
     kind: &str,
     args_hash: &str,
 ) -> Option<&'a WorkflowJournalRecord> {
-    replay
-        .get(seq as usize)
-        .filter(|entry| entry.kind == kind && entry.args_hash == args_hash)
+    journal_entry_at(replay, seq).filter(|entry| entry.kind == kind && entry.args_hash == args_hash)
 }
 
 async fn reconcile_workflow_worker_liveness(
@@ -703,7 +752,7 @@ async fn journal_with_rounds(
 ) -> Result<Vec<swage_protocol::client::workflow::WorkflowJournalEntry>, String> {
     let mut journal = Vec::with_capacity(entries.len());
     for entry in entries {
-        let rounds = match entry.kind == "agent_call" {
+        let rounds = match has_workflow_worker(&entry) {
             true => {
                 // An entry with no attempt turns resolved nothing and so ran
                 // no rounds.

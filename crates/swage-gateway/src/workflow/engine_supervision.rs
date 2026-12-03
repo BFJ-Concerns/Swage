@@ -128,14 +128,7 @@ pub(super) async fn launch_existing_run(
     // Admission and budget refusals use no call allowance.
     let initial_agent_calls = replay
         .iter()
-        .filter(|entry| {
-            entry.kind == "agent_call"
-                && !is_agent_call_admission_refusal(entry)
-                && !entry.error_message.as_deref().is_some_and(|error| {
-                    error.starts_with("BudgetExceededError:")
-                        || error.starts_with("BudgetUsageUnavailableError:")
-                })
-        })
+        .filter(|entry| entry.kind == "agent_call" && !is_agent_call_admission_refusal(entry))
         .count() as u32;
     let initial_accounting = terminal_budget_accounting_from_journal(&replay, &run_budget);
     let initial_spent_tokens = initial_accounting.default.spent;
