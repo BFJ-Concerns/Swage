@@ -15,6 +15,7 @@ use swage_protocol::client::conversation::RecentSessionsResponse;
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
 use crate::{
+    access_gate::operator::OperatorAuthority,
     error::{ApiError, Json, Path},
     service::{
         ConversationBranchListResponse, ConversationDetail, ConversationResponse,
@@ -102,12 +103,13 @@ pub async fn get_permission_preset(
 /// `PUT /api/conversations/:id/permission-preset` — switch the preset, or
 /// answer with the confirmation the switch waits on.
 pub async fn switch_permission_preset(
+    operator: OperatorAuthority,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(request): Json<SwitchPermissionPresetRequest>,
 ) -> Result<Json<PermissionPresetResponse>, ApiError> {
     Ok(Json(
-        crate::permission_preset::switch(&state, id, request).await?,
+        crate::permission_preset::switch(&operator, &state, id, request).await?,
     ))
 }
 

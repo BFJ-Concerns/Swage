@@ -21,6 +21,7 @@ use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResu
 use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
+use crate::access_gate::operator::OperatorAuthority;
 use crate::config_change::{ConfigChange, record_config_change};
 use crate::error::ApiError;
 use crate::question::{SessionAnswers, deadline, question_place};
@@ -92,6 +93,7 @@ pub(crate) async fn read(
 /// like any other (`decide`). The question outlives the request and a
 /// restart, and every client reading the preset sees it.
 pub(crate) async fn switch(
+    _operator: &OperatorAuthority,
     state: &AppState,
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
@@ -405,9 +407,14 @@ mod tests {
         session_id: Uuid,
         preset: PermissionPreset,
     ) -> PermissionPresetResponse {
-        switch(state, session_id, SwitchPermissionPresetRequest { preset })
-            .await
-            .unwrap()
+        switch(
+            &crate::access_gate::operator::paired_operator(),
+            state,
+            session_id,
+            SwitchPermissionPresetRequest { preset },
+        )
+        .await
+        .unwrap()
     }
 
     /// Answer a question the way any client does, through the approvals

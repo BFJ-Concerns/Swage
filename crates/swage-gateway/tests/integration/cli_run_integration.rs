@@ -291,6 +291,22 @@ async fn run_command_rejects_audio_input_when_voice_support_is_unavailable() {
     );
 }
 
+async fn fixture_operator() -> swage_gateway::access_gate::operator::OperatorAuthority {
+    use axum::{extract::FromRequestParts, http::Request};
+    use swage_gateway::access_gate::operator::{OperatorAuthority, OperatorPairing};
+
+    let token = "fixture operator credential";
+    let (mut parts, ()) = Request::builder()
+        .header("x-swage-token", token)
+        .extension(OperatorPairing::for_credential(token))
+        .body(())
+        .unwrap()
+        .into_parts();
+    OperatorAuthority::from_request_parts(&mut parts, &())
+        .await
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_pairs_once_and_remembers_headers_for_http_and_websocket() {
     use axum::{extract::ConnectInfo, middleware};
@@ -312,7 +328,10 @@ async fn cli_pairs_once_and_remembers_headers_for_http_and_websocket() {
     );
     std::fs::create_dir_all(&state.config_root).unwrap();
     state.access_gate = Arc::new(AccessGate::for_binding(&state.config_root, "0.0.0.0").unwrap());
-    let code = state.access_gate.issue_pairing_code().pairing_code;
+    let code = state
+        .access_gate
+        .issue_pairing_code(&fixture_operator().await)
+        .pairing_code;
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = observed.clone();
     // The transport is loopback for isolation; exercise the LAN admission path
@@ -420,7 +439,8 @@ async fn run_unpaired_without_terminal(
     );
     std::fs::create_dir_all(&state.config_root).unwrap();
     state.access_gate = Arc::new(AccessGate::for_binding(&state.config_root, "0.0.0.0").unwrap());
-    let code = with_code.then(|| state.access_gate.issue_pairing_code().pairing_code);
+    let operator = fixture_operator().await;
+    let code = with_code.then(|| state.access_gate.issue_pairing_code(&operator).pairing_code);
     let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = paths.clone();
     let router = build_router(state).layer(middleware::from_fn(

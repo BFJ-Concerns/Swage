@@ -10,6 +10,7 @@ use axum::{
 };
 
 use crate::{
+    access_gate::operator::OperatorAuthority,
     error::{ApiError, Json},
     state::AppState,
 };
@@ -25,6 +26,7 @@ pub async fn access_status(
 
 /// Issue a one-time pairing code — from the gateway's own machine only.
 pub async fn issue_pairing_code(
+    operator: OperatorAuthority,
     State(state): State<AppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<
@@ -37,7 +39,9 @@ pub async fn issue_pairing_code(
     let peer = connect_info.map(|Extension(ConnectInfo(addr))| addr);
     Ok((
         StatusCode::CREATED,
-        Json(crate::access_gate::issue_pairing_code(&state, peer)?),
+        Json(crate::access_gate::issue_pairing_code(
+            &operator, &state, peer,
+        )?),
     ))
 }
 
