@@ -71,7 +71,7 @@ async fn captured_direct_and_shared_hooks_keep_their_veto_until_disabled() {
     let context = slot_context(Some(session.id), &session.agent_id, root.path());
     let turn = HookTurn {
         topic_id: Some(topic.id),
-        experimentation: &config.experimentation,
+        config: &config,
         turn_id: Some(Uuid::new_v4()),
         provider: &provider,
         stop: None,
@@ -221,7 +221,7 @@ async fn a_stopped_hook_settles_its_scoped_completion_against_the_turn() {
         &context,
         &HookTurn {
             topic_id: Some(topic.id),
-            experimentation: &config.experimentation,
+            config: &config,
             turn_id: Some(turn_id),
             provider: &provider,
             stop: Some(&stop),

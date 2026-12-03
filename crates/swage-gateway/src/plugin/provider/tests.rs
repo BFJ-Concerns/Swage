@@ -667,6 +667,7 @@ async fn host_call_against(
             name: "succession".into(),
             turn_id: None,
             parent_call_id: None,
+            default_model: None,
         },
         state.active_provider(),
         json!({ "messages": [{ "role": "user", "content": "Summarise the notes." }] }),

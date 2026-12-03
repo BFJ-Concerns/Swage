@@ -24638,6 +24638,163 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chain() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+    };
+    let (default_url, default_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let (scoped_url, scoped_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .set_session_selected_model(session_id, Some("scoped".into()))
+        .await
+        .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.models.default = "install".into();
+    for (key, model, base_url) in [
+        ("install", "install-model", default_url),
+        ("scoped", "scoped-model", scoped_url),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
+    let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
+    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        runtime,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().join("home"),
+    );
+    let package = root.path().join("boundary-hooks");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "boundary-hooks"
+        version = "1"
+        description = "Makes a completion at each boundary."
+        script = "plugin.js"
+        grants = ["model"]
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"
+        const complete = (content, model) =>
+            swage.complete({ messages: [{ role: "user", content }], model }).catch(() => {});
+        swage.provide.hook("turn_start", async () => {
+            await complete("start hook");
+            await complete("explicit model", "install-model");
+            return { action: "continue" };
+        });
+        swage.provide.hook("turn_end", async () => {
+            await complete("end hook");
+            return { action: "continue" };
+        });
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("boundary-hooks", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
+        .map(|point| HookAttachment {
+            plugin: "boundary-hooks".into(),
+            point,
+            mode: HookMode::Observe,
+            function: None,
+        })
+        .into();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(revision.activation, RevisionActivation::Active);
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("conversation request"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let request_markers = |requests: &std::sync::Mutex<Vec<serde_json::Value>>, model| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                assert_eq!(body["model"], model, "{body}");
+                let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+                content.to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let default = request_markers(&default_requests, "install-model");
+    let scoped = request_markers(&scoped_requests, "scoped-model");
+    assert_eq!(default.len(), 1, "installation endpoint: {default:?}");
+    assert!(default[0].contains("explicit model"), "{default:?}");
+    assert_eq!(scoped.len(), 3, "session endpoint: {scoped:?}");
+    for (content, expected) in scoped
+        .iter()
+        .zip(["start hook", "conversation request", "end hook"])
+    {
+        assert!(content.contains(expected), "{scoped:?}");
+    }
+}
+
 /// Records both request protocols at the same endpoint and rejects without retry.
 async fn spawn_route_capture_endpoint() -> (
     String,

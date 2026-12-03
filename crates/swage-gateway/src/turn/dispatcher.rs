@@ -2080,7 +2080,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
             ),
             &crate::plugin::slot::HookTurn {
                 topic_id,
-                experimentation: &request.config.experimentation,
+                config: request.config,
                 turn_id,
                 provider: &provider,
                 stop: None,

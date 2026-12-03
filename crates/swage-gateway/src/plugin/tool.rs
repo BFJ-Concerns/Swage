@@ -189,6 +189,7 @@ impl Tool for PluginTool {
                 name: self.name().to_owned(),
                 turn_id: ctx.turn_id(),
                 parent_call_id: Some(call_id.clone()),
+                default_model: None,
             },
         });
         let context = InvocationContext {

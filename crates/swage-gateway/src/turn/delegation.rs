@@ -310,7 +310,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             crate::startup::conversation_completion_provider(&self.state, &self.config).await;
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
-            experimentation: &self.config.experimentation,
+            config: &self.config,
             turn_id: Some(turn_id),
             provider: &provider,
             stop: Some(cancel_token),

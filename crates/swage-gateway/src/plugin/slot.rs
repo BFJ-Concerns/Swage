@@ -242,6 +242,7 @@ struct HookScope {
     location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
+    default_model: Option<String>,
     graph_revision: u32,
     stop: Option<tokio_util::sync::CancellationToken>,
 }
@@ -343,6 +344,10 @@ impl PluginSlot {
                 name: name.to_owned(),
                 turn_id,
                 parent_call_id: None,
+                default_model: self
+                    .hook_scope
+                    .as_ref()
+                    .and_then(|scope| scope.default_model.clone()),
             },
         }))
     }
@@ -980,7 +985,7 @@ pub struct TurnHooks {
 
 pub(crate) struct HookTurn<'a> {
     pub topic_id: Option<Uuid>,
-    pub experimentation: &'a swage_config::model::ExperimentationConfig,
+    pub config: &'a swage_config::ResolvedConfig,
     pub turn_id: Option<Uuid>,
     pub provider: &'a Arc<dyn LlmProvider>,
     pub stop: Option<&'a tokio_util::sync::CancellationToken>,
@@ -996,11 +1001,12 @@ pub(crate) async fn hooks_for_turn(
 ) -> TurnHooks {
     let HookTurn {
         topic_id,
-        experimentation,
+        config,
         turn_id,
         provider,
         stop,
     } = *turn;
+    let default_model = config.default_model_id();
     let mut hooks = TurnHooks::default();
     let session_id = context.session_id.parse().ok();
     let attribution = session_id.map(|session_id| CompletionAttribution {
@@ -1015,7 +1021,7 @@ pub(crate) async fn hooks_for_turn(
                     .plugins
                     .select_hook(
                         state.storage.as_ref(),
-                        experimentation,
+                        &config.experimentation,
                         &attachment,
                         location,
                         topic_id,
@@ -1041,6 +1047,7 @@ pub(crate) async fn hooks_for_turn(
                 topic_id,
                 turn_id,
                 graph_revision: graph.revision,
+                default_model: (!default_model.is_empty()).then(|| default_model.to_owned()),
                 stop: stop.cloned(),
             }));
             hooks.attached.push((attachment.mode, slot));

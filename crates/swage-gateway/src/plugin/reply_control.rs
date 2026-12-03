@@ -323,6 +323,7 @@ async fn invoke_control(
             name: target.declaration.name.clone(),
             turn_id: None,
             parent_call_id: None,
+            default_model: None,
         },
         state: state.clone(),
         session: session.clone(),

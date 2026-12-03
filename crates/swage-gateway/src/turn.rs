@@ -550,7 +550,7 @@ async fn coordinate_turn(
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
     let hook_turn = crate::plugin::slot::HookTurn {
         topic_id: Some(topic_id),
-        experimentation: &config.experimentation,
+        config: &config,
         turn_id: Some(prepared_turn_id),
         provider: &hook_provider,
         stop: Some(&cancel_token),
