@@ -128,7 +128,7 @@ impl View {
 
     fn attr(&self, tree: &Catalogue, ino: Inode) -> io::Result<FileAttr> {
         self.allowed(tree, ino, Access::ReadOnly)?;
-        self.attributes(tree, ino, &tree.node(ino)?.pin.metadata()?)
+        self.attributes(tree, ino, &tree.metadata(ino)?)
     }
 
     fn as_operator<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -185,7 +185,7 @@ impl View {
         let path = tree.child(parent.0, name)?;
         tree.create_allowed(self.policy, &path)?;
         self.as_operator(|| create(&tree.backing(&path)))?;
-        let ino = record(&mut tree, &path)?;
+        let ino = tree.record_created(&path)?;
         self.attr(&tree, ino)
     }
 
@@ -203,10 +203,6 @@ impl View {
         tree.remove_name(&path);
         Ok(())
     }
-}
-
-fn record(tree: &mut Catalogue, path: &Path) -> io::Result<Inode> {
-    tree.record(path).inspect_err(|_| tree.failed = true)
 }
 
 fn options(flags: i32) -> io::Result<(OpenOptions, bool)> {
@@ -230,7 +226,7 @@ impl Filesystem for View {
             let path = tree.child(parent.0, name)?;
             let ino = tree.inode(&path)?;
             self.allowed(&tree, ino, Access::ReadOnly)?;
-            let stat = self.as_operator(|| fs::symlink_metadata(tree.backing(&path)))?;
+            let stat = self.as_operator(|| tree.metadata_at(ino, &path))?;
             self.attributes(&tree, ino, &stat)
         })();
         settle!(reply, result, |attr| reply.entry(
@@ -286,11 +282,11 @@ impl Filesystem for View {
                     Access::ReadOnly
                 },
             )?;
-            let node = tree.node(ino.0)?;
-            if !node.pin.metadata()?.is_file() {
+            let pin = tree.pin(ino.0)?;
+            if !pin.metadata()?.is_file() {
                 return Err(errno(libc::EINVAL));
             }
-            let file = self.as_operator(|| options.open(fd_path(&node.pin)))?;
+            let file = self.as_operator(|| options.open(fd_path(&pin)))?;
             self.handle(ino.0, file, write)
         })();
         settle!(reply, result, |handle| reply
@@ -459,7 +455,7 @@ impl Filesystem for View {
                     .mode(mode & !umask & 0o777)
                     .open(tree.backing(&path))
             })?;
-            let ino = record(&mut tree, &path)?;
+            let ino = tree.record_created(&path)?;
             let attr = self.attr(&tree, ino)?;
             Ok((attr, self.handle(ino, file, write)?))
         })();
@@ -523,7 +519,7 @@ impl Filesystem for View {
             self.as_operator(|| {
                 fs::hard_link(tree.backing(tree.path(ino.0)?), tree.backing(&path))
             })?;
-            let recorded = record(&mut tree, &path)?;
+            let recorded = tree.record_created(&path)?;
             self.attr(&tree, recorded)
         })();
         settle!(reply, result, |attr| reply.entry(
@@ -558,11 +554,11 @@ impl Filesystem for View {
             if uid.is_some() || gid.is_some() || flags.is_some() {
                 return Err(errno(libc::EPERM));
             }
-            let node = tree.node(ino.0)?;
-            if node.pin.metadata()?.file_type().is_symlink() {
+            let pin = tree.pin(ino.0)?;
+            if pin.metadata()?.file_type().is_symlink() {
                 return Err(errno(libc::EOPNOTSUPP));
             }
-            let path = fd_path(&node.pin);
+            let path = fd_path(&pin);
             self.as_operator(|| {
                 if let Some(size) = size {
                     if let Some(fh) = fh {

@@ -215,10 +215,7 @@ impl ManagedExport {
         let exclusions: Vec<_> = tree
             .protected
             .iter()
-            .map(|path| {
-                tree.inode(path)
-                    .and_then(|ino| tree.node(ino)?.pin.try_clone())
-            })
+            .map(|path| tree.pin(tree.inode(path)?))
             .collect::<io::Result<_>>()?;
         drop(tree);
         let exclusions: Vec<_> = exclusions.iter().map(AsFd::as_fd).collect();
@@ -416,6 +413,9 @@ mod tests {
         fs::write(private.join("unknown"), "unindexed").unwrap();
         fs::hard_link(private.join("unknown"), backing.join("unknown")).unwrap();
         symlink("reference/guide", backing.join("guide-symlink")).unwrap();
+        for index in 0..384 {
+            fs::write(backing.join(format!("existing-{index}")), "").unwrap();
+        }
         let ids = WorkerIdMap {
             operator_uid: 1000,
             operator_gid: 1000,
@@ -488,6 +488,11 @@ with open("/work/draft", "x") as draft:
     draft.write("result")
 os.replace("/work/draft", project + "/replace")
 assert open("/work/replace").read() == "result"
+for index in range(384):
+    with open(f"/work/new-{index}", "x") as entry:
+        entry.write("result")
+assert open("/work/new-383").read() == "result"
+assert open("/work/existing-383").read() == ""
 assert open("/work/guide-symlink").read() == "reference"
 assert open("/work/guide-alias").read() == "reference"
 assert not {"operator", "hidden-alias", "unknown"}.intersection(os.listdir("/work"))

@@ -24,8 +24,17 @@ pub(super) fn errno(error: i32) -> io::Error {
 }
 
 pub(super) struct Node {
-    pub pin: File,
+    identity: Identity,
     pub names: BTreeSet<PathBuf>,
+}
+
+impl Node {
+    fn check_identity(&self, stat: Metadata) -> io::Result<Metadata> {
+        if identity(&stat) != self.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(stat)
+    }
 }
 
 pub(super) struct Catalogue {
@@ -97,8 +106,13 @@ impl Catalogue {
         };
         let mut pending = vec![PathBuf::new()];
         while let Some(path) = pending.pop() {
-            let ino = catalogue.record(&path)?;
-            if catalogue.node(ino)?.pin.metadata()?.is_dir() {
+            let stat = if path.as_os_str().is_empty() {
+                catalogue.root.metadata()?
+            } else {
+                catalogue.pin_path(&path)?.metadata()?
+            };
+            catalogue.record(&path, &stat);
+            if stat.is_dir() {
                 for entry in fs::read_dir(catalogue.backing(&path))? {
                     pending.push(path.join(entry?.file_name()));
                 }
@@ -120,6 +134,35 @@ impl Catalogue {
 
     pub(super) fn node(&self, ino: Inode) -> io::Result<&Node> {
         self.nodes.get(&ino).ok_or_else(|| errno(libc::ESTALE))
+    }
+
+    fn pin_path(&self, path: &Path) -> io::Result<File> {
+        open_beneath_with(&self.root, path, libc::O_NOFOLLOW, libc::RESOLVE_NO_XDEV)
+    }
+
+    // The private backing has no other writers. The catalogue lock keeps
+    // indexed names stable while an operation resolves and pins an object.
+    pub(super) fn pin(&self, ino: Inode) -> io::Result<File> {
+        let pin = if ino == ROOT {
+            self.root.try_clone()?
+        } else {
+            self.pin_path(self.path(ino)?)?
+        };
+        self.node(ino)?.check_identity(pin.metadata()?)?;
+        Ok(pin)
+    }
+
+    pub(super) fn metadata(&self, ino: Inode) -> io::Result<Metadata> {
+        self.metadata_at(ino, self.path(ino)?)
+    }
+
+    pub(super) fn metadata_at(&self, ino: Inode, path: &Path) -> io::Result<Metadata> {
+        let stat = if ino == ROOT {
+            self.root.metadata()?
+        } else {
+            fs::symlink_metadata(self.backing(path))?
+        };
+        self.node(ino)?.check_identity(stat)
     }
 
     pub(super) fn pinned_inode(&self, metadata: &Metadata) -> io::Result<Inode> {
@@ -145,7 +188,7 @@ impl Catalogue {
         ) {
             return Err(errno(libc::EINVAL));
         }
-        if !self.node(parent)?.pin.metadata()?.is_dir() {
+        if !self.metadata(parent)?.is_dir() {
             return Err(errno(libc::ENOTDIR));
         }
         Ok(self.path(parent)?.join(name))
@@ -163,7 +206,7 @@ impl Catalogue {
             .get(&view)
             .ok_or_else(|| errno(libc::ESTALE))?;
         let node = self.node(ino)?;
-        let stat = node.pin.metadata()?;
+        let stat = self.metadata(ino)?;
         let kind = stat.file_type();
         if !(kind.is_dir() || kind.is_file() || kind.is_symlink())
             || (!kind.is_dir() && stat.nlink() != node.names.len() as u64)
@@ -330,13 +373,15 @@ impl Catalogue {
             .collect()
     }
 
-    pub(super) fn record(&mut self, path: &Path) -> io::Result<Inode> {
-        let pin = if path.as_os_str().is_empty() {
-            self.root.try_clone()?
-        } else {
-            open_beneath_with(&self.root, path, libc::O_NOFOLLOW, libc::RESOLVE_NO_XDEV)?
-        };
-        let identity = identity(&pin.metadata()?);
+    pub(super) fn record_created(&mut self, path: &Path) -> io::Result<Inode> {
+        // The entry was created under the namespace lock in an indexed
+        // directory. Reading its metadata needs no additional descriptor.
+        let stat = fs::symlink_metadata(self.backing(path)).inspect_err(|_| self.failed = true)?;
+        Ok(self.record(path, &stat))
+    }
+
+    fn record(&mut self, path: &Path, stat: &Metadata) -> Inode {
+        let identity = identity(stat);
         let ino = if let Some(ino) = self.by_identity.get(&identity) {
             *ino
         } else {
@@ -346,7 +391,7 @@ impl Catalogue {
             self.nodes.insert(
                 ino,
                 Node {
-                    pin,
+                    identity,
                     names: BTreeSet::new(),
                 },
             );
@@ -358,7 +403,7 @@ impl Catalogue {
             .expect("recorded node")
             .names
             .insert(path.to_owned());
-        Ok(ino)
+        ino
     }
 
     pub(super) fn remove_name(&mut self, path: &Path) {
@@ -367,11 +412,7 @@ impl Catalogue {
             node.names.remove(path);
             if node.names.is_empty() {
                 let node = self.nodes.remove(&ino).expect("recorded node");
-                if let Ok(stat) = node.pin.metadata() {
-                    self.by_identity.remove(&identity(&stat));
-                } else {
-                    self.failed = true;
-                }
+                self.by_identity.remove(&node.identity);
             }
         }
     }
