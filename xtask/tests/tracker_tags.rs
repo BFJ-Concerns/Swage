@@ -91,6 +91,29 @@ fn catches_retired_tracker_ids_in_comments_strings_and_prose() {
 }
 
 #[test]
+fn catches_retired_members_in_padded_and_mixed_groups() {
+    let repo = TestRepository::new();
+    let groups = [
+        format!("[ {} ]", "8uce"),
+        format!("[reference / {}]", "rrak"),
+        format!("[{}, longer_item]", "byi8"),
+        format!("[a / {} / description]", "0oq4"),
+    ];
+    repo.write("notes.md", &groups.join("\n"));
+    repo.git(&["add", "notes.md"]);
+
+    let output = repo.scan();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for (line, group) in groups.iter().enumerate() {
+        assert!(
+            stderr.contains(&format!("notes.md:{} {group}", line + 1)),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn accepts_ordinary_source_and_prose() {
     let repo = TestRepository::new();
     repo.write(
@@ -100,7 +123,8 @@ fn accepts_ordinary_source_and_prose() {
     repo.write(
         "notes.md",
         "Install [just](https://just.systems/) and read [this][link]. \
-         The [utf8] label, [r2d2], and [1234] are ordinary text.",
+         The [utf8] label, [r2d2], and [1234] are ordinary text. \
+         So are [ longer / 8uceful ] and [ item, reference ].",
     );
     repo.git(&["add", "--", "source.rs", "notes.md"]);
 

@@ -7,6 +7,21 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+/// List general memory unless a topic is supplied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct MemoryScopeQuery {
+    pub topic_id: Option<Uuid>,
+}
+
+/// Read the given reference from general memory or a topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct MemoryPageQuery {
+    pub reference: String,
+    pub topic_id: Option<Uuid>,
+}
+
 /// Which memory store a request addresses: the operator's general memory,
 /// or one topic's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

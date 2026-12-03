@@ -1685,6 +1685,52 @@
         ],
         "type": "object"
       },
+      "CreateSecretRequest": {
+        "properties": {
+          "backend_kind": {
+            "type": "string"
+          },
+          "external_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "material_kind": {
+            "type": "string"
+          },
+          "metadata": true,
+          "name": {
+            "type": "string"
+          },
+          "owner_kind": {
+            "type": "string"
+          },
+          "scope_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope_kind": {
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "material_kind",
+          "owner_kind",
+          "backend_kind",
+          "scope_kind"
+        ],
+        "type": "object"
+      },
       "CreateSurfaceAnnotationRequest": {
         "description": "Leave a note on one of a surface's modules. `module_id` names the module the\nnote is about — the only anchor there is. Annotation addresses stop at\nmodule grain in both directions: the surface as a whole is not an anchor, and\nthere is no way to name a position inside a module's content.",
         "properties": {
@@ -2660,6 +2706,44 @@
           }
         ]
       },
+      "GenerateSecretRequest": {
+        "properties": {
+          "length": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "material_kind": {
+            "type": "string"
+          },
+          "metadata": true,
+          "name": {
+            "type": "string"
+          },
+          "owner_kind": {
+            "type": "string"
+          },
+          "scope_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope_kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "material_kind",
+          "owner_kind",
+          "scope_kind"
+        ],
+        "type": "object"
+      },
       "GenerationPresetConfig": {
         "additionalProperties": false,
         "properties": {
@@ -3370,6 +3454,25 @@
         ],
         "type": "object"
       },
+      "MemoryPageQuery": {
+        "description": "Read the given reference from general memory or a topic.",
+        "properties": {
+          "reference": {
+            "type": "string"
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reference"
+        ],
+        "type": "object"
+      },
       "MemoryPageResponse": {
         "description": "One page, whole.",
         "properties": {
@@ -3410,6 +3513,19 @@
         "required": [
           "reference"
         ],
+        "type": "object"
+      },
+      "MemoryScopeQuery": {
+        "description": "List general memory unless a topic is supplied.",
+        "properties": {
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "MemoryScopeSelector": {
@@ -5985,6 +6101,24 @@
         ],
         "type": "string"
       },
+      "RotateSecretRequest": {
+        "properties": {
+          "external_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": true,
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SandboxConfig": {
         "additionalProperties": false,
         "properties": {
@@ -6885,6 +7019,26 @@
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SecretValidationResponse": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "valid",
+          "detail"
         ],
         "type": "object"
       },
@@ -12711,6 +12865,18 @@
         ],
         "type": "object"
       },
+      "WorkflowRunListQuery": {
+        "properties": {
+          "task": {
+            "description": "List only runs carrying this task identifier.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WorkflowRunListResponse": {
         "properties": {
           "runs": {
@@ -14599,6 +14765,238 @@
           }
         },
         "summary": "List governed secrets without revealing values."
+      },
+      "post": {
+        "operationId": "create_secret",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create a governed secret."
+      }
+    },
+    "/api/secrets/generate": {
+      "post": {
+        "operationId": "generate_secret",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Generate a managed secret and reveal its value once."
+      }
+    },
+    "/api/secrets/{id}": {
+      "get": {
+        "operationId": "get_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read a governed secret without revealing its value."
+      }
+    },
+    "/api/secrets/{id}/restore": {
+      "post": {
+        "operationId": "restore_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Restore a revoked secret."
+      }
+    },
+    "/api/secrets/{id}/revoke": {
+      "post": {
+        "operationId": "revoke_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Revoke a governed secret."
+      }
+    },
+    "/api/secrets/{id}/rotate": {
+      "post": {
+        "operationId": "rotate_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Rotate a governed secret."
+      }
+    },
+    "/api/secrets/{id}/validate": {
+      "post": {
+        "operationId": "validate_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretValidationResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Resolve and validate a governed secret."
       }
     },
     "/api/sessions": {
@@ -15848,6 +16246,46 @@
           }
         },
         "summary": "Replace a topic's security overrides."
+      }
+    },
+    "/api/topics/{id}/workflow-runs": {
+      "get": {
+        "operationId": "list_workflow_runs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "task",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List workflow runs for a topic, optionally filtered by task."
       }
     },
     "/api/topics/{topic_id}/default-surfaces": {

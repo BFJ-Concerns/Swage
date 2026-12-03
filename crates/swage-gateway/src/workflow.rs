@@ -90,9 +90,10 @@ pub use cancellation::cancel_run;
 pub use launcher::{GatewayWorkflowLauncher, WorkflowLauncher};
 pub use resumption::resume_run;
 pub use run_event::post_operator_run_event;
-pub use run_projection::{WorkflowRunListQuery, get_run, list_runs};
+pub use run_projection::{get_run, list_runs};
 pub use scripts::{create_script, get_script, list_scripts, update_script};
 pub use start::{start_inline_run, start_saved_run};
+pub use swage_protocol::client::workflow::WorkflowRunListQuery;
 
 pub(crate) use agent_call::session_agent_display_name;
 pub(crate) use hold::{answer_run_hold, hold_projection};
