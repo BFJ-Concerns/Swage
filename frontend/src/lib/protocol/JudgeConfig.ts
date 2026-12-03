@@ -7,8 +7,6 @@
  */
 export type JudgeConfig = {
 /**
- * The model catalogue key, or an alias, of the model that judges
- * such requests. Empty means no judge, and an unattended request
- * beyond the session's grants then fails closed.
+ * The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.
  */
 model: string, };

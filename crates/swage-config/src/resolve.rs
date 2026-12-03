@@ -39,7 +39,11 @@ pub fn configuration_hierarchy(
 /// Try to read and parse a config file. Returns `Some(partial)` on success,
 /// `None` if the file doesn't exist (silently skipped), and appends any
 /// validation problems to `problems`.
-fn try_load_file(path: &Path, problems: &mut Vec<ConfigProblem>) -> Option<PartialConfig> {
+fn try_load_file(
+    path: &Path,
+    level: &HierarchyLevel,
+    problems: &mut Vec<ConfigProblem>,
+) -> Option<PartialConfig> {
     if !path.exists() {
         return None;
     }
@@ -58,7 +62,7 @@ fn try_load_file(path: &Path, problems: &mut Vec<ConfigProblem>) -> Option<Parti
         }
     };
 
-    match validation::parse_and_validate(&content, path) {
+    match validation::parse_and_validate_at_level(&content, path, level) {
         Ok(partial) => Some(partial),
         Err(errs) => {
             problems.extend(errs);
@@ -185,12 +189,12 @@ fn resolve_layers(
     };
     for (level, directory) in layers {
         let path = directory.join("config.toml");
-        if let Some(partial) = try_load_file(&path, &mut problems) {
-            if *level != HierarchyLevel::Global {
-                problems.extend(install_only_problems(&partial, &path));
-            }
+        if let Some(partial) = try_load_file(&path, level, &mut problems) {
             has_layer_config = true;
             config_chain.push(partial);
+            if *level != HierarchyLevel::Global {
+                problems.extend(layer_problems(&config_chain, &path));
+            }
         }
     }
 
@@ -234,41 +238,31 @@ fn resolve_layers(
     Ok(resolved)
 }
 
-/// A setting a topic's or an agent's file cannot hold, because the gateway
-/// reads it once for the whole install.
-struct InstallOnlySetting {
-    /// Its dotted path in `config.toml`.
-    field: &'static str,
-    /// Why it is the install's alone, for the person who set it.
-    why: &'static str,
-    /// Whether a file's configuration sets it.
-    is_set: fn(&PartialConfig) -> bool,
-}
-
-const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
-    field: "sandbox.environment_passthrough",
-    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
-    is_set: |partial| {
-        partial
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
-    },
-}];
-
-/// A problem for each install-only setting a topic's or an agent's file sets.
-fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
-    INSTALL_ONLY_SETTINGS
-        .iter()
-        .filter(|setting| (setting.is_set)(partial))
-        .map(|setting| ConfigProblem {
+/// What the chain's last layer makes the declared sections refuse once
+/// merged over the layers beneath it, named against that layer's file. A
+/// topic or agent file is sparse: a field it leaves out is inherited, so its
+/// values are judged only in the configuration they produce. A refusal the
+/// layers beneath already held belongs to them, not to this file.
+fn layer_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
+    let runtime_problems = |layers: &[PartialConfig]| {
+        layers
+            .iter()
+            .cloned()
+            .map(|partial| partial.runtime)
+            .reduce(|base, child| base.overlay(child))
+            .unwrap_or_default()
+            .resolve()
+            .problems()
+    };
+    let inherited = runtime_problems(&chain[..chain.len() - 1]);
+    runtime_problems(chain)
+        .into_iter()
+        .filter(|problem| !inherited.contains(problem))
+        .map(|problem| ConfigProblem {
             file_path: path.to_path_buf(),
-            field_path: Some(setting.field.to_owned()),
+            field_path: Some(problem.field),
             kind: ConfigProblemKind::SemanticError {
-                message: format!(
-                    "{} is set in the install's own config.toml only: {}",
-                    setting.field, setting.why
-                ),
+                message: problem.message,
             },
         })
         .collect()
@@ -423,7 +417,7 @@ mod tests {
     fn serialised_failure_bound_loads_and_accepts_an_agent_override() {
         let tmp = TempDir::new().unwrap();
         let mut original = ResolvedConfig::default();
-        original.tools.max_identical_failures = 7;
+        original.runtime.tools.max_identical_failures = 7;
         let config_path = tmp.path().join("config.toml");
         fs::write(
             &config_path,
@@ -433,7 +427,7 @@ mod tests {
         assert!(validate_files(&[&config_path]).is_empty());
         let inherited = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
             .expect("serialised tool settings load");
-        assert_eq!(inherited.tools.max_identical_failures, 7);
+        assert_eq!(inherited.runtime.tools.max_identical_failures, 7);
 
         let agent_dir = ScopeLocation::General.agent_dir(tmp.path(), "bot");
         fs::create_dir_all(&agent_dir).unwrap();
@@ -444,7 +438,7 @@ mod tests {
         .unwrap();
         let overridden = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
             .expect("agent tool settings load");
-        assert_eq!(overridden.tools.max_identical_failures, 1);
+        assert_eq!(overridden.runtime.tools.max_identical_failures, 1);
     }
 
     #[test]
@@ -528,6 +522,44 @@ api_key = "x"
             error.to_string().contains("api_key"),
             "field must be named: {error}"
         );
+    }
+
+    #[test]
+    fn a_sparse_layer_is_judged_with_what_it_inherits() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("config.toml"),
+            "[tools.search]\nprovider_type = \"searxng\"\nbase_url = \"http://search.invalid\"\n\
+             [communication.context_transfer]\nmode = \"explicit\"\n",
+        )
+        .unwrap();
+        let agent_dir = ScopeLocation::General.agent_dir(tmp.path(), "bot");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("config.toml"),
+            "[tools.search]\nprovider_type = \"searxng\"\n\
+             [communication.context_transfer]\nallowed_fields = [\"user\"]\n",
+        )
+        .unwrap();
+        let resolved = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
+            .expect("fields the agent file leaves out are inherited");
+        let search = resolved.runtime.tools.search.expect("search inherited");
+        assert_eq!(search.base_url, "http://search.invalid");
+
+        fs::write(
+            agent_dir.join("config.toml"),
+            "[tools.search]\nprovider_type = \"brave\"\n",
+        )
+        .unwrap();
+        let error = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
+            .expect_err("a value the layer introduces is still refused");
+        let problem = &error.problems[0];
+        assert_eq!(problem.file_path, agent_dir.join("config.toml"));
+        assert_eq!(
+            problem.field_path.as_deref(),
+            Some("tools.search.provider_type")
+        );
+        assert_eq!(error.problems.len(), 1, "{error}");
     }
 
     #[test]
@@ -658,7 +690,7 @@ api_key = "x"
         let mut running = ResolvedConfig::default();
         running.server.port = 4242;
         running.instructions = "RUNNING_INSTRUCTIONS".to_string();
-        running.tools.shell_timeout_secs = 321;
+        running.runtime.tools.shell_timeout_secs = 321;
 
         let session = overlay_scope_layers(
             running.clone(),
@@ -672,11 +704,11 @@ api_key = "x"
             "the agent layer applies over the running configuration"
         );
         assert_eq!(
-            session.communication.message_ttl_secs, 73,
+            session.runtime.communication.message_ttl_secs, 73,
             "the topic layer applies"
         );
         assert_eq!(
-            session.tools.shell_timeout_secs, 321,
+            session.runtime.tools.shell_timeout_secs, 321,
             "a running field no layer names survives"
         );
         let topic_marker = session
@@ -717,9 +749,9 @@ api_key = "x"
         let mut running = ResolvedConfig::default();
         running.server.port = 4242;
         running.instructions = "RUNNING_INSTRUCTIONS".to_string();
-        running.tools.shell_timeout_secs = 321;
-        running.communication.message_ttl_secs = 55;
-        running.sessions.archive_after_days = 30;
+        running.runtime.tools.shell_timeout_secs = 321;
+        running.runtime.communication.message_ttl_secs = 55;
+        running.runtime.sessions.archive_after_days = 30;
         running.sandbox.allow_degraded_execution = true;
         running.experimentation.enabled = false;
 
@@ -865,7 +897,7 @@ api_key = "x"
         .unwrap();
 
         let first = overlay_scope_layers(running.clone(), tmp.path(), &scope, "bot").unwrap();
-        assert_eq!(first.attachments.accepted_schemes, ["http"]);
+        assert_eq!(first.runtime.attachments.accepted_schemes, ["http"]);
         assert_eq!(
             first.instruction_sources,
             [HierarchyLevel::Global, HierarchyLevel::Topic]
@@ -881,7 +913,7 @@ api_key = "x"
         .unwrap();
         fs::write(topic_instructions.join("topic.md"), "UPDATED_TOPIC_RULES").unwrap();
         let next = overlay_scope_layers(running, tmp.path(), &scope, "bot").unwrap();
-        assert_eq!(next.attachments.accepted_schemes, ["data"]);
+        assert_eq!(next.runtime.attachments.accepted_schemes, ["data"]);
         assert!(next.instructions.contains("UPDATED_TOPIC_RULES"));
         assert_eq!(next.instruction_sources, first.instruction_sources);
     }

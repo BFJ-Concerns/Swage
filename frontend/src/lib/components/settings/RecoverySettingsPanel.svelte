@@ -97,20 +97,14 @@
   .notice { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; background: var(--accent); color: var(--paper); border: 2px solid var(--ink); font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; }
   .notice.error { background: var(--ink); border-color: var(--accent); }
   .notice-dismiss { background: var(--paper); color: var(--ink); border: 1px solid var(--paper); padding: 0 8px; font-family: var(--font-mono); font-size: 14px; cursor: pointer; }
-  .shell-section { padding: 16px 18px; border: 1px solid var(--rule-soft); background: var(--paper); display: flex; flex-direction: column; gap: 10px; }
   .section-heading-row, .recovery-export-actions, .opt-row { display: flex; align-items: center; gap: 10px; }
   .section-heading-row { justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .shell-section-title { margin: 0; font-family: var(--font-display); font-weight: 400; font-size: 18px; line-height: 1.05; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink); }
-  .shell-empty { margin: 0; color: var(--ink-soft); font-size: 13px; line-height: 1.55; }
   .recovery-export-list { display: grid; gap: 8px; }
   .recovery-export-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 0; border-top: 1px dotted var(--rule-soft); }
   .recovery-export-row strong, .recovery-export-row span { display: block; }
   .recovery-export-row strong { color: var(--ink); font-size: 13px; line-height: 1.3; }
   .recovery-export-row span { color: var(--ink-soft); font-size: 12px; line-height: 1.45; }
   .recovery-export-actions { justify-content: flex-end; }
-  .btn { background: var(--paper); color: var(--ink); border: 1px solid var(--ink); padding: 8px 16px; font-family: var(--font-display); font-size: 14px; line-height: 1; letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }
-  .btn:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
   .btn.primary { background: var(--accent); color: var(--paper); border-color: var(--accent); }
-  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
   @media (max-width: 760px) { .recovery-export-row { grid-template-columns: 1fr; } .recovery-export-actions { justify-content: space-between; } }
 </style>

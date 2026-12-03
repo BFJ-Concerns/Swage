@@ -82,9 +82,9 @@ pub async fn graceful_shutdown() {
 /// new connections at that point).
 pub async fn shutdown_active_turns(state: &AppState) {
     state.turn_shutdown_started.store(true, Ordering::Release);
-    let turns = state.active_turns.lock().await;
+    let turns = state.turn_ownership.held().await;
     let count = turns.len();
-    for session_id in turns.keys() {
+    for session_id in turns.iter().map(|held| &held.session_id) {
         // Shutdown owns interruption; a person's Stop owns cancellation.
         // Record that distinction before waking the execution token, so a
         // cooperative cancellation cannot win the terminal-state write.
@@ -105,11 +105,9 @@ pub async fn shutdown_active_turns(state: &AppState) {
     }
     // Parent cancellation also wakes children, so record their interruptions
     // before cancelling any token.
-    for token in turns.values() {
-        token.cancel();
+    for held in &turns {
+        held.token.cancel();
     }
-    // Drop the lock before sleeping so turn tasks can acquire it to write state.
-    drop(turns);
 
     if count > 0 {
         // Give turn tasks a window to write partial responses and update their state.
@@ -327,6 +325,22 @@ async fn resume_delegating_parent(
         return Ok(());
     }
 
+    // A parent that drained the queue continues for the inputs it admitted:
+    // their attendance and destinations, not those of a neighbour refused
+    // at admission. Any other parent keeps its own attribution.
+    let (attended, delivery_targets) = match storage.admitted_queued_sources(parent.id).await? {
+        Some(sources) => (
+            sources.iter().any(|source| source.attended),
+            sources
+                .iter()
+                .flat_map(|source| source.delivery_targets.iter().cloned())
+                .collect(),
+        ),
+        None => (
+            parent.attribution.attended,
+            parent.attribution.delivery_targets.clone(),
+        ),
+    };
     let channel_message_ids = storage
         .list_channel_messages_by_turn(parent.id)
         .await?
@@ -337,10 +351,11 @@ async fn resume_delegating_parent(
         .enqueue_delegation_continuation(
             parent.id,
             NewQueuedTurnInput {
+                unattended_only: false,
                 requested_model: None,
-                delivery_targets: parent.attribution.delivery_targets.clone(),
+                delivery_targets,
                 client_id: None,
-                attended: parent.attribution.attended,
+                attended,
                 session_id: session.id,
                 thread_id: parent.thread_id,
                 origin: MessageOrigin::Delegation,
@@ -1045,6 +1060,7 @@ mod tests {
         for (origin, attended, delivery_targets) in inputs {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
+                    unattended_only: false,
                     requested_model: None,
                     delivery_targets: delivery_targets.clone(),
                     client_id: None,
@@ -1065,11 +1081,33 @@ mod tests {
             .await
             .unwrap()
             .expect("the queued inputs drain into a turn");
+        admit_drained(storage, &drained).await;
         storage
             .update_turn_state(drained.turn.id, TurnState::Delegating)
             .await
             .unwrap();
         storage.get_turn(drained.turn.id).await.unwrap().unwrap()
+    }
+
+    /// Admit every input of `drained`, as a turn that went on to delegate
+    /// has.
+    async fn admit_drained(
+        storage: &dyn swage_storage::Storage,
+        drained: &swage_storage::DrainedTurnQueue,
+    ) {
+        storage
+            .settle_queued_input(
+                drained.turn.id,
+                swage_storage::QueuedInputAdmission::Admitted(
+                    drained
+                        .messages
+                        .iter()
+                        .map(|message| (message.id, message.content.clone()))
+                        .collect(),
+                ),
+            )
+            .await
+            .unwrap();
     }
 
     /// A child of `parent` on its own session: its delegate message, then
@@ -1187,6 +1225,7 @@ mod tests {
         ] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
+                    unattended_only: false,
                     requested_model: None,
                     delivery_targets,
                     client_id: None,
@@ -1207,6 +1246,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the queued inputs drain into a turn");
+        admit_drained(&*storage, &drained).await;
         assert_eq!(
             drained.channel_origins.len(),
             1,
@@ -1282,6 +1322,7 @@ mod tests {
             .unwrap();
         let rows = storage.list_pending_channel_messages().await.unwrap();
         let input = NewQueuedTurnInput {
+            unattended_only: false,
             requested_model: None,
             delivery_targets: Vec::new(),
             client_id: None,
@@ -1300,6 +1341,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        admit_drained(&*storage, &original).await;
         storage
             .update_turn_state(original.turn.id, TurnState::Delegating)
             .await
@@ -1712,6 +1754,96 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert!(queued[0].attended);
         assert_eq!(queued[0].thread_id, thread_id);
+    }
+
+    /// A parent that drained the queue continues for the inputs it
+    /// admitted: with a person's input refused at admission, the
+    /// unattended input left continues unattended, to its own destination
+    /// alone, though the batch was attended and named both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_continues_a_drained_parent_for_its_admitted_inputs() {
+        use swage_storage::store::{MessageStore, TurnQueueStore};
+
+        let (storage, thread_id) = make_sqlite_with_thread().await;
+        let thread = ThreadStore::get(&*storage, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let chat = |conversation: &str| {
+            serde_json::json!({
+                "integration": "telegram",
+                "account": "ops",
+                "conversation": conversation,
+            })
+        };
+        for (attended, target) in [(true, chat("person")), (false, chat("channel"))] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    unattended_only: false,
+                    requested_model: None,
+                    delivery_targets: vec![target],
+                    client_id: None,
+                    attended,
+                    session_id: thread.session_id,
+                    thread_id,
+                    origin: MessageOrigin::User,
+                    content: format!("an input, attended: {attended}"),
+                    attachments: Vec::new(),
+                    schedule_run_id: None,
+                    channel_message_ids: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let drained = storage
+            .drain_queued_turn_inputs(thread.session_id, &thread.agent_id)
+            .await
+            .unwrap()
+            .expect("the queued inputs drain into a turn");
+        let (person, channel) = (&drained.messages[0], &drained.messages[1]);
+        storage
+            .refuse_queued_message(person.id, swage_storage::QueuedMessageRefusal::Kept)
+            .await
+            .unwrap()
+            .expect("the person's input takes a failed turn of its own");
+        storage
+            .settle_queued_input(
+                drained.turn.id,
+                swage_storage::QueuedInputAdmission::Admitted(vec![(
+                    channel.id,
+                    channel.content.clone(),
+                )]),
+            )
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(drained.turn.id, TurnState::Delegating)
+            .await
+            .unwrap();
+        assert!(
+            drained.turn.attribution.attended,
+            "the batch as drained was attended"
+        );
+        storage
+            .interrupt_turn_for_shutdown(drained.turn.id)
+            .await
+            .unwrap();
+
+        recover_orphaned_turns(
+            &*storage,
+            &*storage,
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .unwrap();
+
+        let queued = storage
+            .list_queued_turn_inputs(thread.session_id)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(!queued[0].attended);
+        assert_eq!(queued[0].delivery_targets, vec![chat("channel")]);
     }
 
     /// An automation's turn — a schedule's run, a workflow's call — that was

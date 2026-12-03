@@ -594,6 +594,7 @@ pub fn build_router(state: AppState) -> Router {
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))
+        .route("/api/host/sandbox", get(crate::host_sandbox::host_sandbox))
         .route(
             "/api/pair/codes",
             post(handlers::access::issue_pairing_code),

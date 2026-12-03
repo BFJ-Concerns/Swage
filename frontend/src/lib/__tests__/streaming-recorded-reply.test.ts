@@ -47,7 +47,7 @@ it.each(["completed", "cancelled", "incomplete"] as const)(
     await tick();
     expect(document.querySelector(".assistant-content")?.textContent).toContain("Recorded child reply");
     streaming.handleServerEvent(ending === "cancelled"
-      ? { type: "cancelled" }
+      ? { type: "cancelled", turn_id: "turn-stopped" }
       : { type: "turn_complete", turn_id: "turn-1", incomplete_reason: ending === "incomplete" ? "length" : undefined }, "child");
     await tick();
     expect(document.querySelectorAll(".assistant-content")).toHaveLength(1);

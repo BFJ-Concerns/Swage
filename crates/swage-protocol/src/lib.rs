@@ -11,6 +11,8 @@
 //! Each surface emits its own schema document so subset clients can consume
 //! only the contract they speak.
 
+extern crate self as swage_protocol;
+
 pub mod channel;
 pub mod client;
 pub mod device;

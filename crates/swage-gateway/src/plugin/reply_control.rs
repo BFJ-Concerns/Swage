@@ -132,7 +132,7 @@ pub async fn invoke(
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         crate::question::session_question_place(session.id, &scope.topic),
-        scope.config.hitl.clone(),
+        scope.config.runtime.hitl.clone(),
     ));
     let invocation_id = action.reference.invocation_id;
     let context = InvocationContext {
@@ -377,8 +377,7 @@ impl ReplyControlHost {
             state,
             &build.isolation,
             "plugin reply control",
-            Some(self.session.id),
-            None,
+            crate::turn::BuildAuditOwner::session(self.session.id),
             crate::turn::BuildScopes {
                 topic_id: Some(topic.id),
                 agent_id: &agent_config.agent_id,
@@ -575,7 +574,7 @@ mod tests {
         Fut: std::future::Future<Output = ()>,
     {
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.permissions.require_approval.clear();
+        config.runtime.tools.permissions.require_approval.clear();
         fixture_with(agent_id, config, prepare).await
     }
 

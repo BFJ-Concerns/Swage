@@ -238,10 +238,7 @@ async fn operator_credential_entries(workspace: &std::path::Path) -> Vec<(String
         let mut command = tokio::process::Command::new("git");
         // The constructed environment carries no configuration or repository
         // selector of the gateway's own.
-        swage_sandbox::construct_environment(
-            &mut command,
-            swage_sandbox::CommandPlacement::OperatorProgram,
-        );
+        swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
         let output = command
             .arg("-C")
             .arg(workspace)
@@ -280,7 +277,7 @@ fn empty_response() -> GitCredentialResponse {
 /// would: `git credential fill` with their system and global configuration,
 /// never prompting — the gateway has no terminal, and a helper that would
 /// ask a person answers nothing. The helpers get the constructed environment
-/// with the operator's session (`CommandPlacement::OperatorProgram`), so
+/// with the operator's session (`CommandPlacement::Host`), so
 /// configuration and a repository carried in the gateway's own environment,
 /// and the gateway's own credentials, are left out. So is the repository
 /// the gateway was started in: the lookup runs from the root directory, so
@@ -312,10 +309,7 @@ async fn operator_helper(
     }
     input.push('\n');
     let mut command = tokio::process::Command::new("git");
-    swage_sandbox::construct_environment(
-        &mut command,
-        swage_sandbox::CommandPlacement::OperatorProgram,
-    );
+    swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
     // Run from the root directory, git reads the operator's files without
     // what they select for the workspace, so their settings as they apply
     // there are given at command scope: an empty helper first clears the
