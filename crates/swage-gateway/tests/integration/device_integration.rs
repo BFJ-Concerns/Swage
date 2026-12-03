@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,11 +11,9 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite;
 
 use swage_client::http::GatewayClient;
-use swage_core::{
-    CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse, ToolError,
-};
+use swage_core::{FinishReason, StreamChunk, ToolError};
 use swage_device::{DeviceConnection, DeviceError, RegisterDeviceRequest};
+use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::{
     device::DeviceKind, secret::CreateSecretRequest, server::build_router, state::AppState,
     tool::shell::ShellTool,
@@ -28,55 +25,6 @@ use swage_tool::tool::Tool;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::{ProcessEnvGuard, start_live_server};
-
-struct ChannelProvider {
-    receivers:
-        std::sync::Mutex<std::collections::VecDeque<tokio::sync::mpsc::Receiver<StreamChunk>>>,
-}
-
-impl ChannelProvider {
-    fn new(receivers: Vec<tokio::sync::mpsc::Receiver<StreamChunk>>) -> Self {
-        Self {
-            receivers: std::sync::Mutex::new(receivers.into()),
-        }
-    }
-}
-
-#[async_trait]
-impl LlmProvider for ChannelProvider {
-    fn model_id(&self) -> &str {
-        "device-test"
-    }
-
-    async fn complete(
-        &self,
-        _request: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
-        unreachable!("streaming only")
-    }
-
-    async fn complete_with_tools(
-        &self,
-        _request: ToolCompletionRequest,
-    ) -> Result<ToolCompletionResponse, ProviderError> {
-        unreachable!("streaming only")
-    }
-
-    fn stream(
-        &self,
-        _request: CompletionRequest,
-    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-        let rx = self
-            .receivers
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("missing configured provider round");
-        Box::pin(futures::stream::unfold(rx, |mut rx| async {
-            rx.recv().await.map(|chunk| (chunk, rx))
-        }))
-    }
-}
 
 struct DeviceIdentityTool {
     marker: &'static str,
@@ -359,7 +307,7 @@ async fn same_machine_gateway_executes_turns_without_a_registered_local_device()
     let workspace = tempfile::TempDir::new().unwrap();
     let (tx1, rx1) = tokio::sync::mpsc::channel(10);
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2]);
+    let provider = ChannelProvider::new("device-test", vec![rx1, rx2]);
     let dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "local-device",
@@ -388,7 +336,7 @@ async fn a_paired_device_dials_in_advertises_and_serves_operations_over_its_conn
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
     let (tx3, rx3) = tokio::sync::mpsc::channel(10);
     let (tx4, rx4) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2, rx3, rx4]);
+    let provider = ChannelProvider::new("device-test", vec![rx1, rx2, rx3, rx4]);
     let gateway_dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(identity_tools("gateway-unused"));
     let (addr, state) = start_test_server(provider, gateway_dispatcher).await;
@@ -491,7 +439,7 @@ async fn a_paired_device_dials_in_advertises_and_serves_operations_over_its_conn
 async fn cancelling_a_device_shell_operation_stops_its_child_process() {
     let _guard = with_secret_env();
     let workspace = tempfile::tempdir().unwrap();
-    let provider = ChannelProvider::new(vec![]);
+    let provider = ChannelProvider::new("device-test", vec![]);
     let gateway_dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![]);
     let (addr, state) = start_test_server(provider, gateway_dispatcher).await;
     let shared_token_secret_ref =
@@ -591,7 +539,7 @@ async fn cancelling_a_device_shell_operation_stops_its_child_process() {
 async fn a_device_with_the_wrong_token_is_rejected_and_never_listed_as_connected() {
     let _guard = with_secret_env();
     let workspace = tempfile::TempDir::new().unwrap();
-    let provider = ChannelProvider::new(vec![]);
+    let provider = ChannelProvider::new("device-test", vec![]);
     let (addr, state) = start_test_server(
         provider,
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
@@ -647,7 +595,7 @@ async fn a_device_dials_a_gated_lan_binding_with_its_own_credential() {
     let mut state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
-        Arc::new(ChannelProvider::new(vec![])),
+        Arc::new(ChannelProvider::new("device-test", vec![])),
         swage_config::ResolvedConfig::default(),
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -699,7 +647,7 @@ async fn run_transport_backend_round_trip(
     let workspace = tempfile::TempDir::new().unwrap();
     let (tx1, rx1) = tokio::sync::mpsc::channel(10);
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2]);
+    let provider = ChannelProvider::new("device-test", vec![rx1, rx2]);
     let gateway_dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(identity_tools("gateway-unused"));
     let (addr, state) = start_test_server(provider, gateway_dispatcher).await;
@@ -784,7 +732,7 @@ async fn a_registered_device_reconnects_to_a_restarted_gateway_and_serves_it() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
-        Arc::new(ChannelProvider::new(vec![])),
+        Arc::new(ChannelProvider::new("device-test", vec![])),
         swage_config::ResolvedConfig::default(),
         swage_gateway::tool::ToolDispatcher::allow_all(identity_tools("gateway-unused")),
         None,
@@ -826,7 +774,7 @@ async fn a_registered_device_reconnects_to_a_restarted_gateway_and_serves_it() {
     let restarted = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
-        Arc::new(ChannelProvider::new(vec![])),
+        Arc::new(ChannelProvider::new("device-test", vec![])),
         swage_config::ResolvedConfig::default(),
         swage_gateway::tool::ToolDispatcher::allow_all(identity_tools("gateway-unused")),
         None,
@@ -883,7 +831,7 @@ async fn native_file_device_executes_own_paths_and_refuses_gateway_read_only_tar
     std::fs::create_dir(&protected).unwrap();
     std::fs::write(protected.join("existing.txt"), "protected-original").unwrap();
     let (addr, state) = start_test_server(
-        ChannelProvider::new(vec![]),
+        ChannelProvider::new("device-test", vec![]),
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
     )
     .await;

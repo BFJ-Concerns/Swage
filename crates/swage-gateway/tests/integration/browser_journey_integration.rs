@@ -1,15 +1,12 @@
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Query, State};
@@ -22,11 +19,9 @@ use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ToolPermissionConfig};
-use swage_core::{
-    CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
-    ToolCompletionRequest, ToolCompletionResponse,
-};
+use swage_core::{FinishReason, StreamChunk};
 use swage_gateway::browser::{BrowserConfig, BrowserHost, render_snapshot};
+use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::secret::{CreateSecretRequest, SecretManager};
 use swage_gateway::{server::build_router, state::AppState};
 use swage_provider::LlmProvider;
@@ -125,7 +120,7 @@ async fn browser_survives_settings_save_and_grant_update() {
     let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),
-        Arc::new(ChannelProvider::new(vec![])),
+        Arc::new(ChannelProvider::new("browser-channel-model", vec![])),
         config,
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -173,8 +168,10 @@ async fn browser_survives_settings_save_and_grant_update() {
             })
             .unwrap();
         drop(reply_tx);
-        *state.runtime_provider.write().unwrap() =
-            Arc::new(ChannelProvider::new(vec![tool_rx, reply_rx]));
+        *state.runtime_provider.write().unwrap() = Arc::new(ChannelProvider::new(
+            "browser-channel-model",
+            vec![tool_rx, reply_rx],
+        ));
         let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         swage_gateway::turn::process_turn(
             state,
@@ -657,7 +654,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let (tx1, rx1) = tokio::sync::mpsc::channel(8);
     let (tx2, rx2) = tokio::sync::mpsc::channel(8);
     let (tx3, rx3) = tokio::sync::mpsc::channel(8);
-    let provider = ChannelProvider::new(vec![rx1, rx2, rx3]);
+    let provider = ChannelProvider::new("browser-channel-model", vec![rx1, rx2, rx3]);
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
         swage_gateway::tool::browser::browser_tools(Arc::clone(&browser_host)),
     );
@@ -1000,54 +997,6 @@ fn which(binary: &str) -> Option<String> {
             .find(|path| path.is_file())
             .map(|path| path.display().to_string())
     })
-}
-
-struct ChannelProvider {
-    receivers: std::sync::Mutex<VecDeque<tokio::sync::mpsc::Receiver<StreamChunk>>>,
-}
-
-impl ChannelProvider {
-    fn new(receivers: Vec<tokio::sync::mpsc::Receiver<StreamChunk>>) -> Self {
-        Self {
-            receivers: std::sync::Mutex::new(receivers.into()),
-        }
-    }
-}
-
-#[async_trait]
-impl LlmProvider for ChannelProvider {
-    fn model_id(&self) -> &str {
-        "browser-channel-model"
-    }
-
-    async fn complete(
-        &self,
-        _request: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
-        unimplemented!("browser integration uses streaming")
-    }
-
-    async fn complete_with_tools(
-        &self,
-        _request: ToolCompletionRequest,
-    ) -> Result<ToolCompletionResponse, ProviderError> {
-        unimplemented!("browser integration uses streaming")
-    }
-
-    fn stream(
-        &self,
-        _request: CompletionRequest,
-    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-        let rx = self
-            .receivers
-            .lock()
-            .expect("provider receivers")
-            .pop_front()
-            .expect("no stream receiver configured");
-        Box::pin(futures::stream::unfold(rx, |mut rx| async {
-            rx.recv().await.map(|chunk| (chunk, rx))
-        }))
-    }
 }
 
 async fn start_browser_tool_server(

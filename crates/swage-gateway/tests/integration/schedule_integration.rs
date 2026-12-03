@@ -26,6 +26,7 @@ use swage_core::{
 };
 use tokio::sync::oneshot;
 
+use crate::support::text_round;
 use swage_gateway::{schedule, server::build_router, state::AppState};
 use swage_protocol::client::delivery::{DeliveryRoutingRequest, DeliveryTarget};
 use swage_protocol::client::schedule::{
@@ -65,17 +66,6 @@ impl MockProvider {
 
     fn completion_requests(&self) -> Arc<Mutex<Vec<CompletionRequest>>> {
         Arc::clone(&self.completion_requests)
-    }
-
-    fn text_round(content: &str) -> Vec<StreamChunk> {
-        vec![
-            StreamChunk::Delta {
-                content: content.into(),
-            },
-            StreamChunk::Done {
-                finish_reason: None,
-            },
-        ]
     }
 }
 
@@ -281,8 +271,8 @@ async fn fresh_schedule_without_a_topic_stores_general_scope_and_projects_no_top
     let state = test_state(
         &dir.path().join("fresh-general.db"),
         MockProvider::new(vec![
-            MockProvider::text_round("general outcome"),
-            MockProvider::text_round("topic outcome"),
+            text_round("general outcome"),
+            text_round("topic outcome"),
         ]),
     );
     let router = build_router(state.clone());
@@ -369,7 +359,7 @@ async fn schedule_lifecycle_create_edit_pause_resume_trigger_delete() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("lifecycle.db"),
-        MockProvider::new(vec![MockProvider::text_round("manual result")]),
+        MockProvider::new(vec![text_round("manual result")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -563,7 +553,7 @@ async fn each_schedule_kind_fires_on_tick_and_advances() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(
             &dir.path().join(format!("{kind}.db")),
-            MockProvider::new(vec![MockProvider::text_round("tick output")]),
+            MockProvider::new(vec![text_round("tick output")]),
         );
         let router = build_router(state.clone());
         let created = schedule::create_schedule(
@@ -647,7 +637,7 @@ impl LlmProvider for HeadOfLineProvider {
             .iter()
             .any(|message| message.text_content().contains(self.stall_marker));
         if !stalls {
-            return Box::pin(futures::stream::iter(MockProvider::text_round("fast done")));
+            return Box::pin(futures::stream::iter(text_round("fast done")));
         }
         // Wait on the gate before producing any output, so this run stays
         // in flight until the test releases a permit.
@@ -655,7 +645,7 @@ impl LlmProvider for HeadOfLineProvider {
         Box::pin(
             futures::stream::once(async move {
                 let _permit = gate.acquire().await.expect("gate open");
-                futures::stream::iter(MockProvider::text_round("slow done"))
+                futures::stream::iter(text_round("slow done"))
             })
             .flatten(),
         )
@@ -811,9 +801,7 @@ impl LlmProvider for PanicProvider {
         &self,
         _request: CompletionRequest,
     ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-        Box::pin(futures::stream::iter(MockProvider::text_round(
-            "survivor done",
-        )))
+        Box::pin(futures::stream::iter(text_round("survivor done")))
     }
 }
 
@@ -916,7 +904,7 @@ async fn tick_continues_after_a_due_schedule_run_fails() {
             vec![StreamChunk::Error {
                 message: "provider down".into(),
             }],
-            MockProvider::text_round("later schedule still ran"),
+            text_round("later schedule still ran"),
         ]),
     );
     let router = build_router(state.clone());
@@ -1007,7 +995,7 @@ async fn fresh_policy_selects_the_topics_default_model() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = test_state(
         &dir.path().join("fresh-model.db"),
-        MockProvider::new(vec![MockProvider::text_round("outcome")]),
+        MockProvider::new(vec![text_round("outcome")]),
     );
     state.config_root = dir.path().to_path_buf();
     let topic = state
@@ -1070,8 +1058,8 @@ async fn fresh_policy_creates_a_session_per_run_and_seeds_previous_outcome() {
     let state = test_state(
         &dir.path().join("fresh.db"),
         MockProvider::new(vec![
-            MockProvider::text_round("first outcome"),
-            MockProvider::text_round("second outcome"),
+            text_round("first outcome"),
+            text_round("second outcome"),
         ]),
     );
     let viewing_topic = state.topic_store.general_scope().await.unwrap();
@@ -1158,10 +1146,7 @@ async fn continuation_policy_reuses_the_named_session() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("continuation.db"),
-        MockProvider::new(vec![
-            MockProvider::text_round("beat one"),
-            MockProvider::text_round("beat two"),
-        ]),
+        MockProvider::new(vec![text_round("beat one"), text_round("beat two")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -1312,10 +1297,9 @@ async fn gate_skip_verdict_records_the_run_without_waking_the_main_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn gate_run_verdict_proceeds_to_execution() {
     let dir = tempfile::tempdir().unwrap();
-    let provider = MockProvider::new(vec![MockProvider::text_round("alert summary")])
-        .with_completions(vec![
-            r#"{"decision": "run", "reasoning": "three unreviewed alerts"}"#,
-        ]);
+    let provider = MockProvider::new(vec![text_round("alert summary")]).with_completions(vec![
+        r#"{"decision": "run", "reasoning": "three unreviewed alerts"}"#,
+    ]);
     let state = test_state_with_config(
         &dir.path().join("gate-run.db"),
         provider,
@@ -1693,7 +1677,7 @@ async fn completed_runs_deliver_to_local_and_channel_targets() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("delivery.db"),
-        MockProvider::new(vec![MockProvider::text_round("scheduled reply")]),
+        MockProvider::new(vec![text_round("scheduled reply")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -1757,7 +1741,7 @@ async fn completed_runs_deliver_to_a_surface_through_the_surface_substrate() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("surface-delivery.db"),
-        MockProvider::new(vec![MockProvider::text_round("scheduled surface output")]),
+        MockProvider::new(vec![text_round("scheduled surface output")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -1901,7 +1885,7 @@ async fn empty_successful_run_records_a_distinct_state() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("empty-run.db"),
-        MockProvider::new(vec![MockProvider::text_round("")]),
+        MockProvider::new(vec![text_round("")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -2356,7 +2340,7 @@ async fn fired_one_shot_never_refires_via_pause_resume_or_unchanged_update() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("fired-oneshot.db"),
-        MockProvider::new(vec![MockProvider::text_round("first")]),
+        MockProvider::new(vec![text_round("first")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -2426,10 +2410,7 @@ async fn updating_one_shot_moment_to_future_rearms_and_fires_once_more() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("rearm-oneshot.db"),
-        MockProvider::new(vec![
-            MockProvider::text_round("first"),
-            MockProvider::text_round("second"),
-        ]),
+        MockProvider::new(vec![text_round("first"), text_round("second")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -2507,7 +2488,7 @@ async fn trigger_returns_the_recorded_failed_run_over_http() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("trigger-failed.db"),
-        MockProvider::new(vec![MockProvider::text_round("produced output")]),
+        MockProvider::new(vec![text_round("produced output")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -2554,7 +2535,7 @@ async fn delivery_failure_preserves_output_on_the_failed_run() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("delivery-fail.db"),
-        MockProvider::new(vec![MockProvider::text_round("hard-won output")]),
+        MockProvider::new(vec![text_round("hard-won output")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -2608,7 +2589,7 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("webhook-failure.db"),
-        MockProvider::new(vec![MockProvider::text_round("retained output")]),
+        MockProvider::new(vec![text_round("retained output")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -2689,7 +2670,7 @@ async fn an_agent_self_wake_queues_once_without_rearming_the_schedule() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
         &dir.path().join("self-wake.db"),
-        MockProvider::new(vec![MockProvider::text_round("awake after the turn")]),
+        MockProvider::new(vec![text_round("awake after the turn")]),
     );
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
@@ -3025,7 +3006,7 @@ async fn queued_schedule_failures_settle_the_run_and_preserve_completed_output()
     for delivery_fails in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let rounds = if delivery_fails {
-            MockProvider::text_round("retained queued output")
+            text_round("retained queued output")
         } else {
             vec![StreamChunk::Error {
                 message: "queued provider unavailable".into(),
