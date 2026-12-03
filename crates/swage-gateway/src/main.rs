@@ -78,21 +78,18 @@ impl Tool for EnvReadTool {
     }
 }
 
-fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> Vec<Box<dyn Tool>> {
-    let defaults = swage_config::ToolConfig::default();
-    let runtime = config.and_then(|config| config.tool_runtime.as_ref());
-    let shell_timeout_secs = runtime.map_or(defaults.shell_timeout_secs, |settings| {
-        settings.shell_timeout_secs
-    });
-    let max_output_bytes = defaults.max_output_bytes;
-
+fn build_sandbox_agent_tools(
+    settings: &swage_protocol::sandbox::worker::WorkerSettings,
+    bridge: Option<swage_sandbox::egress::EgressBridge>,
+) -> Vec<Box<dyn Tool>> {
+    let max_output_bytes = settings.max_output_bytes;
     vec![
         Box::new(EchoTool),
         Box::new(EnvReadTool),
         Box::new(ShellTool {
-            timeout: std::time::Duration::from_secs(shell_timeout_secs),
+            timeout: std::time::Duration::from_secs(settings.shell_timeout_secs),
             max_output_bytes,
-            environment: ShellEnvironment::Inherited,
+            environment: bridge.map_or(ShellEnvironment::Inherited, ShellEnvironment::WorkerProxy),
         }),
         Box::new(FileReadTool { max_output_bytes }),
         Box::new(FileEditTool),
@@ -141,10 +138,17 @@ async fn main() {
     }
     let cli = Cli::parse();
 
-    if cli.sandbox_mode {
+    if cli.sandbox_mode || cli.leased_tool_worker {
         let result = async {
+            if cli.leased_tool_worker {
+                return swage_sandbox::run_leased_tool_worker(build_sandbox_agent_tools).await;
+            }
             let config = swage_sandbox::child_sandbox_config_from_env()?;
-            swage_sandbox::run_agent_loop(build_sandbox_agent_tools(config.as_ref())).await
+            let tools = config
+                .and_then(|config| config.tool_runtime)
+                .unwrap_or_default();
+            let settings = swage_protocol::sandbox::worker::WorkerSettings::from_turn(&tools, None);
+            swage_sandbox::run_agent_loop(build_sandbox_agent_tools(&settings, None)).await
         }
         .await;
         if let Err(error) = result {
@@ -267,7 +271,9 @@ mod tests {
 
     #[test]
     fn sandbox_agent_registers_workspace_tools() {
-        let tools = super::build_sandbox_agent_tools(None);
+        let settings =
+            swage_protocol::sandbox::worker::WorkerSettings::from_turn(&Default::default(), None);
+        let tools = super::build_sandbox_agent_tools(&settings, None);
         let names: std::collections::HashSet<_> = tools.iter().map(|tool| tool.name()).collect();
 
         for name in [

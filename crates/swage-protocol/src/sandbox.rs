@@ -1,6 +1,7 @@
 //! Local process contracts for tool placement and sandboxed completions.
 
 pub mod placement;
+pub mod worker;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,7 @@ pub struct LlmResponse {
 pub struct SandboxSurface {
     placement_request: placement::PlacementRequest,
     placement_reply: placement::PlacementReply,
+    worker_startup: worker::WorkerStartup,
     llm_request: LlmRequest,
     llm_response: LlmResponse,
 }

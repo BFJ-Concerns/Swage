@@ -332,6 +332,9 @@
           "$ref": "#/$defs/SandboxNetwork",
           "description": "Open provides outbound connectivity inside the private namespace."
         },
+        "settings": {
+          "$ref": "#/$defs/WorkerSettings"
+        },
         "worker": {
           "$ref": "#/$defs/PlacementWorker"
         },
@@ -344,7 +347,8 @@
         "worker",
         "working_directory",
         "grants",
-        "network"
+        "network",
+        "settings"
       ],
       "type": "object"
     },
@@ -364,6 +368,13 @@
           "type": "string"
         }
       ]
+    },
+    "PrivateBridge": {
+      "description": "A service exposed at a fixed socket in this placement only.",
+      "enum": [
+        "egress_proxy"
+      ],
+      "type": "string"
     },
     "ResolvedEffort": {
       "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
@@ -461,6 +472,56 @@
         "arguments"
       ],
       "type": "object"
+    },
+    "WorkerSettings": {
+      "additionalProperties": false,
+      "description": "Settings copied from the resolved turn before acquiring its worker.",
+      "properties": {
+        "max_output_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shell_timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_output_directory": {
+          "description": "A location already projected writable for this turn's output artefacts.\nNaming it here confers no filesystem access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "shell_timeout_secs",
+        "max_output_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkerStartup": {
+      "additionalProperties": false,
+      "description": "The worker reads this record before constructing its tools or sending Ready.",
+      "properties": {
+        "bridges": {
+          "description": "Descriptor order after the call listener on the placement connection.",
+          "items": {
+            "$ref": "#/$defs/PrivateBridge"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "settings": {
+          "$ref": "#/$defs/WorkerSettings"
+        }
+      },
+      "required": [
+        "settings",
+        "bridges"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -476,11 +537,15 @@
     },
     "placement_request": {
       "$ref": "#/$defs/PlacementRequest"
+    },
+    "worker_startup": {
+      "$ref": "#/$defs/WorkerStartup"
     }
   },
   "required": [
     "placement_request",
     "placement_reply",
+    "worker_startup",
     "llm_request",
     "llm_response"
   ],

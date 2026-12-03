@@ -40,6 +40,8 @@ pub enum ShellEnvironment {
     /// process, which runs on the person's own machine and holds none of the
     /// gateway's secrets.
     Inherited,
+    /// The worker unit's environment with its private HTTP proxy.
+    WorkerProxy(swage_sandbox::egress::EgressBridge),
     /// The constructed environment (`swage_sandbox::constructed_environment`),
     /// wherever the tool runs in the gateway, whose own environment holds
     /// what no command is given.
@@ -120,11 +122,15 @@ impl Tool for ShellTool {
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
-        if let ShellEnvironment::Constructed = self.environment {
-            swage_sandbox::construct_environment(
+        match &self.environment {
+            ShellEnvironment::Inherited => {}
+            ShellEnvironment::WorkerProxy(bridge) => {
+                process.envs(bridge.environment());
+            }
+            ShellEnvironment::Constructed => swage_sandbox::construct_environment(
                 &mut process,
                 swage_sandbox::CommandPlacement::Host,
-            );
+            ),
         }
         process
             .arg("-c")

@@ -49,6 +49,10 @@ pub struct Cli {
     /// binary for IPC-backed tool execution.
     #[arg(long, hide = true)]
     pub sandbox_mode: bool,
+
+    /// Internal entry point for a supervisor-leased tool worker.
+    #[arg(long, hide = true, conflicts_with = "sandbox_mode")]
+    pub leased_tool_worker: bool,
 }
 
 // ---------------------------------------------------------------------------

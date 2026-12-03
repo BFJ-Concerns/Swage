@@ -4,8 +4,9 @@
 //!
 //! Each side sends one JSON frame prefixed by its byte length (big-endian
 //! u32, at most 64 KiB). Read exactly that length: the next byte after
-//! `Placed` carries the call listener via SCM_RIGHTS. It belongs to the
-//! launcher's descriptor receiver. The connection then carries no messages.
+//! `Placed` carries the call listener via SCM_RIGHTS. One listening descriptor
+//! follows for each private bridge in the worker startup record, in order,
+//! each on its own SCM_RIGHTS byte. The connection then carries no messages.
 //!
 //! Closing the connection releases the placement. EOF during preparation,
 //! a failed handoff and explicit close take the same cleanup path. The
@@ -13,12 +14,14 @@
 //! call socket, mounts, network and identifier. A gateway losing its lease
 //! stops dispatch. A refused placement has no usable resources.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::worker::{PrivateBridge, WorkerSettings, WorkerStartup};
 use crate::client::{question::LocationAccess, settings::SandboxNetwork};
 
 /// Maximum payload length of either placement frame, before allocation.
@@ -36,6 +39,21 @@ pub struct PlacementRequest {
     pub grants: Vec<PlacementGrant>,
     /// Open provides outbound connectivity inside the private namespace.
     pub network: SandboxNetwork,
+    pub settings: WorkerSettings,
+}
+
+impl PlacementRequest {
+    /// The record the supervisor installs read-only in this worker's view.
+    pub fn worker_startup(&self) -> WorkerStartup {
+        let bridges = match self.network {
+            SandboxNetwork::Proxy => BTreeSet::from([PrivateBridge::EgressProxy]),
+            SandboxNetwork::Open | SandboxNetwork::None => BTreeSet::new(),
+        };
+        WorkerStartup {
+            settings: self.settings.clone(),
+            bridges,
+        }
+    }
 }
 
 /// The call transport and installed entry point the supervisor prepares.

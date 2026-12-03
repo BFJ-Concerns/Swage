@@ -23,6 +23,7 @@ mod landlock;
 #[cfg(target_os = "linux")]
 pub mod launcher;
 pub mod llm_handler;
+mod private_bridge;
 mod process;
 mod provider;
 mod sandbox;
@@ -43,7 +44,7 @@ pub fn resolve_agent_binary() -> Result<PathBuf, SandboxError> {
     })
 }
 
-pub use agent_loop::{child_sandbox_config_from_env, run_agent_loop};
+pub use agent_loop::{child_sandbox_config_from_env, run_agent_loop, run_leased_tool_worker};
 
 /// The flag on which the host binary re-executes as the governor of a
 /// sandboxed program: it applies the Landlock rules

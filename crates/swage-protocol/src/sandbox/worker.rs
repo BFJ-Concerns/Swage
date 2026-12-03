@@ -1,0 +1,65 @@
+//! Startup data for one supervisor-leased worker.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::client::settings::ToolConfig;
+
+/// Settings copied from the resolved turn before acquiring its worker.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSettings {
+    pub shell_timeout_secs: u64,
+    pub max_output_bytes: usize,
+    /// A location already projected writable for this turn's output artefacts.
+    /// Naming it here confers no filesystem access.
+    pub tool_output_directory: Option<PathBuf>,
+}
+
+impl WorkerSettings {
+    pub fn from_turn(tools: &ToolConfig, tool_output_directory: Option<PathBuf>) -> Self {
+        Self {
+            shell_timeout_secs: tools.shell_timeout_secs,
+            max_output_bytes: tools.max_output_bytes,
+            tool_output_directory,
+        }
+    }
+}
+
+/// The worker reads this record before constructing its tools or sending Ready.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerStartup {
+    pub settings: WorkerSettings,
+    /// Descriptor order after the call listener on the placement connection.
+    pub bridges: BTreeSet<PrivateBridge>,
+}
+
+impl WorkerStartup {
+    pub const PATH: &'static str = "/run/swage/startup.json";
+}
+
+/// A service exposed at a fixed socket in this placement only.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateBridge {
+    EgressProxy,
+}
+
+impl PrivateBridge {
+    /// The supervisor binds this name in its private placement directory.
+    pub fn socket_name(self) -> &'static str {
+        match self {
+            Self::EgressProxy => "egress.sock",
+        }
+    }
+
+    pub fn worker_path(self) -> PathBuf {
+        Path::new("/run/swage").join(self.socket_name())
+    }
+}
