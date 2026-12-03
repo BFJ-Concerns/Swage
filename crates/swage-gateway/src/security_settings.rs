@@ -1824,12 +1824,13 @@ mod tests {
             .expect("record");
         let summaries = security_summaries(&storage).await;
         assert_eq!(
-            summaries.last().map(String::as_str),
-            Some(
+            summaries,
+            [
                 "security settings found in the configuration file for the install: \
-                 approval prompts relaxed further"
-            ),
-            "{summaries:?}"
+                 approval prompts tightened",
+                "security settings found in the configuration file for the install: \
+                 approval prompts relaxed",
+            ]
         );
 
         // With nothing on the list, the bypass alone still moves the check.
@@ -1974,7 +1975,7 @@ mod tests {
             summaries.last().map(String::as_str),
             Some(
                 "security settings found in the configuration file for the install: \
-                 approval prompts partly restored"
+                 approval prompts tightened"
             )
         );
         record_relaxations_set_in_files(&state, None, AGENT)
