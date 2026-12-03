@@ -36,7 +36,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use swage_config::RESERVED_WORKFLOW_AGENT_ID;
+use swage_config::resolve::{load_config_layer, scoped_overlay_problems};
+use swage_config::{HierarchyLevel, configuration_hierarchy};
 use swage_core::ScopeLocation;
 use swage_protocol::client::access::AccessGateMode;
 use swage_protocol::client::permission::PermissionPreset;
@@ -72,12 +73,12 @@ pub async fn save_security_settings(
     let _config_update = state.config_updates.lock().await;
     let prior = resolved.reading(state).await?;
 
-    let level = scope_level(&resolved.scope);
-    let mut partial = read_partial(resolved.config_path(), &level).await?;
+    let file = resolved.file();
+    let mut partial = read_partial(&file.path, &file.level).await?;
     apply_overrides(&mut partial, &request);
-    write_partial(resolved.config_path(), &level, &partial).await?;
+    write_partial(&file.path, &file.level, &partial).await?;
 
-    if resolved.scope == SettingsScope::Install {
+    if file.scope == SettingsScope::Install {
         apply_to_active_config(state, &partial);
     }
 
@@ -125,25 +126,18 @@ pub(crate) async fn record_relaxations_set_in_files(
     topic_id: Option<uuid::Uuid>,
     agent_id: &str,
 ) -> Result<(), swage_core::GatewayError> {
-    let mut scopes = vec![SettingsScope::Install];
-    let mut own_topic = None;
-    if let Some(topic_id) = topic_id {
-        let topic = state.topic_store.get(topic_id).await?;
-        if topic.is_some_and(|topic| !topic.is_general) {
-            scopes.push(SettingsScope::Topic { topic_id });
-            own_topic = Some(topic_id);
-        }
-    }
-    // The reserved workflow identity has no file of its own, as the
-    // configuration hierarchy defines.
-    if agent_id != RESERVED_WORKFLOW_AGENT_ID {
-        scopes.push(SettingsScope::Agent {
-            topic_id: own_topic,
-            agent_id: agent_id.to_owned(),
-        });
-    }
+    let topic = match topic_id {
+        Some(id) => state
+            .topic_store
+            .get(id)
+            .await?
+            .filter(|topic| !topic.is_general),
+        None => None,
+    };
+    let resolved = ResolvedScope::from_location(state, topic, Some(agent_id));
     let _config_update = state.config_updates.lock().await;
-    for scope in scopes {
+    for end in 1..=resolved.files.len() {
+        let scope = resolved.prefix(end);
         record_file_change(state, &scope)
             .await
             .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))?;
@@ -159,13 +153,13 @@ pub(crate) async fn record_install_settings_in_force(
     state: &AppState,
 ) -> Result<(), swage_core::GatewayError> {
     let _config_update = state.config_updates.lock().await;
-    record_file_change(state, &SettingsScope::Install)
+    let resolved = ResolvedScope::from_location(state, None, None);
+    record_file_change(state, &resolved)
         .await
         .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))
 }
 
-async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(), ApiError> {
-    let resolved = ResolvedScope::resolve(state, scope).await?;
+async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Result<(), ApiError> {
     // A scope whose settings do not read here — an install file mistyped
     // while the gateway runs, not in force until a restart that reports it —
     // is left for a turn that can read it: the turn runs on the
@@ -354,92 +348,97 @@ fn registered_tools(state: &AppState) -> Vec<Arc<dyn swage_tool::tool::Tool>> {
         .collect()
 }
 
+#[derive(Clone)]
+struct ScopeFile {
+    scope: SettingsScope,
+    level: HierarchyLevel,
+    path: PathBuf,
+}
+
 /// A scope with the configuration files it runs under resolved.
 struct ResolvedScope {
-    scope: SettingsScope,
-    /// The install's file, then the topic's and the agent's where the scope
-    /// lies within them: this scope's own file is the last.
-    files: Vec<(SettingsScope, PathBuf)>,
-    /// The topic's name, for the change summary; absent outside a topic.
+    files: Vec<ScopeFile>,
+    /// The topic's name, for the change summary.
     topic_name: Option<String>,
 }
 
 impl ResolvedScope {
     async fn resolve(state: &AppState, scope: &SettingsScope) -> Result<Self, ApiError> {
-        let install = (
-            SettingsScope::Install,
-            state.config_root.join("config.toml"),
-        );
-        let topic_scope = |topic_id: uuid::Uuid| async move {
-            let topic = state
-                .topic_store
-                .get(topic_id)
-                .await
-                .map_err(storage_error)?
-                .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
-            if topic.is_general {
-                return Err(ApiError::validation(
-                    "the general scope has no settings of its own; its sessions run under the install's".into(),
-                ));
-            }
-            Ok::<_, ApiError>(topic)
+        let (topic_id, agent) = match scope {
+            SettingsScope::Install => (None, None),
+            SettingsScope::Topic { topic_id } => (Some(*topic_id), None),
+            SettingsScope::Agent { topic_id, agent_id } => (*topic_id, Some(agent_id.as_str())),
         };
-        match scope {
-            SettingsScope::Install => Ok(Self {
-                scope: scope.clone(),
-                files: vec![install],
-                topic_name: None,
-            }),
-            SettingsScope::Topic { topic_id } => {
-                let topic = topic_scope(*topic_id).await?;
-                let file = topic
-                    .location()
-                    .data_dir(&state.config_root)
-                    .join("config.toml");
-                Ok(Self {
-                    scope: scope.clone(),
-                    files: vec![install, (scope.clone(), file)],
-                    topic_name: Some(topic.name),
-                })
+        let topic = match topic_id {
+            Some(id) => {
+                let topic = state
+                    .topic_store
+                    .get(id)
+                    .await
+                    .map_err(storage_error)?
+                    .ok_or_else(|| ApiError::not_found("topic", id))?;
+                if topic.is_general {
+                    return Err(ApiError::validation(
+                        "the general scope has no settings of its own; its sessions run under the install's".into(),
+                    ));
+                }
+                Some(topic)
             }
-            SettingsScope::Agent { topic_id, agent_id } => {
-                let mut files = vec![install];
-                let (location, topic_name) = match topic_id {
-                    None => (ScopeLocation::General, None),
-                    Some(topic_id) => {
-                        let topic = topic_scope(*topic_id).await?;
-                        let location = topic.location();
-                        files.push((
-                            SettingsScope::Topic {
-                                topic_id: *topic_id,
-                            },
-                            location.data_dir(&state.config_root).join("config.toml"),
-                        ));
-                        (location, Some(topic.name))
-                    }
+            None => None,
+        };
+        Ok(Self::from_location(state, topic, agent))
+    }
+
+    fn from_location(
+        state: &AppState,
+        topic: Option<swage_storage::Topic>,
+        agent: Option<&str>,
+    ) -> Self {
+        let location = topic
+            .as_ref()
+            .map_or(ScopeLocation::General, |topic| topic.location());
+        let topic_id = topic.as_ref().map(|topic| topic.id);
+        let files = configuration_hierarchy(&state.config_root, &location, agent)
+            .into_iter()
+            .map(|(level, dir)| {
+                let scope = match level {
+                    HierarchyLevel::Global => SettingsScope::Install,
+                    HierarchyLevel::Topic => SettingsScope::Topic {
+                        topic_id: topic_id.expect("topic layer has a topic"),
+                    },
+                    HierarchyLevel::Agent => SettingsScope::Agent {
+                        topic_id,
+                        agent_id: agent.expect("agent layer has an agent").to_owned(),
+                    },
                 };
-                files.push((
-                    scope.clone(),
-                    location
-                        .agent_dir(&state.config_root, agent_id)
-                        .join("config.toml"),
-                ));
-                Ok(Self {
-                    scope: scope.clone(),
-                    files,
-                    topic_name,
-                })
-            }
+                ScopeFile {
+                    scope,
+                    level,
+                    path: dir.join("config.toml"),
+                }
+            })
+            .collect();
+        Self {
+            files,
+            topic_name: topic.map(|topic| topic.name),
         }
     }
 
-    /// The file this scope's own settings are written in.
-    fn config_path(&self) -> &Path {
-        &self.files.last().expect("every scope has its own file").1
+    fn file(&self) -> &ScopeFile {
+        self.files
+            .last()
+            .expect("every scope has a configuration layer")
+    }
+
+    fn prefix(&self, end: usize) -> Self {
+        Self {
+            files: self.files[..end].to_vec(),
+            topic_name: self.topic_name.clone(),
+        }
     }
 
     fn entity_id(&self) -> String {
-        match &self.scope {
+        match &self.file().scope {
             SettingsScope::Install => "install".to_owned(),
             SettingsScope::Topic { topic_id } => topic_id.to_string(),
             SettingsScope::Agent { topic_id, agent_id } => format!(
@@ -451,13 +450,13 @@ impl ResolvedScope {
 
     fn describe(&self) -> String {
         let topic = self.topic_name.as_ref().map(|name| format!("topic {name}"));
-        match (&self.scope, topic) {
+        match (&self.file().scope, topic) {
             (SettingsScope::Agent { agent_id, .. }, None) => format!("agent {agent_id}"),
             (SettingsScope::Agent { agent_id, .. }, Some(topic)) => {
                 format!("agent {agent_id} in {topic}")
             }
-            (_, Some(topic)) => topic,
-            (_, None) => "the install".to_owned(),
+            (SettingsScope::Topic { .. }, Some(topic)) => topic,
+            _ => "the install".to_owned(),
         }
     }
 
@@ -493,7 +492,7 @@ impl ResolvedScope {
         Ok(Reading {
             response: SecuritySettingsResponse {
                 available_tools: available_tools(state),
-                scope: self.scope.clone(),
+                scope: self.file().scope.clone(),
                 effective,
                 overrides,
                 relaxed,
@@ -504,63 +503,43 @@ impl ResolvedScope {
         })
     }
 
-    /// The configuration a turn in this scope runs under, as far as its
-    /// security checks go, beside each file's own overrides. The install's
-    /// file is in force as the active configuration, which takes the file's
-    /// hand edits at restart; the topic's and agent's files are read now and
-    /// laid over it. Nothing here resolves the model catalogue — the checks
-    /// do not depend on it, and a topic may lean on its agent's — so a
-    /// reading needs only that each file parse.
+    /// Overlay the scoped files on the running install and retain each
+    /// file's own overrides for attribution. Catalogue references are checked
+    /// when selecting a model for the full turn, where an agent's file can
+    /// complete the topic's catalogue.
     async fn configuration(
         &self,
         state: &AppState,
     ) -> Result<(swage_config::ResolvedConfig, Vec<SecurityLayer>, Bundles), ApiError> {
         let active = state.active_config();
         let mut layers = Vec::with_capacity(self.files.len());
-        let mut overlays = Vec::new();
-        for (index, (scope, path)) in self.files.iter().enumerate() {
-            let mut partial = read_partial(path, &scope_level(scope)).await?;
-            if matches!(scope, SettingsScope::Agent { .. }) {
-                partial.permission_preset = None;
-            }
+        let mut chain = vec![swage_config::PartialConfig::from(active.clone())];
+        for file in &self.files {
+            let partial = read_partial(&file.path, &file.level).await?;
             layers.push(SecurityLayer {
-                scope: scope.clone(),
+                scope: file.scope.clone(),
                 overrides: overrides_from_partial(&partial),
                 skip_questions: partial.dangerously_skip_permissions,
             });
-            if index > 0 {
-                overlays.push(partial);
+            if file.level != HierarchyLevel::Global {
+                chain.push(partial);
+                let problems = scoped_overlay_problems(&chain, &file.path);
+                if !problems.is_empty() {
+                    return Err(invalid_file(problems));
+                }
             }
         }
-        let own_bundles: Bundles = match overlays.last() {
-            None => active
-                .runtime
-                .tools
-                .permissions
-                .bundles
-                .clone()
-                .into_iter()
-                .collect(),
-            Some(own) => own
-                .runtime
-                .tools
-                .as_ref()
-                .and_then(|tools| tools.permissions.bundles.clone())
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+        let own_bundles = chain
+            .last()
+            .and_then(|partial| partial.runtime.tools.as_ref())
+            .and_then(|tools| tools.permissions.bundles.clone())
+            .unwrap_or_default();
+        let config = if chain.len() == 1 {
+            active
+        } else {
+            swage_config::merge::resolve(swage_config::merge::merge_chain(chain))
         };
-        if overlays.is_empty() {
-            return Ok((active, layers, own_bundles));
-        }
-        let chain = std::iter::once(swage_config::PartialConfig::from(active))
-            .chain(overlays)
-            .collect();
-        Ok((
-            swage_config::merge::resolve(swage_config::merge::merge_chain(chain)),
-            layers,
-            own_bundles,
-        ))
+        Ok((config, layers, own_bundles))
     }
 
     /// The reading a hand edit is described from. For the install, its last
@@ -618,11 +597,7 @@ impl ResolvedScope {
         let overrides = recorded
             .map(|reading| reading.overrides)
             .unwrap_or_default();
-        let enclosing_scope = Self {
-            scope: self.files[self.files.len() - 2].0.clone(),
-            files: self.files[..self.files.len() - 1].to_vec(),
-            topic_name: self.topic_name.clone(),
-        };
+        let enclosing_scope = self.prefix(self.files.len() - 1);
         let enclosing = enclosing_scope.reading(state).await?;
         let (mut config, _, _) = enclosing_scope.configuration(state).await?;
         config
@@ -650,7 +625,7 @@ impl ResolvedScope {
         let gated_tools = gated_tools_for(&config, &effective, &registered_tools(state));
         let mut layers = enclosing.layers;
         layers.push(SecurityLayer {
-            scope: self.scope.clone(),
+            scope: self.file().scope.clone(),
             overrides: overrides.clone(),
             skip_questions,
         });
@@ -663,7 +638,7 @@ impl ResolvedScope {
         Ok(Reading {
             response: SecuritySettingsResponse {
                 available_tools: current.response.available_tools.clone(),
-                scope: self.scope.clone(),
+                scope: self.file().scope.clone(),
                 effective,
                 overrides,
                 relaxed,
@@ -1029,29 +1004,18 @@ fn snapshot_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::validation(format!("invalid security settings: {error}"))
 }
 
-/// The configuration level a scope's own file is read at.
-fn scope_level(scope: &SettingsScope) -> swage_config::HierarchyLevel {
-    match scope {
-        SettingsScope::Install => swage_config::HierarchyLevel::Global,
-        SettingsScope::Topic { .. } => swage_config::HierarchyLevel::Topic,
-        SettingsScope::Agent { .. } => swage_config::HierarchyLevel::Agent,
-    }
-}
-
-/// A scope's own file, read as the configuration loader reads it. A file
-/// the loader would refuse is refused here as well, so a save never
-/// rewrites it without the parts it does not know.
+/// Read a scope's own file using the configuration resolver.
 async fn read_partial(
     path: &Path,
-    level: &swage_config::HierarchyLevel,
+    level: &HierarchyLevel,
 ) -> Result<swage_config::PartialConfig, ApiError> {
-    if !path.exists() {
-        return Ok(swage_config::PartialConfig::default());
-    }
-    let body = tokio::fs::read_to_string(path)
+    let path = path.to_path_buf();
+    let level = level.clone();
+    tokio::task::spawn_blocking(move || load_config_layer(&path, &level))
         .await
-        .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?;
-    swage_config::validation::parse_and_validate_at_level(&body, path, level).map_err(invalid_file)
+        .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?
+        .map(|partial| partial.unwrap_or_default())
+        .map_err(invalid_file)
 }
 
 fn invalid_file(problems: Vec<swage_config::ConfigProblem>) -> ApiError {
@@ -1977,6 +1941,57 @@ mod tests {
         record_relaxations_set_in_files(&state, None, AGENT)
             .await
             .expect("a file not yet in force does not stop the turn");
+        assert!(security_summaries(&storage).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_security_save_preserves_a_topic_file_the_turn_resolver_refuses() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let location = topic.location();
+        let dir = location.data_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let body = "[sessions]\nmax_delegation_depth = 0\n";
+        std::fs::write(&path, body).unwrap();
+
+        let error = swage_config::overlay_scope_layers(
+            state.active_config(),
+            root.path(),
+            &location,
+            AGENT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("sessions.max_delegation_depth"), "{error}");
+
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let error = read_security_settings(&state, scope.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sessions.max_delegation_depth"), "{error}");
+        let error = save_security_settings(
+            &state,
+            scope,
+            save(SecurityOverrides {
+                sandbox_enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("sessions.max_delegation_depth"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
         assert!(security_summaries(&storage).await.is_empty());
     }
 

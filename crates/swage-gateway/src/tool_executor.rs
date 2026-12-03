@@ -916,7 +916,7 @@ mod tests {
         // The managed-secret backend reads its encryption key from the
         // environment; the guard sets it and holds it against the other
         // tests that set it, for as long as this test runs.
-        let _key = crate::secret::tests::with_secret_env();
+        let _key = crate::secret::tests::with_secret_env().await;
         let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(RecordingStrategy::new(json!({"via": "strategy"})));
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());

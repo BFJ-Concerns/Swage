@@ -1616,9 +1616,8 @@ mod tests {
         store::{AuditStore, Storage, TopicStore, WorkflowStore},
     };
     use tokio::net::TcpListener;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
 
-    use swage_agent::fixtures::MessageRecorder;
+    use swage_agent::fixtures::TraceRecorder;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_retains_replayable_and_finalised_changed_worktrees() {
@@ -2217,8 +2216,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn codex_only_configuration_does_not_emit_no_provider_warning() {
+    #[tokio::test]
+    async fn codex_only_configuration_does_not_emit_no_provider_warning() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let secret_manager = crate::secret::SecretManager::new(
@@ -2253,47 +2252,39 @@ mod tests {
             },
             ..Default::default()
         };
-        let events = MessageRecorder::default();
-        let captured = Arc::clone(&events.0);
-        let subscriber = Registry::default().with(events);
-
-        let (provider_model, completion_error) =
-            tracing::subscriber::with_default(subscriber, || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let provider = create_provider(
-                            &config,
-                            &secret_manager,
-                            &(std::sync::Arc::clone(&storage)
-                                as std::sync::Arc<dyn swage_storage::store::Storage>),
-                        )
-                        .await;
-                        let provider_model = provider.model_id().to_string();
-                        let completion_error = provider
-                            .complete(swage_core::CompletionRequest {
-                                effort: None,
-                                messages: vec![],
-                                model: None,
-                                max_tokens: None,
-                                temperature: None,
-                                stop_sequences: None,
-                                metadata: None,
-                                tool_definitions: vec![],
-                            })
-                            .await
-                            .expect_err("Codex-only configuration must fail closed on completion");
-                        (provider_model, completion_error)
+        let recorder = TraceRecorder::default();
+        let (provider_model, completion_error) = recorder
+            .capture(async {
+                let provider = create_provider(
+                    &config,
+                    &secret_manager,
+                    &(std::sync::Arc::clone(&storage)
+                        as std::sync::Arc<dyn swage_storage::store::Storage>),
+                )
+                .await;
+                let provider_model = provider.model_id().to_string();
+                let completion_error = provider
+                    .complete(swage_core::CompletionRequest {
+                        effort: None,
+                        messages: vec![],
+                        model: None,
+                        max_tokens: None,
+                        temperature: None,
+                        stop_sequences: None,
+                        metadata: None,
+                        tool_definitions: vec![],
                     })
-            });
+                    .await
+                    .expect_err("Codex-only configuration must fail closed on completion");
+                (provider_model, completion_error)
+            })
+            .await;
 
-        let events = captured.lock().unwrap();
+        let events = recorder.messages();
         assert!(
-            !events.iter().any(|event| event
-                .message
-                .contains("No usable provider/model pairs are configured")),
+            !events.iter().any(|event| event.message().is_some_and(
+                |message| message.contains("No usable provider/model pairs are configured")
+            )),
             "Codex-only configuration emitted a false no-provider warning: {events:?}"
         );
         assert_eq!(provider_model, "unavailable");
@@ -2304,36 +2295,28 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn unusable_configuration_retains_provider_configuration_warning() {
+    #[tokio::test]
+    async fn unusable_configuration_retains_provider_configuration_warning() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let secret_manager = crate::secret::SecretManager::new(
             Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
         );
         let config = swage_config::ResolvedConfig::default();
-        let events = MessageRecorder::default();
-        let captured = Arc::clone(&events.0);
-        let subscriber = Registry::default().with(events);
+        let recorder = TraceRecorder::default();
+        recorder
+            .capture(create_provider(
+                &config,
+                &secret_manager,
+                &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            ))
+            .await;
 
-        tracing::subscriber::with_default(subscriber, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(create_provider(
-                    &config,
-                    &secret_manager,
-                    &(std::sync::Arc::clone(&storage)
-                        as std::sync::Arc<dyn swage_storage::store::Storage>),
-                ));
-        });
-
-        let events = captured.lock().unwrap();
+        let events = recorder.messages();
         assert!(
-            events.iter().any(|event| event
-                .message
-                .contains("No default provider/model pair is configured")),
+            events.iter().any(|event| event.message().is_some_and(
+                |message| message.contains("No default provider/model pair is configured")
+            )),
             "genuinely unusable configuration omitted the warning: {events:?}"
         );
     }
@@ -2349,8 +2332,6 @@ mod tests {
             std::env::set_var("SWAGE_LEGACY_PROVIDER_KEY_TEST", "provider-key");
             std::env::set_var("SWAGE_LEGACY_TELEGRAM_TOKEN_TEST", "telegram-token");
         }
-        let events = MessageRecorder::default();
-        let captured = Arc::clone(&events.0);
         let provider = ProviderEndpointConfig {
             adapter: None,
             display_name: None,
@@ -2383,41 +2364,45 @@ mod tests {
             },
             ..Default::default()
         };
-        let _subscriber = tracing::subscriber::set_default(Registry::default().with(events));
-        create_provider(
-            &config,
-            &secret_manager,
-            &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-        )
-        .await;
-        create_voice_provider(&config, &secret_manager, storage.as_ref()).await;
-        let telegram_token = resolve_telegram_token(&telegram, &secret_manager)
-            .await
-            .expect("legacy Telegram environment credential should still resolve");
+        let recorder = TraceRecorder::default();
+        let telegram_token = recorder
+            .capture(async {
+                create_provider(
+                    &config,
+                    &secret_manager,
+                    &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                )
+                .await;
+                create_voice_provider(&config, &secret_manager, storage.as_ref()).await;
+                resolve_telegram_token(&telegram, &secret_manager)
+                    .await
+                    .expect("legacy Telegram environment credential should still resolve")
+            })
+            .await;
 
         assert_eq!(provider_config.api_key.as_deref(), Some("provider-key"));
         assert_eq!(telegram_token, "telegram-token");
-        let events = captured.lock().unwrap();
+        let events = recorder.messages();
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event
-                    .message
-                    .contains("legacy api_key_env credential resolution"))
+                .filter(|event| event.message().is_some_and(
+                    |message| message.contains("legacy api_key_env credential resolution")
+                ))
                 .count(),
             1,
             "LLM and voice startup must share one provider credential warning: {events:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|event| event.message.contains("Settings > Providers")),
+            events.iter().any(|event| event
+                .message()
+                .is_some_and(|message| message.contains("Settings > Providers"))),
             "provider legacy credential warning must direct operators to Settings: {events:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|event| event.message.contains("POST /api/secrets")),
+            events.iter().any(|event| event
+                .message()
+                .is_some_and(|message| message.contains("POST /api/secrets"))),
             "Telegram legacy credential warning must direct operators to its governed route: {events:?}"
         );
     }

@@ -511,15 +511,15 @@ mod tests {
     use super::*;
     use crate::store::SecretStore;
     use serde_json::json;
-    use std::sync::{Mutex, MutexGuard};
+    use tokio::sync::{Mutex, MutexGuard};
 
     // These tests mutate process-wide environment variables. The guard is
     // intentionally held across awaits so concurrent secret tests cannot race
     // each other while resolving the managed encryption key.
-    static MANAGED_SECRET_KEY_LOCK: Mutex<()> = Mutex::new(());
+    static MANAGED_SECRET_KEY_LOCK: Mutex<()> = Mutex::const_new(());
 
-    fn with_managed_secret_key() -> MutexGuard<'static, ()> {
-        let guard = MANAGED_SECRET_KEY_LOCK.lock().unwrap();
+    async fn with_managed_secret_key() -> MutexGuard<'static, ()> {
+        let guard = MANAGED_SECRET_KEY_LOCK.lock().await;
         unsafe {
             std::env::set_var(MANAGED_SECRET_KEY_ENV, BASE64.encode([7_u8; 32]));
         }
@@ -528,7 +528,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn secret_round_trips_rotate_and_revoke() {
-        let _guard = with_managed_secret_key();
+        let _guard = with_managed_secret_key().await;
         let storage = SqliteStorage::in_memory().unwrap();
         let created = storage
             .create_secret(NewSecretRecord {
@@ -575,7 +575,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn managed_secret_values_are_encrypted_at_rest() {
-        let _guard = with_managed_secret_key();
+        let _guard = with_managed_secret_key().await;
         let storage = SqliteStorage::in_memory().unwrap();
         let created = storage
             .create_secret(NewSecretRecord {
@@ -623,7 +623,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_managed_secret_key_reports_clear_diagnostic() {
-        let _guard = MANAGED_SECRET_KEY_LOCK.lock().unwrap();
+        let _guard = MANAGED_SECRET_KEY_LOCK.lock().await;
         unsafe {
             std::env::remove_var(MANAGED_SECRET_KEY_ENV);
         }

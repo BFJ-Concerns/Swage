@@ -1,71 +1,138 @@
-//! Test-only capture of tracing messages and approval identifiers.
+//! Test-only capture of tracing spans and events.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, Mutex, OnceLock},
+};
 
-/// Fields read by tests of emitted log events.
-#[derive(Debug, Default)]
-pub struct RecordedMessage {
-    pub message: String,
-    pub approval_id: Option<String>,
+use tracing::{
+    Dispatch, Metadata,
+    instrument::{WithDispatch, WithSubscriber},
+};
+use tracing_subscriber::{Registry, layer::SubscriberExt};
+
+#[derive(Clone, Debug)]
+pub struct RecordedEvent {
+    pub metadata: &'static Metadata<'static>,
+    pub fields: BTreeMap<String, String>,
 }
 
-/// Captures events with a message field, preserving their approval identifier.
-#[derive(Clone, Default)]
-pub struct MessageRecorder(pub Arc<Mutex<Vec<RecordedMessage>>>);
+impl RecordedEvent {
+    pub fn message(&self) -> Option<&str> {
+        self.fields
+            .get("message")
+            .map(String::as_str)
+            .filter(|message| !message.is_empty())
+    }
+}
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for MessageRecorder {
+#[derive(Default)]
+struct RecordedTrace {
+    spans: Vec<&'static Metadata<'static>>,
+    events: Vec<RecordedEvent>,
+}
+
+#[derive(Clone, Default)]
+pub struct TraceRecorder(Arc<Mutex<RecordedTrace>>);
+
+impl TraceRecorder {
+    /// Record on every poll of this future, even if it moves between threads.
+    pub fn capture<F: Future>(&self, future: F) -> WithDispatch<F> {
+        // With a sole registered dispatcher, tracing can rebuild its shared
+        // callsite cache using the rebuilding thread's default. Keep a second
+        // dispatcher registered so a thread outside the capture cannot mute it.
+        static ANCHOR: OnceLock<Dispatch> = OnceLock::new();
+        ANCHOR.get_or_init(|| Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+        future.with_subscriber(Registry::default().with(self.clone()))
+    }
+
+    pub fn spans(&self) -> Vec<&'static Metadata<'static>> {
+        self.0.lock().expect("recorded trace").spans.clone()
+    }
+
+    pub fn events(&self) -> Vec<RecordedEvent> {
+        self.0.lock().expect("recorded trace").events.clone()
+    }
+
+    pub fn messages(&self) -> Vec<RecordedEvent> {
+        self.events()
+            .into_iter()
+            .filter(|event| event.message().is_some())
+            .collect()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceRecorder {
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        // Metadata retains declared fields whose values are recorded later.
+        self.0
+            .lock()
+            .expect("recorded trace")
+            .spans
+            .push(attributes.metadata());
+    }
+
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
         #[derive(Default)]
-        struct MessageVisitor(RecordedMessage);
+        struct Fields(BTreeMap<String, String>);
 
-        impl tracing::field::Visit for MessageVisitor {
+        impl tracing::field::Visit for Fields {
             fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                match field.name() {
-                    "message" => self.0.message = value.to_owned(),
-                    "approval_id" => self.0.approval_id = Some(value.to_owned()),
-                    _ => {}
-                }
+                self.0.insert(field.name().into(), value.to_owned());
             }
 
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                match field.name() {
-                    "message" => self.0.message = format!("{value:?}"),
-                    "approval_id" => self.0.approval_id = Some(format!("{value:?}")),
-                    _ => {}
-                }
+                self.0.insert(field.name().into(), format!("{value:?}"));
             }
         }
 
-        let mut visitor = MessageVisitor::default();
-        event.record(&mut visitor);
-        if !visitor.0.message.is_empty() {
-            self.0
-                .lock()
-                .expect("recorded log messages")
-                .push(visitor.0);
-        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .expect("recorded trace")
+            .events
+            .push(RecordedEvent {
+                metadata: event.metadata(),
+                fields: fields.0,
+            });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
 
-    #[test]
-    fn records_message_and_approval_id_from_real_event() {
-        let recorder = MessageRecorder::default();
-        let captured = Arc::clone(&recorder.0);
-        tracing::subscriber::with_default(Registry::default().with(recorder), || {
-            tracing::info!(approval_id = "approval-1", "approval settled");
-        });
-        let events = captured.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].message, "approval settled");
-        assert_eq!(events[0].approval_id.as_deref(), Some("approval-1"));
+    #[tokio::test]
+    async fn records_messages_even_when_another_thread_rebuilds_callsite_interest() {
+        let recorder = TraceRecorder::default();
+        let log_approval = || tracing::info!(approval_id = "approval-1", "approval settled");
+        recorder
+            .capture(async {
+                tracing::info!(approval_id = "message absent");
+                log_approval();
+                std::thread::spawn(tracing::callsite::rebuild_interest_cache)
+                    .join()
+                    .unwrap();
+                log_approval();
+            })
+            .await;
+        let events = recorder.messages();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event.message(), Some("approval settled"));
+            assert_eq!(event.fields["approval_id"], "approval-1");
+        }
     }
 }

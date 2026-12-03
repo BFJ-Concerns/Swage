@@ -156,19 +156,20 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    let requests = provider
-        .compaction_requests
-        .lock()
-        .expect("compaction request lock");
-    assert_eq!(requests.len(), 1, "history should trigger one compaction");
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(|message| message.text_content().contains(focus)),
-        "the focus reaches the summarising request"
-    );
-    drop(requests);
+    {
+        let requests = provider
+            .compaction_requests
+            .lock()
+            .expect("compaction request lock");
+        assert_eq!(requests.len(), 1, "history should trigger one compaction");
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.text_content().contains(focus)),
+            "the focus reaches the summarising request"
+        );
+    }
 
     let context = reqwest::get(format!("{base_url}/api/turns/{turn_id}/context"))
         .await
