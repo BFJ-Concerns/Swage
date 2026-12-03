@@ -60,14 +60,12 @@ impl ApprovalWaiter {
 #[derive(Default)]
 pub(crate) struct SessionListeners {
     senders: Vec<mpsc::UnboundedSender<ServerEvent>>,
-    queue_started: Option<ServerEvent>,
+    turn_started: Option<ServerEvent>,
 }
 
 /// Shared application state available to all route handlers via axum's `State` extractor.
 ///
 /// All fields are wrapped in `Arc` so that cloning the state is cheap.
-/// The `active_turns` and `active_connections` fields use `Mutex` to allow
-/// concurrent modification from multiple handler tasks.
 #[derive(Clone)]
 pub struct AppState {
     #[cfg(feature = "test-fixtures")]
@@ -91,9 +89,8 @@ pub struct AppState {
     /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
-    /// Maps session_id → CancellationToken for turns currently being processed.
-    /// Used by `cancel_turn` and by graceful shutdown to interrupt active work.
-    pub active_turns: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    /// The session claim held from the pending turn's creation through terminal delivery.
+    pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
     /// In-memory liveness evidence for workflow workers which have not yet
@@ -178,6 +175,10 @@ pub struct AppState {
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
+    /// Whether this machine can run the per-turn sandbox, probed once per
+    /// process on first read — at startup in a running gateway
+    /// (crate::host_sandbox).
+    pub host_sandbox_finding: Arc<std::sync::OnceLock<crate::host_sandbox::HostSandbox>>,
     /// What the gateway's own page presents on each WebSocket it opens,
     /// made anew for this run (crate::page_token).
     pub page_token: Arc<crate::page_token::PageToken>,
@@ -357,7 +358,7 @@ impl AppState {
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             session_authority: Arc::default(),
-            active_turns: Arc::new(AsyncMutex::new(HashMap::new())),
+            turn_ownership: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
@@ -387,6 +388,7 @@ impl AppState {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
+            host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
@@ -457,45 +459,57 @@ impl AppState {
     ) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        if let Some(event) = &session.queue_started {
+        if let Some(event) = &session.turn_started {
             let _ = sender.send(event.clone());
         }
         session.senders.push(sender);
     }
 
     /// Deliver an event to every connection open on the session. Keep the
-    /// queue start and listener registration under one lock so a late view
-    /// knows the thread before it receives live tokens.
+    /// turn start and listener registration under one lock so a reconnecting
+    /// view can identify its request before it receives live output.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
         match event {
-            ServerEvent::QueueDrained { .. } => session.queue_started = Some(event.clone()),
+            ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
+                session.turn_started = Some(event.clone());
+            }
             ServerEvent::TurnComplete { .. }
             | ServerEvent::OutputSchemaFailed { .. }
             | ServerEvent::Error { .. }
-            | ServerEvent::Cancelled {} => session.queue_started = None,
+            | ServerEvent::TurnFailed { .. }
+            | ServerEvent::TurnInterrupted { .. }
+            | ServerEvent::Cancelled { .. } => session.turn_started = None,
             _ => {}
         }
         session
             .senders
             .retain(|sender| sender.send(event.clone()).is_ok());
-        if session.senders.is_empty() && session.queue_started.is_none() {
+        if session.senders.is_empty() && session.turn_started.is_none() {
             listeners.remove(&session_id);
         }
     }
 
-    pub(crate) async fn finish_queued_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
+    pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
         if let Some(session) = listeners.get_mut(&session_id)
-            && matches!(session.queue_started, Some(ServerEvent::QueueDrained { turn_id: active, .. }) if active == turn_id)
+            && matches!(session.turn_started,
+                Some(ServerEvent::QueueDrained { turn_id: active, .. }
+                    | ServerEvent::TurnStarted { turn_id: active, .. }) if active == turn_id)
         {
-            session.queue_started = None;
+            session.turn_started = None;
             session.senders.retain(|sender| !sender.is_closed());
             if session.senders.is_empty() {
                 listeners.remove(&session_id);
             }
         }
+    }
+
+    /// What this machine's sandbox probe found, probing on first read.
+    pub fn host_sandbox(&self) -> &crate::host_sandbox::HostSandbox {
+        self.host_sandbox_finding
+            .get_or_init(crate::host_sandbox::HostSandbox::probe)
     }
 
     pub fn active_config(&self) -> ResolvedConfig {

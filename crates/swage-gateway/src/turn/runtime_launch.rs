@@ -17,7 +17,7 @@ use super::{
     ChatMessage, GatewayDelegationHandler, GatewayError, SandboxGuard, ServerEvent, ToolDispatcher,
     TurnRequest, TurnState, Uuid, WorkflowAttemptResolution, build_approval_registrar,
     build_permission_config, mpsc, record_agent_call_attempt_before_execution,
-    record_effort_snapshot, record_output_limit_snapshot, record_terminal_state_and_release,
+    record_effort_snapshot, record_output_limit_snapshot, record_terminal_state,
     resolve_model_catalogue_entry, shutdown_sandbox_guard,
 };
 use swage_agent::OutboundMessage;
@@ -272,13 +272,8 @@ pub(super) async fn launch_turn_runtime(
                     "failed to shut down turn sandbox after agent construction error",
                 )
                 .await;
-                record_terminal_state_and_release(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    TurnState::Failed,
-                )
-                .await?;
+                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                    .await?;
                 return Err(GatewayError::WebSocketError(format!(
                     "agent construction failed: {error}"
                 )));

@@ -26,6 +26,7 @@ use super::{
         CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsResponse,
     },
     docs::{DocumentListResponse, DocumentResponse},
+    host::HostSandboxResponse,
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageResponse,
@@ -1378,6 +1379,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<AccessStatusResponse>(),
+            },
+        },
+        Route {
+            operation_id: "host_sandbox",
+            method: Method::Get,
+            path: "/api/host/sandbox",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<HostSandboxResponse>(),
             },
         },
         Route {

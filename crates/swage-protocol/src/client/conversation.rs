@@ -352,6 +352,10 @@ pub struct MessageView {
     pub thread_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<Uuid>,
+    /// Identifies the submitted request on the originating client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub client_id: Option<Uuid>,
     pub role: String,
     /// Who authored it — what the author label is keyed on.
     pub origin: MessageOrigin,

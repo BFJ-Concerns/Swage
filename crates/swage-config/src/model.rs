@@ -450,7 +450,6 @@ pub struct PythonExecuteToolConfig {
     pub max_workers: usize,
     pub runtime_policy: PythonRuntimePolicy,
     pub runtime_path: Option<String>,
-    pub require_sandbox: bool,
 }
 
 fn default_python_max_workers() -> usize {
@@ -471,7 +470,6 @@ impl Default for PythonExecuteToolConfig {
             max_workers: default_python_max_workers(),
             runtime_policy: PythonRuntimePolicy::BundledThenSystem,
             runtime_path: None,
-            require_sandbox: true,
         }
     }
 }

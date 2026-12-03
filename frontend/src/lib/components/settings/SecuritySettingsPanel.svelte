@@ -10,6 +10,7 @@
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
+  import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
   let { topicId = null, onSaved }: { topicId?: string | null; onSaved?: () => void | Promise<void> } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
@@ -20,7 +21,8 @@
   let access = $state("inherit");
   let presetDefault = $state("inherit");
   let busy = $state(false);
-  let error = $state<string | null>(null);
+  let loadError = $state<string | null>(null);
+  let saveError = $state<string | null>(null);
   let notice = $state("");
   const edited = new Set<keyof SaveSecuritySettingsRequest>();
   const NETWORK_LABELS: Record<SandboxNetwork, string> = {
@@ -34,23 +36,69 @@
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
-  function loaded(value: SecuritySettingsResponse): void {
-    edited.clear();
-    security = value;
-    const own = value.overrides;
-    sandbox = own.sandbox_enabled == null ? "inherit" : own.sandbox_enabled ? "on" : "off";
-    network = own.sandbox_network ?? "inherit";
-    approvalMode = own.require_approval == null ? "inherit" : "own";
-    approvals = own.require_approval ?? value.effective.require_approval;
-    access = own.access_gate ?? "inherit";
-    presetDefault = own.permission_preset ?? "inherit";
+  // The place, in the page's order of security requests, of the reading
+  // shown now: an answer is shown only when it was asked for later, so an
+  // older read or save that answers late never undoes a newer one
+  // (stores/install-security.ts).
+  let shownAsked = 0;
+  function newer(asked: number): boolean {
+    return asked > shownAsked;
   }
-  onMount(async () => {
-    try { loaded(await (topicId ? fetchTopicSecuritySettings(topicId) : fetchInstallSecuritySettings())); }
-    catch (err) { error = err instanceof Error ? err.message : "Failed to load security settings."; }
+  // Show a reading asked for at `asked`, if it is newer than the one shown:
+  // its effective checks always, and its own overrides in every control the
+  // person has not edited since the last save, so a draft survives any
+  // reading that arrives while it is being made. A shown reading ends any
+  // earlier failure to read.
+  function show(asked: number, value: SecuritySettingsResponse): void {
+    if (!newer(asked)) return;
+    shownAsked = asked;
+    security = value;
+    loadError = null;
+    showControls(value);
+  }
+  function showControls(value: SecuritySettingsResponse): void {
+    const own = value.overrides;
+    if (!edited.has("sandbox_enabled")) sandbox = own.sandbox_enabled == null ? "inherit" : own.sandbox_enabled ? "on" : "off";
+    if (!edited.has("sandbox_network")) network = own.sandbox_network ?? "inherit";
+    if (!edited.has("require_approval")) {
+      approvalMode = own.require_approval == null ? "inherit" : "own";
+      approvals = own.require_approval ?? value.effective.require_approval;
+    }
+    if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
+    if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
+  }
+  async function reload(): Promise<void> {
+    const asked = securityRequestOrder();
+    try {
+      show(asked, await (topicId ? fetchTopicSecuritySettings(topicId) : fetchInstallSecuritySettings()));
+    } catch (err) {
+      // The failure is the newest thing known, so a reading asked for
+      // before it that answers late cannot clear it.
+      if (!newer(asked)) return;
+      shownAsked = asked;
+      loadError = err instanceof Error ? err.message : "Failed to load security settings.";
+    }
+  }
+  // The install's checks saved anywhere on the page — the host sandbox
+  // notice, or this panel's own install save — change what this panel
+  // shows: the install's own reading, or a topic's effective checks beneath
+  // it, read again. Subscribed on mount, not in an effect, so the state the
+  // callback reads never re-runs the subscription; the value the store
+  // already held when this mounted is no newer than the read below.
+  onMount(() => {
+    let subscribed = false;
+    const unsubscribe = savedInstallSecurity.subscribe((saved) => {
+      if (!subscribed || !saved) return;
+      if (topicId) {
+        if (newer(saved.asked)) void reload();
+      } else show(saved.asked, saved.value);
+    });
+    subscribed = true;
+    void reload();
+    return unsubscribe;
   });
   async function save(): Promise<void> {
-    busy = true; error = null; notice = "";
+    busy = true; saveError = null; notice = "";
     const overrides: SaveSecuritySettingsRequest = {};
     if (edited.has("sandbox_enabled")) overrides.sandbox_enabled = sandbox === "inherit" ? null : sandbox === "on";
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
@@ -58,10 +106,23 @@
     if (edited.has("permission_preset")) overrides.permission_preset = presetDefault === "inherit" ? null : presetDefault as PermissionPreset;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
     try {
-      loaded(await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides)));
+      const before = latestSecurityRequest();
+      const value = await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides));
+      // The edits are saved: every control now shows the newest reading.
+      // An install save's answer is already shown through the page's store.
+      // A topic save's answer is the newest state only when nothing else on
+      // the page asked about security while it was on its way; otherwise a
+      // change that request saw — the install's, beneath this topic — may
+      // postdate the answer, so the topic's checks are read again.
+      edited.clear();
+      if (topicId) {
+        if (latestSecurityRequest() === before) show(securityRequestOrder(), value);
+        else await reload();
+      }
+      showControls(security!);
       await onSaved?.();
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
-    } catch (err) { error = err instanceof Error ? err.message : "Failed to save security settings."; }
+    } catch (err) { saveError = err instanceof Error ? err.message : "Failed to save security settings."; }
     finally { busy = false; }
   }
 </script>
@@ -69,7 +130,8 @@
 <section aria-label="Security settings">
   <h2>Security checks</h2>
   <p>Every shipped check is on by default. Saved changes apply to the next turn without a restart. Relaxations are recorded in the audit trail.</p>
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if loadError}<p role="alert">{loadError}</p>{/if}
+  {#if saveError}<p role="alert">{saveError}</p>{/if}
   {#if security}
     <div aria-label="Effective security checks">
       <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
@@ -128,7 +190,7 @@
       </fieldset>
     </form>
     {#if notice}<p role="status">{notice}</p>{/if}
-  {:else if !error}<p>Loading…</p>{/if}
+  {:else if !loadError}<p>Loading…</p>{/if}
 </section>
 
 <RememberedAnswers {topicId} />

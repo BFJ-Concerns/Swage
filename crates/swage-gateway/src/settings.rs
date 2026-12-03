@@ -1025,7 +1025,6 @@ fn apply_runtime_settings_to_partial(
                 tool_runtime.python_execute.runtime_policy,
             )?),
             runtime_path: Some(tool_runtime.python_execute.runtime_path),
-            require_sandbox: Some(tool_runtime.python_execute.require_sandbox),
         });
         tools.max_output_bytes = Some(tool_runtime.max_output_bytes);
         tools.search = Some(config_from_wire(tool_runtime.search)?);
@@ -2333,7 +2332,7 @@ mod tests {
             swage_config::PythonExecuteToolConfig,
             wire::PythonExecuteToolConfig,
         >(
-            json!({"enabled": true, "timeout_secs": 31, "startup_timeout_secs": 11, "idle_ttl_secs": 61, "warm_target": 2, "max_workers": 3, "runtime_policy": "bundled_then_system", "runtime_path": "/opt/python", "require_sandbox": true}),
+            json!({"enabled": true, "timeout_secs": 31, "startup_timeout_secs": 11, "idle_ttl_secs": 61, "warm_target": 2, "max_workers": 3, "runtime_policy": "bundled_then_system", "runtime_path": "/opt/python"}),
         );
         assert_bidirectional_settings_bridge::<
             swage_config::SearchProviderConfig,
@@ -2369,7 +2368,6 @@ mod tests {
             "max_workers": 2,
             "runtime_policy": "bundled_then_system",
             "runtime_path": null,
-            "require_sandbox": true,
             "timeout_second": 30
         });
         assert!(serde_json::from_value::<wire::PythonExecuteToolConfig>(python_execute).is_err());

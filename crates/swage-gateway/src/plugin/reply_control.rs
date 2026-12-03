@@ -389,8 +389,7 @@ impl ReplyControlHost {
             state,
             &build.isolation,
             "plugin reply control",
-            Some(self.session.id),
-            None,
+            crate::turn::BuildAuditOwner::session(self.session.id),
             crate::turn::BuildScopes {
                 topic_id: Some(topic.id),
                 agent_id: &agent_config.agent_id,

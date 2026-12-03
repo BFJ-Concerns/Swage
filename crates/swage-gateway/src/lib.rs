@@ -63,6 +63,7 @@ pub mod experimentation;
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
 pub mod handlers;
+pub mod host_sandbox;
 pub mod knowledge;
 pub mod knowledge_mirror;
 pub mod lifecycle;

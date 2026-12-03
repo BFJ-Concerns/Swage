@@ -716,7 +716,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, crate::websocket::ServerEvent::Cancelled {}))
+                .any(|event| matches!(event, crate::websocket::ServerEvent::Cancelled { .. }))
         );
         assert!(!events.iter().any(|event| matches!(event, crate::websocket::ServerEvent::ToolStart { tool, .. } if tool == "file_write")));
         assert!(!root.path().join("held.txt").exists());

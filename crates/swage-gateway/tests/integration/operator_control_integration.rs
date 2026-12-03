@@ -513,10 +513,8 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
 
     state.active_connections.lock().await.insert(session_id);
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, CancellationToken::new());
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
 
     create_schedule(
         &state,

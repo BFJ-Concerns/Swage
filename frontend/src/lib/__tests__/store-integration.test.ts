@@ -207,7 +207,7 @@ describe("streaming store → conversation store: turn lifecycle", () => {
       tool: "shell",
       arguments: { command: "sleep 30" },
     });
-    streamingStore.handleServerEvent({ type: "cancelled" });
+    streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     const request = conversationStore.activeConversation!.messages.at(-1);
     expect(request).toEqual(
@@ -263,7 +263,7 @@ describe("streaming store → conversation store: turn lifecycle", () => {
       type: "token",
       content: "Here is the beginning",
     });
-    streamingStore.handleServerEvent({ type: "cancelled" });
+    streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(streamingStore.isStreaming).toBe(false);
     expect(streamingStore.streamedContent).toBe("");

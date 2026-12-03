@@ -176,7 +176,6 @@ pub struct PartialPythonExecuteToolConfig {
     pub max_workers: Option<usize>,
     pub runtime_policy: Option<PythonRuntimePolicy>,
     pub runtime_path: Option<Option<String>>,
-    pub require_sandbox: Option<bool>,
 }
 
 /// Partial mirror of `OutputConfig`. Each field is independently overridable.
@@ -418,7 +417,6 @@ impl From<ResolvedConfig> for PartialConfig {
                     max_workers: Some(tools.python_execute.max_workers),
                     runtime_policy: Some(tools.python_execute.runtime_policy),
                     runtime_path: Some(tools.python_execute.runtime_path),
-                    require_sandbox: Some(tools.python_execute.require_sandbox),
                 }),
                 max_output_bytes: Some(tools.max_output_bytes),
                 search: Some(tools.search),
@@ -576,7 +574,6 @@ impl_merge_overlay!(PartialPythonExecuteToolConfig {
     max_workers,
     runtime_policy,
     runtime_path,
-    require_sandbox,
 });
 impl_merge_overlay!(PartialBrowserToolConfig {
     binary_path,
@@ -914,7 +911,6 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                     max_workers: py.max_workers.unwrap_or(dpy.max_workers),
                     runtime_policy: py.runtime_policy.unwrap_or(dpy.runtime_policy),
                     runtime_path: py.runtime_path.unwrap_or(dpy.runtime_path),
-                    require_sandbox: py.require_sandbox.unwrap_or(dpy.require_sandbox),
                 },
                 max_output_bytes: t.max_output_bytes.unwrap_or(dt.max_output_bytes),
                 // Double-option: outer None → default (None), Some(x) → use x.

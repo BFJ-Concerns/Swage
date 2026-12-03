@@ -361,9 +361,12 @@ mod tests {
 
     #[test]
     fn cancelled_event_deserialises() {
-        let json = r#"{"type":"cancelled"}"#;
+        let json = r#"{"type":"cancelled","turn_id":"7f2c4c5e-1d3a-4b8e-9a61-2f0e6d8c9b10"}"#;
         let event: ServerEvent = serde_json::from_str(json).unwrap();
-        assert!(matches!(event, ServerEvent::Cancelled {}));
+        let ServerEvent::Cancelled { turn_id } = event else {
+            panic!("expected Cancelled variant");
+        };
+        assert_eq!(turn_id.to_string(), "7f2c4c5e-1d3a-4b8e-9a61-2f0e6d8c9b10");
     }
 
     #[test]

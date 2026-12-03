@@ -75,6 +75,12 @@ const wsClient = {
   onStatusChange: vi.fn(),
 } satisfies WebSocketClient;
 
+// The shell's host-sandbox notice reads its own route; these tests count
+// the reads their subject makes, so it answers from here.
+vi.mock("../protocol/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../protocol/client")>()),
+  hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
+}));
 vi.mock("../api/websocket", () => ({
   createWebSocketClient: () => wsClient,
 }));

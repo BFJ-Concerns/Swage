@@ -95,6 +95,19 @@ const websocketHarness = vi.hoisted(() => {
         : clients[0]
       )?.fireEvent(event);
     },
+    acknowledgeTurn(turnId: string, conversationId?: string) {
+      const client = conversationId ? clientsByConversation.get(conversationId) : clients[0];
+      const sent = client?.send.mock.calls.findLast(([event]) => event.type === "send_message")?.[0];
+      if (sent?.type !== "send_message" || !sent.client_id) {
+        throw new Error("No client request to acknowledge");
+      }
+      client?.fireEvent({
+        type: "turn_started",
+        client_id: sent.client_id,
+        turn_id: turnId,
+        thread_id: sent.thread_id ?? "root-thread",
+      });
+    },
     fireStatus(status: ConnectionStatus, conversationId?: string) {
       (conversationId
         ? clientsByConversation.get(conversationId)
@@ -227,7 +240,6 @@ function makeSettings(
         max_workers: 1,
         runtime_policy: "bundled_then_system",
         runtime_path: null,
-        require_sandbox: true,
       },
       max_output_bytes: 100_000,
       search: null,
@@ -1752,6 +1764,7 @@ describe("App", () => {
     );
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
+    websocketHarness.acknowledgeTurn("turn-123");
     websocketHarness.fireEvent({ type: "token", content: "Streamed " });
     websocketHarness.fireEvent({ type: "token", content: "reply." });
     await settleUi();
@@ -1817,6 +1830,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("turn-a", "conv-a");
     websocketHarness.fireEvent({ type: "token", content: "Reply for A" });
     await settleUi();
 
@@ -1866,6 +1880,7 @@ describe("App", () => {
     });
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
+    websocketHarness.acknowledgeTurn("turn-b", "conv-b");
     websocketHarness.fireEvent(
       { type: "token", content: "Reply for B" },
       "conv-b",
@@ -2134,6 +2149,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("older-turn");
     websocketHarness.fireEvent({
       type: "token",
       content: "Older live content",
@@ -2156,6 +2172,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("newer-turn");
     websocketHarness.fireEvent({ type: "token", content: "New live content" });
     await settleUi();
 
@@ -2258,6 +2275,7 @@ describe("App", () => {
       content: "Send with the newly saved model",
       selected_model_id: "local/new-model",
     });
+    websocketHarness.acknowledgeTurn("first-model-turn");
     websocketHarness.fireEvent({
       type: "turn_complete",
       turn_id: "first-model-turn",
