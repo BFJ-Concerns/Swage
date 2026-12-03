@@ -2089,10 +2089,12 @@ describe("SettingsPage", () => {
     expect(delay.closest(".field")?.querySelector('[role="alert"]')).toBeNull();
     expect(document.body.textContent).toContain("Archive delay saved as 14 days.");
 
-    vi.mocked(settingsApi.saveSettings).mockClear();
     delay.value = "1";
     delay.dispatchEvent(new Event("input", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(700);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].sessions)
+      .toEqual({ archive_after_days: 1, max_delegation_depth: 4 });
     expect(document.body.textContent).toContain("Archive delay saved as 1 day.");
   });
 
@@ -2123,7 +2125,8 @@ describe("SettingsPage", () => {
     transcription.dispatchEvent(new Event("input", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(700);
 
-    expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(settingsApi.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({
       sessions: expect.objectContaining({ archive_after_days: 7 }),
       voice: { transcription_model: "whisper-1" },
     }));
@@ -2138,8 +2141,11 @@ describe("SettingsPage", () => {
     correction.value = "14";
     correction.dispatchEvent(new Event("input", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(700);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].voice)
-      .toEqual({ transcription_model: "whisper-1" });
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
+    expect(settingsApi.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      sessions: expect.objectContaining({ archive_after_days: 14 }),
+      voice: { transcription_model: "whisper-1" },
+    }));
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
