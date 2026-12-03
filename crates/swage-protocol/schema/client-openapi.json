@@ -3412,6 +3412,25 @@
         ],
         "type": "object"
       },
+      "MemoryPageQuery": {
+        "description": "Read the given reference from general memory or a topic.",
+        "properties": {
+          "reference": {
+            "type": "string"
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reference"
+        ],
+        "type": "object"
+      },
       "MemoryPageResponse": {
         "description": "One page, whole.",
         "properties": {
@@ -3452,6 +3471,19 @@
         "required": [
           "reference"
         ],
+        "type": "object"
+      },
+      "MemoryScopeQuery": {
+        "description": "List general memory unless a topic is supplied.",
+        "properties": {
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "MemoryScopeSelector": {

@@ -195,9 +195,9 @@ export async function createConversation(body?: CreateConversationRequest): Prom
 }
 
 /** The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead. */
-export async function listRecentSessions(topicId?: string, archived?: boolean): Promise<RecentSessionsResponse> {
+export async function listRecentSessions(topicId?: string | null, archived?: boolean): Promise<RecentSessionsResponse> {
   const query = new URLSearchParams();
-  if (topicId !== undefined) query.set("topic_id", topicId);
+  if (topicId != null) query.set("topic_id", topicId);
   if (archived !== undefined) query.set("archived", String(archived));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<RecentSessionsResponse>("GET", `/api/sessions${suffix}`);
@@ -219,11 +219,11 @@ export async function getConversation(id: string): Promise<ConversationDetail> {
 }
 
 /** List turns in a conversation thread, optionally filtered by state or agent. */
-export async function listConversationTurns(id: string, threadId?: string, state?: string, agentId?: string): Promise<TurnListResponse> {
+export async function listConversationTurns(id: string, threadId?: string | null, state?: string | null, agentId?: string | null): Promise<TurnListResponse> {
   const query = new URLSearchParams();
-  if (threadId !== undefined) query.set("thread_id", threadId);
-  if (state !== undefined) query.set("state", state);
-  if (agentId !== undefined) query.set("agent_id", agentId);
+  if (threadId != null) query.set("thread_id", threadId);
+  if (state != null) query.set("state", state);
+  if (agentId != null) query.set("agent_id", agentId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<TurnListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/turns${suffix}`);
 }
@@ -259,9 +259,9 @@ export async function cancelConversationTurn(id: string): Promise<void> {
 }
 
 /** List workflow runs for a topic, optionally filtered by task. */
-export async function listWorkflowRuns(id: string, task?: string): Promise<WorkflowRunListResponse> {
+export async function listWorkflowRuns(id: string, task?: string | null): Promise<WorkflowRunListResponse> {
   const query = new URLSearchParams();
-  if (task !== undefined) query.set("task", task);
+  if (task != null) query.set("task", task);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<WorkflowRunListResponse>("GET", `/api/topics/${encodeURIComponent(id)}/workflow-runs${suffix}`);
 }
@@ -292,18 +292,18 @@ export async function getTurnContext(id: string): Promise<TurnContextResponse> {
 }
 
 /** List every memory page of one scope — general memory, or a topic's. */
-export async function listMemoryPages(topicId?: string): Promise<MemoryPageListResponse> {
+export async function listMemoryPages(topicId?: string | null): Promise<MemoryPageListResponse> {
   const query = new URLSearchParams();
-  if (topicId !== undefined) query.set("topic_id", topicId);
+  if (topicId != null) query.set("topic_id", topicId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<MemoryPageListResponse>("GET", `/api/memory/pages${suffix}`);
 }
 
 /** Read one memory page, whole, by the reference the index spells. */
-export async function getMemoryPage(reference: string, topicId?: string): Promise<MemoryPageResponse> {
+export async function getMemoryPage(reference: string, topicId?: string | null): Promise<MemoryPageResponse> {
   const query = new URLSearchParams();
   query.set("reference", reference);
-  if (topicId !== undefined) query.set("topic_id", topicId);
+  if (topicId != null) query.set("topic_id", topicId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<MemoryPageResponse>("GET", `/api/memory/page${suffix}`);
 }

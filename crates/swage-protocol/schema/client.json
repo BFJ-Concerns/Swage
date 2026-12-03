@@ -3399,6 +3399,25 @@
       ],
       "type": "object"
     },
+    "MemoryPageQuery": {
+      "description": "Read the given reference from general memory or a topic.",
+      "properties": {
+        "reference": {
+          "type": "string"
+        },
+        "topic_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reference"
+      ],
+      "type": "object"
+    },
     "MemoryPageResponse": {
       "description": "One page, whole.",
       "properties": {
@@ -3439,6 +3458,19 @@
       "required": [
         "reference"
       ],
+      "type": "object"
+    },
+    "MemoryScopeQuery": {
+      "description": "List general memory unless a topic is supplied.",
+      "properties": {
+        "topic_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "MemoryScopeSelector": {
@@ -13594,6 +13626,12 @@
     "memory_page_list": {
       "$ref": "#/$defs/MemoryPageListResponse"
     },
+    "memory_page_query": {
+      "$ref": "#/$defs/MemoryPageQuery"
+    },
+    "memory_scope_query": {
+      "$ref": "#/$defs/MemoryScopeQuery"
+    },
     "message_attachment": {
       "$ref": "#/$defs/MessageAttachment"
     },
@@ -13877,6 +13915,8 @@
     "create_topic_request",
     "create_surface_request",
     "rename_surface_request",
+    "memory_scope_query",
+    "memory_page_query",
     "memory_page_list",
     "memory_page",
     "memory_instruction_request",

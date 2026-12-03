@@ -34,7 +34,7 @@ use super::{
     host::HostSandboxResponse,
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
-        MemoryPageResponse,
+        MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
     },
     page_token::PageTokenResponse,
     plugin::{
@@ -168,6 +168,8 @@ pub struct QueryParameter {
     pub name: String,
     pub kind: ParameterType,
     pub required: bool,
+    /// A null client argument is omitted from the URL.
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,9 +208,10 @@ fn query_parameters<T: JsonSchema>() -> Vec<QueryParameter> {
         .iter()
         .map(|(name, property)| {
             let value_type = &property["type"];
-            let scalar_type = match value_type.as_array().map(Vec::as_slice) {
-                Some([kind, null]) if null == "null" => kind.as_str(),
-                _ => value_type.as_str(),
+            let (scalar_type, nullable) = match value_type.as_array().map(Vec::as_slice) {
+                Some([kind, null]) if null == "null" => (kind.as_str(), true),
+                Some([null, kind]) if null == "null" => (kind.as_str(), true),
+                _ => (value_type.as_str(), false),
             };
             let kind = match (scalar_type, property["format"].as_str()) {
                 (Some("string"), Some("uuid")) => ParameterType::Uuid,
@@ -219,6 +222,7 @@ fn query_parameters<T: JsonSchema>() -> Vec<QueryParameter> {
             QueryParameter {
                 name: name.clone(),
                 kind,
+                nullable,
                 required: required.is_some_and(|fields| {
                     fields
                         .iter()
@@ -441,11 +445,13 @@ pub fn routes() -> Vec<Route> {
                     name: "topic_id".into(),
                     kind: ParameterType::Uuid,
                     required: false,
+                    nullable: true,
                 },
                 QueryParameter {
                     name: "archived".into(),
                     kind: ParameterType::Boolean,
                     required: false,
+                    nullable: false,
                 },
             ],
             summary: "The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead.",
@@ -524,16 +530,19 @@ pub fn routes() -> Vec<Route> {
                     name: "thread_id".into(),
                     kind: ParameterType::Uuid,
                     required: false,
+                    nullable: true,
                 },
                 QueryParameter {
                     name: "state".into(),
                     kind: ParameterType::String,
                     required: false,
+                    nullable: true,
                 },
                 QueryParameter {
                     name: "agent_id".into(),
                     kind: ParameterType::String,
                     required: false,
+                    nullable: true,
                 },
             ],
             summary: "List turns in a conversation thread, optionally filtered by state or agent.",
@@ -760,11 +769,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/memory/pages",
             path_parameters: vec![],
-            query_parameters: vec![QueryParameter {
-                name: "topic_id".into(),
-                kind: ParameterType::Uuid,
-                required: false,
-            }],
+            query_parameters: query_parameters::<MemoryScopeQuery>(),
             summary: "List every memory page of one scope — general memory, or a topic's.",
             request_optional: false,
 
@@ -779,18 +784,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/memory/page",
             path_parameters: vec![],
-            query_parameters: vec![
-                QueryParameter {
-                    name: "reference".into(),
-                    kind: ParameterType::String,
-                    required: true,
-                },
-                QueryParameter {
-                    name: "topic_id".into(),
-                    kind: ParameterType::Uuid,
-                    required: false,
-                },
-            ],
+            query_parameters: query_parameters::<MemoryPageQuery>(),
             summary: "Read one memory page, whole, by the reference the index spells.",
             request_optional: false,
 
@@ -1078,6 +1072,7 @@ pub fn routes() -> Vec<Route> {
                 name: "tag".into(),
                 kind: ParameterType::String,
                 required: false,
+                nullable: false,
             }],
             summary: "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it.",
             request_optional: false,
@@ -1774,6 +1769,7 @@ pub fn routes() -> Vec<Route> {
                 name: "q".into(),
                 kind: ParameterType::String,
                 required: false,
+                nullable: false,
             }],
             summary: "Discover models for a configured provider.",
             request_optional: false,
@@ -1796,6 +1792,7 @@ pub fn routes() -> Vec<Route> {
                 name: "q".into(),
                 kind: ParameterType::String,
                 required: false,
+                nullable: false,
             }],
             summary: "Discover models for draft provider settings.",
             request_optional: false,

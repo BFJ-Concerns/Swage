@@ -76,6 +76,8 @@ fn typescript_bindings_are_regenerated() {
     client::topic::CreateTopicRequest::export_all(&cfg).expect("export create topic");
     client::topic::UpdateTopicRequest::export_all(&cfg).expect("export update topic");
     client::topic::TopicListResponse::export_all(&cfg).expect("export topics");
+    client::memory::MemoryScopeQuery::export_all(&cfg).expect("export memory scope query");
+    client::memory::MemoryPageQuery::export_all(&cfg).expect("export memory page query");
     client::memory::MemoryPageListResponse::export_all(&cfg).expect("export memory pages");
     client::memory::MemoryPageResponse::export_all(&cfg).expect("export memory page");
     client::memory::MemoryInstructionRequest::export_all(&cfg)
