@@ -200,7 +200,8 @@ fn install_rules(lease: &OpenNetworkLease) -> io::Result<()> {
         ));
     }
     let rules = format!(
-        r#"table inet {name} {{
+        r#"create table inet {name};
+        table inet {name} {{
             chain host_input {{
                 type filter hook input priority filter; policy accept;
                 iifname "{name}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept;
@@ -387,6 +388,7 @@ mod tests {
             .unwrap(),
         );
         let lease = root.place(&tool).unwrap();
+        assert!(install_rules(&lease).is_err());
         let tool_path = fd_path(&tool);
         let ping = |address| {
             run(Command::new("/usr/bin/nsenter")

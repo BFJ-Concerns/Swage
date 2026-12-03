@@ -392,10 +392,8 @@ fn pin_directory(root: &Path, relative: &Path) -> io::Result<File> {
 }
 
 fn validate_namespace(namespace: &File) -> io::Result<()> {
-    // NS_GET_NSTYPE takes no pointer argument and returns a CLONE_NEW* flag.
-    const NS_GET_NSTYPE: libc::c_ulong = 0xb703;
-    // SAFETY: namespace is held throughout the ioctl.
-    if unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_NSTYPE) } != libc::CLONE_NEWNET {
+    // SAFETY: this ioctl takes no pointer and namespace remains open.
+    if unsafe { libc::ioctl(namespace.as_raw_fd(), libc::NS_GET_NSTYPE) } != libc::CLONE_NEWNET {
         return Err(refused(
             "the tool network requires a network namespace descriptor",
         ));
