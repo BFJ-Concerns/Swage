@@ -1008,6 +1008,8 @@ async fn external_delegate_served_by(
     );
     let delegate_msg = MessageRouter::new(state.storage.clone(), None)
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "external".to_string(),
             recipient_agent_id: "routed".to_string(),
             kind: MessageKind::Delegate,
@@ -1094,6 +1096,8 @@ async fn external_delegate_with_an_unbuildable_child_leaves_why_on_its_turn() {
     );
     let delegate_msg = MessageRouter::new(state.storage.clone(), None)
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "external".to_string(),
             recipient_agent_id: "unbuildable".to_string(),
             kind: MessageKind::Delegate,
