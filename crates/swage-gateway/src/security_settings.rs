@@ -153,8 +153,8 @@ pub(crate) async fn record_install_settings_in_force(
     state: &AppState,
 ) -> Result<(), swage_core::GatewayError> {
     let _config_update = state.config_updates.lock().await;
-    let install = ResolvedScope::from_location(state, None, None);
-    record_file_change(state, &install)
+    let resolved = ResolvedScope::from_location(state, None, None);
+    record_file_change(state, &resolved)
         .await
         .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))
 }
@@ -2082,18 +2082,24 @@ mod tests {
         )
         .expect("reload");
         *state.runtime_config.write().unwrap() = reloaded;
-        for _ in 0..2 {
-            record_relaxations_set_in_files(&state, None, AGENT)
-                .await
-                .expect("reconcile");
-        }
+        record_install_settings_in_force(&state)
+            .await
+            .expect("audit the reloaded settings at startup");
+        let startup = security_summaries(&storage).await;
         assert_eq!(
-            security_summaries(&storage).await,
+            startup,
             [
                 "security settings saved for the install: approval prompts tightened",
                 "security settings found in the configuration file for the install: approval prompts relaxed",
             ]
         );
+        record_install_settings_in_force(&state)
+            .await
+            .expect("audit an unchanged restart");
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("audit before a turn");
+        assert_eq!(security_summaries(&storage).await, startup);
     }
 
     #[tokio::test(flavor = "multi_thread")]

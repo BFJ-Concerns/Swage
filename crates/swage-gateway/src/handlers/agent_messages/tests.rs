@@ -620,27 +620,28 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
         "external delegated child should persist its dispatching agent bound"
     );
 
-    let captured_requests = captured_requests.lock().unwrap();
-    assert_eq!(captured_requests.len(), 2);
-    for request in captured_requests.iter() {
-        assert!(
-            request
-                .tool_definitions
-                .iter()
-                .any(|definition| definition["name"] == "shared"),
-            "the sender/target intersection should retain their shared tool: {:?}",
-            request.tool_definitions
-        );
-        assert!(
-            request
-                .tool_definitions
-                .iter()
-                .all(|definition| definition["name"] != "target_only"),
-            "the sender/target intersection should exclude the target-only tool: {:?}",
-            request.tool_definitions
-        );
+    {
+        let captured_requests = captured_requests.lock().unwrap();
+        assert_eq!(captured_requests.len(), 2);
+        for request in captured_requests.iter() {
+            assert!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .any(|definition| definition["name"] == "shared"),
+                "the sender/target intersection should retain their shared tool: {:?}",
+                request.tool_definitions
+            );
+            assert!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .all(|definition| definition["name"] != "target_only"),
+                "the sender/target intersection should exclude the target-only tool: {:?}",
+                request.tool_definitions
+            );
+        }
     }
-    drop(captured_requests);
 
     let child_threads = storage
         .list_by_session(child_sessions[0].id)

@@ -30,12 +30,14 @@ At each turn, the gateway overlays the session's topic and agent layers
 Agent) on the running configuration — the global layer as loaded at startup
 and replaced by Settings saves — then overlays the agent definition on top:
 
-1. Instructions are appended after operator instructions.
-2. Tool permissions are intersected — allow sets are intersected, deny sets are
-   unioned. A malformed overlay is logged and ignored (the config's own grants
+1. Instructions are appended to the configuration's `instructions`
+   (`apply_agent_definition` in `turn/configuration.rs`).
+2. `allow` lists intersect by literal entries before bundle expansion.
+   A wildcard list defers to the other list. `deny` lists are unioned.
+   A malformed overlay is logged and ignored (the config's own grants
    stand).
-3. Skills, output schema, and output retry limit are set directly from the
-   definition.
+3. `declared_skills` is replaced by the definition's skills; `output.schema`
+   and `output.max_retries` are replaced only when the definition sets them.
 
 ### Creating and editing definitions
 
@@ -100,10 +102,11 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. `bundles` maps bundle
-names to tool-name arrays — it must be present (use `{}` when no custom
-bundles are needed). The overlay intersects with the config cascade's
-grants, so it can only narrow what the config allows. Fields not shown
+`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
+in the configuration cascade, which supplies the bundle definitions used
+to check tool permissions.
+
+Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`) are
 optional.
 
@@ -141,9 +144,12 @@ Effort resolves through a three-step fallback:
 
 When none of these supplies a value, the turn sends no effort control.
 
-The web UI's Settings → Providers panel exposes a **Default effort**
-dropdown on each model entry, with all seven levels plus "No effort".
-This sets `default_effort` on the model's config entry.
+When direct conversation creation omits `effort`, it stores the model's
+current `default_effort` in session metadata if set. The saved value takes
+precedence over later changes to the model default.
+
+Settings → Providers exposes **Default effort** on each model entry, with
+all seven levels plus "No effort". It sets the catalogue's `default_effort`.
 
 Config example:
 
@@ -212,19 +218,19 @@ The turn's assembly report records the resolution under
 }
 ```
 
-When the request was honoured as-is, `clamped_to` and `note` are absent.
-This data is stored in the assembly report JSON and available through
-`GET /api/turns/{id}/context`; the web UI's context inspector panel
-does not yet render it.
+When the request was honoured as-is, `clamped_to` and `note` are `null`.
+`GET /api/turns/{id}/context` returns it, and the inspector panel
+(`TurnContextInspector.svelte`) renders it under Effective request.
 
 ## Effective agent registry
 
 A fresh installation includes **Swage default** (`gateway`) and **Memory
 curator** (`memory-curator`). The curator is visible in agent settings but
 is not selectable for a new session. The new-session picker offers the default
-and authored definitions visible in the selected scope. Global definitions
-are visible without a topic; a topic also sees its own definitions, which
-shadow global ones with the same id.
+and authored definitions visible in the selected scope. Topic definitions
+shadow global definitions with the same id in that topic. General-scope
+definitions shadow global definitions with the same id in sessions without a
+topic.
 
 `GET /api/agent-definitions` lists the general scope;
 `GET /api/topics/{topicId}/agent-definitions` lists a topic's effective
@@ -266,8 +272,10 @@ Global guidance appears before workspace guidance, so workspace rules
 refine the operator's baseline rather than the reverse. Both layers append
 after the resolved instruction baseline (the merged `instructions/`
 content), extending it without replacing it. Agent-definition instructions
-then append after operator guidance, preserving the full chain:
-resolved instructions → operator guidance → agent-definition instructions.
+are appended to `config.instructions` before assembly, so they sit inside
+that baseline (`PromptsElement::from_resolved_instructions`): configuration
+instructions → agent-definition instructions → global `AGENTS.md` →
+workspace `AGENTS.md`.
 
 ### Error handling
 
@@ -276,16 +284,6 @@ simply contributes nothing. A path that exists but is not a regular file
 (e.g. a directory named `AGENTS.md`) is treated the same way. An
 unreadable or non-UTF-8 file is logged as a warning and skipped — guidance
 never fails a turn.
-
-### Code path
-
-Both foreground and delegated turns call `operator_guidance_rules`
-(in `turn/operator_guidance.rs`), which reads the config root's guidance
-file then each trusted, readable workspace root's, and returns the ordered rule vec.
-The reading itself is in `swage_config::agent_guidance::read_agent_guidance`.
-The rules are passed to `build_assembly_elements` (in `turn/context.rs`),
-which appends them after the resolved-instructions rule so the
-`PromptsElement` emits them in the correct order.
 
 ### Visibility in the context inspector
 
@@ -379,19 +377,21 @@ read-only refusal still apply.
 
 ### Resolution order
 
-`check_permission` (`swage-tool/src/permission.rs`) evaluates in strict
-order:
+The dispatcher unions the resolved turn's `deny` list with the install's
+current `deny` list. Changes saved in Settings apply to new turns.
+`check_permission` (`swage-tool/src/permission.rs`) evaluates in this order:
 
-1. **Deny wins.** If the tool is in `deny`, return `PermissionDenied(ExplicitlyDenied)`.
+1. **Deny wins.** A tool name or glob pattern matching the tool returns
+   `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
-   pauses for the operator's decision. Unattended turns (scheduled, channel,
-   workflow-worker, delegated) run with `approval_prompts_enabled = false`
-   (`swage-agent/src/config.rs`), which pre-approves every gate, so they
-   proceed on grants alone.
+   pauses for the operator's decision. Turns with
+   `approval_prompts_enabled = false` pass tool and hook review automatically.
+   Out-of-grant location requests go to the request judge and are refused if
+   no judge is configured.
 4. **Allow.** Return `Allowed`.
 
 `require_approval` entries never grant access — they only gate tools already
@@ -411,17 +411,16 @@ The file-config default (`ToolPermissionConfig::default()` in
 - Default bundles: `browsing`, `browser_actions`, `scheduling`,
   `session-authoring`, `definition-authoring`, `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
-  `knowledge-citation`, `knowledge-orientation-curation`
+  `knowledge-citation`, `knowledge-orientation-curation`, `materials-read`
+  (`material_read`)
 
 ### Effect of a restricted allow list
 
 When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
 intersects with the config's default `["*"]`. Since `*` on the config side
 defers to the overlay, the effective allow becomes `["tool_a", "tool_b"]`.
-The default `require_approval` entries for `shell`, `file_edit`, etc. remain
-in the config but are inert: `check_permission` rejects those tools at the
-allow gate (step 2) before reaching the approval check (step 3). Setting
-`allow: []` yields zero permitted tools.
+Any configured `require_approval` entries for tools outside the effective
+allow list are inert. Setting `allow: []` yields zero permitted tools.
 
 ## Dispatch-bound grant intersection
 
@@ -445,9 +444,9 @@ preventing a shared bundle label from smuggling a wider definition):
    through their respective bundles. Set-intersection produces the effective
    allow. Wildcard on either side defers to the other.
 2. **Deny union.** The bound's denies are appended.
-3. **Worker approval pruning.** The worker's own `require_approval` entries
-   are explicitly filtered to only tools in the effective allow set — unlike
-   the agent-definition overlay, where inert entries simply remain.
+3. **Worker approval pruning.** A restricted bound keeps only the worker's
+   `require_approval` entries for tools in the resulting allow set. A wildcard
+   bound leaves the worker's existing entries in place.
 4. **Bound approval carry-forward.** The bound's `require_approval` entries
    are expanded through the bound's own bundles and carried onto the worker
    for any tool that is (a) in the effective allow set and (b) not already
@@ -456,14 +455,14 @@ preventing a shared bundle label from smuggling a wider definition):
 
 ### Audit record
 
-`effective_tool_permissions_record` produces a JSON object with all bundle
-labels expanded to concrete tool names. Its `require_approval` is the
-dispatcher's own account (`ToolDispatcher::enforced_approvals`, shared with
-the security record's approval list): each registered tool whose call the
-turn's call policy reviews, with its timer, and each configured entry for a
-tool not registered where a call would be reviewed. A preset that asks
-nothing, skipped questions or an unattended turn leaves it empty; an
-unsandboxed workspace turn lists every acting tool:
+`effective_tool_permissions_record` expands bundle labels in `allow` and
+`require_approval` and retains the names and patterns in `deny`.
+`ToolDispatcher::enforced_approvals` supplies both the record's
+`require_approval` list and the security record's approval list. It includes
+registered tools whose calls the turn reviews, with their timers, and
+configured entries for unregistered tools whose calls would be reviewed.
+The list is empty when the preset asks nothing, questions are skipped or the
+turn is unattended. An unsandboxed workspace turn lists every acting tool.
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }
@@ -479,7 +478,7 @@ context — enforcement is handled at the dispatch/permission seam via
 
 `CreateConversationRequest` (`swage-protocol/src/client/conversation.rs`)
 carries `#[serde(deny_unknown_fields)]`. Its only fields are
-`selected_model_id` and `agent_id` (both optional). Any unrecognised field —
+`selected_model_id`, `agent_id` and `effort` (all optional). Any unrecognised field —
 including `topic_id` — is rejected at deserialisation as a 422 error. This
 is a structural guarantee from `deny_unknown_fields`, not a
 topic_id-specific validation.
@@ -544,10 +543,13 @@ recorded, fails the call.
 Git in the sandbox runs on the operator's own system and global
 configuration; command-scope configuration and repository selectors in
 the gateway's environment do not cross. Authentication goes through the
-operator's agent and helpers: `SSH_AUTH_SOCK` is bound in, and git's ssh
-reads only `~/.ssh/config` (`ssh -F`) unless the operator sets
-`core.sshCommand`, since the system's root-owned ssh configuration shows
-as owned by nobody inside the user namespace. Over HTTPS the sandboxed
+operator's agent and helpers: `SSH_AUTH_SOCK` is bound in, and ssh reads
+`/etc/ssh/ssh_config` and `~/.ssh/config` with every file they include
+(`turn::dispatcher::ssh_configuration`, at most 256 files; private keys
+excluded). An included file the gateway's user does not own would show as
+owned by nobody inside the user namespace, which OpenSSH refuses, so it is
+shown as a user-owned copy kept under `<data root>/sandbox/ssh-configuration`
+(masked), refreshed with each policy. Over HTTPS the sandboxed
 git's one credential helper asks the gateway (`git_credential.rs`), which
 runs `git credential fill` on the host with the operator's helpers, never
 prompting; a secret registered with the gateway is never an answer.
@@ -567,8 +569,12 @@ are not confined by the bubblewrap and Landlock layers described here.
 The bubblewrap child's environment is cleared and rebuilt from a named
 list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings, git's configuration-file selectors) plus what the
-policy adds; no provider credential crosses. LLM completions use the host
-IPC proxy, so the child does not need provider credentials.
+policy adds. Explicit names in `sandbox.environment_passthrough` are copied
+when present, including provider credential variables. The child's agent loop
+(`swage-sandbox/src/agent_loop.rs`) serves tool calls only and sends no
+completion request. The sandbox IPC defines one (`LlmRequest`/`LlmResponse`,
+the `sandbox` schema), which the host answers through `HostLlmHandler`, but
+no shipped sandboxed caller uses it.
 
 ### Sandbox configuration
 
@@ -592,14 +598,23 @@ on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
 topic inherits sandbox settings from the global configuration; an agent can
 override them. When `sandbox.enabled` resolves to `false`, local gateway turns
 run unsandboxed without requiring `allow_degraded_execution`. The persisted
-turn boundary is `SandboxDisabled`. The audit trail records the relaxation
-once: as the Security save that made it, or, for a `config.toml` edited by
-hand — when the gateway starts with the install's edit, so a relaxed access
-gate is on record before any request uses it, and when the first turn runs
-under a topic's or the turn's agent's — with the reading before and after
-it. An unchanged restart records nothing. No turn adds an
-event of its own for it; `Degraded` and `execution_isolation_degraded` are
-kept for a sandbox that was meant to run and could not.
+turn boundary is `SandboxDisabled`. The audit trail records each change to
+the security checks once, as a `configuration_change` event for
+`security_settings` with the readings before and after as `prior_state` and
+`new_state`: from a Security save (`action` `save_security_settings`), or,
+for a `config.toml` edited by hand, when the gateway starts with the
+install's edit or when the first turn or reply action builds its tools
+under a topic's or agent's edit (`action` `read_security_settings_file`,
+`source` `config_file`). Startup compares the install's checks in force
+before serving requests. The tool build also compares those checks, the
+non-general topic's overrides and the agent's overrides (except for the
+reserved workflow identity). An unchanged restart adds no event. Each is compared with its last record, or, with none, with the
+shipped defaults (install) or no overrides (topic, agent). A scope whose
+settings do not parse is skipped with a warning and compared once they do.
+Restoring a check is recorded the same way as relaxing it. No turn adds an
+event of its own for a disabled sandbox; `Degraded` and
+`execution_isolation_degraded` are kept for a sandbox that was meant to run
+and could not.
 
 No process the gateway starts for an agent inherits the gateway's
 environment, sandboxed or not — a command, the Python worker, the driven
@@ -613,8 +628,10 @@ operator's own programs, and any command or worker with the sandbox off —
 also their session bus, runtime directory and GnuPG home
 (`CommandPlacement::Host`); and the names in the install's
 `sandbox.environment_passthrough`, read when the gateway starts. A topic's
-or an agent's `config.toml` that sets that list fails to load. The secret
-store's key and provider keys are never among them.
+or an agent's `config.toml` that sets that list fails to load. Nothing filters
+that list: a provider key or the secret store's key named in
+`environment_passthrough` reaches every such process, so they are absent
+only while the install leaves them off it.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -712,7 +729,11 @@ reasons first still answers.
 
 A gate that needs the person raises a question: the turn pauses and an
 `ApprovalRequest` row and an `approval_required` event carry it to the
-connected client. `swage-protocol/src/client/question.rs` is the one
+connected client. A question's owner (`QuestionOwner`) is a turn or a
+plugin reply action (`reply_action`, with `invocation_id` and
+`message_id`); a reply action's `tool_call` and `location` questions are
+raised by `plugin/reply_control/action.rs` and wait beside the
+conversation's turns without pausing them. `swage-protocol/src/client/question.rs` is the one
 definition of what a question is and what an answer to it is remembered as;
 the gates, the decision routes, turn configuration, the wire events and the
 approval card all read it and none keeps a table of its own.
@@ -722,7 +743,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
 | `tool_call { tool }` | A call of a granted tool that needs review (`require_approval`, or a hook's request) | `once`, `session`, `topic`, `everywhere` |
-| `location { path, access }` | A directory outside the granted locations, for `read` or `write` | `once`, `session`, `topic`, `everywhere` |
+| `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
@@ -771,8 +792,9 @@ location is resolved as the file tools resolve it
 (`grant_remembered_locations`, through
 `swage_tool::filesystem_authority::FilesystemAuthority`): mounted for
 reading, and writable only where a write answer or writable attachment
-reaches it and no read-only attachment at least as specific holds it; an
-answer for a parent never reopens a masked place inside it, while one naming
+reaches it and no read-only attachment at least as specific holds it. A
+deeper trusted writable attachment can grant writes inside a read-only
+parent. An answer for a parent never reopens a masked place inside it, while one naming
 the masked place does; a placed worker takes none. Every read-only
 attachment, trusted or not, inside a writable mount is then mounted
 read-only over it (`hold_read_only_attachments`), as the file tools refuse
@@ -794,9 +816,6 @@ card and the Operator view's pending decisions both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
 
-Adding a kind of question is one `QuestionSubject` variant with its arm in
-`kind`, `offered_scopes` and `covers`.
-
 ### Timeout and rejection
 
 | Setting | Default |
@@ -816,7 +835,7 @@ Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 
 ```toml
-require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]
+require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
 The object form accepts `tool` (required), `timeout` (seconds), and
@@ -825,9 +844,18 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 **Timeout policies:**
 
 - `Reject` — treat timeout as rejection; the agent receives feedback and the
-  turn continues.
+  turn continues. For an `unsandboxed` question a rejection, timed out or
+  answered, settles the turn `Failed` (`SandboxDegradationApproval::Rejected`
+  in `turn/dispatcher_settlement.rs`). For a reply action's question it
+  fails that one call.
 - `Interrupt` — mark the turn as Interrupted; no further tool calls or
-  completions are issued.
+  completions are issued. For a reply action's question it ends the action
+  as `interrupted`.
+
+At startup `shutdown::recover_expired_approvals` marks every question still
+`Pending` `Expired` — timed out during downtime, or unanswered at restart —
+and sets its turn `Interrupted` under either policy; a reply action's
+question has no turn to settle.
 
 ## Context configuration
 
@@ -884,8 +912,9 @@ recorded in the audit trail.
 
 ### Selection lifetime
 
-A session draws its variant the first time it reaches a location, records
-that decision, and keeps it for the rest of its life. Configuration changes
+On first use, the gateway selects and records the session's variant for
+that location. It reuses the recorded choice on later turns. If the record
+cannot be read or written, the default serves. Configuration changes
 — the global switch, a location's `enabled` flag, a `forced_variant` — bind
 only for sessions that reach the location after the change; a session that
 already recorded a selection keeps serving it.
@@ -917,7 +946,9 @@ enabled = true   # default; set to false to disable all variant selection
 When `enabled` is `false`, every location returns its default variant to
 sessions that have not already recorded a selection, and records the
 decision as `disabled`. No new alternative is drawn or forced.
-Restart the gateway after changing this key.
+In the install's `config.toml` the key needs a gateway restart; a topic's or an
+agent's `config.toml` (the overlay's `PartialExperimentationConfig`) applies
+from the next turn under that scope.
 
 ### Per-location controls
 
@@ -939,14 +970,26 @@ forced_variant = "family-fallback"
   unrecognised name is refused. The decision records as `forced`. Omit or
   remove the key to return to random selection.
 
-Restart the gateway after changing either key.
+In the install's `config.toml` either key needs a gateway restart; a topic's or an
+agent's `config.toml` (the overlay's `PartialExperimentationConfig`) applies
+from the next turn under that scope.
 
 Location ids are application-defined strings. The shipped locations are
 `context.assembly`, `context.working_norms`,
 `context.material_quoting` (how much reference material a turn quotes whole), `task.prompt`,
-`prompts.memory_curator`, and `prompts.succession_summary` (the instruction a
+`prompts.memory_curator`, `prompts.succession_summary` (the instruction a
 conversation summary is written under, selected when a session first needs a
-summary).
+summary), `prompts.request_judge` (the request judge's instruction),
+`turn.closing_account_request` (the request for a final account when the last
+round after tool rounds returns none; sets
+`AgentConfig::closing_account_request`) and `prompts.delivered_material_frame`
+(the frame around material another conversation wrote — a delegated agent's
+result, a platform notice — drawn once per session). Constants:
+`LOCATION_*` in `swage-gateway/src/experimentation.rs`.
+
+The request judge is configured at install scope. Set
+`prompts.request_judge` in the install's experimentation settings. Topic
+and agent settings do not affect this location.
 
 ### Alternatives
 
@@ -972,7 +1015,11 @@ with four globals:
 
 - `elements` — the turn's context elements, read-only:
   `[{ name, priority, source, tokenCount, messages }]` where `messages` is
-  `[{ role, text }]`.
+  `[{ role, text }]`. A template-backed element such as a briefing also
+  exposes `render()`. It returns a copy with `{{name}}` placeholders
+  replaced by current session values and missing values rendered as
+  `⟦unset:name⟧`. Pass `briefing.render()` to `add()` for substitution.
+  Passing the original element adds its literal message text.
 - `ctx` — read-only assembly context. `ctx.variable(name)` returns the
   current session value or `undefined`.
 - `add(element_or_messages)` — appends an element (pass an entry from
@@ -1012,25 +1059,18 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-The other shipped locations (`context.working_norms`, `context.material_quoting`, `task.prompt`,
-`prompts.memory_curator`, `prompts.succession_summary`) have their alternatives defined in the gateway
-source and cannot be extended through configuration. For
-`context.working_norms` the registered variants are `authored-v1` (the
-default) and `family-fallback`.
+Outside `context.assembly`, use the choices registered by the gateway.
+`context.working_norms` offers `authored-v1` (default) and
+`family-fallback`. `task.prompt` offers only `definition`.
+`prompts.memory_curator` offers only `default`.
 
 ### How the effect shows in operator history
 
-Every variant decision — drawn, forced, disabled, or default-only — is
-recorded in the audit trail. The operator history pane
-(`GET /api/operator/history`) lists each selection with the location, the
-variant that served, the reason (`drawn`, `forced`, `disabled`, or
-`default_only`), and the session and turn that produced it.
-
-When selection recording fails (for example because the audit store is
-temporarily unavailable), the turn falls back to the default variant
-without writing a record. The absence of a record for a turn is how a
-later reader identifies that recording failed — there is no
-`record_unavailable` entry in history.
+Operator history lists recorded selections with the location, variant,
+reason, session and turn that made the selection. Later turns reuse the
+session's recorded selection without adding another event. If the gateway
+cannot read or write a selection record, it uses the default. A missing
+event for a particular turn does not identify a recording failure.
 
 ### Configuration cascade
 
@@ -1050,8 +1090,8 @@ prompts, briefings, skills — is rendered afresh from its sources.
 ### Wall-triggered succession
 
 A session that keeps hitting walls continues on a successor built from a blind
-diagnosis, regardless of the context's size. Two triggers are checked within the
-6 most recent finished turns:
+diagnosis, regardless of the context's size. Swage checks two triggers across the six most recent turns in
+`TurnState::Completed`, `Incomplete`, `Failed` or `Interrupted` state.
 
 - 3 failures of the identical tool call (same tool, same arguments) anywhere in
   that window, or
@@ -1060,14 +1100,16 @@ diagnosis, regardless of the context's size. Two triggers are checked within the
 The first trigger is checked first; when both are present, the repeated-call
 signal is reported.
 
-The successor carries diagnosis notes in place of the summarised history. Each
-turn runs on such a successor while the walls remain among its recent turns:
+The successor replaces the older history with the ordinary conversation
+summary (written fresh each time under the selected
+`prompts.succession_summary` instructions, so work unrelated to the walls is
+kept) followed by the diagnosis synthesis (`turn/succession.rs`).
 
 - **Reuse:** a turn whose recent walls match the set its predecessor's
   diagnosis answered carries that diagnosis again rather than writing a new
   one.
-- **Restoration:** a turn with no wall left in the recent window gets its full
-  history back.
+- **Restoration:** once the checks find no wall, the turn uses full history
+  unless the ordinary compaction threshold is exceeded.
 
 The diagnosis readers and the synthesis are selected by model catalogue entry
 or alias, resolved as ordinary turns resolve a model. When unset, the session's
@@ -1079,7 +1121,8 @@ exceeds the threshold.
 
 Transient provider failures — rate limits, timeouts, HTTP 5xx responses,
 malformed streams, and connection errors — do not trigger wall succession.
-Provider refusals of the agent's request count as walls.
+A provider refusal sets the turn state to `Refused` and leaves the window
+unchanged.
 
 The compaction record carries strategy `succession-degradation` and includes a
 diagnosis record with the walls answered and each model call's stage, model,

@@ -23,12 +23,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::Role;
-use swage_plugin::{
-    HostCallFailure, InvocationContext, PluginError, PluginHost,
-    runtime::reply_control::ReplyControlInput,
-};
+use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost};
 use swage_protocol::client::plugin::{InvokeReplyControlRequest, ReplyControlResult};
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
+use swage_protocol::plugin::isolate::ReplyControlInput;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::ThreadStore;
 use uuid::Uuid;
@@ -136,6 +134,7 @@ pub async fn invoke(
             .begin(call.plugin, Some(session.id))
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
+        &target.declaration.label,
         crate::question::session_question_place(session.id, &scope.topic),
         scope.config.runtime.hitl.clone(),
     ));
@@ -148,6 +147,12 @@ pub async fn invoke(
     };
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
+        completion_caller: super::completion::CompletionCaller {
+            kind: "reply_control",
+            name: target.declaration.name.clone(),
+            turn_id: None,
+            parent_call_id: None,
+        },
         state: state.clone(),
         session: session.clone(),
         scope,
@@ -356,6 +361,7 @@ struct SessionTools {
 /// grant, and the log.
 struct ReplyControlHost {
     calls_tools: bool,
+    completion_caller: super::completion::CompletionCaller,
     state: AppState,
     session: swage_storage::model::Session,
     scope: SessionScope,
@@ -510,13 +516,14 @@ impl PluginHost for ReplyControlHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        self.action
-            .lifetime
-            .effect(super::completion::ModelCompletion {
-                state: self.state.clone(),
-                request,
-            })
-            .await
+        super::completion::complete(
+            &self.state,
+            &self.action.lifetime,
+            &self.completion_caller,
+            self.state.active_provider(),
+            request,
+        )
+        .await
     }
 
     fn log(&self, message: &str) {

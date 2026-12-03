@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use tokio::sync::{Mutex, Notify, mpsc};
 
+use swage_agent::fixtures::TraceRecorder;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, DelegateCompletionMode,
     MessageStatus, ProviderError, SandboxError, StreamChunk, ToolCompletionRequest,
@@ -338,8 +339,8 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             calls: vec![SuccessionCall {
                 stage: SuccessionStage::Summary,
                 model: "m".into(),
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: Some(0),
+                output_tokens: Some(0),
                 cost: None,
                 report: None,
                 failure_reason: Some("filtered".into()),
@@ -441,6 +442,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         started_at_ms: 1,
         ended_at_ms: None,
         outcome: ProviderAttemptOutcome::Outstanding,
+        usage: None,
         error: None,
     };
     apply_provider_snapshot_event(
@@ -484,93 +486,84 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     );
 }
 
-#[test]
-fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
-    use swage_agent::fixtures::MessageRecorder;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
+#[tokio::test]
+async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
+    let recorder = TraceRecorder::default();
 
-    let messages = MessageRecorder::default();
-    let captured_messages = Arc::clone(&messages.0);
-    let subscriber = Registry::default().with(messages);
+    recorder
+        .capture(async {
+            let storage = Arc::new(MockStorage::new());
+            let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+            let ordinary_turn_id = Uuid::new_v4();
+            let delegated_turn_id = Uuid::new_v4();
+            let mut ordinary_report = serde_json::json!({"assembly": "same input"});
+            let delegated_report = serde_json::json!({"assembly": "same input"});
+            let expected_provider_visible = serde_json::json!({
+                "capture_errors": [{
+                    "round": 4,
+                    "kind": "secret_redaction_unavailable",
+                }],
+            });
 
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build test runtime")
-            .block_on(async {
-                let storage = Arc::new(MockStorage::new());
-                let (state, session_id) =
-                    make_state_with_storage(vec![], Arc::clone(&storage)).await;
-                let ordinary_turn_id = Uuid::new_v4();
-                let delegated_turn_id = Uuid::new_v4();
-                let mut ordinary_report = serde_json::json!({"assembly": "same input"});
-                let delegated_report = serde_json::json!({"assembly": "same input"});
-                let expected_provider_visible = serde_json::json!({
-                    "capture_errors": [{
-                        "round": 4,
-                        "kind": "secret_redaction_unavailable",
-                    }],
-                });
+            storage
+                .store_snapshot(delegated_turn_id, &delegated_report.to_string())
+                .await
+                .expect("seed delegated snapshot");
+            storage.fail_secret_reads();
 
-                storage
-                    .store_snapshot(delegated_turn_id, &delegated_report.to_string())
-                    .await
-                    .expect("seed delegated snapshot");
-                storage.fail_secret_reads();
-                tracing::callsite::rebuild_interest_cache();
-
-                apply_provider_snapshot_event(
-                    &state,
-                    &mut ordinary_report,
+            apply_provider_snapshot_event(
+                &state,
+                &mut ordinary_report,
+                AgentEvent::ProviderRequestPrepared {
+                    turn_id: ordinary_turn_id,
+                    round: 4,
+                    request: serde_json::json!({"messages": ["secret request"]}),
+                },
+                ProviderSnapshotCapturePath::Ordinary,
+            )
+            .await;
+            delegation_snapshot_recorder_for_state(state.clone())
+                .record_event(
+                    session_id,
                     AgentEvent::ProviderRequestPrepared {
-                        turn_id: ordinary_turn_id,
+                        turn_id: delegated_turn_id,
                         round: 4,
                         request: serde_json::json!({"messages": ["secret request"]}),
                     },
-                    ProviderSnapshotCapturePath::Ordinary,
                 )
-                .await;
-                delegation_snapshot_recorder_for_state(state.clone())
-                    .record_event(
-                        session_id,
-                        AgentEvent::ProviderRequestPrepared {
-                            turn_id: delegated_turn_id,
-                            round: 4,
-                            request: serde_json::json!({"messages": ["secret request"]}),
-                        },
-                    )
+                .await
+                .expect("record delegated redaction failure");
+            let delegated_report: serde_json::Value = serde_json::from_str(
+                &storage
+                    .get_snapshot(delegated_turn_id)
                     .await
-                    .expect("record delegated redaction failure");
-                let delegated_report: serde_json::Value = serde_json::from_str(
-                    &storage
-                        .get_snapshot(delegated_turn_id)
-                        .await
-                        .expect("read delegated snapshot")
-                        .expect("delegated snapshot"),
-                )
-                .expect("delegated snapshot JSON");
+                    .expect("read delegated snapshot")
+                    .expect("delegated snapshot"),
+            )
+            .expect("delegated snapshot JSON");
 
-                assert_eq!(
-                    ordinary_report["provider_visible"],
-                    expected_provider_visible
-                );
-                assert_eq!(
-                    delegated_report["provider_visible"],
-                    expected_provider_visible
-                );
-                assert!(ordinary_report["provider_visible"]["requests"].is_null());
-                assert!(delegated_report["provider_visible"]["requests"].is_null());
-            });
-    });
+            assert_eq!(
+                ordinary_report["provider_visible"],
+                expected_provider_visible
+            );
+            assert_eq!(
+                delegated_report["provider_visible"],
+                expected_provider_visible
+            );
+            assert!(ordinary_report["provider_visible"]["requests"].is_null());
+            assert!(delegated_report["provider_visible"]["requests"].is_null());
+        })
+        .await;
 
-    let messages = captured_messages.lock().expect("recorded messages");
+    let messages = recorder.messages();
     assert!(messages.iter().any(|event| {
-        event.message
-            == "provider-visible request capture omitted because secret redaction was unavailable"
+        event.message()
+            == Some(
+                "provider-visible request capture omitted because secret redaction was unavailable",
+            )
     }));
     assert!(messages.iter().any(|event| {
-        event.message == "delegated provider-visible request capture omitted because secret redaction was unavailable"
+        event.message() == Some("delegated provider-visible request capture omitted because secret redaction was unavailable")
     }));
 }
 
@@ -2658,6 +2651,18 @@ impl LlmProvider for MockProvider {
             cost: None,
             model: None,
         })
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: self.model_id().to_owned(),
+            request: self.provider_request_snapshot(&request, false),
+        });
+        self.complete(request).await
     }
 
     async fn complete_with_tools(
@@ -11967,7 +11972,7 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() {
-    let _guard = crate::secret::tests::with_secret_env();
+    let _guard = crate::secret::tests::with_secret_env().await;
     let secret = "unique-long-fixture-material-\n".repeat(110);
     let text = format!("prefix {secret}");
     let (state, session_id) = start_result_turn(text, Arc::new(EchoMockTool)).await;
@@ -13941,7 +13946,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         "the delegated child record must retain the request, response, and reasoning diagnostics its undelegated twin records"
     );
 
-    let captured_requests = captured_requests.lock().unwrap();
+    let captured_requests = captured_requests.lock().unwrap().clone();
     assert_eq!(
         captured_requests.len(),
         7,
@@ -14111,7 +14116,6 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
             && !next_child_request_text.contains("\n\nTask-defined delegated instruction."),
         "a subsequent child turn must re-resolve the edited task definition: {next_child_request_text}"
     );
-    drop(captured_requests);
 
     assert_delegation_fails_before_child_creation(
         &state,
@@ -14551,16 +14555,18 @@ async fn completed_detached_result_reaches_parent_next_turn() {
     assert_eq!(child_turns[0].state, TurnState::Completed);
     assert_eq!(child_turns[0].parent_turn_id, Some(root_turn.id));
 
-    let captured = captured_requests.lock().unwrap();
-    assert!(
-        captured.len() >= 4,
-        "expected initial parent, detached child, resumed parent, and next-turn requests: {captured:?}"
-    );
-    let next_turn_request = captured.last().expect("next-turn provider request");
-    assert!(
-        next_turn_request.contains(&child_marker),
-        "completed detached result marker {child_marker} absent from parent next turn while result row status was {pre_turn_result_status:?}; request: {next_turn_request}"
-    );
+    {
+        let captured = captured_requests.lock().unwrap();
+        assert!(
+            captured.len() >= 4,
+            "expected initial parent, detached child, resumed parent, and next-turn requests: {captured:?}"
+        );
+        let next_turn_request = captured.last().expect("next-turn provider request");
+        assert!(
+            next_turn_request.contains(&child_marker),
+            "completed detached result marker {child_marker} absent from parent next turn while result row status was {pre_turn_result_status:?}; request: {next_turn_request}"
+        );
+    }
     let delivered_result = state
         .storage
         .get_agent_message(result_message.id)
@@ -15173,21 +15179,22 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
     );
     assert_eq!(sessions_after_second[0].id, child_session_id);
 
-    let requests = captured_requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 2, "two child turns ran");
-    let second = requests[1]
-        .messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        second.contains("scout the eastern approach")
-            && second.contains("the eastern approach is clear")
-            && second.contains("the bridge is unsafe after dusk"),
-        "the returned-to child still sees what it was told and what it answered: {second}"
-    );
-    drop(requests);
+    {
+        let requests = captured_requests.lock().expect("captured requests");
+        assert_eq!(requests.len(), 2, "two child turns ran");
+        let second = requests[1]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            second.contains("scout the eastern approach")
+                && second.contains("the eastern approach is clear")
+                && second.contains("the bridge is unsafe after dusk"),
+            "the returned-to child still sees what it was told and what it answered: {second}"
+        );
+    }
 
     handler
         .handle_delegation(
@@ -15209,26 +15216,27 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         )
         .await
         .expect("third delegation completes");
-    let requests = captured_requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 3, "three child turns ran");
-    let third = requests[2]
-        .messages
-        .iter()
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    for retained in [
-        "scout the eastern approach",
-        "the eastern approach is clear",
-        "now report what you found",
-        "as I said, the eastern approach",
-    ] {
-        assert!(
-            third.contains(retained),
-            "the third turn must retain every earlier task and response ({retained:?}): {third}"
-        );
+    {
+        let requests = captured_requests.lock().expect("captured requests");
+        assert_eq!(requests.len(), 3, "three child turns ran");
+        let third = requests[2]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for retained in [
+            "scout the eastern approach",
+            "the eastern approach is clear",
+            "now report what you found",
+            "as I said, the eastern approach",
+        ] {
+            assert!(
+                third.contains(retained),
+                "the third turn must retain every earlier task and response ({retained:?}): {third}"
+            );
+        }
     }
-    drop(requests);
 
     let parent = storage
         .get_session(session.id)
@@ -18502,112 +18510,45 @@ async fn tool_context_working_directory_is_passed_during_tool_execution() {
 /// The `process_turn` function creates a tracing span named "turn" carrying
 /// `turn_id` and `session_id` fields so that all log entries within the turn
 /// are correlated by the same identifiers.
-///
-/// Uses a custom `Layer` that records span metadata to an in-process buffer,
-/// avoiding external log capture and filesystem dependencies.
-#[test]
-fn process_turn_creates_correlation_span() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
+#[tokio::test]
+async fn process_turn_creates_correlation_span() {
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let chunks = vec![
+                StreamChunk::Delta {
+                    content: "ok".to_string(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ];
+            let (state, session_id) = make_state_with_session(chunks).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
 
-    // Accumulates (span_name, [field_names]) for every span created
-    // during process_turn. Shared between the subscriber and the assertions.
-    type RecordedFields = Vec<(String, Vec<String>)>;
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .expect("turn should complete");
+        })
+        .await;
 
-    let recorded: StdArc<StdMutex<RecordedFields>> = StdArc::new(StdMutex::new(Vec::new()));
-    let captured = StdArc::clone(&recorded);
-
-    // Minimal Layer that records span names and field names on creation.
-    struct SpanFieldRecorder(StdArc<StdMutex<RecordedFields>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanFieldRecorder {
-        fn on_new_span(
-            &self,
-            attrs: &tracing::span::Attributes<'_>,
-            _id: &tracing::span::Id,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let name = attrs.metadata().name().to_string();
-            let mut fields = Vec::new();
-
-            // Collect field names from metadata — this captures both
-            // value-filled and Empty (deferred) fields, so turn_id is
-            // visible even though it's recorded after span creation.
-            attrs.metadata().fields().iter().for_each(|f| {
-                fields.push(f.name().to_string());
-            });
-            self.0.lock().unwrap().push((name, fields));
-        }
-    }
-
-    let subscriber = Registry::default().with(SpanFieldRecorder(captured));
-
-    // Scope the subscriber around the entire async execution via with_default.
-    // This is more reliable than set_default inside #[tokio::test] because
-    // with_default brackets the runtime creation itself, ensuring the subscriber
-    // is active when tracing rebuilds callsite interest caches (which happens
-    // when SCOPED_COUNT transitions 0→1). A gap between set_default and
-    // process_turn can let concurrent tests drain SCOPED_COUNT to 0, causing
-    // tracing to rebuild with a noop subscriber and cache "never" interest —
-    // so spans are silently dropped before reaching our recorder.
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let chunks = vec![
-                    StreamChunk::Delta {
-                        content: "ok".to_string(),
-                    },
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ];
-                let (state, session_id) = make_state_with_session(chunks).await;
-                let (tx, _rx) = mpsc::unbounded_channel();
-
-                // Re-seed callsite interest immediately before process_turn.
-                // In a parallel test run, concurrent tests can trigger
-                // rebuild_interest_cache() on their own threads (when their
-                // scoped subscriber guards drop), resetting our callsite's
-                // interest to "never". Calling it here — with our subscriber
-                // still active — re-establishes "sometimes" interest just
-                // before the span would be created.
-                tracing::callsite::rebuild_interest_cache();
-
-                process_turn(
-                    &state,
-                    session_id,
-                    None,
-                    "test".to_string(),
-                    tx,
-                    Arc::new(Mutex::new(SubscriptionState::new(true))),
-                    None,
-                )
-                .await
-                .expect("turn should complete");
-            });
-    });
-
-    let spans = recorded.lock().unwrap();
-    let turn_spans: Vec<_> = spans.iter().filter(|(name, _)| name == "turn").collect();
-
-    assert!(
-        !turn_spans.is_empty(),
-        "expected a 'turn' span during process_turn; saw spans: {:?}",
-        spans.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-    );
-
-    let (_, fields) = &turn_spans[0];
-    assert!(
-        fields.contains(&"turn_id".to_string()),
-        "turn span should have 'turn_id' field, got: {fields:?}",
-    );
-    assert!(
-        fields.contains(&"session_id".to_string()),
-        "turn span should have 'session_id' field, got: {fields:?}",
-    );
+    let spans = recorder.spans();
+    let turn = spans
+        .iter()
+        .find(|span| span.name() == "turn")
+        .unwrap_or_else(|| {
+            panic!("expected a 'turn' span during process_turn; saw spans: {spans:?}")
+        });
+    assert!(turn.fields().field("turn_id").is_some());
+    assert!(turn.fields().field("session_id").is_some());
 }
 
 // -----------------------------------------------------------------------
@@ -18618,195 +18559,120 @@ fn process_turn_creates_correlation_span() {
 /// completion that includes input_tokens, output_tokens, and
 /// cost_microcents as structured fields. This event extends the turn span
 /// with cost-visibility for operators reading JSON logs.
-#[test]
-fn process_turn_logs_token_usage_at_completion() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+#[tokio::test]
+async fn process_turn_logs_token_usage_at_completion() {
     use swage_core::TokenUsage;
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
 
-    // Accumulates (level_str, [field_names]) for every event emitted
-    // during process_turn. Shared between the layer and the assertions.
-    type RecordedFields = Vec<(String, Vec<String>)>;
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let chunks = vec![
+                StreamChunk::Delta {
+                    content: "ok".to_string(),
+                },
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                }),
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ];
+            let (state, session_id) = make_state_with_session(chunks).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
 
-    let recorded: StdArc<StdMutex<RecordedFields>> = StdArc::new(StdMutex::new(Vec::new()));
-    let captured = StdArc::clone(&recorded);
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .expect("turn should complete");
+        })
+        .await;
 
-    struct EventFieldRecorder(StdArc<StdMutex<RecordedFields>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventFieldRecorder {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let level = event.metadata().level().to_string();
-            let fields: Vec<String> = event
-                .metadata()
-                .fields()
-                .iter()
-                .map(|f| f.name().to_string())
-                .collect();
-            self.0.lock().unwrap().push((level, fields));
-        }
-    }
-
-    let subscriber = Registry::default().with(EventFieldRecorder(captured));
-
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let chunks = vec![
-                    StreamChunk::Delta {
-                        content: "ok".to_string(),
-                    },
-                    StreamChunk::Usage(TokenUsage {
-                        input_tokens: 100,
-                        output_tokens: 50,
-                    }),
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ];
-                let (state, session_id) = make_state_with_session(chunks).await;
-                let (tx, _rx) = mpsc::unbounded_channel();
-
-                tracing::callsite::rebuild_interest_cache();
-
-                process_turn(
-                    &state,
-                    session_id,
-                    None,
-                    "test".to_string(),
-                    tx,
-                    Arc::new(Mutex::new(SubscriptionState::new(true))),
-                    None,
-                )
-                .await
-                .expect("turn should complete");
-            });
-    });
-
-    let events = recorded.lock().unwrap();
-
-    // Find an INFO event that carries token usage fields.
-    let usage_events: Vec<_> = events
+    let events = recorder.events();
+    let usage = events
         .iter()
-        .filter(|(level, fields)| level == "INFO" && fields.contains(&"input_tokens".to_string()))
-        .collect();
-
-    assert!(
-        !usage_events.is_empty(),
-        "expected an INFO event with input_tokens field; got events: {events:?}",
-    );
-
-    let (_, fields) = &usage_events[0];
-    assert!(
-        fields.contains(&"output_tokens".to_string()),
-        "usage event should have output_tokens field, got: {fields:?}",
-    );
-    assert!(
-        fields.contains(&"cost_microcents".to_string()),
-        "usage event should have cost_microcents field, got: {fields:?}",
-    );
+        .find(|event| {
+            *event.metadata.level() == tracing::Level::INFO
+                && event.metadata.fields().field("input_tokens").is_some()
+        })
+        .unwrap_or_else(|| {
+            panic!("expected an INFO event with input_tokens; saw events: {events:?}")
+        });
+    assert!(usage.metadata.fields().field("output_tokens").is_some());
+    assert!(usage.metadata.fields().field("cost_microcents").is_some());
 }
 
-#[test]
-fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-    use tracing_subscriber::{Registry, layer::SubscriberExt};
-
-    struct Recorder(StdArc<StdMutex<Vec<HashMap<String, String>>>>);
-    struct Fields(HashMap<String, String>);
-    impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.insert(field.name().into(), format!("{value:?}"));
-        }
-    }
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let mut fields = Fields(HashMap::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
-    let recorded = StdArc::new(StdMutex::new(Vec::new()));
-    let subscriber = Registry::default().with(Recorder(recorded.clone()));
-    tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (state, session_id) = make_state_with_session(vec![
-                    StreamChunk::Delta {
-                        content: "ok".into(),
-                    },
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ])
-                .await;
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                tracing::callsite::rebuild_interest_cache();
-                process_turn(
-                    &state,
-                    session_id,
-                    None,
-                    "test".to_string(),
-                    tx,
-                    Arc::new(Mutex::new(SubscriptionState::new(true))),
-                    None,
-                )
-                .await
-                .unwrap();
-                let mut completed = None;
-                while let Ok(event) = rx.try_recv() {
-                    if let ServerEvent::TurnComplete {
-                        input_tokens,
-                        output_tokens,
-                        cost_microcents,
-                        ..
-                    } = event
-                    {
-                        completed = Some((input_tokens, output_tokens, cost_microcents));
-                    }
+#[tokio::test]
+async fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let (state, session_id) = make_state_with_session(vec![
+                StreamChunk::Delta {
+                    content: "ok".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ])
+            .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut completed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let ServerEvent::TurnComplete {
+                    input_tokens,
+                    output_tokens,
+                    cost_microcents,
+                    ..
+                } = event
+                {
+                    completed = Some((input_tokens, output_tokens, cost_microcents));
                 }
-                assert_eq!(
-                    completed,
-                    Some((None, None, None)),
-                    "completion must not invent zero usage"
-                );
-            });
-    });
-    let events = recorded.lock().unwrap();
-    let completion = events
-        .iter()
-        .find(|fields| {
-            fields
-                .get("message")
-                .is_some_and(|message| message.contains("turn_complete"))
+            }
+            assert_eq!(
+                completed,
+                Some((None, None, None)),
+                "completion must not invent zero usage"
+            );
         })
-        .expect("completion must be logged");
+        .await;
+    let events = recorder.messages();
+    let completion = &events
+        .iter()
+        .find(|event| event.message() == Some("turn_complete"))
+        .unwrap_or_else(|| panic!("completion must be logged; saw events: {events:?}"))
+        .fields;
     assert_eq!(completion.get("input_tokens"), None);
     assert_eq!(completion.get("output_tokens"), None);
     assert_eq!(
         completion
             .get("input_unavailable_reason")
             .map(String::as_str),
-        Some("\"provider reported no input count\"")
+        Some("provider reported no input count")
     );
     assert_eq!(
         completion
             .get("output_unavailable_reason")
             .map(String::as_str),
-        Some("\"provider reported no output count\"")
+        Some("provider reported no output count")
     );
     assert_eq!(
         completion.get("cost_microcents").map(String::as_str),
@@ -18816,7 +18682,7 @@ fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
         completion
             .get("cost_unavailable_reason")
             .map(String::as_str),
-        Some("\"provider reported no cost and token usage is incomplete\"")
+        Some("provider reported no cost and token usage is incomplete")
     );
 }
 
@@ -24020,31 +23886,32 @@ async fn a_failed_tool_call_settlement_ends_the_call_as_an_error_for_the_client(
         ends[0].1.contains("record could not be settled"),
         "the ToolEnd names the record failure: {ends:?}"
     );
-    let requests = captured.lock().unwrap();
-    let next = requests
-        .get(1)
-        .expect("provider continuation after the tool");
-    let results: Vec<_> = next
-        .messages
-        .iter()
-        .filter_map(ChatMessage::tool_replay)
-        .flatten()
-        .filter_map(|part| match part {
-            ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        results
+    {
+        let requests = captured.lock().unwrap();
+        let next = requests
+            .get(1)
+            .expect("provider continuation after the tool");
+        let results: Vec<_> = next
+            .messages
             .iter()
-            .any(|result| result.contains("record could not be settled")),
-        "model received record failure: {results:?}"
-    );
-    assert!(
-        !results.iter().any(|result| result.contains("hello")),
-        "model must not receive the executed output: {results:?}"
-    );
-    drop(requests);
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results
+                .iter()
+                .any(|result| result.contains("record could not be settled")),
+            "model received record failure: {results:?}"
+        );
+        assert!(
+            !results.iter().any(|result| result.contains("hello")),
+            "model must not receive the executed output: {results:?}"
+        );
+    }
     let turn = storage
         .db
         .lock()
@@ -24061,22 +23928,23 @@ async fn a_failed_tool_call_settlement_ends_the_call_as_an_error_for_the_client(
     );
 
     run_echo_turn(&state, session_id).await;
-    let requests = captured.lock().unwrap();
-    let next_turn = requests.get(2).expect("next turn provider request");
-    let next_turn_parts: Vec<_> = next_turn
-        .messages
-        .iter()
-        .filter_map(ChatMessage::tool_replay)
-        .flatten()
-        .collect();
-    assert!(
-        next_turn_parts.iter().any(
-            |part| matches!(part, ToolReplayPart::ToolCall { call_id, .. } if call_id == "call_1")
-        ),
-        "next turn provider must see the call: {next_turn_parts:?}"
-    );
-    assert!(next_turn_parts.iter().any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, .. } if call_id == "call_1" && content.contains(swage_storage::store::INTERRUPTED_TOOL_RESULT))), "next turn provider must see the unknown outcome: {next_turn_parts:?}");
-    drop(requests);
+    {
+        let requests = captured.lock().unwrap();
+        let next_turn = requests.get(2).expect("next turn provider request");
+        let next_turn_parts: Vec<_> = next_turn
+            .messages
+            .iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .collect();
+        assert!(
+            next_turn_parts.iter().any(
+                |part| matches!(part, ToolReplayPart::ToolCall { call_id, .. } if call_id == "call_1")
+            ),
+            "next turn provider must see the call: {next_turn_parts:?}"
+        );
+        assert!(next_turn_parts.iter().any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, .. } if call_id == "call_1" && content.contains(swage_storage::store::INTERRUPTED_TOOL_RESULT))), "next turn provider must see the unknown outcome: {next_turn_parts:?}");
+    }
 
     let thread_id = turn.thread_id;
     let replay = super::history::rebuild_thread_history_messages(&*storage, thread_id)
@@ -24725,7 +24593,11 @@ async fn spawn_fixed_body_endpoint(
 async fn turn_against_single_provider(
     protocol: swage_config::Protocol,
     base_url: &str,
-) -> (TurnState, Vec<String>) {
+) -> (
+    TurnState,
+    Vec<String>,
+    swage_protocol::client::context::AssemblyReport,
+) {
     let (storage, session_id) = make_storage_with_session().await;
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(
@@ -24791,7 +24663,163 @@ async fn turn_against_single_provider(
             _ => None,
         })
         .collect();
-    (turn.state, errors)
+    let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    (turn.state, errors, serde_json::from_str(&snapshot).unwrap())
+}
+
+#[tokio::test]
+async fn a_failed_native_summary_keeps_its_request_model_and_usage_in_the_turn_account() {
+    use axum::{Json, Router, routing::post};
+    use swage_protocol::client::{
+        context::{SuccessionStage, TurnContextResponse},
+        turn_graph::SuccessionAccount,
+    };
+    use swage_provider::{
+        ProviderConfig,
+        responses::ResponsesProvider,
+        retry::{RetryConfig, RetryProvider},
+    };
+    use tower::ServiceExt;
+
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let endpoint = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let sent = sent.clone();
+            async move {
+                assert!(body["stream"] != true);
+                sent.send(body).unwrap();
+                Json(serde_json::json!({
+                    "model": "served-snapshot",
+                    "status": "failed",
+                    "error": {"message": "summary failed upstream"},
+                    "usage": {"input_tokens": 37, "output_tokens": 0},
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+    let storage = Arc::new(MockStorage::new());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.context.compaction_threshold =
+        Some(swage_protocol::client::settings::CompactionThresholdConfig::Tokens(600));
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
+    let native = ResponsesProvider::from_config(ProviderConfig::keyless("requested", url));
+    let recording = crate::completion_record::RecordingProvider::new(
+        Arc::new(native),
+        Arc::clone(&state.storage),
+        (*state.secret_manager).clone(),
+    );
+    *state.runtime_provider.write().unwrap() = Arc::new(RetryProvider::new(
+        recording,
+        RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+    ));
+    seed_history(&storage, session_id, 90).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let response = crate::server::build_router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/turns/{}/context", turn.id))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let report: TurnContextResponse = serde_json::from_slice(&bytes).unwrap();
+    let report = report.report;
+    let call = report
+        .compaction_applied
+        .iter()
+        .flat_map(|record| &record.calls)
+        .find(|call| call.stage == SuccessionStage::Summary)
+        .expect("failed summary recorded");
+    let first_sent = requests.try_recv().expect("summary request sent");
+    assert_eq!(call.request.as_ref().unwrap()["body"], first_sent);
+    assert_eq!(call.model, "served-snapshot");
+    assert_eq!((call.input_tokens, call.output_tokens), (Some(37), Some(0)));
+    assert!(
+        call.failure_reason
+            .as_ref()
+            .unwrap()
+            .contains("summary failed upstream")
+    );
+    assert!(matches!(
+        report.turn_graph.unwrap().succession,
+        SuccessionAccount::Configured {
+            served: None,
+            summary_failed: true,
+            ..
+        },
+    ));
+}
+
+#[tokio::test]
+async fn a_responses_failure_before_output_keeps_the_attempts_usage() {
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    let url = spawn_fixed_body_endpoint(
+        "/v1/responses",
+        "text/event-stream",
+        concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"},",
+            "\"usage\":{\"input_tokens\":21,\"output_tokens\":0}}}\n\n"
+        ),
+    )
+    .await;
+    let (state, errors, report) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &url).await;
+    assert_eq!(state, TurnState::Failed, "{errors:?}");
+    let attempts = &report.provider_attempts;
+    let attempt = attempts
+        .iter()
+        .find(|attempt| attempt.outcome == ProviderAttemptOutcome::Failed)
+        .unwrap_or_else(|| panic!("failed attempt missing from {attempts:?}: {errors:?}"));
+    assert_eq!(
+        attempt.usage,
+        Some(swage_core::TokenUsage {
+            input_tokens: 21,
+            output_tokens: 0
+        })
+    );
+    assert!(
+        attempt
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("generation failed")
+    );
 }
 
 #[tokio::test]
@@ -24803,7 +24831,7 @@ async fn html_from_a_chat_completions_endpoint_fails_the_turn_naming_provider_an
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAi, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -24832,7 +24860,7 @@ async fn chat_completions_stream_at_a_responses_endpoint_fails_the_turn_naming_p
     )
     .await;
 
-    let (state, errors) =
+    let (state, errors, _) =
         turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &base_url).await;
 
     assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
@@ -26801,22 +26829,23 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         "an existing child ignores new forced pins: {:?}",
         result.err()
     );
-    let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 2, "both child turns reached the provider");
-    assert_eq!(
-        requests[1].model, requests[0].model,
-        "continuation retains its creation model"
-    );
-    assert_eq!(
-        requests[0].effort.as_ref().map(|effort| effort.requested),
-        Some(swage_core::Effort::Low),
-        "creation applies the configured effort"
-    );
-    assert_eq!(
-        requests[1].effort, requests[0].effort,
-        "continuation retains its creation effort"
-    );
-    drop(requests);
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "both child turns reached the provider");
+        assert_eq!(
+            requests[1].model, requests[0].model,
+            "continuation retains its creation model"
+        );
+        assert_eq!(
+            requests[0].effort.as_ref().map(|effort| effort.requested),
+            Some(swage_core::Effort::Low),
+            "creation applies the configured effort"
+        );
+        assert_eq!(
+            requests[1].effort, requests[0].effort,
+            "continuation retains its creation effort"
+        );
+    }
     if !invalid_pin {
         handler
             .handle_delegation(
@@ -26838,13 +26867,14 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
             )
             .await
             .unwrap();
-        let requests = captured.lock().unwrap();
-        assert_eq!(
-            requests[2].model.as_deref(),
-            Some("changed"),
-            "fresh child uses the changed task model pin"
-        );
-        drop(requests);
+        {
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests[2].model.as_deref(),
+                Some("changed"),
+                "fresh child uses the changed task model pin"
+            );
+        }
         let children = storage.list_sessions_by_agent_id("a").await.unwrap();
         assert!(children.iter().any(|child| child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"] == "second"));
     }
@@ -27305,16 +27335,17 @@ async fn delegated_prompt_audit_failure_still_runs_child() {
         "task-prompt audit insert failure must not abort the child: {:?}",
         result.err()
     );
-    let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 1, "the child actually runs");
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(|message| message.text_content().contains("Report the findings.")),
-        "the child serves the definition default prompt"
-    );
-    drop(requests);
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1, "the child actually runs");
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.text_content().contains("Report the findings.")),
+            "the child serves the definition default prompt"
+        );
+    }
     let child = storage
         .list_sessions_by_agent_id("a")
         .await

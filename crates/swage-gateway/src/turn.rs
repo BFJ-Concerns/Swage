@@ -1192,8 +1192,15 @@ async fn coordinate_turn(
                 ),
             ))
             .await;
-            let served = succession_ran(&output.report.compaction_applied)
-                .then(|| succession_summariser.clone());
+            let records = &output.report.compaction_applied;
+            let served = succession_ran(records).then(|| succession_summariser.clone());
+            let summary_failed = records.iter().any(|record| {
+                record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
+                    && record.failure_reason.is_some()
+                    && record.calls.iter().any(|call| {
+                        call.stage == swage_protocol::client::context::SuccessionStage::Summary
+                    })
+            });
             (
                 output,
                 SuccessionAccount::Configured {
@@ -1201,6 +1208,7 @@ async fn coordinate_turn(
                     summariser: succession_summariser,
                     served,
                     fallback: succession_fallback,
+                    summary_failed,
                 },
             )
         }

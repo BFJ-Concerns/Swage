@@ -3650,9 +3650,11 @@ mod tests {
             serde_json::from_str::<Value>(&output).unwrap(),
             json!({"synthesis": "ready"})
         );
-        let calls = host.workflow_calls.lock().unwrap();
-        assert_eq!(calls[0].name, "gather-sources");
-        assert_eq!(calls[0].args, json!({"topic": "cast iron"}));
+        {
+            let calls = host.workflow_calls.lock().unwrap();
+            assert_eq!(calls[0].name, "gather-sources");
+            assert_eq!(calls[0].args, json!({"topic": "cast iron"}));
+        }
 
         // Without the capability the global is simply absent — a child run
         // cannot compose, which is what bounds nesting to one level.
