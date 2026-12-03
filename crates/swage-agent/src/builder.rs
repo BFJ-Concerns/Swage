@@ -25,6 +25,7 @@ pub struct AgentBuilder {
     request_judge: Option<crate::judge::SharedRequestJudge>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
+    records_failure_explanation: bool,
 }
 
 impl AgentBuilder {
@@ -40,6 +41,7 @@ impl AgentBuilder {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: None,
+            records_failure_explanation: false,
         }
     }
 
@@ -103,6 +105,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Have the agent record why its turn failed before marking it failed.
+    /// For a turn nothing else settles, such as a delegated child's.
+    pub fn records_failure_explanation(mut self) -> Self {
+        self.records_failure_explanation = true;
+        self
+    }
+
     /// Validate configuration and produce a ready-to-use [`Agent`].
     pub fn build(self) -> Result<Agent, AgentError> {
         // Required fields must be present before we inspect their contents.
@@ -129,6 +138,7 @@ impl AgentBuilder {
             request_judge: self.request_judge,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
+            records_failure_explanation: self.records_failure_explanation,
         })
     }
 }

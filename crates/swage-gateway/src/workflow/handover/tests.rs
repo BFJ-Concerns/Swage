@@ -128,7 +128,7 @@ async fn exhausted_schema_agent_call_completes_without_a_durable_handover() {
         await postEvent("operator.escalation", { decisionQueued: true });
         const grounding = await deliverEvents(1);
         return await agent(`make the lead decision from ${JSON.stringify(grounding)}`, {
-            agent: "default",
+            agent: "gateway",
             label: "lead segment 3",
             maxAttempts: 3,
             schema: {
@@ -229,15 +229,28 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        crate::workflow::test_support::fallback_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
     let source = r#"
         await postEvent("operator.escalation", { decisionQueued: true });
         const grounding = await deliverEvents(1);
+        try {
+            await agent("select the lead", {agent: "missing-lead"});
+            throw new Error("the missing lead was admitted");
+        } catch (error) {
+            if (error.name !== "AgentCallError") throw error;
+        }
+        try {
+            await agent("select the over-budget model", {model: "pinned"});
+            throw new Error("the over-budget call was admitted");
+        } catch (error) {
+            if (error.name !== "BudgetExceededError") throw error;
+        }
         await agent(`make the lead decision from ${JSON.stringify(grounding)}`, {
-            agent: "default",
+            agent: "gateway",
+            model: "fallback",
             label: "lead segment 3",
             maxAttempts: 1,
         });
@@ -249,7 +262,17 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         Json(StartInlineWorkflowRunRequest {
             source: source.into(),
             args: Value::Null,
-            budget: None,
+            budget: Some(WorkflowBudget {
+                per_route: [(
+                    "primary-route".into(),
+                    swage_protocol::client::workflow::WorkflowRouteBudget {
+                        max_total_tokens: Some(0),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
         }),
     )
     .await
@@ -288,7 +311,7 @@ async fn ordinary_failed_agent_call_keeps_interrupted_handover_event_accounting(
         .expect("journal");
     let failed_call = journal
         .iter()
-        .find(|entry| entry.kind == "agent_call")
+        .find(|entry| entry.request["label"] == "lead segment 3")
         .expect("failed agent call");
     assert_eq!(failed_call.status, "failed");
     assert_eq!(
@@ -386,12 +409,12 @@ async fn concurrent_failures_attribute_handover_to_the_terminal_call() {
         );
         let source = r#"
         const terminalCall = agent("terminal call fails first", {
-            agent: "default",
+            agent: "gateway",
             label: "terminal call",
             maxAttempts: 1,
         });
         const concurrentCall = agent("concurrent call fails later", {
-            agent: "default",
+            agent: "gateway",
             label: "later concurrent call",
             maxAttempts: 1,
         });
@@ -511,7 +534,7 @@ async fn caught_agent_failure_does_not_blame_the_call_for_a_later_script_error()
     let source = r#"
         try {
             await agent("failure the script handles", {
-                agent: "default",
+                agent: "gateway",
                 label: "handled call",
                 maxAttempts: 1,
                 schema: {
@@ -573,7 +596,7 @@ async fn caught_agent_failure_does_not_blame_the_call_for_a_later_script_error()
 async fn failed_call_reconstruction_failure_still_leaves_a_handover() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    let source = r#"await agent("known failing call", {agent: "default", maxAttempts: 1});"#;
+    let source = r#"await agent("known failing call", {agent: "gateway", maxAttempts: 1});"#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {
             source: Some(source.into()),
@@ -584,7 +607,7 @@ async fn failed_call_reconstruction_failure_still_leaves_a_handover() {
         .await
         .expect("run");
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("known failing call".into())
     };
     let request = serde_json::to_value(request).expect("request");
@@ -654,7 +677,7 @@ async fn failed_call_reconstruction_failure_still_leaves_a_handover() {
 async fn uncaught_recorded_agent_failure_replays_without_provider_work_and_keeps_attribution() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    let source = r#"await agent("known failing call", {agent: "default", label: "recorded failure", maxAttempts: 1});"#;
+    let source = r#"await agent("known failing call", {agent: "gateway", label: "recorded failure", maxAttempts: 1});"#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {
             source: Some(source.into()),
@@ -665,7 +688,7 @@ async fn uncaught_recorded_agent_failure_replays_without_provider_work_and_keeps
         .await
         .expect("run");
     let request = serde_json::to_value(AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         label: Some("recorded failure".into()),
         ..swage_workflow::fixtures::agent_call_request("known failing call".into())
     })
@@ -751,11 +774,11 @@ async fn failed_snapshot_led_closing_call_keeps_its_attributed_handover() {
         None,
     );
     let source = r#"
-        await agent("work one", {agent: "default"});
-        await agent("work two", {agent: "default"});
+        await agent("work one", {agent: "gateway"});
+        await agent("work two", {agent: "gateway"});
         await budgetSnapshot();
         await agent("closing lead segment", {
-            agent: "default",
+            agent: "gateway",
             label: "lead segment 4",
             maxAttempts: 1,
         });

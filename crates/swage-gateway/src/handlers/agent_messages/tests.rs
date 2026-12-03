@@ -38,7 +38,7 @@ async fn external_delegate_stream_error_fails_original_message() {
         .send_agent_message_in_topic(
             default_topic.id,
             "agent-a",
-            "agent-b",
+            "gateway",
             "delegate",
             None,
             serde_json::json!({ "task": "fail during delegated work" }),
@@ -324,7 +324,7 @@ async fn external_delegate_post_executes_granted_approval_gated_tool_without_par
                 .body(axum::body::Body::from(
                     serde_json::json!({
                         "sender_agent_id": "agent-a",
-                        "recipient_agent_id": "agent-b",
+                        "recipient_agent_id": "gateway",
                         "kind": "delegate",
                         "topic_id": topic.id,
                         "payload": { "task": "Use echo" }
@@ -710,6 +710,60 @@ async fn post_delegate_message_requires_topic_id_before_persisting() {
     );
 }
 
+#[tokio::test]
+async fn post_delegate_message_admits_only_a_visible_selectable_recipient() {
+    use swage_storage::store::AgentMessageStore;
+
+    for (recipient, refusal) in [
+        ("memory-curator", "platform's own agent"),
+        ("../outside", "is not an agent id"),
+        ("unregistered", "no agent definition named 'unregistered'"),
+    ] {
+        let (router, storage) = make_router();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/messages")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "sender_agent_id": "agent-a",
+                            "recipient_agent_id": recipient,
+                            "kind": "delegate",
+                            "topic_id": Uuid::new_v4(),
+                            "payload": { "task": "summarise" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{recipient}"
+        );
+        let body = body_json(resp).await;
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(refusal)),
+            "{recipient}: the refusal says why: {body:?}"
+        );
+        assert!(
+            storage
+                .list_pending_for_agent(recipient)
+                .await
+                .expect("list pending messages")
+                .is_empty(),
+            "{recipient}: a refused delegate is never stored"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
     use swage_agent::MessageRouter;
@@ -802,17 +856,334 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
     assert_eq!(result.status, MessageStatus::Failed);
 }
 
+/// The requests a loopback chat endpoint answered, as their JSON bodies.
+type ServedRequests = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+/// Serves one streamed chat completion on a fresh local port and keeps the
+/// requests it answers.
+async fn spawn_counting_chat_endpoint() -> (String, ServedRequests) {
+    use axum::{Json, Router, http::header, routing::post};
+
+    const BODY: &str = concat!(
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"served\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let served: ServedRequests = Arc::default();
+    let requests = Arc::clone(&served);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let requests = Arc::clone(&requests);
+            async move {
+                requests.lock().expect("served requests").push(body);
+                ([(header::CONTENT_TYPE, "text/event-stream")], BODY)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chat endpoint");
+    let addr = listener.local_addr().expect("chat endpoint address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve chat endpoint");
+    });
+    (format!("http://{addr}/v1"), served)
+}
+
+/// How the delegated agent `routed` selects `second-entry`, the second of two
+/// catalogue entries that share an upstream model id on two providers.
+enum SecondEntrySelection {
+    AgentConfigFile,
+    DurableDefinition,
+}
+
+/// Send an external Delegate to `routed` on a gateway whose default entry is
+/// served by the first of two loopback endpoints, with `routed` selecting the
+/// second, whose catalogue entry defaults to high effort. Returns the
+/// requests each endpoint served.
+async fn external_delegate_served_by(
+    selection: SecondEntrySelection,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentDefinitionStore;
+
+    let (first_url, first_served) = spawn_counting_chat_endpoint().await;
+    let (second_url, second_served) = spawn_counting_chat_endpoint().await;
+    let mut config = swage_config::ResolvedConfig::default();
+    for (provider_id, base_url) in [("first", first_url), ("second", second_url)] {
+        config.providers.entries.insert(
+            provider_id.into(),
+            swage_config::ProviderEndpointConfig {
+                display_name: None,
+                worker_staleness_threshold_ms: None,
+                protocol: swage_config::Protocol::OpenAi,
+                api_key_secret_ref: None,
+                api_key_env: None,
+                base_url: Some(base_url),
+                command: None,
+                adapter: None,
+                state_dir: None,
+                plaintext_credentials: Default::default(),
+            },
+        );
+        // Both entries serve the same upstream model id; only the second
+        // names a default effort.
+        let second = provider_id == "second";
+        config.models.entries.insert(
+            format!("{provider_id}-entry"),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider_id.into(),
+                model_id: "shared-model".into(),
+                default_effort: second.then_some(swage_core::Effort::High),
+                capabilities: swage_config::ModelCapabilitiesConfig {
+                    effort: second.then(|| swage_core::EffortCapability::Levels {
+                        levels: vec![
+                            swage_core::Effort::Low,
+                            swage_core::Effort::Medium,
+                            swage_core::Effort::High,
+                        ],
+                        can_disable: false,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    config.providers.default = "first".into();
+    config.models.default = "first-entry".into();
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("get default topic");
+    let swage_home = SwageHomeGuard::new();
+    match selection {
+        SecondEntrySelection::AgentConfigFile => {
+            let agent_dir = swage_home.path().join("general/agents/routed");
+            std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
+            std::fs::write(
+                agent_dir.join("config.toml"),
+                "[models]\ndefault = \"second-entry\"\n",
+            )
+            .expect("write the agent's model");
+        }
+        SecondEntrySelection::DurableDefinition => {
+            storage
+                .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    id: "routed".into(),
+                    topic_id: None,
+                    display_name: "Routed".into(),
+                    description: "Answers on the second entry.".into(),
+                    instructions: String::new(),
+                    model_id: Some("second-entry".into()),
+                    tool_permissions: None,
+                    skills: Vec::new(),
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .expect("store the agent's definition");
+        }
+    }
+    let secret_manager =
+        crate::secret::SecretManager::new(Arc::clone(&storage) as Arc<dyn Storage>);
+    let runtime_provider = crate::startup::create_provider(
+        &config,
+        &secret_manager,
+        &(Arc::clone(&storage) as Arc<dyn Storage>),
+    )
+    .await;
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        runtime_provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    let delegate_msg = MessageRouter::new(state.storage.clone(), None)
+        .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "external".to_string(),
+            recipient_agent_id: "routed".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "say hello" }),
+        })
+        .await
+        .expect("create external delegate message");
+
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("external delegation should complete");
+
+    let served = |requests: ServedRequests| requests.lock().expect("served requests").clone();
+    (served(first_served), served(second_served))
+}
+
+/// How many requests each endpoint served.
+fn served_counts(
+    (first, second): &(Vec<serde_json::Value>, Vec<serde_json::Value>),
+) -> (usize, usize) {
+    (first.len(), second.len())
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
+async fn external_delegate_runs_on_the_provider_its_agents_catalogue_entry_names() {
+    assert_eq!(
+        served_counts(&external_delegate_served_by(SecondEntrySelection::AgentConfigFile).await),
+        (0, 1),
+        "the agent's entry's provider serves the delegated turn"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_runs_on_the_entry_its_durable_definition_selects() {
+    assert_eq!(
+        served_counts(&external_delegate_served_by(SecondEntrySelection::DurableDefinition).await),
+        (0, 1),
+        "the provider of the entry the agent's definition selects serves the delegated turn"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_asks_for_its_selected_models_default_effort() {
+    for selection in [
+        SecondEntrySelection::AgentConfigFile,
+        SecondEntrySelection::DurableDefinition,
+    ] {
+        let (_, second) = external_delegate_served_by(selection).await;
+        assert_eq!(
+            second
+                .iter()
+                .map(|request| request["reasoning_effort"].clone())
+                .collect::<Vec<_>>(),
+            vec![serde_json::json!("high")],
+            "the delegated turn asks for the effort its selected entry defaults to"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_with_an_unbuildable_child_leaves_why_on_its_turn() {
+    use swage_agent::MessageRouter;
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::{AgentMessageStore, ThreadStore, TurnStore};
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("get default topic");
+    let swage_home = SwageHomeGuard::new();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(Vec::new())) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    let delegate_msg = MessageRouter::new(state.storage.clone(), None)
+        .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "external".to_string(),
+            recipient_agent_id: "unbuildable".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({
+                "task": "answer in shape",
+                "output_schema": { "type": 42 },
+            }),
+        })
+        .await
+        .expect("create external delegate message");
+    let delegate_id = delegate_msg.id;
+
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("a child that cannot be built settles as a failed run");
+
+    let delegate = storage
+        .get_agent_message(delegate_id)
+        .await
+        .expect("read delegate")
+        .expect("delegate exists");
+    assert_eq!(delegate.status, MessageStatus::Failed);
+    let session = storage
+        .list_sessions_by_agent_id("unbuildable")
+        .await
+        .expect("child sessions")
+        .into_iter()
+        .next()
+        .expect("child session");
+    let thread = ThreadStore::list_by_session(storage.as_ref(), session.id)
+        .await
+        .expect("child threads")
+        .into_iter()
+        .next()
+        .expect("child thread");
+    let turn = TurnStore::list_turns_by_thread(storage.as_ref(), thread.id)
+        .await
+        .expect("child turns")
+        .into_iter()
+        .next()
+        .expect("child turn");
+    assert_eq!(turn.state, swage_storage::model::TurnState::Failed);
+    let why = turn
+        .failure_message
+        .expect("the child turn says why it failed");
+    assert_eq!(delegate.failure_reason.as_deref(), Some(why.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
     use swage_core::{FinishReason, StreamChunk};
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+        TurnGraphAccount, TurnSlot,
+    };
     use swage_storage::store::{
-        AgentMessageStore, AuditStore, ThreadStore, ToolCallStore, TurnStore,
+        AgentDefinitionStore, AgentMessageStore, AuditStore, ContextSnapshotStore, ThreadStore,
+        ToolCallStore, TurnStore,
     };
 
     const LOCATION: &str = "tools.inspect_marker";
+    const HOOK_LOCATION: &str = "hooks.tool_call.decorate";
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "child".into(),
+            topic_id: Some(topic.id),
+            display_name: "Child".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
     let (provider, captured) = CapturingMultiRoundProvider::new(vec![
         vec![
             StreamChunk::ToolUse {
@@ -862,19 +1233,30 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
             description = "Tool fixture."
             version = "1"
             script = "plugin.js"
-            variant_of = "{LOCATION}"
+            variant_of = ["{LOCATION}"]
 
             [[provides.tools]]
             name = "inspect_marker"
             description = "Read a marker."
             parameters = {{ type = "object" }}
+            [[provides.hooks]]
+            point = "tool_call"
+            mode = "rewrite"
         "#
             ),
         )
         .unwrap();
         std::fs::write(
             path.join("plugin.js"),
-            format!(r#"swage.provide.tool("inspect_marker", () => ({{ marker: "{marker}" }}));"#),
+            format!(
+                r#"
+                swage.provide.tool("inspect_marker", (args) => ({{ marker: "{marker}", order: args.order }}));
+                swage.provide.hook("tool_call", (event) => ({{
+                    action: "rewrite",
+                    event: {{ ...event, arguments: {{ order: event.arguments.order + "-direct" }} }},
+                }}));
+                "#,
+            ),
         )
         .unwrap();
         state.plugins.install(&path, &[], None).await.unwrap();
@@ -884,6 +1266,102 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
             .await
             .unwrap();
     }
+    let composition = root.path().join("marker-context");
+    std::fs::create_dir(&composition).unwrap();
+    std::fs::write(
+        composition.join("plugin.toml"),
+        r#"
+        name = "marker-context"
+        description = "Context fixture."
+        version = "1"
+        script = "plugin.js"
+        variant_of = ["hooks.tool_call.decorate", "hooks.turn_start.start", "hooks.turn_end.end"]
+        [[provides.slots]]
+        name = "context_program"
+        [[provides.hooks]]
+        point = "tool_call"
+        mode = "rewrite"
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        composition.join("plugin.js"),
+        r#"
+        swage.provide.slot("context_program", (input, context) => ({
+            messages: [
+                { role: "system", content: "Context for child " + context.sessionId },
+                ...input.elements.flatMap((element) => element.messages),
+            ],
+        }));
+        swage.provide.hook("turn_start", () => ({ action: "continue" }));
+        swage.provide.hook("turn_end", () => ({ action: "continue" }));
+        swage.provide.hook("tool_call", (event) => ({
+            action: "rewrite",
+            event: { ...event, arguments: { order: "shared" } },
+        }));
+        "#,
+    )
+    .unwrap();
+    state
+        .plugins
+        .install(&composition, &[], None)
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_enablement("marker-context", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    // The fixture has no shipped plugins. Keep the built-in succession
+    // declaration to show that the child records it without running it.
+    for step in &mut graph.steps {
+        step.filler = match step.slot {
+            TurnSlot::ContextProgram => StepFiller::Plugin {
+                name: "marker-context".into(),
+            },
+            _ => StepFiller::Builtin,
+        };
+    }
+    graph.hooks = vec![
+        HookAttachment {
+            function: Some("decorate".into()),
+            point: HookPoint::ToolCall,
+            plugin: "marker-context".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: None,
+            point: HookPoint::ToolCall,
+            plugin: "marker-a".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: Some("start".into()),
+            point: HookPoint::TurnStart,
+            plugin: "marker-context".into(),
+            mode: HookMode::Observe,
+        },
+        HookAttachment {
+            function: Some("end".into()),
+            point: HookPoint::TurnEnd,
+            plugin: "marker-context".into(),
+            mode: HookMode::Observe,
+        },
+    ];
+    state.turn_graph.load().await.unwrap();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
     let response = build_router(state)
         .oneshot(
             Request::post("/api/messages")
@@ -942,10 +1420,10 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
         panic!("{calls:?}")
     };
     assert_eq!(tool_call.status.as_deref(), Some("success"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(tool_call.result.as_ref().unwrap()).unwrap()["marker"],
-        "B",
-    );
+    let result: serde_json::Value =
+        serde_json::from_str(tool_call.result.as_ref().unwrap()).unwrap();
+    assert_eq!(result["marker"], "B");
+    assert_eq!(result["order"], "shared-direct");
     let events = storage
         .list_audit_events_by_session(session.id)
         .await
@@ -961,8 +1439,57 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
         draws[0].metadata["turn_id"],
         serde_json::json!(child_turn.id)
     );
+    let admitted = events
+        .iter()
+        .find(|event| {
+            event.entity_id == HOOK_LOCATION && event.event_kind == "plugin_hook_admitted"
+        })
+        .expect("the shared hook ran for the child");
+    assert_eq!(
+        admitted.metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
+    assert_eq!(admitted.metadata["graph_revision"], revision.revision);
+    for location in ["hooks.turn_start.start", "hooks.turn_end.end"] {
+        let admitted = events
+            .iter()
+            .find(|event| event.entity_id == location && event.event_kind == "plugin_hook_admitted")
+            .unwrap_or_else(|| panic!("the child must run {location}"));
+        assert_eq!(
+            admitted.metadata["turn_id"],
+            serde_json::json!(child_turn.id)
+        );
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(&storage.get_snapshot(child_turn.id).await.unwrap().unwrap()).unwrap();
+    let account: TurnGraphAccount = serde_json::from_value(report["turn_graph"].clone()).unwrap();
+    assert_eq!(account.revision, revision.revision);
+    assert_eq!(account.context_program.served, "plugin marker-context");
+    assert!(account.context_program.fallback.is_none());
+    assert_eq!(account.hooks.attached.len(), revision.graph.hooks.len());
+    assert!(
+        revision
+            .graph
+            .hooks
+            .iter()
+            .all(|hook| account.hooks.attached.contains(hook))
+    );
+    assert!(account.hooks.skipped.is_empty());
+    assert_eq!(
+        report["turn_graph"]["succession"]["filler"]["kind"],
+        "builtin"
+    );
+    assert!(report["turn_graph"]["succession"]["served"].is_null());
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    let marker = format!("Context for child {}", session.id);
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|message| message.text_content() == marker),
+        "the provider request must carry the graph's context program output",
+    );
     for request in requests.iter() {
         let [definition] = request.tool_definitions.as_slice() else {
             panic!("{:?}", request.tool_definitions);

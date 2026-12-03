@@ -800,6 +800,7 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
         ],
     )
     .await;
+    crate::support::register_agent(storage.as_ref(), "agent-b").await;
     allow_tools_everywhere(&storage, &["delegate"]).await;
 
     let (status, granting_conversation) = http(&router, "POST", "/api/conversations").await;

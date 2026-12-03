@@ -23,7 +23,12 @@ const response: TurnGraphResponse = {
     {
       revision: 1,
       graph: {
-        steps: [shipped.steps[0], { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } }],
+        steps: [
+          shipped.steps[0],
+          { id: "prepare_notes", slot: "succession", position: "before", filler: { kind: "plugin", name: "notes" } },
+          { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } },
+          { id: "finish_notes", slot: "succession", position: "after", filler: { kind: "workflow", name: "finish-notes" } },
+        ],
         hooks: [
           { point: "tool_call", plugin: "guard", mode: "veto" },
           { point: "message_inbound", function: "normalise", plugin: "basic-normaliser", mode: "rewrite" },
@@ -64,7 +69,7 @@ describe("TurnGraphPanel", () => {
       if (url.endsWith("/api/turn-graph")) return jsonResponse(response);
       if (url.includes("/diff/0/1")) {
         return jsonResponse({
-          from: 0, to: 1, steps_added: [], steps_removed: [], steps_reordered: [],
+          from: 0, to: 1, steps_added: [response.revisions[1].graph.steps[1], response.revisions[1].graph.steps[3]], steps_removed: [], steps_reordered: [],
           steps_refilled: [{ id: "succession", before: { kind: "builtin" }, after: { kind: "plugin", name: "summariser" } }],
           hooks_attached: response.revisions[1].graph.hooks, hooks_detached: [], hooks_reordered: false,
           branches_added: [{ id: "trial", from: "succession", steps: [] }], branches_removed: [],
@@ -90,7 +95,9 @@ describe("TurnGraphPanel", () => {
     expect(list.textContent).toContain("branch trial from succession");
 
     const detail = document.querySelector('[aria-label="Revision 1 details"]')!;
+    expect(detail.textContent).toContain("prepare_notes — before succession: plugin notes");
     expect(detail.textContent).toContain("succession: plugin summariser");
+    expect(detail.textContent).toContain("finish_notes — after succession: workflow finish-notes");
     expect(detail.textContent).toContain("guard at tool_call — veto");
     expect(detail.textContent).toContain("normalise (default basic-normaliser) at message_inbound — rewrite");
     expect(detail.textContent).toContain("a shadow, recorded and never served");

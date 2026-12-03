@@ -5,6 +5,13 @@
 // landing stage that reports a derived result. Verification is a stage,
 // not a decision.
 
+export const meta = {
+  modelRoles: {
+    "workflow.build-verify.builder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.build-verify.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
+};
+
 export const defaults = {
   // Builders ride the flagship GPT tier at low effort: the brief plus the
   // named exemplar have already decided the path, so the tier carries the
@@ -19,7 +26,7 @@ export const defaults = {
   // call; the verifier is held too, so every re-verification returns to the
   // reader that derived the claims. Pinned because per-model effort
   // defaults are uneven.
-  model: "gpt-6.1-sol",
+  model: workerModel("workflow.build-verify.builder.gpt"),
   effort: "low",
 };
 
@@ -254,7 +261,7 @@ const autonomousRounds = [];
 // The verifier is a held worker of the opposite family: opened blind to the
 // builder's session, then continued for every re-verification, so the
 // claims it derived before reading the report are what it re-examines.
-const verifierEnvelope = { model: "claude-opus-5-5", effort: "medium", cwd: worktree, label: "verifier" };
+const verifierEnvelope = { model: workerModel("workflow.build-verify.verifier.claude"), effort: "medium", cwd: worktree, label: "verifier" };
 let verifier = await session(verifierEnvelope);
 dispatching("verify", "re-briefed", "cross-family verification is independent by design: a fresh reader of the opposite family, sharing nothing with the builder's session; its re-verifications continue this worker");
 

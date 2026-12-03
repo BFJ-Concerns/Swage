@@ -26,10 +26,13 @@ pub(crate) trait DeliveryCapability: Send + Sync {
         cancellation: CancellationToken,
     ) -> Result<EffectReceipt, String>;
 
+    /// A receipt for the delivery `key` names if it already landed. The
+    /// receipt carries `effect_seq`, the sequence the recovery asks about.
     async fn probe(
         &self,
         key: Uuid,
         payload: &EffectPayload,
+        effect_seq: u64,
     ) -> Result<Option<EffectReceipt>, String>;
 }
 
@@ -177,6 +180,7 @@ impl DeliveryCapability for SurfaceDeliveryCapability {
         &self,
         key: Uuid,
         _payload: &EffectPayload,
+        effect_seq: u64,
     ) -> Result<Option<EffectReceipt>, String> {
         let modules = self
             .state
@@ -194,7 +198,7 @@ impl DeliveryCapability for SurfaceDeliveryCapability {
         Ok(delivered.then(|| EffectReceipt {
             delivered: true,
             target: self.kind().into(),
-            effect_seq: 0,
+            effect_seq,
         }))
     }
 }
@@ -287,6 +291,7 @@ impl DeliveryCapability for WebhookDeliveryCapability {
         &self,
         _key: Uuid,
         _payload: &EffectPayload,
+        _effect_seq: u64,
     ) -> Result<Option<EffectReceipt>, String> {
         // Idempotency-key capabilities never probe; the receiver owns duplicate
         // suppression for the persisted key.
@@ -465,20 +470,23 @@ mod tests {
             "the module records the run and the effect that delivered it: {:?}",
             modules[0].delivery
         );
-        // A recovery asking after the same effect finds it delivered; a
-        // different effect of the same run is not.
+        // A recovery asking after the same effect finds it delivered, under
+        // the sequence it asked about; a different effect of the same run is
+        // not delivered.
         let payload = EffectPayload {
             content: "# Delivered\n\nThe scheduled result".into(),
             metadata: None,
             target: Some("daily-surface".into()),
         };
-        assert!(
-            capability.probe(key, &payload).await.unwrap().is_some(),
-            "the written module answers the probe"
-        );
+        let probed = capability
+            .probe(key, &payload, 7)
+            .await
+            .unwrap()
+            .expect("the written module answers the probe");
+        assert_eq!(probed.effect_seq, 7);
         assert!(
             capability
-                .probe(Uuid::new_v4(), &payload)
+                .probe(Uuid::new_v4(), &payload, 8)
                 .await
                 .unwrap()
                 .is_none()
