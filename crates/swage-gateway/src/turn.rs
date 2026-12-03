@@ -14,11 +14,9 @@ use swage_core::{
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
 use swage_protocol::client::turn::MessageAttachment;
-use swage_protocol::client::turn_graph::{
-    ContextProgramAccount, RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount,
-};
+use swage_protocol::client::turn_graph::{TurnGraphAccount, TurnHookAccount};
 use swage_protocol::client::workflow::{WorkflowAttemptResolution, WorkflowProviderRoundOutcome};
-use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+use swage_provider::attribution::CompletionAttribution;
 use swage_storage::model::{
     AppendMessage, ApprovalState, InboundAudit, NewAgentMessage, NewApprovalRequest, NewTurn,
     ToolCallRecord, TurnState,
@@ -79,7 +77,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 #[cfg(test)]
 use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
-use context_selection::{execute_context_assembly, select_context_assembly};
+use context_selection::{ContextProgram, execute_context_assembly, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
 #[cfg(test)]
@@ -571,16 +569,16 @@ async fn coordinate_turn(
     let active_graph = state.turn_graph.active();
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
+    let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let hook_turn = crate::plugin::slot::HookTurn {
+        topic_id: Some(topic_id),
+        config: &config,
+        turn_id: Some(prepared_turn_id),
+        provider: &hook_provider,
+        stop: Some(&cancel_token),
+    };
     let hooks_at = |point| {
-        crate::plugin::slot::hooks_for_turn(
-            state,
-            &active_graph,
-            point,
-            &slot_context,
-            Some(topic_id),
-            &config.experimentation,
-            Some(prepared_turn_id),
-        )
+        crate::plugin::slot::hooks_for_turn(state, &active_graph, point, &slot_context, &hook_turn)
     };
     use swage_protocol::client::turn_graph::HookPoint;
     let mut turn_hooks = TurnHookAccount::default();
@@ -947,8 +945,11 @@ async fn coordinate_turn(
         &agent_config.agent_id,
         session.metadata.as_ref(),
         Some(topic_id),
-        Some(session_id),
-        Some(prepared_turn_id),
+        Some(CompletionAttribution {
+            session_id,
+            turn_id: Some(prepared_turn_id),
+        }),
+        &remembered_answers,
         Some(browser),
     )
     .await;
@@ -1023,219 +1024,59 @@ async fn coordinate_turn(
     );
     let tokeniser = TiktokenTokeniser::new(config.default_model_id());
 
-    // Assemble context: a configured assembly name selects an operator's JS
-    // assembly from the config hierarchy; "default" (or empty) runs the
-    // built-in implementation. JS assemblies fail open to the default with
-    // the error recorded in the report.
-    // The context-program slot: the kernel's assembly, or the plugin the
-    // turn's revision filled it with, which composes the messages over the
-    // same elements and fails open to the kernel's — with the fallback, and
-    // what served, recorded in the report rather than a log line alone.
-    let context_program_filler = active_graph
-        .graph
-        .filler_for(swage_protocol::client::turn_graph::TurnSlot::ContextProgram);
-    let context_program_served = std::sync::Mutex::new(SlotService::builtin());
-    let context_program_plugin = match &context_program_filler {
-        swage_protocol::client::turn_graph::StepFiller::Plugin { name } => {
-            let draw = crate::plugin::slot::slot_variant(
-                state,
-                &config.experimentation,
-                swage_protocol::client::turn_graph::TurnSlot::ContextProgram,
-                name,
-                session_id,
-                Some(prepared_turn_id),
-                Some(topic_id),
-            )
-            .await;
-            match crate::plugin::slot::slot_for_plugin(
-                state,
-                &draw.name,
-                &slot_context,
-                Some(topic_id),
-            ) {
-                Ok(slot) => {
-                    context_program_served
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .fallback = draw.refusal;
-                    Some(slot)
-                }
-                Err(reason) => {
-                    *context_program_served
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        SlotService::fallback(after_reason(draw.refusal, reason));
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    let assemble = |elements: &[Box<dyn ContextElement>]| {
-        let kernel = || {
-            execute_context_assembly(
-                &assembly_name,
-                &config,
-                elements,
-                &tokeniser,
-                Some(swage_root),
-                &scope,
-                &session.agent_id,
-                &session_variables,
-            )
-        };
-        match &context_program_plugin {
-            Some(slot) => {
-                match slot.context_program(
-                    elements,
-                    &session_variables,
-                    &tokeniser,
+    let mut context_program = ContextProgram::select(
+        state,
+        &config,
+        &active_graph,
+        &slot_context,
+        topic_id,
+        CompletionAttribution {
+            session_id,
+            turn_id: Some(prepared_turn_id),
+        },
+    )
+    .await;
+    let mut assemble = |elements: &[Box<dyn ContextElement>]| {
+        context_program.assemble(
+            elements,
+            &session_variables,
+            &tokeniser,
+            &assembly_name,
+            &config.runtime.context,
+            || {
+                execute_context_assembly(
                     &assembly_name,
-                    &config.runtime.context,
-                    kernel,
-                ) {
-                    Ok(output) => {
-                        context_program_served
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .served = format!("plugin {}", slot.plugin);
-                        output
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "the context-program plugin failed; the kernel's assembly serves");
-                        let mut served = context_program_served
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let earlier = served.fallback.take();
-                        *served = SlotService::fallback(after_reason(earlier, error));
-                        kernel()
-                    }
-                }
-            }
-            None => kernel(),
-        }
+                    &config,
+                    elements,
+                    &tokeniser,
+                    Some(swage_root),
+                    &scope,
+                    &session.agent_id,
+                    &session_variables,
+                )
+            },
+        )
     };
     let output = assemble(&elements);
-    // A revision without the succession step runs none: the first assembly
-    // stands, and over the threshold the agent runtime compacts as it does
-    // when a pass fails.
-    let succession_step = active_graph
-        .graph
-        .live_step(swage_protocol::client::turn_graph::TurnSlot::Succession)
-        .cloned();
-    let (output, succession_record) = match succession_step {
-        None => (
-            output,
-            SuccessionAccount::Removed {
-                removed: RemovedStep,
-            },
-        ),
-        Some(succession_step) => {
-            let succession_filler = succession_step.filler;
-            let succession_provider =
-                crate::startup::conversation_completion_provider(state, &config).await;
-            let diagnosis_models = succession::diagnosis_models(&config);
-            let diagnosis_entries = diagnosis_models.as_ref().ok();
-            let reader_provider = succession::diagnosis_stage_provider(
-                state,
-                &config,
-                diagnosis_entries.and_then(|models| models.reader_entry.as_deref()),
-                &succession_provider,
-            )
-            .await;
-            let synthesis_provider = succession::diagnosis_stage_provider(
-                state,
-                &config,
-                diagnosis_entries.and_then(|models| models.synthesis_entry.as_deref()),
-                &succession_provider,
-            )
-            .await;
-
-            let (mut summariser, succession_fallback) = Box::pin(summariser_for(
-                state,
-                &config.experimentation,
-                &succession_filler,
-                &slot_context,
-                Some(topic_id),
-                session_id,
-                Some(prepared_turn_id),
-            ))
-            .await;
-            summariser.use_provider(state, &succession_provider);
-            let succession_summariser = summariser.describe();
-            let mut shadows = Box::pin(succession_shadows(
-                state,
-                &active_graph.graph,
-                &config,
-                session_id,
-                prepared_turn_id,
-                &slot_context,
-                Some(topic_id),
-            ))
-            .await;
-            for shadow in &mut shadows {
-                shadow.summariser.use_provider(state, &succession_provider);
-            }
-            // Over the compaction threshold, or after the thread's recent turns kept
-            // hitting walls, the turn runs on a successor: the same elements rendered
-            // afresh, the older history summarised against them or diagnosed from
-            // outside (turn/succession.rs). Otherwise the first assembly stands.
-            let output = Box::pin(COMPLETION_ATTRIBUTION.scope(
-                CompletionAttribution {
-                    session_id,
-                    turn_id: Some(prepared_turn_id),
-                },
-                succession::succeed_over_threshold(
-                    succession::SuccessionSite {
-                        provider: succession_provider.as_ref(),
-                        diagnosis_providers: succession::DiagnosisProviders {
-                            reader: reader_provider.as_ref(),
-                            synthesis: synthesis_provider.as_ref(),
-                        },
-                        threshold: &compaction_threshold(&config),
-                        model: Some(config.default_model_id()).filter(|model| !model.is_empty()),
-                        focus: compaction_focus.as_deref(),
-                        variables: &session_variables,
-                        tokeniser: &tokeniser,
-                        degradation:
-                            succession::recent_degradation(state.storage.as_ref(), thread_id).await,
-                        diagnosis_models,
-                        summariser,
-                        shadows,
-                        summary_instructions: &succession::SessionSummaryInstructions {
-                            state,
-                            config: &config.experimentation,
-                            session_id,
-                            turn_id: prepared_turn_id,
-                        },
-                    },
-                    elements,
-                    output,
-                    assemble,
-                ),
-            ))
-            .await;
-            let records = &output.report.compaction_applied;
-            let served = succession_ran(records).then(|| succession_summariser.clone());
-            let summary_failed = records.iter().any(|record| {
-                record.requested_strategy == swage_context::succession::THRESHOLD_STRATEGY
-                    && record.failure_reason.is_some()
-                    && record.calls.iter().any(|call| {
-                        call.stage == swage_protocol::client::context::SuccessionStage::Summary
-                    })
-            });
-            (
-                output,
-                SuccessionAccount::Configured {
-                    filler: succession_filler,
-                    summariser: succession_summariser,
-                    served,
-                    fallback: succession_fallback,
-                    summary_failed,
-                },
-            )
-        }
-    };
+    let (output, succession_record) = Box::pin(succession::apply_succession(
+        succession::SuccessionTurn {
+            state,
+            graph: &active_graph,
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            diagnosis_thread: Some(thread_id),
+            focus: compaction_focus.as_deref(),
+            variables: &session_variables,
+            tokeniser: &tokeniser,
+        },
+        elements,
+        output,
+        assemble,
+    ))
+    .await;
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
     redact_report_texts(state, &mut assembly_report).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
@@ -1244,16 +1085,9 @@ async fn coordinate_turn(
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.
-    let context_program_served = context_program_served
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
     assembly_report.turn_graph = Some(TurnGraphAccount {
         revision: active_graph.revision,
-        context_program: ContextProgramAccount {
-            filler: context_program_filler,
-            served: context_program_served.served,
-            fallback: context_program_served.fallback,
-        },
+        context_program: context_program.account,
         succession: succession_record,
         hooks: turn_hooks,
         branches: active_graph
@@ -1641,29 +1475,6 @@ async fn coordinate_turn(
     Ok(())
 }
 
-/// What served a slot on one turn: the filler that ran, or the kernel's
-/// own with why the named filler did not.
-struct SlotService {
-    served: String,
-    fallback: Option<String>,
-}
-
-impl SlotService {
-    fn builtin() -> Self {
-        Self {
-            served: "builtin".to_owned(),
-            fallback: None,
-        }
-    }
-
-    fn fallback(reason: String) -> Self {
-        Self {
-            served: "builtin".to_owned(),
-            fallback: Some(reason),
-        }
-    }
-}
-
 /// Cancel the active turn for a session.
 ///
 /// Returns an error if there is no active turn to cancel.
@@ -1744,7 +1555,7 @@ async fn summariser_for(
             let draw = crate::plugin::slot::slot_variant(
                 state,
                 experimentation,
-                TurnSlot::Succession,
+                TurnSlot::Succession.as_str(),
                 name,
                 session_id,
                 turn_id,

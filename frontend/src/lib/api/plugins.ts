@@ -27,6 +27,9 @@ export async function setPluginEnablement(
   return generated.setPluginEnablement(name, { topic_id: topicId, enabled });
 }
 
+export const setPluginSecretBinding = generated.setPluginSecretBinding;
+export const listPluginSecrets = generated.listSecrets;
+
 /** A plugin settings section's values, with the plugin revision serving. */
 export async function getPluginSettingsSection(
   name: string,

@@ -378,8 +378,7 @@ impl ReplyAction {
                     // The approval is of the call as the gates saw it.
                     name = gated_name;
                     arguments = gated_arguments;
-                    let prompt =
-                        format!("Plugin {} asks to run tool: {name}", self.lifetime.plugin);
+                    let prompt = format!("Run tool: {name}");
                     let subject = QuestionSubject::ToolCall { tool: name.clone() };
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
@@ -459,10 +458,7 @@ impl ReplyAction {
                             continue;
                         }
                     };
-                    let mut prompt = format!(
-                        "Plugin {} asks to {access} location: {path}",
-                        self.lifetime.plugin
-                    );
+                    let mut prompt = format!("{access} location: {path}");
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }

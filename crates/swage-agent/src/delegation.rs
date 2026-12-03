@@ -6,6 +6,7 @@
 //! Each delegation creates an independent agent instance — no shared state.
 
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -173,6 +174,7 @@ pub trait DelegationContextAssembler: Send + Sync {
         session: &swage_storage::Session,
         turn_id: Uuid,
         delegated_history: Vec<ChatMessage>,
+        cancel_token: &CancellationToken,
     ) -> Result<DelegatedAssembly, AgentError>;
 }
 
@@ -186,12 +188,17 @@ pub struct DelegatedChildContinuation {
     pub history: Vec<ChatMessage>,
 }
 
+type ObserveDelegatedEnd =
+    Box<dyn FnOnce(TurnState) -> futures::future::BoxFuture<'static, ()> + Send>;
+
 pub struct DelegatedAssembly {
     /// The dispatcher whose tools were offered during this assembly, when
     /// the embedder binds it to the recorded child session.
     pub tool_dispatcher: Option<ToolDispatcher>,
     pub messages: Vec<ChatMessage>,
     pub report: serde_json::Value,
+    /// Reports the recorded ending to the observer captured with the assembly.
+    pub observe_end: Option<ObserveDelegatedEnd>,
 }
 
 impl DelegationExecutor {
@@ -410,9 +417,42 @@ impl DelegationExecutor {
                 return Err(error.into());
             }
         }
+        // Register the cancellation token so handle_cancel can interrupt
+        // this delegation by message ID. The RAII guard ensures the entry is
+        // removed even if this future is dropped mid-execution.
+        let delegation_id = delegate_msg.id;
+        self.active_delegations
+            .insert(
+                delegation_id,
+                ActiveDelegation {
+                    session_id: session.id,
+                    thread_id: thread.id,
+                    recipient_agent_id: delegate_msg.recipient_agent_id.clone(),
+                    cancel_token: cancel_token.clone(),
+                },
+            )
+            .await;
+        let _guard = DelegationGuard {
+            delegations: self.active_delegations.clone(),
+            delegation_id,
+        };
+
+        if let Some(started_tx) = started_tx {
+            let _ = started_tx.send(DetachedDelegation {
+                delegate_message_id: delegate_msg.id,
+                child_session_id: session.id,
+                child_thread_id: thread.id,
+                child_turn_id: turn_id,
+                status: None,
+                status_as_of: None,
+                error_message: None,
+                target_agent_id: delegate_msg.recipient_agent_id.clone(),
+            });
+        }
+
         let assembled = match self
             .context_assembler
-            .assemble(&session, turn_id, delegated_history)
+            .assemble(&session, turn_id, delegated_history, &cancel_token)
             .await
         {
             Ok(assembled) => assembled,
@@ -488,39 +528,6 @@ impl DelegationExecutor {
                 return Err(error);
             }
         };
-        // Register the cancellation token so handle_cancel can interrupt
-        // this delegation by message ID. The RAII guard ensures the entry is
-        // removed even if this future is dropped mid-execution.
-        let delegation_id = delegate_msg.id;
-        self.active_delegations
-            .insert(
-                delegation_id,
-                ActiveDelegation {
-                    session_id: session.id,
-                    thread_id: thread.id,
-                    recipient_agent_id: delegate_msg.recipient_agent_id.clone(),
-                    cancel_token: cancel_token.clone(),
-                },
-            )
-            .await;
-        let _guard = DelegationGuard {
-            delegations: self.active_delegations.clone(),
-            delegation_id,
-        };
-
-        if let Some(started_tx) = started_tx {
-            let _ = started_tx.send(DetachedDelegation {
-                delegate_message_id: delegate_msg.id,
-                child_session_id: session.id,
-                child_thread_id: thread.id,
-                child_turn_id: turn_id,
-                status: None,
-                status_as_of: None,
-                error_message: None,
-                target_agent_id: delegate_msg.recipient_agent_id.clone(),
-            });
-        }
-
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
 
         let turn_request = TurnRequest {
@@ -554,6 +561,16 @@ impl DelegationExecutor {
                 // itself is responsible for recording any reconstruction gap.
                 if let Err(error) = recorder.record_event(session.id, event).await {
                     tracing::warn!(%turn_id, %error, "failed to persist delegated diagnostic event");
+                }
+            }
+        }
+
+        if let Some(observe_end) = assembled.observe_end {
+            match self.storage.get_turn(turn_id).await {
+                Ok(Some(turn)) => observe_end(turn.state).await,
+                Ok(None) => tracing::warn!(%turn_id, "delegated turn missing at its ending"),
+                Err(error) => {
+                    tracing::warn!(%turn_id, %error, "could not read delegated turn ending")
                 }
             }
         }
@@ -883,11 +900,13 @@ mod tests {
             _session: &swage_storage::Session,
             _turn_id: Uuid,
             delegated_history: Vec<ChatMessage>,
+            _cancel_token: &CancellationToken,
         ) -> Result<DelegatedAssembly, AgentError> {
             Ok(DelegatedAssembly {
                 tool_dispatcher: None,
                 messages: delegated_history,
                 report: serde_json::json!({}),
+                observe_end: None,
             })
         }
     }

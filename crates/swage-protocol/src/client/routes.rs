@@ -41,7 +41,7 @@ use super::{
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
         PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-        ReplyControlOffers, ReplyControlResult,
+        ReplyControlOffers, ReplyControlResult, SetPluginSecretBinding,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -980,6 +980,23 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: schema::<PluginEnablementRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<PluginSummary>(),
+            },
+        },
+        Route {
+            operation_id: "set_plugin_secret_binding",
+            method: Method::Put,
+            path: "/api/plugins/{name}/secret-bindings",
+            path_parameters: vec![Parameter {
+                name: "name",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Grant or revoke one declared secret for the specified plugin revision.",
+            request_optional: false,
+            request: schema::<SetPluginSecretBinding>(),
             response: Response {
                 status: 200,
                 body: schema::<PluginSummary>(),

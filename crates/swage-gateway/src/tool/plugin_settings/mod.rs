@@ -56,7 +56,7 @@ impl super::Tool for PluginSettingsTool {
             "Plugin settings require a gateway session.",
         )?;
         let settings = match request {
-            Request::List => return Ok(list_sections(&state.plugins)),
+            Request::List => return list_sections(&state.plugins).await,
             Request::Read { plugin, section } => {
                 state
                     .plugins
@@ -86,9 +86,11 @@ impl super::Tool for PluginSettingsTool {
     }
 }
 
-fn list_sections(service: &PluginService) -> Value {
+async fn list_sections(service: &PluginService) -> Result<Value, ToolError> {
     let plugins: Vec<_> = service
         .list()
+        .await
+        .map_err(map_service_error)?
         .plugins
         .into_iter()
         .map(|plugin| {
@@ -108,7 +110,7 @@ fn list_sections(service: &PluginService) -> Value {
             json!({ "name": plugin.name, "sections": sections })
         })
         .collect();
-    json!({ "plugins": plugins })
+    Ok(json!({ "plugins": plugins }))
 }
 
 fn invalid(message: String) -> ToolError {

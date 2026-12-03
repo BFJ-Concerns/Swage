@@ -2643,8 +2643,11 @@ declared item needs its handler, or loading fails naming it:
 | `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
 | `settings_sections` (`name`, `label`, `fields.<key>` with `label` and `default`) | none |
 
-`variant_of = "slot.<slot>"` requires the plugin to provide that slot, and
-makes it a candidate drawn at experimentation location `slot.<slot>`.
+The top-level `variant_of` array lists the shared function locations this
+revision implements. Omit it for a package with no shared functions.
+The location names are `tools.<name>`,
+`providers.<name>`, `reply_controls.<name>`, `slot.<slot>` or
+`hooks.<point>.<function>`. A session chooses independently at each location.
 
 ### Plugin model provider adapters
 
