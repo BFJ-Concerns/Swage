@@ -1904,7 +1904,6 @@ mod tests {
             "max_workers": 2,
             "runtime_policy": "bundled_then_system",
             "runtime_path": null,
-            "require_sandbox": true,
             "timeout_second": 30
         });
         assert!(serde_json::from_value::<wire::PythonExecuteToolConfig>(python_execute).is_err());

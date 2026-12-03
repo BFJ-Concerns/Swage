@@ -705,10 +705,6 @@ export const settingsControls = [
             "minimum": 0,
             "type": "integer"
           },
-          "require_sandbox": {
-            "description": "Whether execution refuses to run outside the sandbox.",
-            "type": "boolean"
-          },
           "runtime_path": {
             "description": "An interpreter to use in place of the one the policy finds.",
             "type": [
@@ -749,8 +745,7 @@ export const settingsControls = [
           "idle_ttl_secs",
           "warm_target",
           "max_workers",
-          "runtime_policy",
-          "require_sandbox"
+          "runtime_policy"
         ],
         "type": "object"
       },

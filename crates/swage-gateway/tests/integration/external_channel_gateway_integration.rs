@@ -864,10 +864,8 @@ async fn busy_channel_messages_join_the_shared_queue_and_deliver_its_single_repl
     .await
     .unwrap();
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, tokio_util::sync::CancellationToken::new());
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     storage
         .ingest_channel_inbound(
             vec!["first", "second"]
@@ -954,7 +952,7 @@ async fn busy_channel_messages_join_the_shared_queue_and_deliver_its_single_repl
     );
     assert_eq!(persisted[0].id, queued[0].id);
     assert_eq!(persisted[1].id, queued[1].id);
-    state.active_turns.lock().await.remove(&session_id);
+    state.vacate_session(session_id).await;
     assert!(
         swage_gateway::turn_queue::drain_queue(&state, session_id)
             .await
@@ -1076,7 +1074,7 @@ async fn competing_channel_turn_claim_queues_inputs_without_an_in_memory_guard()
     )
     .await
     .unwrap();
-    assert!(state.active_turns.lock().await.is_empty());
+    assert!(state.occupied_sessions().await.is_empty());
     storage
         .ingest_channel_inbound(
             vec![NewChannelInboundMessage {

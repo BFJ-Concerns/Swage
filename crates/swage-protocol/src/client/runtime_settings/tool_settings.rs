@@ -93,8 +93,6 @@ crate::settings_section! {
         runtime_policy: PythonRuntimePolicy = PythonRuntimePolicy::BundledThenSystem,
         /// An interpreter to use in place of the one the policy finds.
         runtime_path: Option<String> = None,
-        /// Whether execution refuses to run outside the sandbox.
-        require_sandbox: bool = true,
     }
     problems(section) {
         let mut problems = positive(&[
