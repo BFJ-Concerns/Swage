@@ -307,6 +307,7 @@ CREATE INDEX idx_audit_events_created_at
 
 CREATE TABLE messages (
     id           TEXT    NOT NULL PRIMARY KEY,
+    client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     role         TEXT    NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
     -- Who authored the row: a person, the model, a tool, or the platform
@@ -319,6 +320,8 @@ CREATE TABLE messages (
     -- rows for the model; views show the content as stored either way.
     delivered    INTEGER NOT NULL DEFAULT 0,
     transcript_only INTEGER NOT NULL DEFAULT 0 CHECK (transcript_only IN (0, 1)),
+    -- An inherited input follows its original message until admission settles.
+    branch_input_source_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
     content      TEXT    NOT NULL,
     -- Content parts submitted beside the text, as a JSON array of the
     -- client wire's tagged attachment values; '[]' for text-only rows.
@@ -334,6 +337,9 @@ CREATE TABLE messages (
 CREATE INDEX idx_messages_thread_id ON messages(thread_id);
 
 CREATE INDEX idx_messages_agent_id  ON messages(agent_id);
+
+CREATE INDEX idx_messages_branch_input_source ON messages(branch_input_source_id)
+    WHERE branch_input_source_id IS NOT NULL;
 
 CREATE UNIQUE INDEX idx_messages_thread_position
         ON messages(thread_id, position);
@@ -498,7 +504,8 @@ CREATE INDEX idx_remembered_answers_topic_id ON remembered_answers(topic_id);
 CREATE TABLE thread_branches (
     child_thread_id          TEXT NOT NULL PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     parent_thread_id         TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    branched_from_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    -- The recorded branch point remains identifiable after its message is removed.
+    branched_from_message_id TEXT NOT NULL,
     created_at               TEXT NOT NULL
 );
 

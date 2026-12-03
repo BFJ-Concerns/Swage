@@ -7,15 +7,17 @@ const smoke = fileURLToPath(new URL("./smoke.mjs", import.meta.url));
 
 function runSmoke(env) {
   const result = spawnSync(process.execPath, [smoke], {
-    env,
+    // Playwright drains the shell's stdio from launch into its browser logger.
+    env: { ...env, DEBUG: "pw:browser", DEBUG_FILE: undefined },
     encoding: "utf8",
     timeout: 120_000,
     maxBuffer: 4 * 1024 * 1024,
   });
-  const log = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  console.log(log);
+  const log = result.stdout ?? "";
+  if (log) console.log(log);
+  if (result.status !== 0 && result.stderr) console.error(result.stderr);
   assert.ifError(result.error);
-  assert.equal(result.status, 0, log);
+  assert.equal(result.status, 0, "desktop smoke process failed");
   assert.match(log, /browser smoke: start/);
   assert.match(log, /browser smoke: done/);
   return log;

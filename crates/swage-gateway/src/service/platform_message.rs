@@ -61,6 +61,7 @@ pub(crate) async fn append_platform_message(
     let recorded = state
         .storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: message.thread_id,
             turn_id: message.turn_id,
             role: Role::User,
@@ -166,7 +167,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_turns_client_id_identifies_only_its_submitted_request() {
+    async fn only_the_message_supplies_its_submission_identity() {
         use swage_storage::{NewTurn, TurnState, model::TurnAttribution};
 
         let (state, session_id) = make_state_with_session(Vec::new()).await;
@@ -174,6 +175,7 @@ mod tests {
             .await
             .expect("thread");
         let client_id = Uuid::new_v4();
+        let attributed_client_id = Uuid::new_v4();
         let turn = state
             .storage
             .create_attributed_turn(
@@ -185,7 +187,7 @@ mod tests {
                     parent_turn_id: None,
                 },
                 TurnAttribution {
-                    client_id: Some(client_id),
+                    client_id: Some(attributed_client_id),
                     ..Default::default()
                 },
             )
@@ -194,6 +196,7 @@ mod tests {
         let request = state
             .storage
             .append_message(AppendMessage {
+                client_id: Some(client_id),
                 thread_id: thread.id,
                 turn_id: Some(turn.id),
                 role: Role::User,
@@ -205,6 +208,7 @@ mod tests {
             })
             .await
             .expect("request");
+        assert_eq!(turn.attribution.client_id, Some(attributed_client_id));
         let notice = append_platform_message(
             &state,
             PlatformMessage {

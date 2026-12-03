@@ -30,6 +30,7 @@ import { markPaired, pairingRequired } from "../stores/access";
 import {
   createStreamingStore,
   withConversationAutoCreate,
+  type ConversationCreation,
 } from "../stores/streaming";
 import type { MessageView, ServerEvent } from "../types";
 
@@ -157,11 +158,22 @@ describe("reconnect reconciliation", () => {
     );
     expect(appendOptimisticUserMessage.mock.lastCall?.[0]).not.toHaveProperty("failure_message");
 
-    messages = [{
-      role: "user", content: "Sent while the socket was opening",
-      id: "recorded-input", client_id: connection.sendMessage.mock.calls[0][5],
-      timestamp: "2026-10-04T20:00:00Z", turn_state: "completed", turn_id: "recorded",
-    }];
+    const clientId = appendOptimisticUserMessage.mock.calls[0][0].client_id;
+    messages = [
+      {
+        id: "another-request", client_id: "another-client",
+        role: "user", content: "Sent while the socket was opening",
+        timestamp: "2026-10-04T20:00:00Z", turn_state: "completed", turn_id: "other",
+      },
+    ];
+    store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
+    expect(store.isStreaming).toBe(true);
+
+    messages.push({
+      id: "recorded-request", client_id: clientId,
+      role: "user", content: "Input after canonicalisation",
+      timestamp: "2026-10-04T20:00:01Z", turn_state: "completed", turn_id: "recorded",
+    });
     store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
     expect(store.isStreaming).toBe(false);
   });
@@ -1493,25 +1505,30 @@ describe("startTurn clears activeToolCalls", () => {
 // creates one first, then dispatches through the wrapped store.
 
 describe("withConversationAutoCreate", () => {
-  function createWrappedStore(hasActive: () => boolean) {
+  function createWrappedStore(activeId: string | null = null) {
     const conversation = createMockConversationStore();
     const connection = createMockConnectionStore();
     const base = createStreamingStore({
-      conversationStore: conversation,
+      conversationStore: {
+        ...conversation,
+        get activeConversation() {
+          return activeId === null ? null : { ...conversation.activeConversation, id: activeId };
+        },
+      },
       connectionStore: connection,
     });
 
     // Deferred so tests control exactly when creation settles.
-    let settleCreate!: (id: string | null) => void;
+    let settleCreate!: (result: ConversationCreation) => void;
     const createConversation = vi.fn(
       () =>
-        new Promise<string | null>((resolve) => {
+        new Promise<ConversationCreation>((resolve) => {
           settleCreate = resolve;
         }),
     );
 
     const store = withConversationAutoCreate(base, {
-      hasActiveConversation: hasActive,
+      activeConversationId: () => activeId,
       createConversation,
     });
 
@@ -1520,16 +1537,17 @@ describe("withConversationAutoCreate", () => {
       base,
       connection,
       createConversation,
-      settleCreate: (id: string | null) => {
-        if (id) conversation.activeConversation.id = id;
-        settleCreate(id);
+      select: (id: string) => { activeId = id; },
+      settleCreate: (result: ConversationCreation) => {
+        if (result.status === "created") activeId = result.id;
+        settleCreate(result);
       },
     };
   }
 
   it("delegates directly when a conversation is active", () => {
     const { store, connection, createConversation } = createWrappedStore(
-      () => true,
+      "test-conversation",
     );
 
     store.startTurn("hello", "model-a");
@@ -1547,7 +1565,7 @@ describe("withConversationAutoCreate", () => {
 
   it("creates a conversation first when none is active, then starts the turn", async () => {
     const { store, base, connection, createConversation, settleCreate } =
-      createWrappedStore(() => false);
+      createWrappedStore();
 
     store.startTurn("first message", "model-a", "researcher", "high");
 
@@ -1555,7 +1573,7 @@ describe("withConversationAutoCreate", () => {
     expect(createConversation).toHaveBeenCalledWith("model-a", "researcher", "high");
     expect(connection.sendMessage).not.toHaveBeenCalled();
 
-    settleCreate("conv-9");
+    settleCreate({ status: "created", id: "conv-9" });
     await vi.waitFor(() =>
       expect(connection.sendMessage).toHaveBeenCalledWith(
         "conv-9",
@@ -1571,9 +1589,7 @@ describe("withConversationAutoCreate", () => {
   });
 
   it("reports streaming during the creation window and ignores a second send", async () => {
-    const { store, createConversation, settleCreate } = createWrappedStore(
-      () => false,
-    );
+    const { store, createConversation, settleCreate } = createWrappedStore();
 
     store.startTurn("first");
     expect(store.isStreaming).toBe(true);
@@ -1583,15 +1599,15 @@ describe("withConversationAutoCreate", () => {
     store.startTurn("second");
     expect(createConversation).toHaveBeenCalledTimes(1);
 
-    settleCreate("conv-9");
+    settleCreate({ status: "created", id: "conv-9" });
     await vi.waitFor(() => expect(store.isStreaming).toBe(true));
   });
 
   it("surfaces a failed creation as a turn error carrying the content", async () => {
-    const { store, connection, settleCreate } = createWrappedStore(() => false);
+    const { store, connection, settleCreate } = createWrappedStore();
 
     store.startTurn("precious words");
-    settleCreate(null);
+    settleCreate({ status: "failed" });
 
     await vi.waitFor(() => {
       expect(store.turnError).not.toBeNull();
@@ -1602,6 +1618,17 @@ describe("withConversationAutoCreate", () => {
     expect(store.turnError?.message).toContain("precious words");
     expect(store.isStreaming).toBe(false);
     expect(connection.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("only sends a newly created conversation's prompt while it is still selected", async () => {
+    const { store, base, connection, select, settleCreate } = createWrappedStore();
+    const sending = store.startTurn("first prompt");
+    settleCreate({ status: "created", id: "new-conversation" });
+    select("destination");
+
+    await expect(sending).resolves.toBeNull();
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(base.turnError).toBeNull();
   });
 });
 
@@ -1634,7 +1661,7 @@ describe("interrupted turns", () => {
     if (content) {
       expect(conv.getMessages().find((m) => m.role === "assistant")?.turn_state).toBe("interrupted");
     } else {
-      expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [] }, "test-conversation");
+      expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: null }, "test-conversation");
     }
     expect(store.turnError?.message).toBe(message);
     expect(store.isStreaming).toBe(false);
@@ -1688,6 +1715,7 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
       tool_calls: [],
       client_id: expect.any(String),
       failure_message: "Not connected",
+      thread_id: null,
     }, "test-conversation");
   });
 });
@@ -1699,7 +1727,7 @@ describe("gateway shutdown", () => {
     const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
     store.startTurn("question");
     store.handleServerEvent({ type: "shutdown", reason: "admin shutdown request" });
-    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [] }, "test-conversation");
+    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: null }, "test-conversation");
   });
 
   it("keeps a partial reply as interrupted", () => {

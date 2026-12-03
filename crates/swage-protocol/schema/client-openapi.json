@@ -3678,7 +3678,7 @@
             "type": "array"
           },
           "client_id": {
-            "description": "Identifies the submitted request on the originating client.",
+            "description": "Identifies the originating submission when the client supplied an ID.\nA branch copy retains this value and has its own message ID.",
             "format": "uuid",
             "type": [
               "string",
@@ -7539,13 +7539,6 @@
           {
             "description": "A queued input has become a recorded message. Its queue id and\noriginating client id let the view replace either pending copy.",
             "properties": {
-              "client_id": {
-                "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "message": {
                 "$ref": "#/components/schemas/MessageView"
               },
@@ -7573,13 +7566,6 @@
           {
             "description": "The saved request and its turn state. The view adopts it when the\nturn ends or when inbound hooks rewrite a queued request. Match by\nthe originating client ID if present, or by the saved message ID.",
             "properties": {
-              "client_id": {
-                "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "message": {
                 "$ref": "#/components/schemas/MessageView"
               },

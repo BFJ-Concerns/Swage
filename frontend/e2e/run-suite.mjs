@@ -1,30 +1,44 @@
-import { rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { once } from "node:events";
 import { makeScratchDir } from "./scratch-root.mjs";
 
 const playwrightCli = resolve("node_modules/@playwright/test/cli.js");
 const invocationDir = await makeScratchDir("swage-browser-e2e-");
-// Hold both listeners until allocation finishes so the ports are distinct.
-const listeners = [createServer(), createServer()];
-await Promise.all(listeners.map((server) => new Promise((done, reject) => {
-  server.once("error", reject);
-  server.listen(0, "127.0.0.1", done);
-})));
-const [gatewayPort, providerPort] = listeners.map((server) => server.address().port);
-await Promise.all(listeners.map((server) => new Promise((done) => server.close(done))));
-const child = spawn(process.execPath, [playwrightCli, "test", ...process.argv.slice(2)], {
-  stdio: "inherit",
-  env: {
-    ...process.env,
-    SWAGE_E2E_INVOCATION_DIR: invocationDir,
-    SWAGE_E2E_RESULTS_DIR: join(invocationDir, "playwright-results"),
-    SWAGE_E2E_GATEWAY_PORT: process.env.SWAGE_E2E_GATEWAY_PORT ?? String(gatewayPort),
-    SWAGE_E2E_PROVIDER_PORT: process.env.SWAGE_E2E_PROVIDER_PORT ?? String(providerPort),
-  },
-});
+let resultsRoot;
+let retainResults = false;
 
-const code = await new Promise((resolveExit) => child.once("exit", resolveExit));
-await rm(invocationDir, { recursive: true, force: true });
-process.exit(code ?? 1);
+try {
+  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  const resultsParent = resolve(stateHome, "swage", "test-results");
+  await mkdir(resultsParent, { recursive: true, mode: 0o700 });
+  resultsRoot = await mkdtemp(join(resultsParent, "browser-e2e-"));
+  // Use the retained path from the start so Playwright's trace links stay valid.
+  const resultsDir = join(resultsRoot, "playwright-results");
+  const child = spawn(process.execPath, [playwrightCli, "test", ...process.argv.slice(2)], {
+    stdio: "inherit",
+    env: {
+      ...process.env,
+      SWAGE_E2E_INVOCATION_DIR: invocationDir,
+      SWAGE_E2E_RESULTS_DIR: resultsDir,
+    },
+  });
+  const [exitCode] = await once(child, "close");
+  process.exitCode = exitCode ?? 1;
+  if (process.exitCode !== 0) {
+    const entries = await readdir(resultsDir).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    retainResults = entries.length > 0;
+    if (retainResults) console.error(`Browser test failure results retained in ${resultsDir}`);
+  }
+} finally {
+  try {
+    await rm(invocationDir, { recursive: true, force: true });
+  } finally {
+    if (resultsRoot && !retainResults) await rm(resultsRoot, { recursive: true, force: true });
+  }
+}

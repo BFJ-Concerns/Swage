@@ -1611,18 +1611,38 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let running =
         tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
-    let turn_id = loop {
-        match event_rx.recv().await.expect("the turn reports progress") {
-            AgentEvent::TurnStarted { turn_id } => break turn_id,
-            _ => continue,
+    let turn_id = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let turn_id = loop {
+            if let AgentEvent::TurnStarted { turn_id } =
+                event_rx.recv().await.expect("the turn reports progress")
+            {
+                break turn_id;
+            }
+        };
+        while !matches!(
+            event_rx.recv().await.expect("the provider streams a reply"),
+            AgentEvent::Token { .. }
+        ) {}
+
+        // The token precedes the usage chunk. Wait for the turn to save it
+        // while the provider is still streaming.
+        loop {
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            if (turn.input_tokens, turn.output_tokens) == (Some(200), Some(20)) {
+                break turn_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-    };
-    while !matches!(event_rx.recv().await, Some(AgentEvent::Token { .. })) {}
-    // The usage chunk follows the token; give the turn a moment to take it.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    })
+    .await
+    .expect("the running turn saves the provider's usage");
     cancel.cancel();
 
-    let error = running.await.unwrap().expect_err("Stop ends the turn");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("the stopped turn settles")
+        .unwrap()
+        .expect_err("Stop ends the turn");
     assert!(matches!(error, AgentError::Cancelled), "{error:?}");
     let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
     assert_eq!(turn.state, TurnState::Cancelled);

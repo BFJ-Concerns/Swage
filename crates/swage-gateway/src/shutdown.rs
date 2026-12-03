@@ -1538,6 +1538,7 @@ mod tests {
                     // a schedule's or workflow's turn into a person's turn.
                     storage
                         .append_message(swage_storage::model::AppendMessage {
+                            client_id: None,
                             thread_id: thread.id,
                             turn_id: Some(parent.id),
                             role: Role::User,
@@ -1686,6 +1687,7 @@ mod tests {
         .await;
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id: child.thread_id,
                 turn_id: Some(child.id),
                 role: Role::User,

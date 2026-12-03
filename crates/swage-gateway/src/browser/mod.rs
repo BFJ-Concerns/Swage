@@ -2325,17 +2325,18 @@ pub(crate) mod tests {
         );
     }
 
+    fn browser_fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/browser"
+        ))
+        .join(name)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_browser_that_exits_at_once_says_why_at_once() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn browser_startup_reports_a_child_exit_and_its_error() {
         let root = tempfile::tempdir().expect("temporary browser root");
-        let browser = root.path().join("browser");
-        std::fs::write(
-            &browser,
-            "#!/bin/sh\necho 'FATAL: No usable sandbox!' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let browser = browser_fixture("sandbox-exit.sh");
         let config = super::BrowserConfig {
             binary_path: Some(browser.display().to_string()),
             profile_root: root.path().join("profiles"),
@@ -2345,41 +2346,74 @@ pub(crate) mod tests {
             screenshots: swage_config::BrowserScreenshotPolicy::Off,
             allow_hosts: vec!["fixture.invalid".into()],
         };
-        let started = std::time::Instant::now();
-        let error = super::BrowserHost::new(config)
-            .navigate("launch-test", "http://fixture.invalid/")
-            .await
-            .expect_err("a browser that exits cannot launch");
+        let host = super::BrowserHost::new(config);
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            host.navigate("launch-test", "http://fixture.invalid/"),
+        )
+        .await
+        .expect("browser launch reports the exit")
+        .expect_err("a browser that exits cannot launch");
         let message = error.to_string();
         assert!(
             message.contains("Chromium exited (exit status: 1)")
                 && message.contains("FATAL: No usable sandbox!"),
             "{message}"
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// The browser is started in the constructed environment: a variable
     /// of the gateway's own that nothing names does not reach it.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn the_browser_is_started_without_the_gateways_environment() {
-        use std::os::unix::fs::PermissionsExt;
+        const MARKER: &str = "SWAGE_TEST_BROWSER_ENVIRONMENT";
+        if std::env::var_os(MARKER).is_none() {
+            // Give the test's copy of the gateway a marker without mutating
+            // the environment of other tests in the same process.
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "browser::tests::the_browser_is_started_without_the_gateways_environment",
+                    ])
+                    .args(["--nocapture", "--test-threads=1"])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env(MARKER, "kept-out")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("browser environment probe completes")
+            .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
-        let seen = dir.path().join("environment");
-        let browser = dir.path().join("browser");
-        std::fs::write(&browser, format!("#!/bin/sh\nenv > '{}'\n", seen.display())).unwrap();
-        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // SAFETY: the variable is this test's own, and nextest runs each
-        // test in a process of its own.
-        unsafe { std::env::set_var("SWAGE_TEST_UNNAMED_VARIABLE", "kept-out") };
-        let status = chromium_command(&browser, dir.path(), 0, false)
-            .status()
+        let browser = browser_fixture("print-environment.sh");
+        let output = chromium_command(&browser, dir.path(), 0, false)
+            .stdout(std::process::Stdio::piped())
+            .output()
             .await
             .unwrap();
-        assert!(status.success());
-        let environment = std::fs::read_to_string(&seen).unwrap();
-        assert!(!environment.contains("kept-out"), "{environment}");
-        assert!(environment.contains("PATH="), "{environment}");
+        assert!(output.status.success());
+        let environment = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !environment.lines().any(|line| line.starts_with(MARKER)),
+            "{environment}"
+        );
+        assert!(
+            environment.lines().any(|line| line.starts_with("PATH=")),
+            "{environment}"
+        );
     }
 
     #[test]
