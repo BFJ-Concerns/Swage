@@ -496,6 +496,7 @@ impl Installation {
             ids,
             open_network,
             codex,
+            isolated: false,
         })
     }
 }

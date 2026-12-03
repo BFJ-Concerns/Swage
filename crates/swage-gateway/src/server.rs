@@ -28,6 +28,32 @@ use crate::{
 ///    making a single request's log trail greppable by ID.
 /// 2. Returned as an `X-Request-Id` response header so clients can correlate
 ///    their requests with server-side log entries.
+async fn reserved_origin_only(
+    axum::extract::State(origin): axum::extract::State<String>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let authority = origin
+        .strip_prefix("http://")
+        .expect("reserved HTTP origin");
+    let headers = request.headers();
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let valid_host = hosts.next().is_some_and(|host| host == authority) && hosts.next().is_none();
+    let valid_uri = request
+        .uri()
+        .authority()
+        .is_none_or(|host| host.as_str() == authority);
+    let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+    let valid_origin =
+        origins.next().is_none_or(|value| value == &origin) && origins.next().is_none();
+    if !valid_host || !valid_uri || !valid_origin {
+        return axum::response::IntoResponse::into_response(
+            axum::http::StatusCode::MISDIRECTED_REQUEST,
+        );
+    }
+    next.run(request).await
+}
+
 async fn request_id_middleware(request: Request<Body>, next: Next) -> Response {
     let request_id = Uuid::new_v4();
     let id_str = request_id.to_string();
@@ -144,6 +170,7 @@ async fn registered_value_masking_middleware(
 /// - `*` - embedded frontend SPA (with fallback)
 pub fn build_router(state: AppState) -> Router {
     let operator = state.access_gate.operator_verifier();
+    let reserved_origin = state.access_gate.reserved_origin.clone();
     let router = Router::new()
         // Topic CRUD
         .route(
@@ -721,6 +748,10 @@ pub fn build_router(state: AppState) -> Router {
             registered_value_masking_middleware,
         ))
         .with_state(state);
+    let router = match reserved_origin {
+        Some(origin) => router.layer(middleware::from_fn_with_state(origin, reserved_origin_only)),
+        None => router,
+    };
     if let Some(operator) = operator {
         router.layer(axum::Extension(operator))
     } else {

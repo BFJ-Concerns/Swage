@@ -70,3 +70,21 @@ pub(crate) fn save(path: &Path, address: &str, token: &str) -> io::Result<()> {
     }
     result
 }
+
+/// Isolated keepers reserve an unpredictable localhost name and an IPv4
+/// listener. Native clients preserve the name in HTTP while dialling loopback.
+pub fn isolated_endpoint(address: &str) -> Option<(String, std::net::SocketAddr)> {
+    let url = reqwest::Url::parse(address).ok()?;
+    let hostname = url.host_str()?;
+    let label = hostname.strip_suffix(".localhost")?;
+    if url.scheme() != "http"
+        || label.len() != 32
+        || !label.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((
+        hostname.to_owned(),
+        (std::net::Ipv4Addr::LOCALHOST, url.port_or_known_default()?).into(),
+    ))
+}

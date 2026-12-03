@@ -194,16 +194,24 @@ impl<Network> RegisteredView<Network> {
         }
         let plan = plan_direct(&direct, &exports.registered)?;
         let runtime_paths = runtime_entries(runtime)?;
-        let managed_paths = mediated
-            .keys()
-            .map(|index| worker_relative(&exports.managed[*index].visible));
-        for path in plan
-            .iter()
-            .map(|(_, path, _)| Ok(path.as_path()))
-            .chain(managed_paths)
-        {
-            let path = path?;
-            validate_mount_destination(path)?;
+        let direct_paths = plan.iter().map(|(_, path, _)| Ok((path.as_path(), false)));
+        let managed_paths = mediated.keys().map(|index| {
+            worker_relative(&exports.managed[*index].visible).map(|path| (path, true))
+        });
+        for path in direct_paths.chain(managed_paths) {
+            let (path, managed) = path?;
+            if managed && (path.starts_with("tmp") || path.starts_with("run")) {
+                // A managed mount can occupy a protected child of the
+                // runtime directory. It cannot replace worker control paths.
+                if matches!(path.to_str(), Some("tmp" | "run"))
+                    || path.starts_with("run/swage")
+                    || path.starts_with("run/swage-launch")
+                {
+                    return Err(refused("a managed export overlaps worker control paths"));
+                }
+            } else {
+                validate_mount_destination(path)?;
+            }
             if runtime_paths.iter().any(|entry| {
                 path.components()
                     .next()

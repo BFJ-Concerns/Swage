@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use swage_protocol::sandbox::placement::{PlacementWorker, ProcessExit};
@@ -16,8 +18,14 @@ use tokio::net::UnixListener;
 
 use super::{PreparedPlacement, ToolPlacement, pidfd};
 
+#[derive(Clone)]
+enum WorkerExit {
+    Systemd(String),
+    Isolated(Arc<Mutex<Child>>),
+}
+
 pub(super) struct WorkerProcess {
-    unit: String,
+    exit: WorkerExit,
     pidfd: tokio::io::unix::AsyncFd<OwnedFd>,
 }
 
@@ -49,6 +57,20 @@ impl WorkerProcess {
     }
 
     pub(super) async fn exit_status(&self) -> io::Result<ProcessExit> {
+        let WorkerExit::Systemd(unit) = &self.exit else {
+            let WorkerExit::Isolated(child) = &self.exit else {
+                unreachable!()
+            };
+            let child = Arc::clone(child);
+            return tokio::task::spawn_blocking(move || {
+                let status = child
+                    .lock()
+                    .map_err(|_| io::Error::other("worker reaper is unavailable"))?
+                    .wait()?;
+                process_exit(status)
+            })
+            .await?;
+        };
         // The pidfd can wake before the service manager records waitid's
         // result. Keep the unit loaded until it has observed the same exit.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -59,7 +81,7 @@ impl WorkerProcess {
                         "show",
                         "--property=ExecMainCode,ExecMainStatus",
                         "--",
-                        &self.unit,
+                        unit,
                     ])
                     .kill_on_drop(true)
                     .output()
@@ -170,27 +192,93 @@ fn main_pid(unit: &str) -> io::Result<NonZeroU32> {
         .map_err(io::Error::other)
 }
 
-/// Resources retained through worker shutdown. The view owns the mount and
-/// network cleanup, after the worker and every child have stopped.
+/// Retain the view until the worker and its descendants have exited.
 pub struct ToolUnit<View> {
-    unit: String,
+    owner: WorkerOwner,
     view: Option<View>,
+}
+
+enum WorkerOwner {
+    Systemd(String),
+    Isolated {
+        child: Arc<Mutex<Child>>,
+        lease: Option<ChildStdin>,
+    },
 }
 
 impl<View> Drop for ToolUnit<View> {
     fn drop(&mut self) {
-        let stopped = std::process::Command::new("/usr/bin/systemctl")
-            .args(["--system", "--quiet", "stop", &self.unit])
-            .stdin(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let stopped = match &mut self.owner {
+            WorkerOwner::Systemd(unit) => std::process::Command::new("/usr/bin/systemctl")
+                .args(["--system", "--quiet", "stop", unit])
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success()),
+            WorkerOwner::Isolated { child, lease } => {
+                drop(lease.take());
+                child.lock().is_ok_and(|mut child| child.wait().is_ok())
+            }
+        };
         if !stopped {
-            tracing::error!(unit = %self.unit, "tool unit did not stop; retaining its placement");
+            tracing::error!("tool worker did not stop; retaining its placement");
             if let Some(view) = self.view.take() {
                 std::mem::forget(view);
             }
         }
     }
+}
+
+fn process_exit(status: ExitStatus) -> io::Result<ProcessExit> {
+    if let Some(code) = status.code() {
+        return Ok(ProcessExit::Exited {
+            code: u8::try_from(code).map_err(io::Error::other)?,
+        });
+    }
+    let signal = status
+        .signal()
+        .and_then(|signal| u8::try_from(signal).ok())
+        .and_then(NonZeroU8::new)
+        .ok_or_else(|| io::Error::other("invalid worker exit signal"))?;
+    Ok(ProcessExit::Signalled { signal })
+}
+
+fn start_isolated(
+    directory: &Path,
+    uid: u32,
+    gid: u32,
+) -> io::Result<(WorkerOwner, NonZeroU32, WorkerExit)> {
+    let mut command = std::process::Command::new("/usr/bin/python3");
+    command
+        .args(["-I", "-c", include_str!("isolated_worker.py")])
+        .arg(directory)
+        .arg(uid.to_string())
+        .arg(gid.to_string())
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command.spawn()?;
+    let lease = child.stdin.take();
+    let stdout = child.stdout.take().expect("worker launch writes its PID");
+    let child = Arc::new(Mutex::new(child));
+    let owner = WorkerOwner::Isolated {
+        child: Arc::clone(&child),
+        lease,
+    };
+    let mut pid = String::new();
+    let worker_pid = match BufReader::new(stdout)
+        .read_line(&mut pid)
+        .and_then(|_| pid.trim().parse::<NonZeroU32>().map_err(io::Error::other))
+    {
+        Ok(worker_pid) => worker_pid,
+        Err(error) => {
+            drop(ToolUnit {
+                owner,
+                view: Some(()),
+            });
+            return Err(error);
+        }
+    };
+    Ok((owner, worker_pid, WorkerExit::Isolated(child)))
 }
 
 /// Start the fixed tool IPC unit in the view the supervisor provisioned.
@@ -201,6 +289,7 @@ pub async fn start_tool_unit<View: Send + 'static>(
     tool_gid: u32,
     startup: WorkerStartup,
     view: View,
+    isolated: bool,
 ) -> io::Result<PreparedPlacement<ToolUnit<View>>> {
     // SAFETY: geteuid takes no arguments.
     if unsafe { libc::geteuid() } != 0 || tool_uid == 0 || tool_gid == 0 {
@@ -247,23 +336,36 @@ pub async fn start_tool_unit<View: Send + 'static>(
     // The task owns cleanup until start has settled. Cancellation can drop
     // its result, but cannot send stop before the start job was submitted.
     tokio::task::spawn_blocking(move || {
-        verify_worker_unit(&unit, &placement)?;
-        let resources = ToolUnit {
-            unit,
-            view: Some(view),
+        let (resources, worker_pid, exit) = if isolated {
+            let (owner, worker_pid, exit) = start_isolated(&directory, tool_uid, tool_gid)?;
+            (
+                ToolUnit {
+                    owner,
+                    view: Some(view),
+                },
+                worker_pid,
+                exit,
+            )
+        } else {
+            verify_worker_unit(&unit, &placement)?;
+            let resources = ToolUnit {
+                owner: WorkerOwner::Systemd(unit.clone()),
+                view: Some(view),
+            };
+            let status = std::process::Command::new("/usr/bin/systemctl")
+                .args(["--system", "--quiet", "start", &unit])
+                .stdin(Stdio::null())
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "could not start the tool worker ({status})"
+                )));
+            }
+            let worker_pid = main_pid(&unit)?;
+            (resources, worker_pid, WorkerExit::Systemd(unit))
         };
-        let status = std::process::Command::new("/usr/bin/systemctl")
-            .args(["--system", "--quiet", "start", &resources.unit])
-            .stdin(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "could not start the tool worker ({status})"
-            )));
-        }
-        let worker_pid = main_pid(&resources.unit)?;
         let process = WorkerProcess {
-            unit: resources.unit.clone(),
+            exit,
             pidfd: tokio::io::unix::AsyncFd::new(pidfd(worker_pid.get())?)?,
         };
 

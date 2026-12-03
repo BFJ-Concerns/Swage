@@ -417,7 +417,7 @@ fn run_test_suite() -> Result<()> {
             record_stage_result(
                 &mut failures,
                 "Running Rust tests (nextest)",
-                command(
+                rust_test_command(
                     "cargo",
                     [
                         "nextest",
@@ -433,14 +433,14 @@ fn run_test_suite() -> Result<()> {
             record_stage_result(
                 &mut failures,
                 "Running Rust doctests",
-                command("cargo", ["test", "--workspace", "--doc"]),
+                rust_test_command("cargo", ["test", "--workspace", "--doc"]),
             );
         }
         // Plain `cargo test --workspace` already includes doctests.
         Ok("cargo") | Err(_) => record_stage_result(
             &mut failures,
             "Running Rust tests",
-            command(
+            rust_test_command(
                 "cargo",
                 [
                     "test",
@@ -482,6 +482,12 @@ fn run_test_suite() -> Result<()> {
     .into())
 }
 
+fn rust_test_command<const N: usize>(program: &str, args: [&str; N]) -> Command {
+    let mut command = command(program, args);
+    command.env("SWAGE_TEST_STANDALONE", "1");
+    command
+}
+
 fn record_stage_result(failures: &mut Vec<String>, label: &str, command: Command) {
     if let Err(error) = run_command(label, command) {
         failures.push(error.to_string());
@@ -502,13 +508,8 @@ fn test_lib(mut args: impl Iterator<Item = String>) -> Result<()> {
         .next()
         .ok_or("usage: cargo run -p xtask -- test-lib <package> [filter...]")?;
     let filters: Vec<String> = args.collect();
-    let mut command = Command::new("cargo");
-    command
-        .arg("test")
-        .arg("-p")
-        .arg(&package)
-        .arg("--lib")
-        .args(&filters);
+    let mut command = rust_test_command("cargo", ["test"]);
+    command.arg("-p").arg(&package).arg("--lib").args(&filters);
     run_command(
         &format!("Running {package} library tests{}", filter_label(&filters)),
         command,
@@ -523,9 +524,8 @@ fn test_integration(mut args: impl Iterator<Item = String>) -> Result<()> {
         "usage: cargo run -p xtask -- test-integration <package> <test-target> [filter...]",
     )?;
     let filters: Vec<String> = args.collect();
-    let mut command = Command::new("cargo");
+    let mut command = rust_test_command("cargo", ["test"]);
     command
-        .arg("test")
         .arg("-p")
         .arg(&package)
         .arg("--test")

@@ -5,6 +5,7 @@
 use std::fs::File;
 use std::io;
 use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use tokio::net::UnixListener;
@@ -15,6 +16,7 @@ pub struct FirstRunResources {
     workers: Arc<RegisteredToolWorker>,
     origin: Arc<TcpListener>,
     policy_directory: File,
+    isolated_pairing: Option<(OwnedFd, String)>,
 }
 
 impl FirstRunResources {
@@ -33,7 +35,13 @@ impl FirstRunResources {
             workers: Arc::new(workers),
             origin: Arc::new(origin),
             policy_directory,
+            isolated_pairing: None,
         })
+    }
+
+    pub fn with_isolated_pairing(mut self, guard: OwnedFd, credential: String) -> Self {
+        self.isolated_pairing = Some((guard, credential));
+        self
     }
 
     /// Serve the child the supervisor just spawned. Each generation gets a
@@ -44,8 +52,11 @@ impl FirstRunResources {
         origins: UnixListener,
         placements: UnixListener,
     ) -> io::Result<()> {
-        let gateway = GatewayGeneration::new(child_pid, self.workers.ids.operator_uid)?
+        let mut gateway = GatewayGeneration::new(child_pid, self.workers.ids.operator_uid)?
             .with_policy_directory(self.policy_directory.try_clone()?)?;
+        if let Some((guard, secret)) = &self.isolated_pairing {
+            gateway = gateway.with_isolated_pairing(guard.try_clone()?, secret.clone());
+        }
         Arc::clone(&self.workers)
             .serve_generation(
                 Arc::new(gateway),

@@ -16,12 +16,7 @@ pub(super) async fn select(
     port: Option<u16>,
 ) -> Result<Option<InstalledGateway>, ClientError> {
     if !InstalledGateway::provisioned().map_err(start_error)? {
-        if cfg!(debug_assertions) {
-            return Ok(None);
-        }
-        return Err(start_error(
-            "install the gateway with `just install` before starting it",
-        ));
+        return Ok(None);
     }
     let root = std::env::var_os("SWAGE_HOME");
     InstalledGateway::select(root.as_deref().map(Path::new), host, port)

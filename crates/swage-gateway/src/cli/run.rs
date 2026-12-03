@@ -107,7 +107,33 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             return run_paired(args, client).await;
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(gateway) = super::isolated::select().await?
+        && args.url.as_ref().is_none_or(|url| {
+            swage_client::pairing::origin(url).is_ok_and(|requested| requested == gateway.origin)
+        })
+    {
+        let store = &gateway.slot.pairings;
+        let mut client = match store.client_if_paired(&gateway.origin)? {
+            Some(client) => client,
+            None => gateway.client()?,
+        };
+        if let Some(code) = &args.pairing_code {
+            client.pair_at_installation(code.trim(), store).await?;
+        } else if client.operator_token().is_none() {
+            let code = store.issue_local_code(&gateway.slot.root).await?;
+            client
+                .pair_at_installation(&code.pairing_code, store)
+                .await?;
+        }
+        return run_paired(args, client).await;
+    }
     let url = resolve_gateway_url(args);
+    if swage_client::pairing::isolated_endpoint(&url).is_some() {
+        return Err(ClientError::GatewayNotRunning {
+            reason: "this isolated origin has no live keeper for the selected data root".into(),
+        });
+    }
     let path = swage_client::pairing::token_path();
     use swage_client::pairing::operator::{OperatorPairings, state_home};
 

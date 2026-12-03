@@ -54,6 +54,7 @@ struct SupervisedPlacement {
     listener: tokio::net::TcpListener,
     client: swage_sandbox::launcher::PlacementClient,
     policy_directory: Option<std::fs::File>,
+    isolated_pairing: Option<(String, String, std::os::fd::OwnedFd)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -83,18 +84,32 @@ async fn supervised_placement(addr: SocketAddr) -> std::io::Result<Option<Superv
     tokio::time::timeout(std::time::Duration::from_secs(5), placement.verify())
         .await
         .map_err(std::io::Error::other)??;
-    let (listener, policy_directory) =
+    let (listener, policy_directory, isolated_pairing) =
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let supervisor = UnixStream::connect(&origin_socket).await?;
+            let mut supervisor = UnixStream::connect(&origin_socket).await?;
             let origin = PairedOrigin::receive_from_supervisor(&supervisor, addr).await?;
             let policy_directory = if std::env::var_os(POLICY_DIRECTORY_ENV).is_some() {
                 Some(PairedOrigin::receive_policy_directory(&supervisor).await?)
             } else {
                 None
             };
+            let isolated = if let Ok(origin) = std::env::var("SWAGE_ISOLATED_ORIGIN") {
+                if !swage_client::pairing::isolated_endpoint(&origin)
+                    .is_some_and(|(_, socket)| socket == addr)
+                    || policy_directory.is_none()
+                {
+                    return Err(std::io::Error::other("invalid isolated origin handoff"));
+                }
+                let (guard, credential) =
+                    PairedOrigin::receive_isolated_pairing(&mut supervisor).await?;
+                Some((origin, credential, guard))
+            } else {
+                None
+            };
             Ok::<_, std::io::Error>((
                 tokio::net::TcpListener::from_std(origin.into_listener())?,
                 policy_directory,
+                isolated,
             ))
         })
         .await
@@ -103,6 +118,7 @@ async fn supervised_placement(addr: SocketAddr) -> std::io::Result<Option<Superv
         listener,
         client: placement,
         policy_directory,
+        isolated_pairing,
     }))
 }
 
@@ -145,6 +161,8 @@ async fn open_supervised_listener(
 
     tokio::net::TcpListener::from_std(origin.into_listener())
 }
+#[cfg(target_os = "linux")]
+pub mod isolated_launch;
 #[cfg(target_os = "linux")]
 pub(crate) mod isolated_origin;
 
@@ -190,14 +208,15 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             std::process::exit(1);
         });
     #[cfg(target_os = "linux")]
-    let (reserved_listener, placement_client, policy_directory) =
+    let (reserved_listener, placement_client, policy_directory, isolated_pairing) =
         match supervised_placement(addr).await {
             Ok(Some(placement)) => (
                 Some(placement.listener),
                 Some(placement.client),
                 placement.policy_directory,
+                placement.isolated_pairing,
             ),
-            Ok(None) => (None, None, None),
+            Ok(None) => (None, None, None, None),
             Err(error) => {
                 eprintln!("Could not start the supervised gateway: {error}");
                 std::process::exit(1);
@@ -357,6 +376,14 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         (Some(bootstrap), gate)
     } else {
         (None, access_gate)
+    };
+    #[cfg(target_os = "linux")]
+    let (access_gate, _isolated_guard) = match isolated_pairing {
+        Some((origin, credential, guard)) => (
+            access_gate.with_isolated_origin(origin, credential),
+            Some(guard),
+        ),
+        None => (access_gate, None),
     };
     state.access_gate = Arc::new(access_gate);
     // Whether this machine can run the sandbox, found once, before any turn
@@ -674,7 +701,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             Ipv6Addr::LOCALHOST.into()
         });
     }
-    let metadata = RuntimeMetadata::new(std::process::id(), format!("http://{connect_addr}"));
+    let address = state
+        .access_gate
+        .reserved_origin
+        .clone()
+        .unwrap_or_else(|| format!("http://{connect_addr}"));
+    let metadata = RuntimeMetadata::new(std::process::id(), address);
     if let Err(e) = metadata.save() {
         warn!("Failed to write runtime metadata: {e} — CLI discovery will not work");
     }

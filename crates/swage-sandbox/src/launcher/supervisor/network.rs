@@ -1,13 +1,14 @@
 //! Network namespaces owned by tool placements.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
+use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::{thread, time::Duration};
 
 /// A point-to-point subnet reserved by the installation for one tool.
 /// A missing address family has no route from the view.
@@ -24,6 +25,7 @@ pub struct OpenToolNetwork {
     uplink: String,
     excluded: Vec<IpAddr>,
     available: Mutex<Vec<ToolSubnets>>,
+    isolated: bool,
 }
 
 impl OpenToolNetwork {
@@ -67,10 +69,32 @@ impl OpenToolNetwork {
             uplink,
             excluded,
             available: Mutex::new(subnets),
+            isolated: false,
         })
     }
 
-    pub(super) fn place(self: &Arc<Self>, namespace: &File) -> io::Result<OpenNetworkLease> {
+    /// Register and verify a user-mode uplink before opening operator pairing.
+    pub fn isolated(excluded: Vec<IpAddr>) -> io::Result<Arc<Self>> {
+        let network = Arc::new(Self {
+            uplink: String::new(),
+            excluded,
+            available: Mutex::new(Vec::new()),
+            isolated: true,
+        });
+        network.place(&private_loopback()?)?;
+        Ok(network)
+    }
+
+    pub(super) fn place(self: &Arc<Self>, namespace: &File) -> io::Result<PlacementNetwork> {
+        if self.isolated {
+            return IsolatedUplink::start(namespace, &self.excluded)
+                .map(|uplink| PlacementNetwork::Isolated { _uplink: uplink });
+        }
+        self.place_routed(namespace)
+            .map(|lease| PlacementNetwork::Routed { _lease: lease })
+    }
+
+    fn place_routed(self: &Arc<Self>, namespace: &File) -> io::Result<OpenNetworkLease> {
         let pinned = namespace.try_clone()?;
         let subnets = self
             .available
@@ -136,6 +160,85 @@ impl OpenToolNetwork {
             namespace_ip(&ns, &["-6", "route", "add", "default", "via", &gateway])?;
         }
         Ok(lease)
+    }
+}
+
+pub(super) enum PlacementNetwork {
+    Routed { _lease: OpenNetworkLease },
+    Isolated { _uplink: IsolatedUplink },
+}
+
+pub(super) struct IsolatedUplink {
+    child: Child,
+    _lifetime: UnixStream,
+}
+
+impl IsolatedUplink {
+    fn start(namespace: &File, excluded: &[IpAddr]) -> io::Result<Self> {
+        let target = format!("/proc/{}/fd/{}", std::process::id(), namespace.as_raw_fd());
+        let mut rules = String::from(
+            "table inet swage_egress { chain output { type filter hook output priority filter; policy accept; ",
+        );
+        for address in excluded.iter().filter(|address| !address.is_loopback()) {
+            use std::fmt::Write as _;
+            let family = if address.is_ipv4() { "ip" } else { "ip6" };
+            write!(rules, "{family} daddr {address} drop; ").expect("writing to a string");
+        }
+        rules.push_str("}\n}");
+        let mut filter = Command::new("/usr/bin/nsenter");
+        filter
+            .arg(format!("--net={target}"))
+            .arg("--")
+            .arg(network_program("nft"))
+            .arg(rules);
+        run(&mut filter)?;
+
+        let (mut receiver, ready) = UnixStream::pair()?;
+        receiver.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let (lifetime, exit) = UnixStream::pair()?;
+        let ready_fd = ready.as_raw_fd();
+        let exit_fd = exit.as_raw_fd();
+        let mut command = Command::new("/usr/bin/slirp4netns");
+        command
+            .args([
+                "--configure",
+                "--disable-host-loopback",
+                "--enable-seccomp",
+                "--enable-sandbox",
+                "--netns-type=path",
+            ])
+            .arg(format!("--ready-fd={ready_fd}"))
+            .arg(format!("--exit-fd={exit_fd}"))
+            .args([&target, "tap0"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        // SAFETY: only async-signal-safe descriptor and process operations run
+        // in the forked child before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(ready_fd, libc::F_SETFD, 0) == -1
+                    || libc::fcntl(exit_fd, libc::F_SETFD, 0) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let lease = Self {
+            child: command.spawn()?,
+            _lifetime: lifetime,
+        };
+        drop((ready, exit));
+        receiver.read_exact(&mut [0])?;
+        Ok(lease)
+    }
+}
+
+impl Drop for IsolatedUplink {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -399,7 +502,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let lease = root.place(&tool).unwrap();
+        let lease = root.place_routed(&tool).unwrap();
         assert!(install_rules(&lease).is_err());
         let tool_path = fd_path(&tool);
         let ping = |address| {
@@ -413,7 +516,7 @@ mod tests {
         assert!(ping("2001:db8::3").is_err());
         assert!(ping("192.0.2.1").is_err());
         assert!(ping("fd42::1").is_err());
-        assert!(root.place(&tool).is_err());
+        assert!(root.place_routed(&tool).is_err());
 
         let interface = lease.name.clone();
         drop(lease);

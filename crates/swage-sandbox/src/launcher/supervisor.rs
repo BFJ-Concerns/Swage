@@ -26,7 +26,7 @@ mod view;
 mod worker;
 
 pub use codex::CodexPlacement;
-use network::OpenNetworkLease;
+use network::PlacementNetwork;
 pub use network::{OpenToolNetwork, ToolSubnets};
 pub use view::{ManagedExport, PlacementExports, RegisteredExport, RegisteredView, WorkerIdMap};
 use worker::WorkerProcess;
@@ -41,6 +41,7 @@ pub struct RegisteredToolWorker {
     pub ids: WorkerIdMap,
     pub open_network: Option<Arc<OpenToolNetwork>>,
     pub codex: Option<Arc<CodexPlacement>>,
+    pub isolated: bool,
 }
 
 impl RegisteredToolWorker {
@@ -59,13 +60,13 @@ impl RegisteredToolWorker {
             tokio::select! {
                 status = exit.readable() => break status.map(|_| ()),
                 peer = origins.accept() => {
-                    let (peer, _) = match peer {
+                    let (mut peer, _) = match peer {
                         Ok(peer) => peer,
                         Err(error) => break Err(error),
                     };
                     let gateway = Arc::clone(&gateway);
                     let origin = Arc::clone(&origin);
-                    calls.spawn(async move { gateway.offer_origin(&peer, &origin).await });
+                    calls.spawn(async move { gateway.offer_origin(&mut peer, &origin).await });
                 }
                 peer = placements.accept() => {
                     let (peer, _) = match peer {
@@ -123,6 +124,7 @@ impl RegisteredToolWorker {
         } else {
             self.ids
         };
+        let isolated = self.isolated;
         let tool_uid = ids.tool_uid;
         let tool_gid = ids.tool_gid;
         let (placement, view, startup, codex_relay) = tokio::task::spawn_blocking(move || {
@@ -176,14 +178,15 @@ impl RegisteredToolWorker {
             Ok::<_, io::Error>((placement, resources, startup, codex_relay))
         })
         .await??;
-        let mut prepared = start_tool_unit(placement, tool_uid, tool_gid, startup, view).await?;
+        let mut prepared =
+            start_tool_unit(placement, tool_uid, tool_gid, startup, view, isolated).await?;
         prepared.codex_relay = codex_relay;
         Ok(prepared)
     }
 }
 
 struct PlacementView {
-    _view: RegisteredView<Option<OpenNetworkLease>>,
+    _view: RegisteredView<Option<PlacementNetwork>>,
     _registration: Option<codex::CodexRegistration>,
     _codex: Option<Arc<CodexPlacement>>,
 }
@@ -195,6 +198,7 @@ pub struct GatewayGeneration {
     uid: u32,
     process: OwnedFd,
     policy_directory: Option<std::fs::File>,
+    isolated_pairing: Option<(OwnedFd, String)>,
 }
 
 impl GatewayGeneration {
@@ -205,6 +209,7 @@ impl GatewayGeneration {
             uid,
             process,
             policy_directory: None,
+            isolated_pairing: None,
         })
     }
 
@@ -219,6 +224,11 @@ impl GatewayGeneration {
         }
         self.policy_directory = Some(directory);
         Ok(self)
+    }
+
+    pub fn with_isolated_pairing(mut self, ipv6_guard: OwnedFd, credential: String) -> Self {
+        self.isolated_pairing = Some((ipv6_guard, credential));
+        self
     }
 
     fn verify(&self, socket: &UnixStream) -> io::Result<()> {
@@ -246,11 +256,19 @@ impl GatewayGeneration {
     }
 
     /// Pass a duplicate of the reserved origin to the serving generation.
-    pub async fn offer_origin(&self, socket: &UnixStream, origin: &TcpListener) -> io::Result<()> {
+    pub async fn offer_origin(
+        &self,
+        socket: &mut UnixStream,
+        origin: &TcpListener,
+    ) -> io::Result<()> {
         self.verify(socket)?;
         descriptor::send(socket, origin).await?;
         if let Some(directory) = &self.policy_directory {
             descriptor::send_policy_directory(socket, directory).await?;
+        }
+        if let Some((guard, credential)) = &self.isolated_pairing {
+            descriptor::send(socket, guard).await?;
+            socket.write_all(credential.as_bytes()).await?;
         }
         Ok(())
     }

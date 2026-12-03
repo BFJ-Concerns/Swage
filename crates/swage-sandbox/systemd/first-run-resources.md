@@ -43,9 +43,11 @@ the protected registration, data, policy and reservation.
 
 ## Worked isolated source start
 
-On a Linux host with no Swage installation, use a source build made before
-granting a worker access to the checkout. This example uses a throwaway login
-runtime directory, an empty data root and a separate private state home.
+On a Linux host without a system installation, build with the frontend embedded.
+The host needs Python 3.12 or newer, FUSE, OverlayFS in a user namespace,
+iproute2, nftables, slirp4netns and the `newuidmap` and `newgidmap` helpers.
+The operator's login needs delegated subordinate UIDs and GIDs. The source
+data root needs a filesystem that can back a rootless overlay.
 
 ```sh
 set -eu
@@ -53,51 +55,38 @@ umask 077
 just build-dev-embedded
 trial=$(mktemp -d "${XDG_RUNTIME_DIR:?}/sw.XXXXXX")
 export SWAGE_HOME="$trial/data" XDG_STATE_HOME="$trial/state"
-mkdir "$SWAGE_HOME" "$XDG_STATE_HOME"
-install -m 0500 target/debug/swage "$trial/swage"
-"$trial/swage" gateway start --host 127.0.0.1 --port 0
-"$trial/swage" gateway pair
+target/debug/swage gateway start --port 0
+target/debug/swage gateway pair
 ```
 
-Open the printed loopback address in a fresh operator browser profile for
-this run and redeem the code there. The launcher prepares these resources
-without writing system units or creating a host account.
+Open the printed `http://<reservation>.localhost:<port>` address and enter
+the pairing code. The keeper reserves both loopbacks and remembers its
+own credential across gateway restarts. Use the same browser profile after
+a keeper replacement and open the newly printed address to pair again.
 
-- **Identity.** Use a private Linux user namespace with mappings installed by
-  `newuidmap` and `newgidmap`. For example, for login 1000:1000 and a
-  delegated range beginning at 200000 for both IDs, map namespace 1000 to
-  host 1000 for the gateway, 0 to 200000 for the supervisor and 62001 to
-  200001 for tools. Allocate the subordinate identities exclusively while
-  in use. The gateway authenticates its supervisor as root in this namespace.
-  The supervisor starts workers from the staged runtime in private mount,
-  PID, IPC and network namespaces and reaps the entire placement on lease
-  loss. Empty capability and supplementary group sets and no-new-privileges
-  apply to relaxed workers too. The host needs user namespaces, delegated
-  IDs and the mapping helpers.
-- **Runtime and storage.** Stage the private Swage executable and the same
-  trusted distribution runtime in a supervisor-owned tree. The worker sees
-  its read-only runtime, private home and temporary space, and projected
-  grants. Build the runtime from protected inputs before exposing the first
-  writable grant. Restart from the staged executable. In the gateway's
-  mount namespace present a managed export at
-  `$trial/data` backed by a fresh private filesystem. The state slot under
-  `$trial/state/swage/operator`, bootstrap socket, CLI and operator browser
-  profile are outside every export. Keep the driven browser profile separate.
-- **Network.** Give the supervisor's private router namespace a rootless
-  uplink (for example, a `slirp4netns` TAP with host loopback access
-  disabled). The gateway keeps its host-side network for local providers.
-  Allocate a worker subnet on that router, route and translate
-  outbound traffic and supply the TAP's DNS relay. Apply placement filters
-  before enabling the link, excluding host and forwarded control addresses
-  on every routed family. Each worker has its own loopback.
-- **Origin.** An operator-side keeper binds `127.0.0.1:0` on the host,
-  records the assigned address in the private slot and supplies the open
-  listener to the namespace supervisor. Both start modes attach to this
-  keeper for the selected root. It retains the reservation while the CLI or
-  browser pairing can be used. On disposal, stop the workers and gateway,
-  retire the credentials and discard the run's browser profile before
-  releasing the origin. Loss of the reservation ends that pairing lifetime.
-  A new keeper uses a fresh origin, credentials and profile.
+- **Identity.** The keeper reserves subordinate UID and GID pairs for its
+  namespace supervisor and tool workers. The gateway keeps the login's
+  identity and verifies its supervisor as root inside that namespace. Each
+  worker enters the projected mount view and its own PID, IPC and network
+  namespaces. The worker drops supplementary groups and capabilities and
+  sets no-new-privileges before exec.
+- **Runtime and storage.** The keeper stages the executable and distribution
+  runtime outside the data root. The supervisor overlays the data volume in
+  its mount namespace and presents mediated grants into each worker view.
+  The underlying data survives a restart. Pairing, policy, control sockets
+  and browser profiles stay outside every export. Use a
+  [custom managed export](first-run.md#custom-exports-and-network) for a
+  project outside the source data root.
+- **Network.** The gateway keeps host networking for local providers. For
+  Open workers, the supervisor configures a private slirp4netns uplink with
+  host loopback disabled and filters access to host interface addresses. The
+  worker connects only through its private network. Restricted and proxy
+  policies keep their existing placement semantics.
+- **Lifecycle.** Foreground and detached starts attach to the same keeper.
+  `gateway restart` replaces the gateway while keeping its origin. A normal
+  `gateway stop` leaves that reservation alive. `gateway stop --force`
+  retires the source keeper and its pairing. A later start owns a fresh
+  hostname and proof, including when the port is reused.
 
 Both paths project only the session's effective grants. A whole-data-root
 grant includes ordinary data and the database. A sandbox relaxation changes

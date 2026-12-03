@@ -105,6 +105,36 @@ fn build_sandbox_agent_tools(
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    #[cfg(target_os = "linux")]
+    if let Some(entry) = args.get(1).and_then(|arg| arg.to_str()) {
+        let result = match entry {
+            "--source-keeper" => Some(
+                match args
+                    .get(2)
+                    .and_then(|port| port.to_str())
+                    .and_then(|port| port.parse().ok())
+                {
+                    Some(port) => swage_gateway::startup::isolated_launch::keeper(port).await,
+                    None => Err(std::io::Error::other("missing source keeper port")),
+                },
+            ),
+            "--source-supervisor" => {
+                let arguments = args[2..]
+                    .iter()
+                    .map(|argument| argument.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                Some(swage_gateway::startup::isolated_launch::supervisor(&arguments).await)
+            }
+            _ => None,
+        };
+        if let Some(result) = result {
+            if let Err(error) = result {
+                eprintln!("Isolated launch failed: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if args
         .get(1)
         .is_some_and(|arg| arg == swage_sandbox::SANDBOX_EXEC_FLAG)

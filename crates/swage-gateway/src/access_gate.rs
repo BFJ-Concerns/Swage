@@ -81,6 +81,7 @@ pub struct AccessGate {
     token: Option<String>,
     operator_credential: Option<String>,
     operator_directory: Option<PathBuf>,
+    pub(crate) reserved_origin: Option<String>,
     pairing: Mutex<PairingCodes>,
 }
 
@@ -101,6 +102,7 @@ impl AccessGate {
             token: None,
             operator_credential: None,
             operator_directory: None,
+            reserved_origin: None,
             pairing: Mutex::default(),
         }
     }
@@ -116,6 +118,7 @@ impl AccessGate {
             token: Some(token),
             operator_credential: None,
             operator_directory: None,
+            reserved_origin: None,
             pairing: Mutex::default(),
         })
     }
@@ -130,6 +133,12 @@ impl AccessGate {
     ) -> Self {
         self.operator_credential = Some(operator::paired_credential(bootstrap));
         self.operator_directory = Some(store.directory().to_owned());
+        self
+    }
+
+    pub(crate) fn with_isolated_origin(mut self, origin: String, credential: String) -> Self {
+        self.operator_credential = Some(credential);
+        self.reserved_origin = Some(origin);
         self
     }
 
@@ -151,6 +160,7 @@ impl AccessGate {
             token: Some(token.to_owned()),
             operator_credential: None,
             operator_directory: None,
+            reserved_origin: None,
             pairing: Mutex::default(),
         }
     }

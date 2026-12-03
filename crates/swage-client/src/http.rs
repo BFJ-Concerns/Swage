@@ -152,7 +152,13 @@ impl GatewayClient {
         let builder = reqwest::Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none());
-        let builder = if direct { builder.no_proxy() } else { builder };
+        let builder = if let Some((hostname, socket)) = crate::pairing::isolated_endpoint(address) {
+            builder.no_proxy().resolve(&hostname, socket)
+        } else if direct {
+            builder.no_proxy()
+        } else {
+            builder
+        };
         let client = builder
             .build()
             .map_err(|source| ClientError::ConnectionFailed {

@@ -10,6 +10,8 @@ pub mod device;
 pub mod install;
 #[cfg(target_os = "linux")]
 mod installed;
+#[cfg(target_os = "linux")]
+mod isolated;
 pub mod pair;
 pub mod recovery;
 pub mod restart;

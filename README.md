@@ -86,7 +86,7 @@ covers custom data locations, project exports and LAN binds.
 
 The installer builds the embedded interface as your user and uses sudo to publish the system service and reserve its listener. Open the address printed by `gateway start` (normally `http://127.0.0.1:3000`), then open **Settings → Providers**. If the browser asks to pair, run `"$HOME/.local/bin/swage" gateway pair` on the gateway's machine and enter the one-time code. This gives the browser the operator proof needed to change security controls, attach workspaces and answer approval questions.
 
-For source build and test commands, see [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands). The V8 fetch verifies its archive against `v8-archive.toml`. [Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source) covers other targets.
+To run from source without the system installation, follow the [isolated source start](crates/swage-sandbox/systemd/first-run-resources.md#worked-isolated-source-start). For source build and test commands, see [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands). The V8 fetch verifies its archive against `v8-archive.toml`. [Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source) covers other targets.
 
 1. Choose **Add provider** and the kind for your endpoint. For GPT-family
    models over the Responses API, choose **OpenAI Responses**

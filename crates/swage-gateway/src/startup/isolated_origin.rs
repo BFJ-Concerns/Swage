@@ -56,7 +56,10 @@ impl IsolatedOrigin {
     /// existing keeper or wait for teardown before retrying.
     pub(crate) fn reserve(policy_directory: File, port: u16) -> io::Result<Self> {
         policy_directory.try_lock()?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let ipv4 = TcpSocket::new_v4()?;
+        ipv4.set_reuseaddr(true)?;
+        ipv4.bind((Ipv4Addr::LOCALHOST, port).into())?;
+        let listener = ipv4.listen(128)?.into_std()?;
         let port = listener.local_addr()?.port();
 
         // Browsers can resolve *.localhost to either loopback. Reserve ::1
@@ -92,8 +95,8 @@ impl IsolatedOrigin {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pairing_follows_the_reservation_even_when_the_next_keeper_gets_the_same_port() {
+    #[tokio::test]
+    async fn pairing_follows_the_reservation_even_when_the_next_keeper_gets_the_same_port() {
         let slot = tempfile::tempdir().unwrap();
         let open_slot = || File::open(slot.path()).unwrap();
         let keeper = IsolatedOrigin::reserve(open_slot(), 0).unwrap();

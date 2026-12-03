@@ -72,6 +72,11 @@ def copy_libraries(runtime, executable, operator, optional=False):
             raise ValueError(f"a library required by {executable} is missing")
         if token and token[0].startswith("/"):
             copy_system_file(runtime, token[0])
+            loader = line.strip().split()[0]
+            if loader.startswith("/") and loader != token[0]:
+                # The ELF interpreter uses its original name even when ldd
+                # also prints the resolved distribution path.
+                copy_system_file(runtime, loader)
 
 
 def resolver():
@@ -90,13 +95,13 @@ def resolver():
     raise ValueError("no outbound IPv4 DNS server is available for the worker runtime")
 
 
-def provision_runtime(binary, operator, trusted_directory):
-    RUNTIME.parent.mkdir(mode=0o755, exist_ok=True)
-    trusted_directory(RUNTIME.parent)
-    if RUNTIME.exists():
-        trusted_directory(RUNTIME / "usr/bin")
+def provision_runtime(binary, operator, trusted_directory, runtime=RUNTIME, dns=None):
+    runtime.parent.mkdir(mode=0o755, exist_ok=True)
+    trusted_directory(runtime.parent)
+    if runtime.exists():
+        trusted_directory(runtime / "usr/bin")
         return
-    with tempfile.TemporaryDirectory(prefix=".worker-", dir=RUNTIME.parent) as stage:
+    with tempfile.TemporaryDirectory(prefix=".worker-", dir=runtime.parent) as stage:
         root = Path(stage)
         root.chmod(0o755)
         for name in TOOLS:
@@ -131,12 +136,12 @@ def provision_runtime(binary, operator, trusted_directory):
                         and not any(part in ignored for part in entry.parts)):
                     copy_libraries(root, trusted_file(entry), operator, optional=True)
         (root / "etc").mkdir(exist_ok=True)
-        (root / "etc/resolv.conf").write_text(resolver())
+        (root / "etc/resolv.conf").write_text(dns if dns is not None else resolver())
         for path in (Path("/etc/ssl/certs"), Path("/etc/ca-certificates"),
                      Path("/usr/share/ca-certificates")):
             if path.is_dir():
                 shutil.copytree(path, root / path.relative_to("/"), symlinks=True, dirs_exist_ok=True)
-        root.rename(RUNTIME)
+        root.rename(runtime)
 
 
 def allocate_network():

@@ -61,7 +61,7 @@ pub use git::GitBridge;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 
@@ -109,6 +109,23 @@ impl PairedOrigin {
             ));
         }
         Ok(directory)
+    }
+
+    /// Receive the keeper's second loopback reservation and paired secret.
+    pub async fn receive_isolated_pairing(
+        supervisor: &mut UnixStream,
+    ) -> io::Result<(OwnedFd, String)> {
+        require_supervisor(supervisor)?;
+        let guard = descriptor::receive(supervisor).await?;
+        let mut buffer = [0u8; 64];
+        supervisor.read_exact(&mut buffer).await?;
+        if !buffer.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid isolated pairing",
+            ));
+        }
+        Ok((guard, String::from_utf8_lossy(&buffer).into_owned()))
     }
 
     /// Adopt the descriptor received from the authenticated supervisor. The

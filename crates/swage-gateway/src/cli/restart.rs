@@ -18,6 +18,21 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
         }
         return super::installed::start(&installation, args.foreground).await;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(gateway) = super::isolated::select().await? {
+        match gateway.stop(false).await {
+            Ok(()) | Err(ClientError::GatewayNotRunning { .. }) => {}
+            Err(_) if args.force => gateway.stop(true).await?,
+            Err(error) => return Err(error),
+        }
+        return super::isolated::start(
+            args.port,
+            args.host.as_deref(),
+            args.foreground,
+            args.log_file.as_deref(),
+        )
+        .await;
+    }
     let stop_args = StopArgs { force: args.force };
     // A standalone gateway restarts on the bind it was explicitly started
     // with, unless this command names another. A supervised gateway
