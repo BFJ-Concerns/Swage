@@ -4,12 +4,11 @@
 //! holds and metrics, and the list of a topic's runs.
 
 use axum::extract::{Query, State};
-use serde::Deserialize;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
     WorkflowBudget, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunHandover,
-    WorkflowRunHoldState, WorkflowRunInterruption, WorkflowRunListResponse, WorkflowRunState,
-    WorkflowRunTerminalAccount,
+    WorkflowRunHoldState, WorkflowRunInterruption, WorkflowRunListQuery, WorkflowRunListResponse,
+    WorkflowRunState, WorkflowRunTerminalAccount,
 };
 use swage_storage::WorkflowRunRecord;
 use uuid::Uuid;
@@ -198,11 +197,6 @@ pub async fn get_run(
         holds,
         hold_metrics,
     }))
-}
-
-#[derive(Default, Deserialize)]
-pub struct WorkflowRunListQuery {
-    task: Option<String>,
 }
 
 pub async fn list_runs(

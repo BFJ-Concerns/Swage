@@ -149,8 +149,7 @@ describe("SettingsPage", () => {
       models: payload.models,
       default_model: payload.default_model,
       generation_presets: payload.generation_presets,
-      tool_runtime: payload.tool_runtime ?? emptySettings().tool_runtime,
-      tool_permissions: { ...emptySettings().tool_permissions, ...payload.tool_permissions },
+      tools: { ...emptySettings().tools, ...payload.tools },
       hitl: payload.hitl ?? emptySettings().hitl,
       sandbox: emptySettings().sandbox,
       context: payload.context ?? emptySettings().context,
@@ -201,7 +200,7 @@ describe("SettingsPage", () => {
           input.value = "added-model";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "automation") {
-          const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+          const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
           input.value = "301";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "voice") {
@@ -231,13 +230,30 @@ describe("SettingsPage", () => {
     await flushUi();
     vi.useFakeTimers();
     flushSync(() => {
-      const input = document.querySelector<HTMLInputElement>('input[placeholder="No timer"]')!;
+      const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
       input.value = "";
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].hitl?.timeout).toBeNull();
+  });
+
+  it("says which kinds of question keep their own timer when the timer for every kind is cleared", async () => {
+    const settings = configuredProvider();
+    settings.hitl = { timeout: 30, timeout_policy: "reject", location: { timeout: 60 } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    expect(document.querySelector(".kind-timers")).toBeNull();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const note = document.querySelector(".kind-timers")?.textContent ?? "";
+    expect(note).toContain("a location outside the granted ones");
+    expect(note).not.toContain("a tool's call");
   });
 
   function configuredProvider(source: "environment" | "stored" | "none" = "none"): SettingsResponse {
@@ -258,7 +274,7 @@ describe("SettingsPage", () => {
     expect(header.textContent).toContain(source === "environment" ? "Environment credential" : source === "stored" ? "Stored credential" : "No credential");
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(input.placeholder).toBe(source === "environment" ? "Resolved from PROXY_KEY" : source === "stored" ? "Stored credential" : "Paste to store");
-    if (source === "none") expect(document.body.textContent).toContain("Authenticated turns cannot run");
+    if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
   });
 
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {
@@ -363,6 +379,45 @@ describe("SettingsPage", () => {
     choose(adapter, "ledger-provider/ledger");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy.adapter).toBe("ledger-provider/ledger");
+  });
+
+  it("offers only the models the provider's current adapter discovered", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]);
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.discoverModels)
+      .mockResolvedValueOnce({ provider_id: "proxy", models: [{ id: "catalogue-model", name: "catalogue-model", context_window: null }] })
+      .mockResolvedValue({ provider_id: "proxy", models: [{ id: "ledger-model", name: "ledger-model", context_window: null }] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const offered = () => Array.from(document.querySelectorAll("button")).map((button) => button.title).filter((title) => title.startsWith("Add "));
+    expect(offered()).toContain("Add catalogue-model");
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
+    await flushUi();
+    expect(offered()).not.toContain("Add catalogue-model");
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ adapter: "ledger-provider/ledger" }));
+    expect(offered()).toEqual(["Add ledger-model"]);
+  });
+
+  it("does not call an adapter missing when the installed plugins could not be listed", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockRejectedValueOnce(new Error("503 Service Unavailable"));
+    const settings = configuredProvider("stored");
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const adapter = () => document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!;
+    expect(adapter().selectedOptions[0].textContent).toBe("catalogue-provider/catalogue");
+    expect(document.body.textContent).not.toContain("not installed");
+    expect(document.body.textContent).toContain("Could not list installed plugins");
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"])]);
+    buttonNamed("Retry").click();
+    await flushUi();
+    expect(adapter().selectedOptions[0].textContent).toBe("catalogue — catalogue-provider");
+    expect(document.body.textContent).not.toContain("Could not list installed plugins");
   });
 
   it("keeps managed credential labels and pasted rotation", async () => {
@@ -694,8 +749,8 @@ describe("SettingsPage", () => {
     expect(body).not.toHaveProperty("sandbox");
     expect(body).not.toHaveProperty("restart_required");
     expect(body).not.toHaveProperty("can_restart");
-    expect(body.tool_permissions).not.toHaveProperty("require_approval");
-    expect(body.tool_permissions?.bundles).toEqual({ inspect: ["file_read"] });
+    expect(body.tools).not.toHaveProperty("require_approval");
+    expect(body.tools?.bundles).toEqual({ inspect: ["file_read"] });
   });
 
   it("leaves an unsaved edit elsewhere on the page as it was when Security saves", async () => {
@@ -893,8 +948,8 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     await flushUi();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
-    expect(sent.tool_permissions?.deny).toEqual(["shell"]);
-    expect(sent.tool_permissions?.bundles).toEqual(emptySettings().tool_permissions.bundles);
+    expect(sent.tools?.deny).toEqual(["shell"]);
+    expect(sent.tools?.bundles).toEqual(emptySettings().tools.bundles);
     expect(editor.value).toBe("{");
   });
 
@@ -967,7 +1022,7 @@ describe("SettingsPage", () => {
     url.value = "http://127.0.0.1:35123";
     url.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
     expect(document.querySelector('[role="alert"]')).toBeNull();
@@ -987,7 +1042,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings, "an incomplete search draft must not block other settings").toHaveBeenCalled();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].sessions?.archive_after_days).toBe(8);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toBeNull();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toBeNull();
     expect(document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.checked).toBe(true);
     expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value).toBe("");
     expect(document.querySelector('[role="alert"]')).toBeNull();
@@ -997,7 +1052,7 @@ describe("SettingsPage", () => {
     url.value = "http://127.0.0.1:35123";
     url.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
 
@@ -1010,7 +1065,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings).toHaveBeenCalled();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].sessions?.archive_after_days).toBe(9);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
     expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value).toBe("");
@@ -1043,13 +1098,13 @@ describe("SettingsPage", () => {
     type.value = "searxng";
     type.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toEqual({
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
     });
     vi.mocked(settingsApi.saveSettings).mockClear();
     document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.click();
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tool_runtime?.search).toBeNull();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toBeNull();
   });
 
   it("discovers models for a newly-added provider without saving first", async () => {
@@ -1399,6 +1454,91 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("Saved automatically");
   });
 
+  it("refuses an image scheme beside its field and still saves another field", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
+    await flushUi();
+    const schemes = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Accepted image reference schemes"]')!;
+    schemes.value = "https:\ndata";
+    schemes.dispatchEvent(new Event("input", { bubbles: true }));
+    const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
+    idle.value = "27";
+    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.memory?.curator_idle_minutes).toBe(27);
+    expect(payload.attachments?.accepted_schemes).toEqual(emptySettings().attachments.accepted_schemes);
+    expect(schemes.closest(".field")?.querySelector('[role="alert"]')?.textContent)
+      .toContain("Image reference schemes cannot include “https:”");
+  });
+
+  it("holds a Tool bundles draft the gateway would refuse for a blank entry", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
+    await flushUi();
+    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
+    editor.value = '{"example":[""]}';
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(editor.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Tool bundle entries must not be empty.");
+  });
+
+  it("edits a generation preset's metadata as JSON and holds text that does not parse", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, temperature: null, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const metadata = document.querySelector<HTMLTextAreaElement>("textarea[id$='-metadata']")!;
+    metadata.value = '{"tier":';
+    metadata.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(metadata.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("Metadata must be JSON");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+    metadata.value = '{"tier": "fast"}';
+    metadata.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast" });
+  });
+
+  it("saves preset metadata that holds null as written", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, temperature: null, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const metadata = document.querySelector<HTMLTextAreaElement>("textarea[id$='-metadata']")!;
+    metadata.value = '{"tier":"fast","optional":[1,null]}';
+    metadata.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast", optional: [1, null] });
+    expect(metadata.closest(".field")?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("counts a refused provider base URL as not saved", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
+    const url = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    url.value = "not-a-url";
+    url.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(url.closest(".field")?.querySelector('[role="alert"]')?.textContent).toContain("must start with http");
+    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
+    url.value = "http://127.0.0.1:9000/v1";
+    url.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(Object.values(payload.providers)[0].base_url).toBe("http://127.0.0.1:9000/v1");
+  });
+
   it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();
@@ -1578,6 +1718,21 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 
+  it("never rewrites a model's loaded preset binding when another setting saves", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = {};
+    settings.models["proxy:MixedCase-Model"] = { provider_id: "proxy", model_id: "MixedCase-Model", aliases: [], generation_preset: "missing-preset" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
+    await flushUi();
+    const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
+    judge.value = "haiku";
+    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBe("missing-preset");
+  });
+
   it("says Changes not saved while Tool bundles holds text that does not parse, across pages", async () => {
     const tab = writable<"automation" | "generation">("automation");
     const currentTab = fromStore(tab);
@@ -1602,18 +1757,18 @@ describe("SettingsPage", () => {
     reopened.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
     await flushUi();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tool_permissions?.bundles).toEqual({ reading: ["file_read"] });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: ["file_read"] });
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Saved");
   });
 
   it.each(["0", "1.5"])("keeps the last saved values for approval timeout %s and invalid context controls", async (approvalTimeout) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
-    const field = (label: string) => Array.from(document.querySelectorAll<HTMLInputElement>("label input")).find((input) => input.parentElement?.textContent?.startsWith(label))!;
-    const assembly = field("Context assembly");
-    const timeout = field("Context assembly timeout");
-    const budget = field("Context token budget");
-    const approval = field("Approval timeout");
+    const named = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    const assembly = named("Context assembly");
+    const timeout = named("Context assembly timeout");
+    const budget = named("Context token budget");
+    const approval = named("Approval timeout");
     for (const [input, value] of [[approval, approvalTimeout], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1623,10 +1778,10 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     const said = Array.from(document.querySelectorAll('[role="alert"]')).map((alert) => alert.textContent);
     expect(said).toEqual([
-      "Approval timeout must be a whole number of seconds, at least 1.",
-      "Context assembly needs a name; default is the built-in one.",
+      "Context assembly needs a value.",
+      "Context token budget must be a whole number of at least 1.",
       "Context assembly timeout must be a whole number of seconds, at least 1.",
-      "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.",
+      "Approval timeout must be a whole number of seconds, at least 1.",
     ]);
     for (const input of [approval, assembly, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");

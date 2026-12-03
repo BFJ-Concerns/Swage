@@ -912,15 +912,7 @@ mod approval_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejected_tool_approval_emits_settlement_log() {
-        use tracing_subscriber::{Registry, layer::SubscriberExt};
-
-        use crate::fixtures::MessageRecorder;
-
-        let recorder = MessageRecorder::default();
-        let messages = Arc::clone(&recorder.0);
-        let subscriber = Registry::default().with(recorder);
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("approval log recorder must be the crate test process subscriber");
+        use crate::fixtures::TraceRecorder;
 
         let registrar: ApprovalChannelRegistrar = Arc::new(|_approval_id, sender| {
             sender
@@ -935,8 +927,9 @@ mod approval_tests {
         let (agent, execution) = approval_fixture(registrar).await;
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let outcome = agent
-            .handle_approval_gate(
+        let recorder = TraceRecorder::default();
+        let outcome = recorder
+            .capture(agent.handle_approval_gate(
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -951,7 +944,7 @@ mod approval_tests {
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
-            )
+            ))
             .await
             .expect("approval gate");
         assert!(matches!(
@@ -964,14 +957,10 @@ mod approval_tests {
         };
 
         assert!(
-            messages
-                .lock()
-                .expect("recorded log messages")
-                .iter()
-                .any(|event| {
-                    event.message == "tool approval rejected and settled"
-                        && event.approval_id.as_deref() == Some(approval_id.as_str())
-                }),
+            recorder.messages().iter().any(|event| {
+                event.message() == Some("tool approval rejected and settled")
+                    && event.fields.get("approval_id") == Some(&approval_id)
+            }),
             "human rejection must emit its settlement log"
         );
     }
@@ -2724,7 +2713,9 @@ impl Agent {
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
-                                provider_stop_reason = None;
+                                if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    provider_stop_reason = None;
+                                }
                                 Some(record.clone())
                             } else {
                                 None
@@ -3996,6 +3987,7 @@ impl Agent {
         asker_timeout: Option<std::time::Duration>,
         asker_policy: Option<swage_core::ApprovalTimeoutPolicy>,
     ) -> Option<swage_core::QuestionTimer> {
+        use swage_config::QuestionTimers;
         let timers = &self.config.question_timers;
         let after = asker_timeout.or(timers.timer_for(kind).map(|timer| timer.after))?;
         Some(swage_core::QuestionTimer {
@@ -4889,25 +4881,27 @@ mod judge_seam_tests {
             vec![std::path::PathBuf::from("/work")]
         );
 
-        let asked = judge.asked.lock().expect("asked");
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].tool_name, "outside_read");
-        assert_eq!(
-            asked[0].task.as_deref(),
-            Some("read the plan"),
-            "the judge is shown the task the turn was given"
-        );
-        assert_eq!(
-            asked[0].justification.as_deref(),
-            Some("the plan the task is about")
-        );
-        assert_eq!(
-            asked[0].reach,
-            RequestedReach::Location {
-                path: OUTSIDE.into(),
-                access: "read".into()
-            }
-        );
+        {
+            let asked = judge.asked.lock().expect("asked");
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].tool_name, "outside_read");
+            assert_eq!(
+                asked[0].task.as_deref(),
+                Some("read the plan"),
+                "the judge is shown the task the turn was given"
+            );
+            assert_eq!(
+                asked[0].justification.as_deref(),
+                Some("the plan the task is about")
+            );
+            assert_eq!(
+                asked[0].reach,
+                RequestedReach::Location {
+                    path: OUTSIDE.into(),
+                    access: "read".into()
+                }
+            );
+        }
 
         let recorded = recorded_judgement(&storage, &execution).await;
         assert_eq!(recorded["verdict"], "allowed");

@@ -58,7 +58,7 @@ impl crate::tool::Tool for EchoTool {
 
 /// What the endpoint saw: each generation body and the credential each
 /// request carried.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     bodies: Vec<Value>,
     authorizations: Vec<Option<String>>,
@@ -305,7 +305,7 @@ async fn an_installed_plugin_serves_a_tool_using_turn_through_the_provider_path(
 
     // The endpoint was spoken to in its own shape, twice, with the governed
     // credential: once to start, once more with the tool's answer.
-    let seen = seen.lock().unwrap();
+    let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen.bodies.len(),
         2,
@@ -802,16 +802,18 @@ swage.provide.tool("summarise", async (input) => {{
 
     // The tool's completion was refused at once, and the endpoint's second
     // round carries that refusal as the tool's answer.
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
-    let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
-    assert!(
-        answer["content"]
-            .as_str()
-            .unwrap()
-            .contains("cannot serve it"),
-        "{answer}"
-    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
+        let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
+        assert!(
+            answer["content"]
+                .as_str()
+                .unwrap()
+                .contains("cannot serve it"),
+            "{answer}"
+        );
+    }
     let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
     let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
     assert_eq!(turn.state, TurnState::Completed, "events: {events:?}");

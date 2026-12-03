@@ -571,7 +571,7 @@ fn verify() -> Result<()> {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
             (Err(test_error), Err(projection_error)) => Err(format!(
-                "test suite failed: {test_error}; protocol projection freshness check failed: {projection_error}"
+                "test suite failed: {test_error}; projection freshness check failed: {projection_error}"
             )
             .into()),
         }
@@ -812,9 +812,20 @@ const PROJECTION_DIRECTORIES: [&str; 2] =
 /// once the tests that regenerate them are done.
 fn check_projections_are_current() -> Result<()> {
     run_command(
-        "Checking protocol projections are current",
-        command("git", ["diff", "--exit-code"]),
+        "Checking documentation indexes are current",
+        command(
+            "bash",
+            [
+                "shipped/skills/project-docs/scripts/doc-indexes.sh",
+                "--check",
+            ],
+        ),
     )?;
+    run_command("Checking protocol projections are current", {
+        let mut diff = command("git", ["diff", "--exit-code", "--"]);
+        diff.args(PROJECTION_DIRECTORIES);
+        diff
+    })?;
     let untracked = Command::new("git")
         .args(["ls-files", "--others", "--exclude-standard", "--"])
         .args(PROJECTION_DIRECTORIES)
@@ -1937,7 +1948,7 @@ mod tests {
             "(Ok(()), Ok(())) => Ok(()),",
             "(Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),",
             "(Err(test_error), Err(projection_error)) => Err(format!(",
-            "\"test suite failed: {test_error}; protocol projection freshness check failed: {projection_error}\"",
+            "\"test suite failed: {test_error}; projection freshness check failed: {projection_error}\"",
             ")",
             ".into()),",
             "}",

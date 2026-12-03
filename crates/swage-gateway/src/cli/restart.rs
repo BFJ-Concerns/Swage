@@ -6,6 +6,10 @@ use crate::cli::{RestartArgs, StartArgs, StopArgs};
 
 pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     let stop_args = StopArgs { force: args.force };
+    // A standalone gateway restarts on the bind it was explicitly started
+    // with, unless this command names another. A supervised gateway
+    // restarts through its service, on the service's own configuration.
+    let mut explicit_bind = super::recovery::ExplicitBind::default();
     let environment = match running_gateway_metadata(args).await? {
         Some((metadata, metadata_path)) => {
             if let Some(service) = super::supervisor::gateway_service(metadata.pid).await? {
@@ -19,6 +23,7 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                         ),
                     },
                 )?;
+            explicit_bind = super::recovery::recover_explicit_bind(metadata.pid);
             super::stop::run_with_metadata(&stop_args, &metadata, &metadata_path).await?;
             Some(environment)
         }
@@ -33,8 +38,8 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     };
 
     let start_args = StartArgs {
-        port: args.port,
-        host: args.host.clone(),
+        port: args.port.or(explicit_bind.port),
+        host: args.host.clone().or(explicit_bind.host),
         foreground: args.foreground,
         log_file: args.log_file.clone(),
     };

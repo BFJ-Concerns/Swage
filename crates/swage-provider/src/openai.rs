@@ -17,7 +17,10 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, request_destination};
-use crate::provider::{LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder};
+use crate::provider::{
+    CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
+    spawn_stream_forwarder,
+};
 
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 
@@ -199,8 +202,7 @@ struct ChatCompletionsResponse {
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<Usage>,
-    #[allow(dead_code)]
-    model: String,
+    model: Option<String>,
 }
 
 /// A single completion choice.
@@ -297,6 +299,41 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    fn request_document(body: &ChatCompletionsRequest, stream: bool) -> serde_json::Value {
+        serde_json::json!({
+            "provider": "openai",
+            "protocol": "chat_completions",
+            "divergences": OPENAI_REQUEST_DIVERGENCES,
+            "stream": stream,
+            "body": body,
+        })
+    }
+
+    async fn complete_once(
+        &self,
+        body: &ChatCompletionsRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ChatCompletionsResponse, ProviderError> {
+        report(CallObservation::RequestSent {
+            model: body.model.clone(),
+            request: Self::request_document(body, false),
+        });
+        let response: ChatCompletionsResponse = self
+            .make_http_client(false)
+            .post_json(CHAT_COMPLETIONS_PATH, body)
+            .await?;
+        if let Some(model) = &response.model {
+            report(CallObservation::ResponseModel(model.clone()));
+        }
+        if let Some(usage) = &response.usage {
+            report(CallObservation::Usage(swage_core::TokenUsage {
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+            }));
+        }
+        Ok(response)
+    }
+
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
         Self { config }
@@ -878,13 +915,7 @@ impl LlmProvider for OpenAiProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> serde_json::Value {
-        serde_json::json!({
-            "provider": "openai",
-            "protocol": "chat_completions",
-            "divergences": OPENAI_REQUEST_DIVERGENCES,
-            "stream": stream,
-            "body": self.build_request(request, stream),
-        })
+        Self::request_document(&self.build_request(request, stream), stream)
     }
 
     fn provider_request_destination(
@@ -899,11 +930,16 @@ impl LlmProvider for OpenAiProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let body = self.build_request(&request, false);
-        let client = self.make_http_client(false);
+        self.complete_reporting(request, &|_| {}).await
+    }
 
-        let response: ChatCompletionsResponse =
-            client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let body = self.build_request(&request, false);
+        let response = self.complete_once(&body, report).await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
@@ -925,7 +961,7 @@ impl LlmProvider for OpenAiProvider {
             finish_reason,
             provider_stop_reason: None,
             cost: None,
-            model: None,
+            model: response.model,
         })
     }
 
@@ -933,11 +969,16 @@ impl LlmProvider for OpenAiProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let body = self.build_tool_request(&request, false);
-        let client = self.make_http_client(false);
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
 
-        let response: ChatCompletionsResponse =
-            client.post_json(CHAT_COMPLETIONS_PATH, &body).await?;
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        let body = self.build_tool_request(&request, false);
+        let response = self.complete_once(&body, report).await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
@@ -967,7 +1008,7 @@ impl LlmProvider for OpenAiProvider {
             finish_reason,
             cost: None,
             tool_calls,
-            model: None,
+            model: response.model,
         })
     }
 

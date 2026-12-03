@@ -1,5 +1,5 @@
 use super::{
-    AgentError, AppState, Arc, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
+    AgentError, AppState, Arc, BuildAuditOwner, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
     DelegationExecutor, DelegationHandler, DispatchContextComposition, GatewayDispatcherRequest,
     NewAgentMessage, ResolvedToolRoot, ToolDispatcher, Uuid,
     WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY, WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY,
@@ -621,7 +621,7 @@ async fn announce_delegated_outcome(
             cost_microcents: None,
             structured_output: turn.structured_output,
         },
-        TurnState::Cancelled => ServerEvent::Cancelled {},
+        TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
         TurnState::Failed | TurnState::Refused | TurnState::Interrupted => ServerEvent::Error {
             code: match turn.state {
                 TurnState::Refused => "provider_refused",
@@ -687,18 +687,28 @@ async fn track_delegated_session(
                 Ok(started) => {
                     let session_id = started.child_session_id;
                     let turn_id = started.child_turn_id;
-                    state.active_turns.lock().await.insert(session_id, token);
-                    let registration = RegisteredChild { state: state.clone(), session_id, turn_id, settled: false };
+                    let owner = match state.turn_ownership.session(session_id).claim().await {
+                        Some(claim) => Some(claim.start(turn_id, token)),
+                        None => {
+                            tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
+                            None
+                        }
+                    };
+                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(started); }
                     let result = execution.await;
-                    // The guard stays armed until the child leaves the running
-                    // registry: a stop can drop this future while it settles.
+                    // The guard stays armed until the child has handed its
+                    // session on: a stop can drop this future while it settles.
                     announce_delegated_outcome(state, session_id, turn_id, &result).await;
-                    state.active_turns.lock().await.remove(&session_id);
-                    registration.settle();
-                    crate::service::announce_session_updated(&state.broadcast, session_id);
-                    drain_queue_after_delegated_turn(state, session_id, turn_id).await;
+                    match registration.owner.take() {
+                        Some(owner) => {
+                            if let Some(permission) = super::turn_release::hand_off(state, owner, None).await {
+                                crate::turn_queue::spawn_drain_after(state.clone(), permission);
+                            }
+                        }
+                        None => drain_queue_after_delegated_turn(state, session_id, turn_id).await,
+                    }
                     result
                 }
                 Err(_) => execution.await,
@@ -719,32 +729,24 @@ async fn track_delegated_session(
     }
 }
 
-/// A delegated child registered as running. A Wait-mode child is awaited
+/// A delegated child holding its session. A Wait-mode child is awaited
 /// inside its parent's tool call, which is dropped when the parent is stopped;
-/// the child's execution goes with it. Dropped before it settles, the
-/// registration records the child's turn as cancelled, tells its open view so,
-/// and releases the session from the running registry, so the child is not
-/// shown or treated as running afterwards. Its queue stays standing, as after
-/// any stop.
+/// the child's execution goes with it. Dropped before its owner hands the
+/// session on, the registration records the child's turn as cancelled, tells
+/// its open view so, and frees the session, so the child is not shown or
+/// treated as running afterwards. Its queue stays standing, as after any stop.
 struct RegisteredChild {
     state: AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    settled: bool,
-}
-
-impl RegisteredChild {
-    /// The child has left the running registry; its caller settles the rest.
-    fn settle(mut self) {
-        self.settled = true;
-    }
+    owner: Option<super::ownership::OwnedTurn>,
 }
 
 impl Drop for RegisteredChild {
     fn drop(&mut self) {
-        if self.settled {
+        let Some(owner) = self.owner.take() else {
             return;
-        }
+        };
         let (state, session_id, turn_id) = (self.state.clone(), self.session_id, self.turn_id);
         // Drop is synchronous; the cleanup awaits storage and the registry.
         std::mem::drop(tokio::spawn(async move {
@@ -774,7 +776,8 @@ impl Drop for RegisteredChild {
             }
             announce_delegated_outcome(&state, session_id, turn_id, &Err(AgentError::Cancelled))
                 .await;
-            state.active_turns.lock().await.remove(&session_id);
+            // A stopped child leaves its queue standing.
+            let _ = owner.release(TurnState::Cancelled).await;
             crate::service::announce_session_updated(&state.broadcast, session_id);
         }));
     }
@@ -931,6 +934,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
                         ))
                     })?
+                    .runtime
                     .sessions
                     .max_delegation_depth,
             };
@@ -1278,7 +1282,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             });
         }
         target_agent_config.approval_prompts_enabled = false;
-        let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+        let target_context_transfer_config = target_resolved
+            .runtime
+            .communication
+            .context_transfer
+            .clone();
 
         // Delegated child agents execute within the gateway runtime, but their
         // internal tool activity is not surfaced on the parent conversation's
@@ -1311,6 +1319,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 call_hook: None,
             },
             "delegated turn",
+            // The child executes without a session; its build's audit belongs
+            // to the sender's.
+            BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await
         .map_err(|error| {
@@ -1814,7 +1825,7 @@ mod settlement_tests {
             .unwrap();
         let execution = Box::pin(async {
             registered_rx.await.unwrap();
-            assert!(state.active_turns.lock().await.contains_key(&session_id));
+            assert!(state.session_is_occupied(session_id).await);
             if queue_message {
                 crate::turn_queue::queue_input(
                     &state,
@@ -1836,7 +1847,13 @@ mod settlement_tests {
             }
             if ending == TurnState::Cancelled {
                 super::super::cancel_turn(&state, session_id).await.unwrap();
-                assert!(state.active_turns.lock().await[&session_id].is_cancelled());
+                assert!(
+                    state
+                        .session_turn_token(session_id)
+                        .await
+                        .unwrap()
+                        .is_cancelled()
+                );
             }
             state
                 .storage
@@ -1868,7 +1885,7 @@ mod settlement_tests {
         )
         .await
         .expect("tracked child should return its durable result");
-        assert!(!state.active_turns.lock().await.contains_key(&session_id));
+        assert!(!state.session_is_occupied(session_id).await);
         // Views of running work hear the child start and settle, as they do
         // for a turn started in the child's own conversation.
         let mut session_signals = 0;
@@ -2010,7 +2027,8 @@ mod settlement_tests {
             .try_recv()
             .expect("child must settle after its recorded reply");
         assert!(match ending {
-            TurnState::Cancelled => matches!(terminal, crate::websocket::ServerEvent::Cancelled {}),
+            TurnState::Cancelled =>
+                matches!(terminal, crate::websocket::ServerEvent::Cancelled { .. }),
             _ =>
                 matches!(terminal, crate::websocket::ServerEvent::TurnComplete { turn_id, .. } if turn_id == turn.id),
         });
@@ -2157,7 +2175,7 @@ mod settlement_tests {
             })
         };
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !state.active_turns.lock().await.contains_key(&session_id) {
+            while !state.session_is_occupied(session_id).await {
                 tokio::task::yield_now().await;
             }
         })
@@ -2169,7 +2187,7 @@ mod settlement_tests {
         let _ = tracking.await;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while state.active_turns.lock().await.contains_key(&session_id) {
+            while state.session_is_occupied(session_id).await {
                 tokio::task::yield_now().await;
             }
         })
@@ -2179,7 +2197,8 @@ mod settlement_tests {
         assert_eq!(recorded.state, TurnState::Cancelled);
         let settled = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(crate::websocket::ServerEvent::Cancelled {}) = receiver.recv().await {
+                if let Some(crate::websocket::ServerEvent::Cancelled { .. }) = receiver.recv().await
+                {
                     return;
                 }
             }

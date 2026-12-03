@@ -14,7 +14,8 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { runtimeFieldRefusals, runtimeSettingsForSave, searchProviders } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -90,9 +91,14 @@
   // Tool bundles text that does not parse, held here so it outlives the
   // Automation page and counts toward what is not saved.
   let bundlesDraft = $state<string | null>(null);
+  // Preset metadata text that does not parse as JSON, by preset: held, like
+  // the bundles draft, so the save state counts it.
+  let metadataDrafts = $state<Record<string, string>>({});
+  // Provider base URL text the page refuses, by provider, held the same way.
+  let baseUrlDrafts = $state<Record<string, string>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null);
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     if (!editsPending && !isPersisting) return;
@@ -167,19 +173,11 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  function wholeNumberAtLeastOne(value: number | null | undefined, max = Number.MAX_SAFE_INTEGER): boolean {
-    const number = nullableNumber(value);
-    return number != null && Number.isInteger(number) && number >= 1 && number <= max;
-  }
-
   // The values the page refuses to send, each with what it says beside its
   // field. A refused field is sent as it was last saved, so it never blocks
   // a save of anything else.
   function fieldRefusals(current: SettingsResponse, last: SettingsResponse): Partial<Record<RefusedField, string>> {
-    const found: Partial<Record<RefusedField, string>> = {};
-    if (!wholeNumberAtLeastOne(current.sessions.archive_after_days, MAX_ARCHIVE_AFTER_DAYS)) found.archive_after_days = `Archive delay must be a whole number of days from 1 to ${MAX_ARCHIVE_AFTER_DAYS}.`;
-    if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
-    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes, MAX_CURATOR_IDLE_MINUTES)) found.curator_idle_minutes = `Memory curation idle minutes must be a whole number from 1 to ${MAX_CURATOR_IDLE_MINUTES}.`;
+    const found: Partial<Record<RefusedField, string>> = runtimeFieldRefusals(current);
     // A refused preset the gateway holds is sent as it holds it; one it does
     // not hold yet is left out of the save altogether.
     const held = (id: string) => Boolean(last.generation_presets[id]);
@@ -201,15 +199,11 @@
       .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, current.generation_presets[binding], last) && !held(binding));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
-    const approvalTimeout = nullableNumber(current.hitl.timeout);
-    if (approvalTimeout != null && !wholeNumberAtLeastOne(approvalTimeout)) found.hitl_timeout = "Approval timeout must be a whole number of seconds, at least 1.";
-    if (!wholeNumberAtLeastOne(current.context.timeout)) found.context_timeout = "Context assembly timeout must be a whole number of seconds, at least 1.";
-    const budget = nullableNumber(current.context.budget);
-    if (budget != null && !wholeNumberAtLeastOne(budget)) found.context_budget = "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.";
-    if (!current.context.assembly.trim()) found.context_assembly = "Context assembly needs a name; default is the built-in one.";
-    const search = current.tool_runtime.search;
-    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
-    else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found.search_provider = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
+    // A refused search table is sent as it was last saved; only a refused
+    // provider is shown beside its field, as the hint covers the blank case.
+    const search = current.tools.search;
+    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found["tools.search"] = "Search changes wait until both required fields are filled.";
+    else if (search != null && !searchProviders.includes(search.provider_type)) found["tools.search"] = found["tools.search.provider_type"] = `Search changes wait for a supported provider: ${searchProviders.join(", ")}.`;
     return found;
   }
 
@@ -225,9 +219,10 @@
     return presets;
   }
 
-  // A model bound to a preset the save withholds keeps the binding it was
-  // last saved with until that preset saves, so a saved model never names a
-  // preset the gateway does not hold.
+  // A model bound to a preset the save withholds is sent with the binding it
+  // was last saved with, unchanged, until that preset saves. A binding is
+  // never cleared on the person's behalf: one naming no preset is the
+  // gateway's to refuse, as the configuration loader refuses it.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
     for (const [id, model] of Object.entries(current.models)) {
@@ -236,8 +231,7 @@
         models[id] = model;
         continue;
       }
-      const lastBinding = last.models[id]?.generation_preset;
-      models[id] = { ...model, generation_preset: lastBinding && presets[lastBinding] ? lastBinding : null };
+      models[id] = { ...model, generation_preset: last.models[id]?.generation_preset ?? null };
     }
     return models;
   }
@@ -263,34 +257,13 @@
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
-    const { require_approval: _securityOwned, ...grants } = current.tool_permissions;
     return JSON.parse(JSON.stringify({
       default_provider: current.default_provider,
       providers,
       default_model: current.default_model,
       models: modelsForSave(current, last, presets),
       generation_presets: presets,
-      tool_runtime: { ...current.tool_runtime, search: refused.search || refused.search_provider ? last.tool_runtime.search : current.tool_runtime.search },
-      tool_permissions: grants,
-      hitl: { ...current.hitl, timeout: refused.hitl_timeout ? last.hitl.timeout : nullableNumber(current.hitl.timeout) },
-      context: {
-        ...current.context,
-        assembly: refused.context_assembly ? last.context.assembly : current.context.assembly,
-        timeout: refused.context_timeout ? last.context.timeout : current.context.timeout,
-        budget: refused.context_budget ? last.context.budget : nullableNumber(current.context.budget),
-      },
-      pricing: current.pricing,
-      observability: current.observability,
-      communication: current.communication,
-      sessions: {
-        ...current.sessions,
-        archive_after_days: refused.archive_after_days ? last.sessions.archive_after_days : current.sessions.archive_after_days,
-        max_delegation_depth: refused.max_delegation_depth ? last.sessions.max_delegation_depth : current.sessions.max_delegation_depth,
-      },
-      memory: { ...current.memory, curator_idle_minutes: refused.curator_idle_minutes ? last.memory.curator_idle_minutes : current.memory.curator_idle_minutes },
-      judge: current.judge,
-      attachments: current.attachments,
-      voice: current.voice,
+      ...runtimeSettingsForSave(current, last, refused),
     } satisfies SettingsPayload)) as SettingsPayload;
   }
 
@@ -362,9 +335,9 @@
     const fresh = await fetchSettings();
     if (settings && saved) {
       settings.sandbox = fresh.sandbox;
-      settings.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
+      settings.tools.require_approval = fresh.tools.require_approval;
       saved.sandbox = fresh.sandbox;
-      saved.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
+      saved.tools.require_approval = fresh.tools.require_approval;
     }
     await onSettingsSaved?.();
   }
@@ -562,7 +535,7 @@
         <InformationalSettingsPanel {tab} />
       {:else if tab === "voice"}
         {#if settings}
-          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} />
+          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
         {/if}
       {:else if tab === "recovery"}
         <RecoverySettingsPanel />
@@ -627,9 +600,10 @@
           focusProvider={provider}
           {isPersisting}
           bind:error
+          bind:baseUrlDrafts
         />
       {:else if tab === "generation"}
-        <GenerationSettingsPanel bind:settings refusal={refusals.generation_presets} />
+        <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
       {:else if tab === "automation"}
         <ScheduleAutomationPanel {topicId} {topics} sessionId={null} />
         <section aria-label="Automation settings">

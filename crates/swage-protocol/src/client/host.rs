@@ -1,0 +1,43 @@
+//! What the gateway found, when it started, about the machine it runs on.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Why this machine cannot run the per-turn sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSandboxProblem {
+    /// Bubblewrap is not on the gateway's `PATH`.
+    Missing,
+    /// Bubblewrap is installed but cannot start a sandbox here, as when the
+    /// kernel refuses it the namespaces it needs.
+    CannotStart,
+}
+
+/// Whether turns on this install can run in the sandbox, as the gateway
+/// found when it started, and whether the install asks for it. A machine
+/// that cannot sandbox leaves two ways out: make bubblewrap work and restart
+/// the gateway, or turn the sandbox off for the install, a recorded
+/// relaxation. Until one is taken, an attended turn asks before it runs
+/// without isolation, and an approval lets the session's later attended
+/// turns whose sandbox cannot start run so without asking; an unattended or
+/// delegated turn fails —
+/// unless `allow_degraded_execution` lets turns run so without asking. A
+/// topic or agent may set either differently for itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct HostSandboxResponse {
+    /// What stops the sandbox here; absent where it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<HostSandboxProblem>,
+    /// Bubblewrap's or the system's own account of the problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Whether the install's own settings run turns in the sandbox. A topic
+    /// or an agent may still turn it off for itself.
+    pub sandbox_enabled: bool,
+    /// Whether the install's configuration lets a turn whose sandbox cannot
+    /// start run without it, without asking anyone
+    /// (`sandbox.allow_degraded_execution`).
+    pub allow_degraded_execution: bool,
+}

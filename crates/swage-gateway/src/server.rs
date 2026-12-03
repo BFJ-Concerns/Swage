@@ -96,6 +96,10 @@ async fn registered_value_masking_middleware(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
     if !path.starts_with("/api/")
+        || response
+            .extensions()
+            .get::<crate::answer_masking::MaskedContextReport>()
+            .is_some()
         || owned_text
         || !is_json
         || state
@@ -185,7 +189,7 @@ pub fn build_router(state: AppState) -> Router {
             post(workflow::start_saved_run),
         )
         .route(
-            "/api/topics/{id}/workflow-runs",
+            swage_protocol::client::routes::WORKFLOW_RUN_LIST_PATH,
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
@@ -508,7 +512,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/turns/{id}", get(handlers::turns::get_turn))
         // Turn listing per conversation.
         .route(
-            "/api/conversations/{id}/turns",
+            swage_protocol::client::routes::CONVERSATION_TURNS_PATH,
             get(handlers::turns::list_turns),
         )
         // Agent messaging — send and query inter-agent messages.
@@ -598,6 +602,7 @@ pub fn build_router(state: AppState) -> Router {
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))
+        .route("/api/host/sandbox", get(crate::host_sandbox::host_sandbox))
         .route(
             "/api/pair/codes",
             post(handlers::access::issue_pairing_code),

@@ -15,17 +15,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::Stream;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use serde_json::{Value, json};
+use serde_json::Value;
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderAttemptDestination, ProviderContentBlockWitness,
     ProviderError, ProviderResponseWitness, StreamChunk, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse,
 };
+use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
 use crate::http::{map_http_error, provider_client_builder, request_destination};
 use crate::provider::{
-    CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, spawn_stream_forwarder,
+    CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
+    spawn_stream_forwarder,
 };
 
 /// Resolves the adapter that serves a generation round.
@@ -150,14 +152,14 @@ impl TranslatedProvider {
         let url = join_route(&self.config.base_url, round.completion_path());
         let model = self.model_for(&request);
         let body = round.prepare(&model, &request).await?;
-        report(StreamChunk::ProviderRequestSent {
+        report(CallObservation::RequestSent {
+            model: model.clone(),
             request: request_document(label, &model, body.clone()),
-            destination: request_destination(&url, ""),
         });
         let Exchange { reply, .. } =
             Self::exchange(&self.config, label, round.as_ref(), &url, &body).await?;
         if let Some(usage) = &reply.usage {
-            report(StreamChunk::Usage(usage.clone()));
+            report(CallObservation::Usage(usage.clone()));
         }
         reject_empty_reply(&reply)?;
         Ok(reply)
@@ -170,12 +172,13 @@ const ADAPTED_ENDPOINT: &str = "adapted endpoint";
 /// The record's account of a request: the shape every adapter's snapshot
 /// takes, with `body` the endpoint's own document.
 fn request_document(label: &str, model: &str, body: Value) -> Value {
-    json!({
-        "provider": label,
-        "model_id": model,
-        "stream": false,
-        "body": body,
+    serde_json::to_value(TranslatedRequestEnvelope {
+        provider: label.to_owned(),
+        model_id: model.to_owned(),
+        stream: false,
+        body,
     })
+    .expect("translated request envelope serialises")
 }
 
 /// Join a relative route onto the configured base URL with one slash.

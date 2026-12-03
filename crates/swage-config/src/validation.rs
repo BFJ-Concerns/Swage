@@ -1,20 +1,13 @@
 use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::merge::PartialConfig;
-use crate::model::ResolvedConfig;
+use crate::model::{HierarchyLevel, ResolvedConfig};
 use std::path::Path;
-use swage_protocol::client::settings::{
-    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig,
-};
 use swage_protocol::client::settings_section::{
     SettingsProblem, SettingsSection, SettingsSectionSchema,
 };
 use toml::{Table, Value};
 
 pub use swage_protocol::client::settings::MAX_ARCHIVE_AFTER_DAYS;
-
-/// The most identical failing calls `tools.max_identical_failures` may
-/// permit within one unattended turn.
-pub const MAX_IDENTICAL_FAILURES: i64 = 100;
 
 // ---------------------------------------------------------------------------
 // Declared sections
@@ -51,15 +44,14 @@ where
     }
 }
 
-/// Every declared section, by table name. A new declaration joins this list;
-/// `KNOWN_SECTIONS` and the hand-written field tables below are for the
-/// sections not yet declared.
-const DECLARED_SECTIONS: &[&dyn DeclaredSection] = &[
-    &Declared::<SessionsConfig>(std::marker::PhantomData),
-    &Declared::<MemoryConfig>(std::marker::PhantomData),
-    &Declared::<JudgeConfig>(std::marker::PhantomData),
-    &Declared::<AttachmentsConfig>(std::marker::PhantomData),
-];
+/// Every section collected in the runtime settings declaration.
+macro_rules! declared_sections {
+    ($($section:ty),+) => {
+        &[$(&Declared::<$section>(std::marker::PhantomData),)+]
+    };
+}
+const DECLARED_SECTIONS: &[&dyn DeclaredSection] =
+    swage_protocol::with_runtime_settings_sections!(declared_sections);
 
 fn declared_section(name: &str) -> Option<&'static dyn DeclaredSection> {
     DECLARED_SECTIONS
@@ -69,9 +61,10 @@ fn declared_section(name: &str) -> Option<&'static dyn DeclaredSection> {
 }
 
 /// Walk a declared section's table: unknown fields, kinds, then the
-/// declaration's semantics over the typed value.
+/// declaration's semantics over the typed value at the install level.
 fn validate_declared_section(
     section: &dyn DeclaredSection,
+    level: &HierarchyLevel,
     table: &Table,
     file_path: &Path,
 ) -> Vec<ConfigProblem> {
@@ -92,6 +85,15 @@ fn validate_declared_section(
             ));
             continue;
         };
+        if !field.levels.contains(level) {
+            problems.push(make_problem(
+                file_path,
+                Some(field_path.clone()),
+                ConfigProblemKind::SemanticError {
+                    message: format!("{field_path} cannot be set at the {level} level"),
+                },
+            ));
+        }
         let actual = toml_type_name(field_value);
         if actual != field.kind.name() {
             shape_ok = false;
@@ -109,6 +111,10 @@ fn validate_declared_section(
         return problems;
     }
     match section.problems(table) {
+        // A topic or agent table is sparse: what it leaves out comes from
+        // the layers beneath it, so its semantics are checked once merged
+        // (`resolve`). The install's table rests on the defaults alone.
+        Ok(_) if *level != HierarchyLevel::Global => {}
         Ok(semantic) => problems.extend(semantic.into_iter().map(|problem| {
             make_problem(
                 file_path,
@@ -125,11 +131,6 @@ fn validate_declared_section(
         )),
     }
     problems
-}
-
-/// The threshold's unit and count rule, shared by file loading and settings saves.
-pub fn valid_compaction_threshold(unit: &str, count: i64) -> bool {
-    matches!(unit, "messages" | "tokens") && count > 0
 }
 
 /// A diagnosis model may name either a catalogue entry or one of its aliases.
@@ -151,38 +152,12 @@ const KNOWN_SECTIONS: &[&str] = &[
     "models",
     "sandbox",
     "logging",
-    "tools",
-    "context",
-    "pricing",
     "generation",
-    "observability",
     "experimentation",
     "output",
-    "hitl",
-    "communication",
     "scheduling",
-    "voice",
     "channels",
 ];
-
-const SUPPORTED_SEARCH_PROVIDERS: &[&str] = &["searxng"];
-
-/// Refuse search backends the web search tool cannot implement.
-pub fn validate_search_provider_type(provider_type: &str) -> Result<(), String> {
-    if SUPPORTED_SEARCH_PROVIDERS.contains(&provider_type) {
-        Ok(())
-    } else {
-        Err(unsupported_search_provider_message(provider_type))
-    }
-}
-
-/// Describe a refused search backend independently of configuration admission.
-pub fn unsupported_search_provider_message(provider_type: &str) -> String {
-    format!(
-        "unsupported search provider '{provider_type}'; expected one of: {}",
-        SUPPORTED_SEARCH_PROVIDERS.join(", ")
-    )
-}
 
 /// Top-level scalar keys (i.e. fields that live above any [section] header).
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
@@ -202,55 +177,12 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "environment_passthrough",
         ],
         "logging" => &["level"],
-        // Scalar tool settings plus flattened permission fields (allow, deny,
-        // bundles, require_approval) which live at the [tools] level in TOML.
-        "tools" => &[
-            "max_identical_failures",
-            "shell_timeout_secs",
-            "python_execute",
-            "max_output_bytes",
-            "search",
-            "browser",
-            "allow",
-            "deny",
-            "bundles",
-            "require_approval",
-        ],
-        "context" => &[
-            "assembly",
-            "alternatives",
-            "timeout",
-            "budget",
-            "compaction_threshold",
-            "diagnosis_reader_model",
-            "diagnosis_synthesis_model",
-        ],
-        // pricing.models is a dynamic table of model-name → pricing entry;
-        // field-level validation is skipped for the per-model sub-tables.
-        "pricing" => &["models"],
         "generation" => &["presets"],
-        "observability" => &["force_on"],
         // `locations` is a dynamic table of location-id → controls; nested
         // fields are validated by `validate_experimentation_locations_table`.
         "experimentation" => &["enabled", "locations"],
         "output" => &["schema", "max_retries"],
-        "hitl" => &[
-            "timeout",
-            "timeout_policy",
-            "tool_call",
-            "location",
-            "site",
-            "unsandboxed",
-        ],
-        // context_transfer is a dynamic sub-table — field-level validation
-        // skipped for its contents, same as pricing.models.
-        "communication" => &[
-            "context_transfer",
-            "message_ttl_secs",
-            "expiry_interval_secs",
-        ],
         "scheduling" => &["run_history_max_age_days", "run_history_max_per_schedule"],
-        "voice" => &["transcription_model", "speech_model"],
         // telegram has a fixed nested schema validated by
         // `validate_channels_telegram_table`.
         "channels" => &["telegram"],
@@ -325,55 +257,18 @@ fn check_field_type(
             ("array", matches!(value, Value::Array(_)))
         }
         ("logging", "level") => ("string", matches!(value, Value::String(_))),
-        ("tools", "max_identical_failures") => ("integer", matches!(value, Value::Integer(_))),
-        ("tools", "shell_timeout_secs") => ("integer", matches!(value, Value::Integer(_))),
-        ("tools", "python_execute") => ("table", matches!(value, Value::Table(_))),
-        ("tools", "max_output_bytes") => ("integer", matches!(value, Value::Integer(_))),
-        ("tools", "search") => ("table", matches!(value, Value::Table(_))),
-        ("tools", "browser") => ("table", matches!(value, Value::Table(_))),
-        ("context", "assembly") => ("string", matches!(value, Value::String(_))),
-        ("context", "alternatives") => ("array", matches!(value, Value::Array(_))),
-        ("context", "timeout") => ("integer", matches!(value, Value::Integer(_))),
-        ("context", "budget") => ("integer", matches!(value, Value::Integer(_))),
-        ("context", "compaction_threshold") => ("table", matches!(value, Value::Table(_))),
-        ("context", "diagnosis_reader_model" | "diagnosis_synthesis_model") => {
-            ("string", matches!(value, Value::String(_)))
-        }
-        // pricing.models is a dynamic map — validate only that it is a table.
-        ("pricing", "models") => ("table", matches!(value, Value::Table(_))),
         // generation.presets is a dynamic map of preset name → preset config.
         ("generation", "presets") => ("table", matches!(value, Value::Table(_))),
-        ("observability", "force_on") => ("boolean", matches!(value, Value::Boolean(_))),
         ("experimentation", "enabled") => ("boolean", matches!(value, Value::Boolean(_))),
         ("experimentation", "locations") => ("table", matches!(value, Value::Table(_))),
-        // [tools] permission fields — flat under [tools] in TOML
-        ("tools", "allow") => ("array", matches!(value, Value::Array(_))),
-        ("tools", "deny") => ("array", matches!(value, Value::Array(_))),
-        ("tools", "bundles") => ("table", matches!(value, Value::Table(_))),
-        ("tools", "require_approval") => ("array", matches!(value, Value::Array(_))),
         // [output] — schema validation settings
         ("output", "schema") => ("table", matches!(value, Value::Table(_))),
         ("output", "max_retries") => ("integer", matches!(value, Value::Integer(_))),
-        // [hitl] — human-in-the-loop settings
-        ("hitl", "timeout") => ("integer", matches!(value, Value::Integer(_))),
-        ("hitl", "timeout_policy") => ("string", matches!(value, Value::String(_))),
-        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
-            ("table", matches!(value, Value::Table(_)))
-        }
-        // [communication] — inter-agent messaging settings
-        ("communication", "context_transfer") => ("table", matches!(value, Value::Table(_))),
-        ("communication", "message_ttl_secs") => ("integer", matches!(value, Value::Integer(_))),
-        ("communication", "expiry_interval_secs") => {
-            ("integer", matches!(value, Value::Integer(_)))
-        }
         ("scheduling", "run_history_max_age_days") => {
             ("integer", matches!(value, Value::Integer(_)))
         }
         ("scheduling", "run_history_max_per_schedule") => {
             ("integer", matches!(value, Value::Integer(_)))
-        }
-        ("voice", "transcription_model" | "speech_model") => {
-            ("string", matches!(value, Value::String(_)))
         }
         ("channels", "telegram") => ("table", matches!(value, Value::Table(_))),
         // Unknown field — already caught before this call, so no match needed.
@@ -468,17 +363,6 @@ fn check_field_semantics(
                 }
             }
         }
-        ("tools", "search") => {
-            if let Some(Value::String(provider_type)) = value.get("provider_type")
-                && let Err(message) = validate_search_provider_type(provider_type)
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(format!("{field_path}.provider_type")),
-                    ConfigProblemKind::SemanticError { message },
-                ));
-            }
-        }
         ("models", "default_model_id") => {
             if let Value::String(model_id) = value
                 && model_id.trim().is_empty()
@@ -488,95 +372,6 @@ fn check_field_semantics(
                     Some(field_path.to_string()),
                     ConfigProblemKind::SemanticError {
                         message: "models.default_model_id must not be empty".to_string(),
-                    },
-                ));
-            }
-        }
-        ("context", "timeout") => {
-            if let Value::Integer(t) = value
-                && *t < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("context.timeout must be a positive integer, got {t}"),
-                    },
-                ));
-            }
-        }
-        ("context", "budget") => {
-            if let Value::Integer(b) = value
-                && *b < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("context.budget must be a positive integer, got {b}"),
-                    },
-                ));
-            }
-        }
-        ("context", "compaction_threshold") => {
-            // Exactly one of `messages` or `tokens`, a positive integer.
-            let well_formed = matches!(
-                value.as_table().map(|t| t.iter().collect::<Vec<_>>()).as_deref(),
-                Some([(unit, Value::Integer(n))])
-                    if valid_compaction_threshold(unit, *n)
-            );
-            if !well_formed {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: "context.compaction_threshold must be { messages = N } or \
-                                  { tokens = N } with N a positive integer"
-                            .to_string(),
-                    },
-                ));
-            }
-        }
-        ("hitl", "timeout") => {
-            if let Value::Integer(t) = value
-                && *t < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("hitl.timeout must be a positive integer, got {t}"),
-                    },
-                ));
-            }
-        }
-        ("hitl", "timeout_policy") => {
-            if let Value::String(policy) = value {
-                const VALID: &[&str] = &["reject", "interrupt"];
-                if !VALID.contains(&policy.to_lowercase().as_str()) {
-                    problems.push(make_problem(
-                        file_path,
-                        Some(field_path.to_string()),
-                        ConfigProblemKind::SemanticError {
-                            message: format!(
-                                "unknown timeout policy '{policy}'; expected one of: reject, interrupt"
-                            ),
-                        },
-                    ));
-                }
-            }
-        }
-        ("tools", "max_identical_failures") => {
-            if let Value::Integer(n) = value
-                && !(1..=MAX_IDENTICAL_FAILURES).contains(n)
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "tools.max_identical_failures must be between 1 and {MAX_IDENTICAL_FAILURES}, got {n}"
-                        ),
                     },
                 ));
             }
@@ -591,43 +386,6 @@ fn check_field_semantics(
                     ConfigProblemKind::SemanticError {
                         message: format!("output.max_retries must be non-negative, got {r}"),
                     },
-                ));
-            }
-        }
-        ("communication", "message_ttl_secs") => {
-            if let Value::Integer(t) = value
-                && *t < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "communication.message_ttl_secs must be a positive integer, got {t}"
-                        ),
-                    },
-                ));
-            }
-        }
-        ("communication", "expiry_interval_secs") => {
-            if let Value::Integer(t) = value
-                && *t < 1
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "communication.expiry_interval_secs must be a positive integer, got {t}"
-                        ),
-                    },
-                ));
-            }
-        }
-        ("communication", "context_transfer") => {
-            if let Value::Table(table) = value {
-                problems.extend(validate_context_transfer_table(
-                    table, file_path, field_path,
                 ));
             }
         }
@@ -661,36 +419,11 @@ fn check_field_semantics(
                 ));
             }
         }
-        ("voice", "transcription_model" | "speech_model") => {
-            if let Value::String(model) = value
-                && model.trim().is_empty()
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(field_path.to_string()),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "{field_path} must be a model id; omit it to leave the capability unavailable"
-                        ),
-                    },
-                ));
-            }
-        }
         ("experimentation", "locations") => {
             if let Value::Table(table) = value {
                 problems.extend(validate_experimentation_locations_table(
                     table, file_path, field_path,
                 ));
-            }
-        }
-        ("hitl", "tool_call" | "location" | "site" | "unsandboxed") => {
-            if let Value::Table(table) = value {
-                problems.extend(validate_question_timer_table(table, file_path, field_path));
-            }
-        }
-        ("tools", "python_execute") => {
-            if let Value::Table(table) = value {
-                problems.extend(validate_python_execute_table(table, file_path, field_path));
             }
         }
         ("channels", "telegram") => {
@@ -703,42 +436,6 @@ fn check_field_semantics(
         _ => {}
     }
 
-    problems
-}
-
-/// One kind of question's timer (`[hitl.location]`, say): the same two
-/// fields as `[hitl]`, checked the same way.
-fn validate_question_timer_table(
-    table: &toml::map::Map<String, Value>,
-    file_path: &Path,
-    field_path: &str,
-) -> Vec<ConfigProblem> {
-    let mut problems = Vec::new();
-    for (name, value) in table {
-        let nested_path = format!("{field_path}.{name}");
-        if !matches!(name.as_str(), "timeout" | "timeout_policy") {
-            problems.push(make_problem(
-                file_path,
-                Some(nested_path),
-                ConfigProblemKind::UnknownField {
-                    section: field_path.to_string(),
-                    name: name.clone(),
-                },
-            ));
-            continue;
-        }
-        if let Some(problem) = check_field_type("hitl", name, value, file_path, &nested_path) {
-            problems.push(problem);
-            continue;
-        }
-        problems.extend(check_field_semantics(
-            "hitl",
-            name,
-            value,
-            file_path,
-            &nested_path,
-        ));
-    }
     problems
 }
 
@@ -873,279 +570,6 @@ fn validate_experimentation_locations_table(
                 )),
                 _ => {}
             }
-        }
-    }
-
-    problems
-}
-
-fn validate_context_transfer_table(
-    table: &toml::map::Map<String, Value>,
-    file_path: &Path,
-    field_path: &str,
-) -> Vec<ConfigProblem> {
-    let mut problems = validate_context_transfer_policy(table, file_path, field_path, true);
-
-    if let Some(Value::Table(targets)) = table.get("targets") {
-        for (target, value) in targets {
-            let target_path = format!("{field_path}.targets.{target}");
-            match value {
-                Value::Table(target_table) => {
-                    problems.extend(validate_context_transfer_policy(
-                        target_table,
-                        file_path,
-                        &target_path,
-                        false,
-                    ));
-                }
-                other => problems.push(make_problem(
-                    file_path,
-                    Some(target_path),
-                    ConfigProblemKind::TypeError {
-                        expected: "table".to_string(),
-                        found: toml_type_name(other).to_string(),
-                    },
-                )),
-            }
-        }
-    }
-
-    problems
-}
-
-fn validate_context_transfer_policy(
-    table: &toml::map::Map<String, Value>,
-    file_path: &Path,
-    field_path: &str,
-    allow_targets: bool,
-) -> Vec<ConfigProblem> {
-    const POLICY_FIELDS: &[&str] = &["mode", "allowed_fields", "summary_budget"];
-    const VALID_MODES: &[&str] = &["none", "explicit", "summary"];
-    const VALID_FIELDS: &[&str] = &["system", "user", "assistant"];
-
-    let mut problems = Vec::new();
-
-    for (name, value) in table {
-        let is_known_field =
-            POLICY_FIELDS.contains(&name.as_str()) || allow_targets && name == "targets";
-        if !is_known_field {
-            problems.push(make_problem(
-                file_path,
-                Some(format!("{field_path}.{name}")),
-                ConfigProblemKind::UnknownField {
-                    section: field_path.to_string(),
-                    name: name.clone(),
-                },
-            ));
-        }
-
-        match (name.as_str(), value) {
-            ("mode", Value::String(mode)) if !VALID_MODES.contains(&mode.as_str()) => {
-                problems.push(make_problem(
-                    file_path,
-                    Some(format!("{field_path}.mode")),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "unknown context transfer mode '{mode}'; expected one of: none, explicit, summary"
-                        ),
-                    },
-                ));
-            }
-            ("mode", Value::String(_)) => {}
-            ("mode", other) => problems.push(make_problem(
-                file_path,
-                Some(format!("{field_path}.mode")),
-                ConfigProblemKind::TypeError {
-                    expected: "string".to_string(),
-                    found: toml_type_name(other).to_string(),
-                },
-            )),
-            ("allowed_fields", Value::Array(fields)) => {
-                for (index, field) in fields.iter().enumerate() {
-                    match field {
-                        Value::String(field) if VALID_FIELDS.contains(&field.as_str()) => {}
-                        Value::String(field) => problems.push(make_problem(
-                            file_path,
-                            Some(format!("{field_path}.allowed_fields[{index}]")),
-                            ConfigProblemKind::SemanticError {
-                                message: format!(
-                                    "unknown context transfer field '{field}'; expected one of: system, user, assistant"
-                                ),
-                            },
-                        )),
-                        other => problems.push(make_problem(
-                            file_path,
-                            Some(format!("{field_path}.allowed_fields[{index}]")),
-                            ConfigProblemKind::TypeError {
-                                expected: "string".to_string(),
-                                found: toml_type_name(other).to_string(),
-                            },
-                        )),
-                    }
-                }
-            }
-            ("allowed_fields", other) => problems.push(make_problem(
-                file_path,
-                Some(format!("{field_path}.allowed_fields")),
-                ConfigProblemKind::TypeError {
-                    expected: "array".to_string(),
-                    found: toml_type_name(other).to_string(),
-                },
-            )),
-            ("summary_budget", Value::Integer(raw)) if *raw < 1 => {
-                problems.push(make_problem(
-                    file_path,
-                    Some(format!("{field_path}.summary_budget")),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("summary_budget must be a positive integer, got {raw}"),
-                    },
-                ));
-            }
-            ("summary_budget", Value::Integer(_)) => {}
-            ("summary_budget", other) => problems.push(make_problem(
-                file_path,
-                Some(format!("{field_path}.summary_budget")),
-                ConfigProblemKind::TypeError {
-                    expected: "integer".to_string(),
-                    found: toml_type_name(other).to_string(),
-                },
-            )),
-            ("targets", Value::Table(_)) if allow_targets => {}
-            ("targets", other) if allow_targets => problems.push(make_problem(
-                file_path,
-                Some(format!("{field_path}.targets")),
-                ConfigProblemKind::TypeError {
-                    expected: "table".to_string(),
-                    found: toml_type_name(other).to_string(),
-                },
-            )),
-            _ => {}
-        }
-    }
-
-    let mode = table.get("mode").and_then(Value::as_str).unwrap_or("none");
-
-    if mode != "explicit"
-        && let Some(Value::Array(fields)) = table.get("allowed_fields")
-        && !fields.is_empty()
-    {
-        problems.push(make_problem(
-            file_path,
-            Some(format!("{field_path}.allowed_fields")),
-            ConfigProblemKind::SemanticError {
-                message: "allowed_fields is only valid when mode is explicit".to_string(),
-            },
-        ));
-    }
-
-    if mode != "summary" && table.contains_key("summary_budget") {
-        problems.push(make_problem(
-            file_path,
-            Some(format!("{field_path}.summary_budget")),
-            ConfigProblemKind::SemanticError {
-                message: "summary_budget is only valid when mode is summary".to_string(),
-            },
-        ));
-    }
-
-    problems
-}
-
-fn validate_python_execute_table(
-    table: &toml::map::Map<String, Value>,
-    file_path: &Path,
-    field_path: &str,
-) -> Vec<ConfigProblem> {
-    const KNOWN_FIELDS: &[&str] = &[
-        "enabled",
-        "timeout_secs",
-        "startup_timeout_secs",
-        "idle_ttl_secs",
-        "warm_target",
-        "max_workers",
-        "runtime_policy",
-        "runtime_path",
-        "require_sandbox",
-    ];
-
-    let mut problems = Vec::new();
-
-    for (name, value) in table {
-        let nested_path = format!("{field_path}.{name}");
-        if !KNOWN_FIELDS.contains(&name.as_str()) {
-            problems.push(make_problem(
-                file_path,
-                Some(nested_path),
-                ConfigProblemKind::UnknownField {
-                    section: "tools.python_execute".to_string(),
-                    name: name.clone(),
-                },
-            ));
-            continue;
-        }
-
-        let type_ok = match name.as_str() {
-            "enabled" | "require_sandbox" => matches!(value, Value::Boolean(_)),
-            "timeout_secs" | "startup_timeout_secs" | "idle_ttl_secs" => {
-                matches!(value, Value::Integer(_))
-            }
-            "warm_target" | "max_workers" => matches!(value, Value::Integer(_)),
-            "runtime_policy" | "runtime_path" => matches!(value, Value::String(_)),
-            _ => true,
-        };
-
-        if !type_ok {
-            let expected = match name.as_str() {
-                "enabled" | "require_sandbox" => "boolean",
-                "runtime_policy" | "runtime_path" => "string",
-                _ => "integer",
-            };
-            problems.push(make_problem(
-                file_path,
-                Some(nested_path),
-                ConfigProblemKind::TypeError {
-                    expected: expected.to_string(),
-                    found: toml_type_name(value).to_string(),
-                },
-            ));
-            continue;
-        }
-
-        match (name.as_str(), value) {
-            ("timeout_secs" | "startup_timeout_secs" | "idle_ttl_secs", Value::Integer(raw))
-                if *raw < 1 =>
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(nested_path),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("{name} must be at least 1, got {raw}"),
-                    },
-                ));
-            }
-            ("warm_target" | "max_workers", Value::Integer(raw)) if *raw < 1 => {
-                problems.push(make_problem(
-                    file_path,
-                    Some(nested_path),
-                    ConfigProblemKind::SemanticError {
-                        message: format!("{name} must be at least 1, got {raw}"),
-                    },
-                ));
-            }
-            ("runtime_policy", Value::String(policy))
-                if policy.to_lowercase() != "bundled_then_system" =>
-            {
-                problems.push(make_problem(
-                    file_path,
-                    Some(nested_path),
-                    ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "unknown runtime_policy '{policy}'; expected bundled_then_system"
-                        ),
-                    },
-                ));
-            }
-            _ => {}
         }
     }
 
@@ -1333,6 +757,19 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+        if let Some(preset) = model.generation_preset.as_deref()
+            && !config.generation.presets.contains_key(preset)
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.generation_preset")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' names generation preset '{preset}', which does not exist; define it under [generation.presets] or leave the model unbound"
+                    ),
+                },
+            ));
+        }
         if model.capabilities.output_limit == Some(0) {
             problems.push(make_problem(
                 file_path,
@@ -1349,11 +786,11 @@ pub fn validate_resolved_catalog_references(
     for (field, model) in [
         (
             "diagnosis_reader_model",
-            &config.context.diagnosis_reader_model,
+            &config.runtime.context.diagnosis_reader_model,
         ),
         (
             "diagnosis_synthesis_model",
-            &config.context.diagnosis_synthesis_model,
+            &config.runtime.context.diagnosis_synthesis_model,
         ),
     ] {
         if let Some(model) = model
@@ -1425,6 +862,14 @@ pub fn validate_resolved_catalog_references(
 /// Step 2 — schema + semantics: unknown sections, unknown fields, type
 /// mismatches, and constraint violations are all collected.
 pub fn validate_toml_string(content: &str, file_path: &Path) -> Vec<ConfigProblem> {
+    validate_toml_at_level(content, file_path, &HierarchyLevel::Global)
+}
+
+fn validate_toml_at_level(
+    content: &str,
+    file_path: &Path,
+    level: &HierarchyLevel,
+) -> Vec<ConfigProblem> {
     // Step 1: syntax
     let table = match content.parse::<Table>() {
         Ok(table) => table,
@@ -1498,7 +943,12 @@ pub fn validate_toml_string(content: &str, file_path: &Path) -> Vec<ConfigProble
         };
 
         if let Some(section) = declared {
-            problems.extend(validate_declared_section(section, section_table, file_path));
+            problems.extend(validate_declared_section(
+                section,
+                level,
+                section_table,
+                file_path,
+            ));
             continue;
         }
 
@@ -1555,14 +1005,23 @@ pub fn parse_and_validate(
     content: &str,
     file_path: &Path,
 ) -> Result<PartialConfig, Vec<ConfigProblem>> {
-    let problems = validate_toml_string(content, file_path);
+    parse_and_validate_at_level(content, file_path, &HierarchyLevel::Global)
+}
+
+/// Read one authored layer with its actual hierarchy level before it is merged.
+pub fn parse_and_validate_at_level(
+    content: &str,
+    file_path: &Path,
+    level: &HierarchyLevel,
+) -> Result<PartialConfig, Vec<ConfigProblem>> {
+    let problems = validate_toml_at_level(content, file_path, level);
     if !problems.is_empty() {
         return Err(problems);
     }
 
     // Validation passed — safe to deserialize. All types and sections are
     // schema-conformant so serde deserialization should not fail.
-    toml::from_str(content).map_err(|e| {
+    let partial = toml::from_str(content).map_err(|e| {
         // This branch should never be reached after successful validation;
         // guard it anyway so errors surface rather than panic.
         vec![make_problem(
@@ -1573,7 +1032,54 @@ pub fn parse_and_validate(
                 message: format!("unexpected deserialization error: {e}"),
             },
         )]
-    })
+    })?;
+    if *level != HierarchyLevel::Global {
+        let problems = install_only_problems(&partial, file_path);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+    }
+    Ok(partial)
+}
+
+/// A setting a topic's or an agent's file cannot hold, because the gateway
+/// reads it once for the whole install.
+struct InstallOnlySetting {
+    /// Its dotted path in `config.toml`.
+    field: &'static str,
+    /// Why it is the install's alone, for the person who set it.
+    why: &'static str,
+    /// Whether a file's configuration sets it.
+    is_set: fn(&PartialConfig) -> bool,
+}
+
+const INSTALL_ONLY_SETTINGS: &[InstallOnlySetting] = &[InstallOnlySetting {
+    field: "sandbox.environment_passthrough",
+    why: "every command the gateway starts takes the same pass-through names, read when the gateway starts",
+    is_set: |partial| {
+        partial
+            .sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.environment_passthrough.is_some())
+    },
+}];
+
+/// A problem for each install-only setting a topic's or an agent's file sets.
+fn install_only_problems(partial: &PartialConfig, path: &Path) -> Vec<ConfigProblem> {
+    INSTALL_ONLY_SETTINGS
+        .iter()
+        .filter(|setting| (setting.is_set)(partial))
+        .map(|setting| ConfigProblem {
+            file_path: path.to_path_buf(),
+            field_path: Some(setting.field.to_owned()),
+            kind: ConfigProblemKind::SemanticError {
+                message: format!(
+                    "{} is set in the install's own config.toml only: {}",
+                    setting.field, setting.why
+                ),
+            },
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,6 +1204,7 @@ max_tokens = 1024
         .expect("the threshold is a known [context] field");
         assert_eq!(
             config
+                .runtime
                 .context
                 .and_then(|c| c.compaction_threshold)
                 .flatten(),
@@ -1766,6 +1273,38 @@ model_id = "claude-sonnet-4-20250514"
                 .iter()
                 .any(|p| matches!(&p.kind, ConfigProblemKind::SemanticError { .. })),
             "port=0 should produce SemanticError"
+        );
+    }
+
+    #[test]
+    fn python_execute_counts_and_policy_are_validated_at_load() {
+        let problems = validate_toml_string(
+            "[tools.python_execute]\nwarm_target = 0\n",
+            &path("config.toml"),
+        );
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("tools.python_execute.warm_target")
+                    && matches!(&problem.kind, ConfigProblemKind::SemanticError { .. })
+            }),
+            "a zero warm target is refused: {problems:?}"
+        );
+        let problems = validate_toml_string(
+            "[tools.python_execute]\nruntime_policy = \"system_only\"\n",
+            &path("config.toml"),
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.to_string().contains("bundled_then_system")),
+            "an unknown policy names the accepted one: {problems:?}"
+        );
+        assert!(
+            validate_toml_string(
+                "[tools.python_execute]\nruntime_policy = \"bundled_then_system\"\nmax_workers = 2\n",
+                &path("config.toml"),
+            )
+            .is_empty()
         );
     }
 
@@ -2141,13 +1680,16 @@ mode = "summary"
 mode = "explicit"
 allowed_fields = ["user"]
 "#;
+        // A declared section names the field a malformed nested table
+        // holds in the problem it reports for the section.
         let problems = validate_toml_string(toml, &path("config.toml"));
-
         assert!(
             problems.iter().any(|problem| {
-                problem.field_path.as_deref()
-                    == Some("communication.context_transfer.targets.reviewer.targets")
-                    && matches!(&problem.kind, ConfigProblemKind::UnknownField { name, .. } if name == "targets")
+                problem.field_path.as_deref() == Some("communication")
+                    && problem.to_string().contains("unknown field `targets`")
+                    && problem
+                        .to_string()
+                        .contains("context_transfer.targets.reviewer")
             }),
             "nested target tables should be rejected as unknown, got: {problems:?}"
         );
@@ -2179,7 +1721,7 @@ allowed_fields = ["user"]
 
     #[test]
     fn tools_failure_bound_refuses_values_outside_its_range() {
-        for raw in ["0", "101", "-1"] {
+        for raw in ["0", "101"] {
             let problems = validate_toml_string(
                 &format!("[tools]\nmax_identical_failures = {raw}"),
                 &path("config.toml"),
@@ -2192,6 +1734,17 @@ allowed_fields = ["user"]
                 "{raw} is refused: {problems:?}"
             );
         }
+        // A value the field's type cannot hold is reported against the
+        // section, naming the field.
+        let problems =
+            validate_toml_string("[tools]\nmax_identical_failures = -1", &path("config.toml"));
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("tools")
+                    && problem.to_string().contains("max_identical_failures")
+            }),
+            "-1 is refused: {problems:?}"
+        );
         for raw in ["1", "100"] {
             let problems = validate_toml_string(
                 &format!("[tools]\nmax_identical_failures = {raw}"),
@@ -2384,18 +1937,23 @@ allowed_fields = ["user"]
 
     #[test]
     fn a_kind_s_question_timer_is_checked_as_every_kind_s_is() {
-        let problems = validate_toml_string(
-            "[hitl.location]\ntimeout = 0\ntimeout_policy = \"explode\"\nwait = 3",
-            &path("config.toml"),
-        );
-        let at = |field: &str| {
-            problems
-                .iter()
-                .any(|p| p.field_path.as_deref() == Some(field))
-        };
-        assert!(at("hitl.location.timeout"), "{problems:?}");
-        assert!(at("hitl.location.timeout_policy"), "{problems:?}");
-        assert!(at("hitl.location.wait"), "{problems:?}");
+        for (body, field) in [
+            ("[hitl.location]\ntimeout = 0", "location.timeout"),
+            (
+                "[hitl.location]\ntimeout_policy = \"explode\"",
+                "location.timeout_policy",
+            ),
+            ("[hitl.location]\nwait = 3", "location"),
+        ] {
+            let problems = validate_toml_string(body, &path("config.toml"));
+            assert!(
+                problems.iter().any(
+                    |p| p.field_path.as_deref() == Some(&format!("hitl.{field}"))
+                        || p.to_string().contains(field)
+                ),
+                "{body}: {problems:?}"
+            );
+        }
         assert!(
             validate_toml_string(
                 "[hitl.unsandboxed]\ntimeout = 600\ntimeout_policy = \"interrupt\"",
@@ -2415,6 +1973,20 @@ allowed_fields = ["user"]
                 .any(|p| matches!(&p.kind, ConfigProblemKind::SemanticError { .. })),
             "'explode' is not a valid timeout policy"
         );
+    }
+
+    #[test]
+    fn hitl_timeout_policy_takes_only_the_spellings_the_loader_reads() {
+        for toml in [
+            "[hitl]\ntimeout_policy = \"Reject\"",
+            "[hitl.location]\ntimeout_policy = \"INTERRUPT\"",
+        ] {
+            assert!(
+                parse_and_validate(toml, &path("config.toml")).is_err(),
+                "{toml} must be refused, as the loader refuses it"
+            );
+        }
+        assert!(parse_and_validate("[hitl.site]\ntimeout = 5", &path("config.toml")).is_err());
     }
 
     #[test]
@@ -2462,6 +2034,44 @@ allowed_fields = ["user"]
     }
 
     #[test]
+    fn a_layer_sets_only_what_the_running_consumer_reads_at_its_level() {
+        // The delegation bound and context assembly are read from a
+        // session's own scope layers; the archive delay, the judge and model
+        // pricing are read from the running gateway.
+        for level in [HierarchyLevel::Topic, HierarchyLevel::Agent] {
+            for body in [
+                "[sessions]\nmax_delegation_depth = 2\n",
+                "[context]\ntimeout = 9\ncompaction_threshold = { messages = 6 }\n",
+            ] {
+                assert!(parse_and_validate_at_level(body, &path("config.toml"), &level).is_ok());
+            }
+            for (body, field) in [
+                (
+                    "[sessions]\narchive_after_days = 3\n",
+                    "sessions.archive_after_days",
+                ),
+                ("[judge]\nmodel = \"haiku\"\n", "judge.model"),
+                (
+                    "[pricing.models.fast]\ninput_price_per_mtok = 1\n",
+                    "pricing.models",
+                ),
+            ] {
+                let problems =
+                    parse_and_validate_at_level(body, &path("config.toml"), &level).unwrap_err();
+                assert_eq!(problems[0].field_path.as_deref(), Some(field));
+            }
+        }
+        let problems = validate_toml_string(
+            "[sessions]\nmax_delegation_depth = 0\n",
+            &path("config.toml"),
+        );
+        assert_eq!(
+            problems[0].field_path.as_deref(),
+            Some("sessions.max_delegation_depth")
+        );
+    }
+
+    #[test]
     fn a_declared_section_validates_through_its_declaration() {
         // [memory] is declared once with settings_section!; the walker takes
         // its unknown-field, type and semantic checks from that declaration,
@@ -2475,6 +2085,19 @@ allowed_fields = ["user"]
             "valid [memory] should pass, got: {problems:?}"
         );
 
+        for level in [HierarchyLevel::Topic, HierarchyLevel::Agent] {
+            let errors = parse_and_validate_at_level(
+                "[memory]\ncurator_idle_minutes = 30\n",
+                &path("config.toml"),
+                &level,
+            )
+            .unwrap_err();
+            assert_eq!(
+                errors[0].field_path.as_deref(),
+                Some("memory.curator_idle_minutes")
+            );
+        }
+
         let problems =
             validate_toml_string("[memory]\ncurator_idle_minutes = 0\n", &path("config.toml"));
         assert_eq!(
@@ -2484,7 +2107,7 @@ allowed_fields = ["user"]
         );
         assert!(matches!(
             &problems[0].kind,
-            ConfigProblemKind::SemanticError { message } if message.contains("memory.curator_idle_minutes")
+            ConfigProblemKind::SemanticError { message } if message.contains("must be between")
         ));
         assert_eq!(
             problems[0].field_path.as_deref(),
@@ -2726,7 +2349,7 @@ message_ttl_secs = 86400
             &path("config.toml"),
         )
         .expect("the diagnosis models are known [context] fields");
-        let context = config.context.expect("context");
+        let context = config.runtime.context.expect("context");
         assert_eq!(context.diagnosis_reader_model, Some(Some("quick".into())));
         assert_eq!(context.diagnosis_synthesis_model, Some(Some("deep".into())));
 
@@ -2745,8 +2368,8 @@ message_ttl_secs = 86400
             .providers
             .entries
             .insert("p".into(), crate::ProviderEndpointConfig::default());
-        config.context.diagnosis_reader_model = Some("quick".into());
-        config.context.diagnosis_synthesis_model = Some("deep".into());
+        config.runtime.context.diagnosis_reader_model = Some("quick".into());
+        config.runtime.context.diagnosis_synthesis_model = Some("deep".into());
         let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
         let fields: Vec<_> = problems
             .iter()
@@ -2756,6 +2379,46 @@ message_ttl_secs = 86400
             fields,
             ["context.diagnosis_synthesis_model"],
             "an alias resolves; an unknown name does not: {problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_model_bound_to_a_missing_preset_is_refused() {
+        let mut config = ResolvedConfig::default();
+        config
+            .providers
+            .entries
+            .insert("p".into(), crate::ProviderEndpointConfig::default());
+        config.models.default = "bound".into();
+        for (id, preset) in [("bound", "fast"), ("dangling", "missing-preset")] {
+            config.models.entries.insert(
+                id.into(),
+                crate::ModelEndpointConfig {
+                    provider_id: "p".into(),
+                    model_id: id.into(),
+                    generation_preset: Some(preset.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.generation.presets.insert(
+            "fast".into(),
+            crate::GenerationPresetConfig {
+                max_tokens: Some(64),
+                temperature: None,
+                stop_sequences: Vec::new(),
+                metadata: None,
+            },
+        );
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let fields: Vec<_> = problems
+            .iter()
+            .filter_map(|problem| problem.field_path.as_deref())
+            .collect();
+        assert_eq!(
+            fields,
+            ["models.entries.dangling.generation_preset"],
+            "{problems:?}"
         );
     }
 

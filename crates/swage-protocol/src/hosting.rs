@@ -411,6 +411,10 @@ pub struct HostingSurface {
     pub git_sign_request: GitSignRequest,
     pub git_sign_response: GitSignResponse,
     secrets: SecretListResponse,
+    create_secret_request: CreateSecretRequest,
+    rotate_secret_request: RotateSecretRequest,
+    generate_secret_request: GenerateSecretRequest,
+    secret_validation: SecretValidationResponse,
     presence: PresenceSnapshotResponse,
     approvals: ApprovalListResponse,
     approval_decision: ApprovalDecisionRequest,
@@ -476,6 +480,51 @@ pub struct GitSignResponse {
     pub signature: Option<String>,
     pub status: Option<String>,
     pub refusal: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct CreateSecretRequest {
+    pub name: String,
+    pub material_kind: String,
+    pub owner_kind: String,
+    pub backend_kind: String,
+    pub scope_kind: String,
+    pub scope_id: Option<String>,
+    #[ts(optional, type = "unknown | null")]
+    pub metadata: Option<Value>,
+    pub value: Option<String>,
+    pub external_reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct RotateSecretRequest {
+    pub value: Option<String>,
+    pub external_reference: Option<String>,
+    #[ts(optional, type = "unknown | null")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct GenerateSecretRequest {
+    pub name: String,
+    pub material_kind: String,
+    pub owner_kind: String,
+    pub scope_kind: String,
+    pub scope_id: Option<String>,
+    #[ts(optional, type = "number | null")]
+    pub length: Option<usize>,
+    #[ts(optional, type = "unknown | null")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SecretValidationResponse {
+    pub id: Uuid,
+    pub valid: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

@@ -14,14 +14,14 @@ afterEach(() => {
 
 it("names every Automation input and visibly labels approval-default, context and permission fields", () => {
   const settings = emptySettings();
-  settings.tool_runtime.search = { provider_type: "searxng", base_url: "https://search.example.org" };
+  settings.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };
   component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
   flushSync();
   for (const input of document.querySelectorAll("input, textarea, select")) {
     expect.soft(input).toHaveAccessibleName();
   }
   for (const name of [
-    "Approval timeout (seconds)", "Context assembly", "Context assembly timeout (seconds)",
+    "Approval timeout", "Context assembly", "Context assembly timeout",
     "Context token budget", "Tool allow rules", "Tool deny rules", "Tool bundles",
   ]) {
     const label = [...document.querySelectorAll("label")].find((label) => label.textContent?.trim() === name);

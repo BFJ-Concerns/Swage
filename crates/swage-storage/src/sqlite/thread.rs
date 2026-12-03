@@ -444,7 +444,7 @@ impl ThreadStore for SqliteStorage {
             )?;
 
             let mut stmt = conn.prepare(
-                "SELECT turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered
+                "SELECT turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only
                  FROM messages
                  WHERE thread_id = ?1 AND position <= ?2
                  ORDER BY position ASC",
@@ -464,6 +464,7 @@ impl ThreadStore for SqliteStorage {
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, bool>(10)?,
+                        row.get::<_, bool>(11)?,
                     ))
                 },
             )?;
@@ -491,7 +492,7 @@ impl ThreadStore for SqliteStorage {
                     .query_row(
                         "SELECT agent_id, user_input, inbound_audit, assistant_response,
                                 input_tokens, output_tokens, state, created_at, completed_at,
-                                cost_microcents, structured_output, parent_turn_id
+                                cost_microcents, structured_output, parent_turn_id, failure_message
                          FROM turns WHERE id = ?1",
                         params![original_turn_id],
                         |row| {
@@ -508,6 +509,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<i64>>(9)?,
                                 row.get::<_, Option<String>>(10)?,
                                 row.get::<_, Option<String>>(11)?,
+                                row.get::<_, Option<String>>(12)?,
                             ))
                         },
                     )
@@ -526,6 +528,7 @@ impl ThreadStore for SqliteStorage {
                     cost_microcents,
                     structured_output,
                     parent_turn_id,
+                    failure_message,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -544,8 +547,8 @@ impl ThreadStore for SqliteStorage {
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
-                          cost_microcents, structured_output, parent_turn_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                          cost_microcents, structured_output, parent_turn_id, failure_message)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                         params![
                             &child_turn_id,
                             child_thread_id.to_string(),
@@ -561,6 +564,7 @@ impl ThreadStore for SqliteStorage {
                             cost_microcents,
                             structured_output,
                             parent_turn_id,
+                            failure_message,
                         ],
                     )?;
 
@@ -584,14 +588,15 @@ impl ThreadStore for SqliteStorage {
                     attachments,
                     origin,
                     delivered,
+                    transcript_only,
                 ) = row;
                 let child_turn_id = turn_id
                     .as_ref()
                     .and_then(|turn_id| turn_id_map.get(turn_id))
                     .cloned();
                 conn.execute(
-                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         Uuid::new_v4().to_string(),
                         child_thread_id.to_string(),
@@ -606,6 +611,7 @@ impl ThreadStore for SqliteStorage {
                         attachments,
                         origin,
                         delivered,
+                        transcript_only,
                     ],
                 )?;
             }
@@ -1095,6 +1101,54 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.parent_thread_id, parent.id);
         assert_eq!(fetched.branched_from_message_id, first.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_from_a_failed_reply_keeps_why_the_turn_failed() {
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let failed = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: "agent-1".into(),
+                state: TurnState::Failed,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .record_turn_failure_message(failed.id, "the provider's stream broke")
+            .await
+            .unwrap();
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: Vec::new(),
+                turn_id: Some(failed.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "partial".into(),
+                position: 0,
+                agent_id: "agent-1".into(),
+            })
+            .await
+            .unwrap();
+
+        let branch = storage.create_branch(parent.id, reply.id).await.unwrap();
+
+        let child_turns = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap();
+        assert_eq!(child_turns[0].state, TurnState::Failed);
+        assert_eq!(
+            child_turns[0].failure_message.as_deref(),
+            Some("the provider's stream broke")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

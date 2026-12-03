@@ -5,7 +5,7 @@ use futures::{Stream, StreamExt};
 use swage_config::MaskedString;
 use swage_core::{
     CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
-    ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
+    ProviderError, StreamChunk, TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
 };
 
 /// Whether a stream chunk commits the current provider attempt because response
@@ -310,6 +310,20 @@ fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
 // Trait
 // ---------------------------------------------------------------------------
 
+/// Facts observed as a non-streamed provider call runs, including on failure.
+#[derive(Debug)]
+pub enum CallObservation {
+    RequestSent {
+        model: String,
+        request: serde_json::Value,
+    },
+    ResponseModel(String),
+    Usage(TokenUsage),
+}
+
+/// Receives observations in order, including each send if a call retries.
+pub type CallReport<'a> = dyn Fn(CallObservation) + Send + Sync + 'a;
+
 /// Abstraction over any LLM backend.
 ///
 /// Four methods cover the full provider surface:
@@ -321,9 +335,6 @@ fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
 /// The trait is object-safe: all async methods return boxed futures (via
 /// `async_trait`) and `stream` returns a boxed stream. Implementations must
 /// be `Send + Sync` so they can be shared across async tasks.
-/// Where a non-streamed call reports what it learns as it goes.
-pub type CallReport<'a> = dyn Fn(StreamChunk) + Send + Sync + 'a;
-
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// The model identifier this provider is configured to use.
@@ -437,8 +448,8 @@ pub trait LlmProvider: Send + Sync {
 
     /// [`complete`](Self::complete), reporting through `report` what the
     /// call learns as it goes — the body it sent
-    /// ([`StreamChunk::ProviderRequestSent`]) and the usage the endpoint
-    /// reported ([`StreamChunk::Usage`]) — so a caller keeps them even when
+    /// ([`CallObservation::RequestSent`]), the serving model and usage
+    /// reported by the endpoint — so a caller keeps them even when
     /// the call then fails. The default reports nothing. The
     /// `Arc<dyn LlmProvider>` forwarder and the builder's `ArcProvider` must
     /// delegate explicitly, as for `count_tokens`.

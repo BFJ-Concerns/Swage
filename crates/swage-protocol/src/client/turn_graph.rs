@@ -93,6 +93,10 @@ pub enum SuccessionAccount {
         summariser: String,
         served: Option<String>,
         fallback: Option<String>,
+        /// Whether an attempted summary failed before it could serve the turn.
+        #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
+        summary_failed: bool,
     },
 }
 

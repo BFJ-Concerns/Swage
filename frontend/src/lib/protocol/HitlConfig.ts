@@ -2,13 +2,35 @@
 import type { ApprovalTimeoutPolicy } from "./ApprovalTimeoutPolicy";
 import type { QuestionTimerConfig } from "./QuestionTimerConfig";
 
+/**
+ * How long a question to the person waits for an answer.
+ *
+ * A question has no timer unless one is set: it waits until the person
+ * answers it or the turn is stopped. `timeout` sets a timer for every
+ * kind of question, and a table named for a kind (`[hitl.location]`,
+ * say) sets one for that kind alone, field by field. A tool's own entry
+ * in `require_approval` may set one for that tool's calls. The tables
+ * for each kind are unlabelled: they have no Settings control, and a
+ * general save carries them unchanged.
+ */
 export type HitlConfig = {
 /**
- * Seconds a question waits before `timeout_policy` is applied; absent,
- * it waits until answered.
+ * How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.
  */
-timeout?: number | null, timeout_policy: ApprovalTimeoutPolicy,
+timeout?: number | null,
 /**
- * One kind of question's timer, in place of the one above.
+ * What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.
  */
-tool_call?: QuestionTimerConfig | null, location?: QuestionTimerConfig | null, site?: QuestionTimerConfig | null, unsandboxed?: QuestionTimerConfig | null, };
+timeout_policy: ApprovalTimeoutPolicy,
+/**
+ * The timer for a question about a tool's call.
+ */
+tool_call?: QuestionTimerConfig | null,
+/**
+ * The timer for a question about a location outside the granted ones.
+ */
+location?: QuestionTimerConfig | null,
+/**
+ * The timer for the question whether to run without the sandbox.
+ */
+unsandboxed?: QuestionTimerConfig | null, };
