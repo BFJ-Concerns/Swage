@@ -1088,6 +1088,8 @@ mod tests {
         let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
         let delegate_message = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -1097,6 +1099,7 @@ mod tests {
             .await
             .expect("create delegate message");
         let executor = DelegationExecutor {
+            admission: None,
             execution_isolation: None,
             storage: storage_trait,
             provider: Arc::new(FailingStreamProvider),
