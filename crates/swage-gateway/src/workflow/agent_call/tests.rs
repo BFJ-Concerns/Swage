@@ -3346,22 +3346,22 @@ async fn a_caught_named_agent_refusal_replays_after_definition_creation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completed_named_agent_call_replays_after_definition_deletion() {
-    assert_named_call_replays_after_definition_deletion(
+    Box::pin(assert_named_call_replays_after_definition_deletion(
         r#"return await agent("do the work", {agent: "replay-worker", model: "pinned"});"#,
-    )
+    ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completed_named_held_worker_call_replays_after_definition_deletion() {
-    assert_named_call_replays_after_definition_deletion(
+    Box::pin(assert_named_call_replays_after_definition_deletion(
         r#"
             const worker = await session({agent: "replay-worker", model: "pinned"});
             const answer = await send(worker, "do the work");
             await close(worker);
             return answer;
         "#,
-    )
+    ))
     .await;
 }
 

@@ -548,9 +548,10 @@ provider_id = "scoped"
     }
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 12);
+    let (request_groups, _) = requests.as_chunks::<4>();
     for (requests, expected_model) in
-        requests
-            .chunks_exact(4)
+        request_groups
+            .iter()
             .zip(["scoped-wire", "topic-only-wire", "agent-only-wire"])
     {
         assert!(
