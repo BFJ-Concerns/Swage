@@ -6014,7 +6014,7 @@
       "oneOf": [
         {
           "const": "open",
-          "description": "The host's network, directly, as an unsandboxed command reaches it.",
+          "description": "Direct outbound network access.",
           "type": "string"
         },
         {
