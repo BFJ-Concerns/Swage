@@ -2512,6 +2512,7 @@ impl Agent {
         // 10. Persist assistant message.
         self.storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(turn.id),
@@ -2529,6 +2530,7 @@ impl Agent {
             Some(Box::new(
                 self.storage
                     .append_message(swage_storage::model::AppendMessage {
+                        client_id: None,
                         thread_id,
                         turn_id: Some(turn.id),
                         role: Role::User,
@@ -4405,6 +4407,7 @@ impl Agent {
         }
         self.storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id: execution.thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(execution.turn_id),
@@ -4430,6 +4433,7 @@ impl Agent {
         if let Err(error) = self
             .storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(turn_id),

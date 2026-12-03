@@ -370,6 +370,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
             thread_id: thread.id,
             attachments: vec![],
             turn_id: None,
+            client_id: None,
             role: Role::User,
             origin: MessageOrigin::User,
             delivered: false,
@@ -437,22 +438,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     )
     .await;
     let message_id = serde_json::from_value(message["id"].clone()).unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let record = storage
-                .get_agent_message(message_id)
-                .await
-                .unwrap()
-                .unwrap();
-            match record.status {
-                swage_core::MessageStatus::Delivered => break,
-                swage_core::MessageStatus::Failed => panic!("{:?}", record.failure_reason),
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        }
-    })
-    .await
-    .unwrap();
+    child_turn_ended(&storage, message_id).await;
     let child = storage
         .list_sessions_by_agent_id("child")
         .await
@@ -479,6 +465,38 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
                 .contains(pending)
         );
     }
+}
+
+/// Waits for the delegated child's result. The delegate itself is marked
+/// delivered when the child takes it, before the child's turn runs.
+async fn child_turn_ended(storage: &swage_storage::SqliteStorage, message_id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let record = storage
+                .get_agent_message(message_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                record.status,
+                swage_core::MessageStatus::Failed,
+                "{:?}",
+                record.failure_reason
+            );
+            if storage
+                .list_by_correlation(message_id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|message| message.kind == swage_core::MessageKind::Result)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 /// The `turn_graph_step` records one session's visits to `site`, by step.
@@ -636,6 +654,7 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
                 thread_id: thread.id,
                 attachments: vec![],
                 turn_id: None,
+                client_id: None,
                 role: *role,
                 origin: if *role == Role::User {
                     MessageOrigin::User
@@ -685,22 +704,7 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
     )
     .await;
     let message_id = serde_json::from_value(message["id"].clone()).unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let record = storage
-                .get_agent_message(message_id)
-                .await
-                .unwrap()
-                .unwrap();
-            match record.status {
-                swage_core::MessageStatus::Delivered => break,
-                swage_core::MessageStatus::Failed => panic!("{:?}", record.failure_reason),
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        }
-    })
-    .await
-    .unwrap();
+    child_turn_ended(&storage, message_id).await;
     let child = storage
         .list_sessions_by_agent_id("child")
         .await
@@ -855,6 +859,7 @@ async fn stop_ends_a_turn_waiting_on_its_succession_step() {
             thread_id: thread.id,
             attachments: vec![],
             turn_id: None,
+            client_id: None,
             role: Role::User,
             origin: MessageOrigin::User,
             delivered: false,

@@ -201,7 +201,9 @@ pub(super) async fn process_turn_with_composition_and_focus(
         other => Some(other),
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
-    let client_id = unrecorded_input.as_ref().and_then(|input| input.client_id);
+    let announce_request_with_reply = unrecorded_input
+        .as_ref()
+        .is_some_and(|input| input.client_id.is_some());
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -238,7 +240,13 @@ pub(super) async fn process_turn_with_composition_and_focus(
             )
             .await;
         }
-        turn_release::publish_recorded_ending(state, session_id, turn_id, client_id).await;
+        turn_release::publish_recorded_ending(
+            state,
+            session_id,
+            turn_id,
+            announce_request_with_reply,
+        )
+        .await;
     }
     // A turn that ended on its own handed its session on as it finished;
     // one that returned early, or was stopped before its agent ran, is
@@ -773,7 +781,7 @@ async fn coordinate_turn(
             if let (Some(sent), Some(stored)) = (sent, stored)
                 && stored.content != sent.content
                 && let Err(error) =
-                    turn_release::announce_recorded_message(state, session_id, None, stored).await
+                    turn_release::announce_recorded_message(state, session_id, stored).await
             {
                 tracing::warn!(%error, %prepared_turn_id, "a rewritten queued message could not be announced");
             }
@@ -809,6 +817,7 @@ async fn coordinate_turn(
             state
                 .storage
                 .append_message(AppendMessage {
+                    client_id,
                     thread_id,
                     attachments: attachment_records(&attachments),
                     turn_id: Some(prepared_turn_id),
@@ -1428,6 +1437,24 @@ async fn coordinate_turn(
             TurnState::Completed
         }
     };
+    // The turn's own events told the session how it ended, so the session
+    // is handed on as soon as they are delivered, before the hooks at
+    // `turn_end` run: the next message need not wait on them. Whatever
+    // queued behind the turn drains only if nothing has taken the session
+    // in the meantime (`hand_off`).
+    turn_release::publish_recorded_ending(
+        state,
+        session_id,
+        final_turn_id,
+        !reuse_persisted_input && client_id.is_some(),
+    )
+    .await;
+    *prepared_turn_slot = None;
+    let drain = match held.take() {
+        Some(owner) => turn_release::hand_off(state, owner, None).await,
+        None => None,
+    };
+
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
     Box::pin(crate::plugin::slot::observe(
@@ -1440,12 +1467,6 @@ async fn coordinate_turn(
         }),
     ))
     .await;
-    turn_release::publish_recorded_ending(state, session_id, final_turn_id, client_id).await;
-    *prepared_turn_slot = None;
-    let drain = match held.take() {
-        Some(owner) => turn_release::hand_off(state, owner, None).await,
-        None => None,
-    };
     if let Some(permission) = drain {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }

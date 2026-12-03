@@ -626,6 +626,7 @@ async fn run_turn_inner(
             state
                 .storage
                 .append_message(AppendMessage {
+                    client_id: None,
                     thread_id: request.thread_id,
                     attachments: Vec::new(),
                     turn_id: Some(request.turn_id),
@@ -671,6 +672,7 @@ async fn run_turn_inner(
     state
         .storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: request.thread_id,
             attachments: Vec::new(),
             turn_id: Some(request.turn_id),

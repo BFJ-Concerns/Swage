@@ -444,17 +444,7 @@ async function runElectronSmoke(baseUrl, env) {
 
   try {
     console.log("electron smoke: launched");
-    let window = electronApp.windows()[0] ?? null;
-    const startedAt = Date.now();
-    while (!window && Date.now() - startedAt < 30_000) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      window = electronApp.windows()[0] ?? null;
-    }
-
-    if (!window) {
-      throw new Error("Electron shell did not expose a renderer window");
-    }
-
+    const window = await electronApp.firstWindow({ timeout: 30_000 });
     console.log("electron smoke: first window");
     await window.waitForLoadState("domcontentloaded");
     console.log("electron smoke: domcontentloaded");
