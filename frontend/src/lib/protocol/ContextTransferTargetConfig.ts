@@ -2,4 +2,20 @@
 import type { ContextTransferField } from "./ContextTransferField";
 import type { ContextTransferMode } from "./ContextTransferMode";
 
-export type ContextTransferTargetConfig = { mode: ContextTransferMode, allowed_fields: Array<ContextTransferField>, summary_budget?: number | null, };
+/**
+ * The context transfer policy for one target agent. A field left out
+ * is taken from the policy for every target.
+ */
+export type ContextTransferTargetConfig = {
+/**
+ * How much of the sender's context reaches this target.
+ */
+mode?: ContextTransferMode | null,
+/**
+ * For explicit transfer: which kinds of message reach this target.
+ */
+allowed_fields?: Array<ContextTransferField> | null,
+/**
+ * For summary transfer: the length the summary is asked to keep to, in tokens.
+ */
+summary_budget?: number | null, };

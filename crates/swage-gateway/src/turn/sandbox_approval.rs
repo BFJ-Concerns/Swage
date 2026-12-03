@@ -60,11 +60,12 @@ pub(super) async fn request_sandbox_degradation_approval(
     let subject = QuestionSubject::Unsandboxed;
     // A question with no timer waits until it is answered or the turn is
     // stopped. A timer too long to end on a date is no timer.
-    let timer = config.hitl.timer_for(subject.kind()).and_then(|timer| {
-        let deadline =
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
-        Some((timer, deadline))
-    });
+    let timer = swage_config::QuestionTimers::timer_for(&config.runtime.hitl, subject.kind())
+        .and_then(|timer| {
+            let deadline = chrono::Utc::now()
+                .checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)?;
+            Some((timer, deadline))
+        });
     let timeout_at = timer.as_ref().map(|(_, deadline)| *deadline);
     let timeout_policy = timer
         .as_ref()
