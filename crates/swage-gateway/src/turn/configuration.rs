@@ -516,6 +516,73 @@ pub(crate) fn load_session_config(
     load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
 }
 
+/// The configuration an agent runs under in a topic: its file layers
+/// ([`load_session_config`]) with its durable agent definition, when one
+/// exists, applied on top — instructions appended, its model preference
+/// filling an unselected default, its permission overlay narrowing grants.
+/// Every entry point that runs an agent by id reads it here, so a session, a
+/// delegation from a conversation and one sent through the messages API
+/// select the same model and provider for the same agent.
+///
+/// A definition that fails to resolve falls open to the file configuration:
+/// a broken definition must not brick the agent. A present but invalid scope
+/// file still fails.
+pub(crate) async fn load_agent_config(
+    state: &AppState,
+    scope: &ScopeLocation,
+    agent_id: &str,
+    topic_id: Uuid,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    let config = load_session_config(state, scope, agent_id)?;
+    match crate::service::resolve_effective_agent_definition(
+        state.storage.as_ref(),
+        agent_id,
+        topic_id,
+    )
+    .await
+    {
+        Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
+        Ok(None) => Ok(config),
+        Err(error) => {
+            tracing::warn!(
+                agent_id,
+                %error,
+                "failed to resolve the agent definition; using file config alone"
+            );
+            Ok(config)
+        }
+    }
+}
+
+/// Model settings shared by workflow admission and the turn it dispatches.
+pub(crate) struct WorkflowModelCatalogue {
+    models: swage_config::ModelCatalogConfig,
+    providers: swage_config::ProviderCatalogConfig,
+    generation: swage_config::model::GenerationConfig,
+}
+
+impl WorkflowModelCatalogue {
+    pub(crate) fn capture(config: &swage_config::ResolvedConfig) -> Self {
+        Self {
+            models: config.models.clone(),
+            providers: config.providers.clone(),
+            generation: config.generation.clone(),
+        }
+    }
+
+    pub(crate) fn apply(self, config: &mut swage_config::ResolvedConfig) {
+        config.models = self.models;
+        config.providers = self.providers;
+        config.generation = self.generation;
+    }
+}
+
+pub(crate) struct WorkflowTurnModel {
+    pub(crate) catalogue: WorkflowModelCatalogue,
+    pub(crate) key: Option<String>,
+    pub(crate) source: &'static str,
+}
+
 /// Resolve the configuration a turn runs under: the running configuration —
 /// the global layer as loaded at startup and replaced by settings saves —
 /// with the session's topic and agent layers read now and overlaid on it.
@@ -832,35 +899,28 @@ pub(crate) fn resolve_model_catalogue_entry<'a>(
     models: &'a swage_config::ModelCatalogConfig,
     selected_model_id: &str,
 ) -> Option<(&'a str, &'a swage_config::ModelEndpointConfig)> {
-    models
-        .entries
-        .get_key_value(selected_model_id)
-        .map(|(model_id, model)| (model_id.as_str(), model))
-        .or_else(|| {
-            models
-                .entries
-                .iter()
-                .find(|(_, model)| model.aliases.iter().any(|alias| alias == selected_model_id))
-                .map(|(model_id, model)| (model_id.as_str(), model))
-        })
+    models.lookup(selected_model_id).ok().flatten()
 }
 
 pub(crate) fn resolve_requested_turn_model(
     config: &swage_config::ResolvedConfig,
     requested_model: &str,
 ) -> Result<String, GatewayError> {
-    resolve_model_catalogue_entry(&config.models, requested_model)
-        .map(|(model_id, _)| model_id.to_string())
-        .ok_or_else(|| {
-            let available = config
-                .models
-                .entries
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+    config
+        .models
+        .lookup(requested_model)
+        .map_err(|_| {
             GatewayError::ValidationError(format!(
-                "unknown model '{requested_model}'; available models: {available}"
+                "ambiguous model alias '{requested_model}'; choose a catalogue key"
+            ))
+        })?
+        .map(|(key, _)| key.to_owned())
+        .ok_or_else(|| {
+            let mut available: Vec<_> = config.models.entries.keys().map(String::as_str).collect();
+            available.sort_unstable();
+            GatewayError::ValidationError(format!(
+                "unknown model '{requested_model}'; available models: {}",
+                available.join(", ")
             ))
         })
 }

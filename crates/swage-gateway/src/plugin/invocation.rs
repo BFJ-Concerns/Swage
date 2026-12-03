@@ -20,7 +20,18 @@ impl PluginInvocations {
     pub fn begin(
         &self,
         plugin: &str,
+        revision: u32,
         session_id: Option<Uuid>,
+    ) -> Result<InvocationLifetime, HostCallFailure> {
+        self.begin_with_stop(plugin, revision, session_id, None)
+    }
+
+    pub fn begin_with_stop(
+        &self,
+        plugin: &str,
+        revision: u32,
+        session_id: Option<Uuid>,
+        owner_stop: Option<CancellationToken>,
     ) -> Result<InvocationLifetime, HostCallFailure> {
         // Register before checking admission. A concurrent drain either sees
         // this ticket or has already closed admission.
@@ -30,7 +41,9 @@ impl PluginInvocations {
         }
         Ok(InvocationLifetime {
             id: Uuid::new_v4(),
+            owner_stop,
             plugin: plugin.to_owned(),
+            revision,
             session_id,
             stop: self.shutdown.child_token(),
             shutdown: self.shutdown.clone(),
@@ -53,8 +66,10 @@ impl PluginInvocations {
 pub(crate) struct InvocationLifetime {
     pub id: Uuid,
     pub plugin: String,
+    pub revision: u32,
     pub session_id: Option<Uuid>,
     stop: CancellationToken,
+    owner_stop: Option<CancellationToken>,
     shutdown: CancellationToken,
     reason: OnceLock<String>,
     effects: TaskTracker,
@@ -97,10 +112,12 @@ impl InvocationLifetime {
         }
         let stop = self.execution_token();
         let _on_drop = stop.clone().drop_guard();
+        let owner_stop = self.owner_stop.clone();
         let call = InvocationCall {
             invocation_id: self.id,
             call_id: Uuid::new_v4(),
             plugin: self.plugin.clone(),
+            revision: self.revision,
             session_id: self.session_id,
         };
         // Settlement still belongs to the gateway drain if the execution
@@ -111,6 +128,7 @@ impl InvocationLifetime {
             let result = tokio::select! {
                 biased;
                 () = stop.cancelled() => Err(EffectError::Interrupted),
+                () = cancelled(owner_stop.as_ref()) => Err(EffectError::Interrupted),
                 result = effect.run(&call) => result.map_err(EffectError::Failed),
             };
             effect.settle(&call, &result).await?;
@@ -168,7 +186,36 @@ pub(crate) struct InvocationCall {
     pub invocation_id: Uuid,
     pub call_id: Uuid,
     pub plugin: String,
+    pub revision: u32,
     pub session_id: Option<Uuid>,
+}
+
+impl InvocationCall {
+    /// Receipt for an isolate's `readSecret` effect. The grant selects the
+    /// reference for [`crate::secret::SecretManager::resolve_for_session`].
+    /// Commit this receipt while the same grant, serving revision and secret
+    /// are active, before releasing the registered value to the isolate.
+    pub fn secret_delivery(
+        &self,
+        declared_name: &str,
+        secret_id: Uuid,
+    ) -> swage_storage::NewAuditEvent {
+        swage_storage::NewAuditEvent {
+            id: format!("plugin-secret-delivery-{}", self.call_id),
+            session_id: self.session_id,
+            entity_kind: "plugin".into(),
+            entity_id: self.plugin.clone(),
+            event_kind: "secret_delivered".into(),
+            summary: "Delivered a declared secret to a plugin".into(),
+            metadata: serde_json::json!({
+                "revision": self.revision,
+                "invocation_id": self.invocation_id,
+                "call_id": self.call_id,
+                "declared_name": declared_name,
+                "secret_id": secret_id,
+            }),
+        }
+    }
 }
 
 pub(crate) enum EffectError {
@@ -195,5 +242,12 @@ pub(crate) fn interrupted(message: &str) -> HostCallFailure {
     HostCallFailure {
         name: "InterruptedError".into(),
         message: message.into(),
+    }
+}
+
+pub(crate) async fn cancelled(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }

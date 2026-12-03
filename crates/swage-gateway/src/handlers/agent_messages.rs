@@ -72,11 +72,21 @@ pub async fn send_agent_message(
         .topic_id
         .or_else(|| sender_session.as_ref().map(|session| session.topic_id));
 
-    if kind == MessageKind::Delegate && execution_topic_id.is_none() {
-        return Err(ApiError::validation(
-            "delegate messages require topic_id so execution uses the correct topic configuration"
-                .to_string(),
-        ));
+    if kind == MessageKind::Delegate {
+        let Some(topic_id) = execution_topic_id else {
+            return Err(ApiError::validation(
+                "delegate messages require topic_id so execution uses the correct topic configuration"
+                    .to_string(),
+            ));
+        };
+        // A delegate runs its recipient, so the recipient is admitted as any
+        // named agent is, before the message is stored or any file is read.
+        crate::service::admit_named_agent(
+            state.storage.as_ref(),
+            &req.recipient_agent_id,
+            topic_id,
+        )
+        .await?;
     }
 
     // Durable messages are persisted first; delegate messages then start
@@ -179,11 +189,13 @@ async fn execute_external_delegate_message(
 
     let (target_resolved, browser) = {
         let _settings = state.config_updates.lock().await;
-        let target_resolved = crate::turn::load_session_config(
+        let target_resolved = crate::turn::load_agent_config(
             &state,
             &topic.location(),
             &delegate_msg.recipient_agent_id,
+            topic_id,
         )
+        .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
         let browser = state
             .browser_runtime
@@ -287,12 +299,17 @@ async fn execute_external_delegate_message(
     .map_err(|error| ApiError::internal(error.to_string()))?;
 
     let router = Arc::new(state.message_router());
+    // Served by the provider the target agent's catalogue entry names, as a
+    // delegation from a conversation is: two entries may share an upstream
+    // model id on two providers.
+    let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
+    let effort = crate::turn::default_delegated_effort(&target_resolved, provider.as_ref());
 
     let executor = DelegationExecutor {
         admission: Some(crate::turn::admit_delegation(state.clone())),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
-        provider: state.active_provider(),
+        provider,
         hook_registry: state.hook_registry.clone(),
         leak_detector: None,
         approval_registrar: Some(crate::turn::build_approval_registrar(
@@ -324,23 +341,26 @@ async fn execute_external_delegate_message(
         )),
     };
 
-    let result = executor
-        .execute_delegation(
-            &delegate_msg,
-            sender_turn_id,
-            None,
-            topic_id,
-            target_agent_config,
-            target_context_transfer_config,
-            None,
-            session_metadata,
-            tokio_util::sync::CancellationToken::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let execution = executor.execute_delegation(
+        &delegate_msg,
+        sender_turn_id,
+        None,
+        topic_id,
+        target_agent_config,
+        target_context_transfer_config,
+        None,
+        session_metadata,
+        cancel.clone(),
+        Some(started_tx),
+        None,
+        None,
+        effort,
+    );
+    let result =
+        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
+            .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,

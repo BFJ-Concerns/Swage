@@ -8,7 +8,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::{
     WorkflowBudget, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunHandover,
     WorkflowRunHoldState, WorkflowRunInterruption, WorkflowRunListQuery, WorkflowRunListResponse,
-    WorkflowRunState, WorkflowRunTerminalAccount,
+    WorkflowRunModelBindings, WorkflowRunState, WorkflowRunTerminalAccount,
 };
 use swage_storage::WorkflowRunRecord;
 use uuid::Uuid;
@@ -59,6 +59,12 @@ pub(super) fn run_wire(record: WorkflowRunRecord) -> Result<WorkflowRun, ApiErro
         source_hash: record.source_hash,
         state: run_state(&record.state)?,
         args: record.args,
+        models: WorkflowRunModelBindings {
+            roles: record.models.roles,
+            inherited: record.models.inherited,
+            catalogue_topic_id: record.models.catalogue_scope.as_ref().map(|scope| scope.topic_id),
+            catalogue_agent_id: record.models.catalogue_scope.and_then(|scope| scope.agent_id),
+        },
         budget: budget_wire(&record.budget),
         final_output: record.final_output,
         handover: record

@@ -883,6 +883,7 @@ async fn operator_run(state: &AppState, parent: Option<Uuid>) -> swage_storage::
     state
         .storage
         .create_workflow_run(swage_storage::NewWorkflowRun {
+            models: Default::default(),
             topic_id: state.topic_store.general_scope().await.unwrap().id,
             parent_run_id: None,
             parent_seq: None,
