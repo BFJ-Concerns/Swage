@@ -9,36 +9,52 @@ use swage_storage::NewAuditEvent;
 use swage_tool::context::ToolContext;
 use tokio::io::AsyncWriteExt;
 
-use crate::browser::{BrowserActionAudit, BrowserActionKind, BrowserHost, BrowserObservation};
+use crate::browser::{
+    BrowserActionAudit, BrowserActionKind, BrowserObservation, BrowserTurn, SiteDecisions,
+};
 use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
 use crate::tool_executor::GatewayToolContext;
 
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
-pub fn browser_tools(host: Arc<BrowserHost>) -> Vec<Arc<dyn Tool>> {
+pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(BrowserNavigateTool::new(Arc::clone(&host))),
-        Arc::new(BrowserSnapshotTool::new(Arc::clone(&host))),
-        Arc::new(BrowserClickTool::new(Arc::clone(&host))),
-        Arc::new(BrowserTypeTool::new(Arc::clone(&host))),
-        Arc::new(BrowserSelectTool::new(Arc::clone(&host))),
-        Arc::new(BrowserScrollTool::new(host)),
+        Arc::new(BrowserNavigateTool::new(browser.clone())),
+        Arc::new(BrowserSnapshotTool::new(browser.clone())),
+        Arc::new(BrowserClickTool::new(browser.clone())),
+        Arc::new(BrowserTypeTool::new(browser.clone())),
+        Arc::new(BrowserSelectTool::new(browser.clone())),
+        Arc::new(BrowserScrollTool::new(browser)),
     ]
 }
 
+fn bound_browser(browser: &Option<Arc<BrowserTurn>>) -> Result<&BrowserTurn, ToolError> {
+    browser
+        .as_deref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: "browser".into(),
+            message: "the turn has no browser session".into(),
+        })
+}
+
 struct BrowserNavigateTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserNavigateTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
 #[async_trait]
 impl Tool for BrowserNavigateTool {
+    /// Browsing is reading: the site itself is decided by its allowance.
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "browser_navigate"
     }
@@ -69,23 +85,168 @@ impl Tool for BrowserNavigateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
-        let observation = self.host.navigate(ctx.session_id(), url).await?;
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let observation = with_site_decisions(&browser, self.name(), ctx, true, async |sites| {
+            browser.navigate_with_sites(url, sites).await
+        })
+        .await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
     }
 }
 
+/// Decide the site a navigation opens under the turn's call policy, as a
+/// location is decided: a site the configuration or an answer the
+/// session keeps allows opens; otherwise the preset decides — an
+/// attended workspace session asks once, through the running call, and
+/// keeps the answer at the scope the person gives it; an unrestricted
+/// session, or one that skips questions, opens it and records that; a
+/// read-only or unattended one refuses. Outside a turn there is no
+/// policy, and only the address's own checks apply: `None` says so;
+/// otherwise the decided host is returned.
+pub(crate) async fn decide_site(
+    browser: &BrowserTurn,
+    tool_name: &str,
+    url: &str,
+    ctx: &dyn ToolContext,
+) -> Result<Option<String>, ToolError> {
+    use swage_tool::session_policy::Reach;
+    let parsed = crate::browser::parse_browser_url(url)?;
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return Ok(None);
+    };
+    let Some(gateway) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+    else {
+        return Ok(None);
+    };
+    let Some(policy) = gateway.call_policy() else {
+        return Ok(None);
+    };
+    let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
+    let subject = swage_protocol::client::question::QuestionSubject::Site { host: host.clone() };
+    let answered = browser.host_configured(&host)
+        || match (gateway.app_state(), session_id) {
+            (Some(state), Some(session_id)) => {
+                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                    .await
+                    .cover(&subject)
+            }
+            _ => false,
+        };
+    match policy.session.site(&host, policy.attendance, |_| answered) {
+        Reach::Granted(()) => Ok(Some(host)),
+        Reach::AllowAndRecord((), subject) => {
+            use crate::tool_executor::ToolInvocation;
+            use swage_protocol::client::question::QuestionOwner;
+            let owner = match gateway.invocation() {
+                Some(ToolInvocation::Turn(turn_id)) => Some(QuestionOwner::Turn(*turn_id)),
+                Some(ToolInvocation::ReplyAction(action)) => {
+                    Some(QuestionOwner::ReplyAction(action.reference))
+                }
+                None => None,
+            };
+            let recorded = if let Some(owner) = owner {
+                crate::question::record_unanswered_reach(
+                    gateway.storage().as_ref(),
+                    crate::question::UnansweredReach {
+                        session_id,
+                        owner,
+                        tool: tool_name,
+                        parent_call_id: None,
+                        subject: &subject,
+                        reached: format!("open {host}"),
+                        policy: &policy.session,
+                    },
+                )
+                .await
+            } else {
+                false
+            };
+            if recorded {
+                Ok(Some(host))
+            } else {
+                Err(ToolError::ExecutionFailed {
+                    name: tool_name.into(),
+                    message: format!("opening {host} could not be recorded, so it was not opened"),
+                })
+            }
+        }
+        Reach::Ask(subject) => ctx
+            .ask(swage_tool::question::ToolQuestion {
+                subject,
+                tool_name: tool_name.into(),
+                arguments: json!({ "url": url }),
+                prompt: format!("Allow the browser to open {host}?"),
+                context: None,
+                timeout_secs: None,
+                timeout_policy: None,
+            })
+            .await
+            .map(|_| Some(host)),
+        Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
+            name: tool_name.into(),
+            message: format!("{reason}: the browser may not open {host}"),
+        }),
+    }
+}
+
+/// Decide the sites a browser action reaches while its page holds each
+/// request unsent. The action installs the question channel once it owns
+/// the page. The action and questions are polled together so process
+/// shutdown can end the command even while a question is waiting.
+async fn with_site_decisions<T>(
+    browser: &BrowserTurn,
+    tool_name: &str,
+    ctx: &dyn ToolContext,
+    fresh: bool,
+    action: impl AsyncFnOnce(SiteDecisions) -> Result<T, ToolError>,
+) -> Result<T, ToolError> {
+    let policy = ctx
+        .as_any()
+        .downcast_ref::<GatewayToolContext>()
+        .and_then(GatewayToolContext::call_policy);
+    let Some(policy) = policy else {
+        return action(SiteDecisions::Open).await;
+    };
+    let (asker, mut requests) =
+        tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
+    let decisions = async {
+        while let Some(request) = requests.recv().await {
+            let outcome = decide_site(browser, tool_name, &request.url, ctx)
+                .await
+                .map(drop)
+                .map_err(|error| match error {
+                    ToolError::ExecutionFailed { message, .. } => message,
+                    error => error.to_string(),
+                });
+            request.answer(outcome);
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        biased;
+        result = action(SiteDecisions::Ask { asker, fresh, policy }) => result,
+        finished = decisions => match finished {},
+    }
+}
+
 struct BrowserSnapshotTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserSnapshotTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
 #[async_trait]
 impl Tool for BrowserSnapshotTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "browser_snapshot"
     }
@@ -106,18 +267,21 @@ impl Tool for BrowserSnapshotTool {
     }
 
     async fn execute(&self, _params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let observation = self.host.snapshot(ctx.session_id()).await?;
+        let observation = bound_browser(&self.browser)?
+            .for_session(ctx.session_id())
+            .snapshot()
+            .await?;
         finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
     }
 }
 
 struct BrowserClickTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserClickTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -143,18 +307,23 @@ impl Tool for BrowserClickTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
-        let (observation, audit) = self.host.click(ctx.session_id(), reference).await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let (observation, audit) =
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser.click_with_sites(reference, sites).await
+            })
+            .await?;
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
 struct BrowserTypeTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserTypeTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -205,21 +374,25 @@ impl Tool for BrowserTypeTool {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let (observation, audit) = self
-            .host
-            .type_text(ctx.session_id(), reference, text, replace, submit)
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let (observation, audit) =
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser
+                    .type_text_with_sites(reference, text, replace, submit, sites)
+                    .await
+            })
             .await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
 struct BrowserSelectTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserSelectTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
@@ -253,23 +426,32 @@ impl Tool for BrowserSelectTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
         let value = string_param(&params, "value", self.name())?;
-        let (observation, audit) = self.host.select(ctx.session_id(), reference, value).await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let (observation, audit) =
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser.select_with_sites(reference, value, sites).await
+            })
+            .await?;
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
 struct BrowserScrollTool {
-    host: Arc<BrowserHost>,
+    browser: Option<Arc<BrowserTurn>>,
 }
 
 impl BrowserScrollTool {
-    fn new(host: Arc<BrowserHost>) -> Self {
-        Self { host }
+    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
+        Self { browser }
     }
 }
 
 #[async_trait]
 impl Tool for BrowserScrollTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         "browser_scroll"
     }
@@ -312,11 +494,13 @@ impl Tool for BrowserScrollTool {
                 message: "provide either direction or ref".to_string(),
             });
         }
-        let (observation, audit) = self
-            .host
-            .scroll(ctx.session_id(), direction, reference)
+        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let (observation, audit) =
+            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+                browser.scroll_with_sites(direction, reference, sites).await
+            })
             .await?;
-        finish_action_call(self.name(), ctx, &self.host, observation, audit).await
+        finish_action_call(self.name(), ctx, &browser, observation, audit).await
     }
 }
 
@@ -347,12 +531,12 @@ async fn finish_read_call(
 async fn finish_action_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    host: &BrowserHost,
+    browser: &BrowserTurn,
     observation: BrowserObservation,
     audit: BrowserActionAudit,
 ) -> Result<Value, ToolError> {
     let full_snapshot = write_full_snapshot(ctx, &observation).await?;
-    let screenshot = write_screenshot(tool_name, ctx, host, &audit).await?;
+    let screenshot = write_screenshot(tool_name, ctx, browser, &audit).await?;
     write_audit_event(
         tool_name,
         ctx,
@@ -392,13 +576,10 @@ async fn write_full_snapshot(
 async fn write_screenshot(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    host: &BrowserHost,
+    browser: &BrowserTurn,
     audit: &BrowserActionAudit,
 ) -> Result<Option<String>, ToolError> {
-    let Some(bytes) = host
-        .screenshot_after_action(ctx.session_id(), tool_name)
-        .await?
-    else {
+    let Some(bytes) = browser.screenshot_after_action(tool_name).await? else {
         return Ok(None);
     };
     let path = tool_output_artifact_path(ctx, "screenshot.jpg");
@@ -515,4 +696,231 @@ fn host_for_summary(url: &str) -> String {
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .unwrap_or_else(|| url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{
+        AnswerScope, QuestionPlace, QuestionSubject, RememberedAnswer,
+    };
+    use swage_storage::store::ApprovalStore;
+    use swage_storage::{AuditStore, SessionStore, SqliteStorage, Storage, TopicStore};
+    use swage_tool::context::MockToolContext;
+    use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+    use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+    use super::*;
+    use crate::tool_executor::GatewayToolContext;
+
+    /// Answers every question with `answer`, keeping what it was asked.
+    struct Person {
+        answer: Result<AnswerScope, ()>,
+        asked: Mutex<Vec<QuestionSubject>>,
+    }
+
+    #[async_trait]
+    impl AskQuestion for Person {
+        async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            self.asked.lock().unwrap().push(question.subject);
+            self.answer.map_err(|()| QuestionError::Rejected)
+        }
+    }
+
+    struct Fixture {
+        state: crate::state::AppState,
+        storage: Arc<SqliteStorage>,
+        session_id: uuid::Uuid,
+        tool: BrowserNavigateTool,
+        _root: tempfile::TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let general = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(general.id))
+            .await
+            .unwrap();
+        let state = crate::state::AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+                as Arc<dyn swage_provider::LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_path_buf(),
+        );
+        let host = state.browser_runtime.host().await.unwrap();
+        let browser = BrowserTurn::new(
+            host,
+            session.id.to_string(),
+            &swage_config::BrowserToolConfig {
+                allow_hosts: vec!["configured.example".into()],
+                ..Default::default()
+            },
+        );
+        Fixture {
+            state,
+            storage,
+            session_id: session.id,
+            tool: BrowserNavigateTool::new(Some(Arc::new(browser))),
+            _root: root,
+        }
+    }
+
+    impl Fixture {
+        /// Decide `url` for a call of a turn under `preset`, answering any
+        /// question with `answer`; what the person was asked comes back too.
+        async fn decide(
+            &self,
+            url: &str,
+            preset: PermissionPreset,
+            attendance: TurnAttendance,
+            answer: Result<AnswerScope, ()>,
+        ) -> (Result<(), ToolError>, Vec<QuestionSubject>) {
+            let person = Arc::new(Person {
+                answer,
+                asked: Mutex::new(Vec::new()),
+            });
+            let mut base = MockToolContext::new("agent", self.session_id.to_string());
+            base.turn_id = Some(uuid::Uuid::new_v4());
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = GatewayToolContext::new(
+                &base,
+                ws_tx,
+                Arc::clone(&self.storage) as Arc<dyn Storage>,
+            )
+            .with_app_state(Some(self.state.clone()))
+            .with_questions(Some(Arc::clone(&person) as Arc<dyn AskQuestion>))
+            .with_call_policy(Some(TurnCallPolicy {
+                session: SessionPolicy {
+                    preset,
+                    sandbox_enabled: true,
+                    skip_questions: false,
+                    allow_unanswered_unattended: false,
+                },
+                attendance,
+                sandboxed: true,
+            }));
+            let result = decide_site(
+                self.tool.browser.as_deref().unwrap(),
+                "browser_navigate",
+                url,
+                &ctx,
+            )
+            .await
+            .map(drop);
+            let asked = person.asked.lock().unwrap().clone();
+            (result, asked)
+        }
+    }
+
+    fn site(host: &str) -> QuestionSubject {
+        QuestionSubject::Site { host: host.into() }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_site_is_asked_about_once_and_an_allowed_one_opens() {
+        let fixture = fixture().await;
+        let attended = TurnAttendance::Attended;
+        let workspace = PermissionPreset::Workspace;
+
+        let (result, asked) = fixture
+            .decide(
+                "https://News.example/today",
+                workspace,
+                attended,
+                Ok(AnswerScope::Session),
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(asked, vec![site("news.example")]);
+
+        let (result, asked) = fixture
+            .decide("https://news.example/", workspace, attended, Err(()))
+            .await;
+        assert!(result.is_err(), "a refused site does not open");
+        assert_eq!(asked, vec![site("news.example")]);
+
+        let (result, asked) = fixture
+            .decide("https://configured.example/", workspace, attended, Err(()))
+            .await;
+        assert!(
+            result.is_ok() && asked.is_empty(),
+            "a configured site never asks"
+        );
+
+        let place = QuestionPlace {
+            session_id: fixture.session_id,
+            topic_id: None,
+        };
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer::given(site("kept.example"), AnswerScope::Everywhere, &place)
+                    .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (result, asked) = fixture
+            .decide("https://kept.example/a/b", workspace, attended, Err(()))
+            .await;
+        assert!(
+            result.is_ok() && asked.is_empty(),
+            "a kept answer opens the site"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_site_follows_the_preset_where_nobody_is_asked() {
+        let fixture = fixture().await;
+        let (result, asked) = fixture
+            .decide(
+                "https://news.example/",
+                PermissionPreset::Workspace,
+                TurnAttendance::Unattended,
+                Ok(AnswerScope::Once),
+            )
+            .await;
+        assert!(result.is_err() && asked.is_empty(), "unattended refuses");
+
+        let (result, asked) = fixture
+            .decide(
+                "https://news.example/",
+                PermissionPreset::ReadOnly,
+                TurnAttendance::Attended,
+                Ok(AnswerScope::Once),
+            )
+            .await;
+        assert!(result.is_err() && asked.is_empty(), "read-only refuses");
+
+        let (result, asked) = fixture
+            .decide(
+                "https://news.example/",
+                PermissionPreset::Unrestricted,
+                TurnAttendance::Attended,
+                Err(()),
+            )
+            .await;
+        assert!(
+            result.is_ok() && asked.is_empty(),
+            "unrestricted opens unasked"
+        );
+        let recorded = fixture
+            .storage
+            .list_audit_events_by_session(fixture.session_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "reach_allowed_unanswered")
+            .collect::<Vec<_>>();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].metadata["subject"]["host"], "news.example");
+    }
 }

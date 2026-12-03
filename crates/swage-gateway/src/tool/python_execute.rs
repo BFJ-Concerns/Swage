@@ -54,6 +54,10 @@ impl PythonExecuteTool {
 
 #[async_trait]
 impl Tool for PythonExecuteTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Run
+    }
+
     fn name(&self) -> &str {
         "python_execute"
     }
@@ -153,7 +157,8 @@ impl Tool for PythonExecuteTool {
                     parent_call_id.to_string(),
                     serialise_tool_context(ctx),
                 )
-                .with_app_state(gateway_ctx.app_state().cloned()),
+                .with_app_state(gateway_ctx.app_state().cloned())
+                .with_questions(ctx.questions()),
             ),
             None => {
                 return Err(ToolError::ExecutionFailed {

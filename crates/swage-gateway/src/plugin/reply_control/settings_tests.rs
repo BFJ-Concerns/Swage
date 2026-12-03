@@ -25,13 +25,17 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         let mut config = scope.config.clone();
         config.runtime.tools.permissions.allow = allow;
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent_config = scope.agent_config.clone();
+        // An unattended caller exercises the tool grant without a person
+        // answering the unsandboxed session's call review.
+        let mut agent_config = scope.agent_config.clone();
+        agent_config.approval_prompts_enabled = false;
         let session = session.clone();
         async move {
             crate::turn::build_gateway_dispatcher(
                 state,
                 crate::turn::GatewayDispatcherRequest {
                     tool_surface: None,
+                    browser: None,
                     config: &config,
                     agent_config: &agent_config,
                     session_metadata: session.metadata.as_ref(),
@@ -206,17 +210,22 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         .unwrap()
         .result;
     assert_eq!(http("GET", Value::Null).await, (StatusCode::OK, agent));
-    invoke(
-        state,
-        super::tests::call_for(
-            &fixture,
-            fixture.reply_id,
-            "save_note",
-            revision.try_into().unwrap(),
-            Some("From saved settings"),
+    super::tests::remember_tool(&fixture, "file_write").await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        invoke(
+            state,
+            super::tests::call_for(
+                &fixture,
+                fixture.reply_id,
+                "save_note",
+                revision.try_into().unwrap(),
+                Some("From saved settings"),
+            ),
         ),
     )
     .await
+    .expect("the remembered write can finish")
     .unwrap();
     assert!(
         std::fs::read_to_string(fixture.workspace.join("agent.md"))

@@ -152,7 +152,16 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
     // Re-emit pending approvals scoped to this session only. Previous
     // implementation used list_pending_by_agent which leaked approvals from
     // other sessions sharing the same agent_id.
-    match state.storage.list_pending_by_session(session_id).await {
+    let pending = async {
+        let pending = state
+            .storage
+            .list_pending_by_session(session_id)
+            .await
+            .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
+        crate::question::deadline::pending_questions(&state, pending).await
+    }
+    .await;
+    match pending {
         Ok(pending) => {
             for approval in pending {
                 let event = ServerEvent::ApprovalRequired {

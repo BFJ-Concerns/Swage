@@ -10,29 +10,34 @@
 
   interface Props {
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
-    adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded"; onretryadapters: () => void;
+    adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded";
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
     models: [string, ModelSettings][]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
-    selected: boolean; query: string; discoveredModels: DiscoveredModel[]; addedModelIds: Set<string>; isPersisting: boolean;
+    selected: boolean; discoveryWaiting: boolean; query: string; discoveredModels: DiscoveredModel[]; addedModelIds: Set<string>; isPersisting: boolean;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string) => void;
     onquery: (id: string, query: string) => void; onrefresh: (id: string) => void; ondiscoveradd: (model: DiscoveredModel) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, onretryadapters, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
   // A base URL the page refuses is held as a draft (by the page, so the save
   // state counts it); the provider keeps its last accepted URL until then.
   const baseUrlText = $derived(baseUrlDraft ?? provider.base_url ?? "");
-  const baseUrlError = $derived(baseUrlText.trim() ? providerBaseUrlError(baseUrlText) : null);
+  function endpointError(value: string): string | null {
+    if (value) return providerBaseUrlError(value);
+    return provider.protocol === "plugin" ? "Enter the base URL this plugin provider connects to." : null;
+  }
+
+  const baseUrlError = $derived(endpointError(baseUrlText.trim()));
 
   function editBaseUrl(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
     const value = text.trim();
-    if (value && providerBaseUrlError(value)) {
+    if (endpointError(value)) {
       baseUrlDraft = text;
       return;
     }
@@ -76,7 +81,6 @@
             {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter}{adapterListing === "loaded" ? " — not installed" : ""}</option>{/if}
             {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
           </select>
-          {#if adapterListing === "failed"}<p role="status">Could not list installed plugins, so other adapters cannot be offered until they load. <button type="button" class="opt" onclick={onretryadapters}>Retry</button></p>{/if}
         </div></div>
       {/if}
       {#if provider.protocol !== "codex"}
@@ -111,6 +115,7 @@
       {:else}
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
+      {#if discoveryWaiting}<p role="status">Model discovery resumes after the provider changes are saved.</p>{/if}
       <ProviderModelManagement providerId={id} providerName={displayName} {models} {defaultModel} {codexUsable} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
     </div>
   {/if}

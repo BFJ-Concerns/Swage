@@ -387,10 +387,85 @@ describe("SettingsPage", () => {
     choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
     await flushUi();
     expect(offered()).not.toContain("Add catalogue-model");
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    await flushUi();
+    await vi.waitFor(() => expect(offered()).toContain("Add ledger-model"));
     expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ adapter: "ledger-provider/ledger" }));
     expect(offered()).toEqual(["Add ledger-model"]);
+  });
+
+  it("retries the first plugin listing from the Providers screen", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockRejectedValueOnce(new Error("503 Service Unavailable"))
+      .mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"])]);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+
+    expect(document.body.textContent).toContain("Could not list installed plugins");
+    buttonNamed("Retry").click();
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    expect(buttonContaining("Plugin adapter")).toBeDefined();
+  });
+
+  it("waits for the saved destination before discovering with a stored credential", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    let finishSave!: (value: SettingsResponse) => void;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(() => new Promise((resolve) => { finishSave = resolve; }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    vi.mocked(settingsApi.discoverModels).mockClear();
+
+    const baseUrl = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    const destination = "https://new-endpoint.example/v1";
+    type(baseUrl, destination);
+    await waitForSaveCall();
+    buttonNamed("Refresh").click();
+    await flushUi();
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+
+    const answer = configuredProvider("stored");
+    answer.providers.proxy.base_url = destination;
+    finishSave(answer);
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", "", expect.objectContaining({ base_url: destination })));
+  });
+
+  it("refreshes discovery after rotating a credential under the same reference", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).not.toBeNull();
+
+    vi.mocked(settingsApi.discoverModels).mockResolvedValue({
+      provider_id: "proxy", models: [{ id: "rotated", name: "Rotated", context_window: null }],
+    });
+    type(document.querySelector<HTMLInputElement>('input[type="password"]')!, "replacement");
+    await flushUi();
+    expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).toBeNull();
+    await vi.waitFor(() => expect(document.querySelector('button[title="Add Rotated"]')).not.toBeNull());
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ api_key_secret_ref: "secret:existing" }));
+  });
+
+  it("holds a blank plugin endpoint while other settings save", async () => {
+    const settings = configuredProvider();
+    settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const tab = writable<"providers" | "automation">("providers");
+    const currentTab = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
+    await flushUi();
+    const baseUrl = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    type(baseUrl, "");
+    await flushUi();
+    expect(baseUrl.getAttribute("aria-invalid")).toBe("true");
+
+    tab.set("automation");
+    await flushUi();
+    type(document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!, "9");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy.base_url).toBe(settings.providers.proxy.base_url);
+    tab.set("providers");
+    await flushUi();
+    expect(document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')?.value).toBe("");
   });
 
   it("does not call an adapter missing when the installed plugins could not be listed", async () => {
@@ -686,10 +761,9 @@ describe("SettingsPage", () => {
     buttonNamed("Refresh").click();
     await flushUi();
 
-    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({
       plaintext_credentials: "refuse",
-    }));
-    await waitForSaveCall();
+    })));
     const provider = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(provider.plaintext_credentials).toBe("refuse");
     expect(provider.api_key_env).toBe("PROXY_KEY");
@@ -728,7 +802,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation" } });
     await flushUi();
     const newer = { available_tools: [], scope: { kind: "install" as const },
-      effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: ["shell"] },
+      effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: ["shell"], permission_preset: "workspace" as const, questions_skipped: false },
       overrides: { sandbox_enabled: true, require_approval: ["shell"] }, relaxed: [] };
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockResolvedValue(newer);
     await settingsApi.saveInstallSecuritySettings(newer.overrides);
@@ -747,7 +821,7 @@ describe("SettingsPage", () => {
   it("leaves an unsaved edit elsewhere on the page as it was when Security saves", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell"], scope: { kind: "install" as const },
-      effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -788,7 +862,7 @@ describe("SettingsPage", () => {
     expect(parseRoute("/settings/security").settingsTab).toBe("security");
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell", "file_write"], scope: { kind: "install" as const },
-      effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -838,7 +912,7 @@ describe("SettingsPage", () => {
   it("refuses an approval timeout too large to save instead of saving without it", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell"], scope: { kind: "install" as const },
-      effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -969,6 +1043,34 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".autosave-state")?.textContent).toContain("Saved");
   });
 
+  it.each([true, false])("saves a newer draft after an earlier request fails (active: %s)", async (staysActive) => {
+    const firstSave = Promise.withResolvers<SettingsResponse>();
+    vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(firstSave.promise);
+    const active = writable(true);
+    const route = fromStore(active);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "automation", get active() { return route.current; } },
+    });
+    await flushUi();
+    vi.useFakeTimers();
+
+    const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
+    flushSync(() => type(delay, "8"));
+    await vi.advanceTimersByTimeAsync(650);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].sessions?.archive_after_days).toBe(8);
+
+    flushSync(() => type(delay, "9"));
+    flushSync(() => active.set(staysActive));
+    firstSave.reject(new Error("The earlier save was refused"));
+    await vi.advanceTimersByTimeAsync(700);
+
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].sessions?.archive_after_days).toBe(9);
+    expect(document.querySelector(".notice.error")).toBeNull();
+  });
+
   it("offers Retry after a failed save and sends the same edits again", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Network unreachable"));
@@ -1073,21 +1175,11 @@ describe("SettingsPage", () => {
     expect(enable, "Settings must offer web search configuration").not.toBeNull();
     enable!.click();
     await flushUi();
-    const type = document.querySelector<HTMLInputElement>('[aria-label="Search provider type"]')!;
+    const provider = document.querySelector<HTMLSelectElement>('[aria-label="Search provider type"]')!;
+    expect([...provider.options].map((option) => option.value)).toEqual(["searxng"]);
+    expect(provider.value).toBe("searxng");
     const url = document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!;
-    expect(type.value).toBe("searxng");
-    type.value = "brave";
-    type.dispatchEvent(new Event("input", { bubbles: true }));
-    url.value = "http://127.0.0.1:35123";
-    url.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    expect(settingsApi.saveSettings, "a provider the gateway does not implement is not sent").not.toHaveBeenCalled();
-    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Search changes wait for a supported provider: searxng.");
-    expect(type.getAttribute("aria-invalid")).toBe("true");
-    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
-    type.value = "searxng";
-    type.dispatchEvent(new Event("input", { bubbles: true }));
+    type(url, "http://127.0.0.1:35123");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",
@@ -1493,6 +1585,47 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.generation_presets.warm.metadata).toEqual({ tier: "fast" });
+  });
+
+  it("keeps the saved metadata while a number draft is invalid and another field saves", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [], metadata: { tier: "saved" } } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const metadata = document.querySelector<HTMLTextAreaElement>("textarea[id$='-metadata']")!;
+    for (const text of ["2", "2e"]) {
+      metadata.value = text;
+      metadata.dispatchEvent(new Event("input", { bubbles: true }));
+      await flushUi();
+    }
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "200");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].generation_presets.warm)
+      .toMatchObject({ max_tokens: 200, metadata: { tier: "saved" } });
+    expect(metadata.value).toBe("2e");
+  });
+
+  it("clears a deleted saved preset binding while its draft replacement is withheld", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [] } };
+    settings.models["proxy:MixedCase-Model"].generation_preset = "warm";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    buttonNamed("Duplicate").click();
+    await flushUi();
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "");
+    document.querySelector<HTMLButtonElement>(".model-row button:last-child")!.click();
+    buttonNamed("warm").click();
+    await flushUi();
+    buttonNamed("Delete").click();
+    await waitForSaveCall();
+
+    const payload = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(payload.generation_presets).toEqual({});
+    expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBeNull();
+    expect(document.querySelector(".model-row button.active")?.textContent).toBe("warm-copy");
   });
 
   it("saves preset metadata that holds null as written", async () => {

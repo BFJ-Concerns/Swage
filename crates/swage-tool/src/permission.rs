@@ -65,8 +65,8 @@ pub struct PermissionConfig {
     /// A bundle name here expands to all tools in the bundle.
     pub allow: Vec<String>,
 
-    /// Tool names that are always denied, overriding any `allow` or
-    /// `require_approval` entry.
+    /// Tool names or glob patterns denied even when an `allow` or
+    /// `require_approval` entry matches.
     pub deny: Vec<String>,
 
     /// Named bundles mapping a group label to a list of tool names.
@@ -96,7 +96,8 @@ pub struct PermissionConfig {
 ///
 /// Resolution rules (applied in strict order):
 ///
-/// 1. **Deny wins**: if `tool_name` appears in `config.deny`, return `ExplicitlyDenied`.
+/// 1. **Deny wins**: a name or glob pattern matching `tool_name` returns
+///    `ExplicitlyDenied`.
 /// 2. **Establish grant**: wildcard, direct, and bundle-expanded `allow`
 ///    entries grant the tool. If none match, return `NotAllowed`.
 /// 3. **Require-approval**: if the granted tool matches any `require_approval`
@@ -107,7 +108,11 @@ pub fn check_permission(
     tool_name: &str,
 ) -> Result<PermissionCheckResult, ToolError> {
     // Rule 1: deny list is absolute — overrides both allow and require_approval.
-    if config.deny.iter().any(|d| d == tool_name) {
+    if config.deny.iter().any(|deny| {
+        deny == tool_name
+            || (deny.contains(['*', '?', '['])
+                && glob::Pattern::new(deny).is_ok_and(|pattern| pattern.matches(tool_name)))
+    }) {
         return Err(ToolError::PermissionDenied {
             name: tool_name.to_string(),
             reason: PermissionDeniedReason::ExplicitlyDenied,
@@ -222,6 +227,31 @@ mod tests {
         assert!(check_permission(&cfg, "shell").is_ok());
         assert!(check_permission(&cfg, "web_search").is_ok());
         assert!(check_permission(&cfg, "anything_at_all").is_ok());
+    }
+
+    #[test]
+    fn deny_patterns_override_grants_and_approvals() {
+        let permissions = PermissionConfig {
+            allow: vec!["*".into()],
+            deny: vec!["sh*".into()],
+            require_approval: vec![RequireApprovalEntry {
+                tool_name: "shell".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            check_permission(&permissions, "shell"),
+            Err(ToolError::PermissionDenied {
+                reason: PermissionDeniedReason::ExplicitlyDenied,
+                ..
+            })
+        ));
+        assert_eq!(
+            check_permission(&permissions, "file_read").unwrap(),
+            PermissionCheckResult::Allowed
+        );
     }
 
     #[test]

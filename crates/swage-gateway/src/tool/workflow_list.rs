@@ -96,6 +96,10 @@ pub struct WorkflowListTool;
 
 #[async_trait]
 impl Tool for WorkflowListTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         WORKFLOW_LIST_TOOL
     }

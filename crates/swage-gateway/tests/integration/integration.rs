@@ -1215,6 +1215,8 @@ async fn gateway_boot_recovers_delegation_before_accepting_work() {
     .unwrap();
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "gateway".into(),
             recipient_agent_id: "worker".into(),
             kind: MessageKind::Delegate,
