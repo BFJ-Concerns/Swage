@@ -8,7 +8,12 @@ export type MessageView = {
 /**
  * The message's own identity — what a branch is taken from.
  */
-id: string, thread_id: string, turn_id?: string | null, role: string,
+id: string,
+/**
+ * Identifies the originating submission when the client supplied an ID.
+ * A branch copy retains this value and has its own message ID.
+ */
+client_id?: string | null, thread_id: string, turn_id?: string | null, role: string,
 /**
  * Who authored it — what the author label is keyed on.
  */

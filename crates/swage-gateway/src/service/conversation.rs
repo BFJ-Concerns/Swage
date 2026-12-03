@@ -40,6 +40,7 @@ pub(crate) fn message_view(
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
         id: message.id,
+        client_id: message.client_id,
         thread_id: message.thread_id,
         turn_id: message.turn_id,
         role: message.role.to_string(),

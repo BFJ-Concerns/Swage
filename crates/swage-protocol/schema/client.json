@@ -3245,6 +3245,14 @@
           },
           "type": "array"
         },
+        "client_id": {
+          "description": "Identifies the originating submission when the client supplied an ID.\nA branch copy retains this value and has its own message ID.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "content": {
           "type": "string"
         },

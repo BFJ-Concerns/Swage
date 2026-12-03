@@ -326,8 +326,8 @@ impl TurnQueueStore for SqliteStorage {
                 let message_id = Uuid::new_v4();
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, client_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -339,10 +339,12 @@ impl TurnQueueStore for SqliteStorage {
                         recorded_at.to_rfc3339(),
                         encode_attachments(&item.attachments)?,
                         item.origin.as_str(),
+                        item.client_id.map(|id| id.to_string()),
                     ],
                 )?;
                 messages.push(Message {
                     id: message_id,
+                    client_id: item.client_id,
                     thread_id,
                     attachments: item.attachments.clone(),
                     turn_id: Some(turn_id),
