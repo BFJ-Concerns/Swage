@@ -22,6 +22,8 @@ use swage_python::NestedToolHost;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 use uuid::Uuid;
 
+use super::completion::{self, CompletionCaller};
+use super::invocation::InvocationLifetime;
 use crate::tool::Tool;
 use crate::tool::nested_tool_runtime::NestedToolRuntime;
 
@@ -115,21 +117,26 @@ impl Tool for PluginTool {
         } else {
             None
         };
-        let plugins = gateway_ctx
-            .app_state()
-            .map(|state| Arc::clone(&state.plugins))
-            .ok_or_else(|| {
-                failed(
-                    "the installed plugins are not reachable from this call, so a plugin's call cannot be checked against them"
-                        .to_owned(),
-                )
-            })?;
+        let state = gateway_ctx.app_state().ok_or_else(|| {
+            failed("the installed plugins are not reachable from this call".to_owned())
+        })?;
+        let lifetime = Arc::new(
+            state
+                .plugin_invocations
+                .begin(&self.plugin, ctx.session_id().parse().ok())
+                .map_err(|error| failed(error.message))?,
+        );
+        let _stop_on_drop = lifetime.cancel_on_drop();
         let host = Arc::new(GatewayPluginHost {
-            plugin: self.plugin.clone(),
             nested,
-            plugins,
-            state: gateway_ctx.app_state().cloned(),
-            session_id: ctx.session_id().parse::<Uuid>().ok(),
+            state: state.clone(),
+            lifetime: Arc::clone(&lifetime),
+            caller: CompletionCaller {
+                kind: "tool",
+                name: self.name().to_owned(),
+                turn_id: ctx.turn_id(),
+                parent_call_id: Some(call_id.clone()),
+            },
         });
         let context = InvocationContext {
             session_id: ctx.session_id().to_owned(),
@@ -158,6 +165,7 @@ impl Tool for PluginTool {
                     .await
             }
         };
+        let _ = lifetime.finish().await;
         match outcome {
             Ok(value) => Ok(value),
             Err(PluginError::Terminated(termination)) => {
@@ -182,20 +190,16 @@ impl Tool for PluginTool {
 /// The host for one plugin call: the session's tools through the turn's
 /// dispatcher, and the gateway's log.
 struct GatewayPluginHost {
-    plugin: String,
     nested: Option<NestedToolRuntime>,
-    /// The installed plugins, to refuse a call to another plugin's tool —
-    /// a check that must be made, so the host is not built without it.
-    plugins: Arc<super::PluginService>,
-    /// The live gateway, for a completion under the `model` grant.
-    state: Option<crate::state::AppState>,
-    session_id: Option<Uuid>,
+    state: crate::state::AppState,
+    lifetime: Arc<InvocationLifetime>,
+    caller: CompletionCaller,
 }
 
 #[async_trait]
 impl PluginHost for GatewayPluginHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
-        if self.plugins.provides_tool(name) {
+        if self.state.plugins.provides_tool(name) {
             return Err(HostCallFailure {
                 name: "HostCapabilityError".to_owned(),
                 message: format!(
@@ -219,17 +223,22 @@ impl PluginHost for GatewayPluginHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        let Some(state) = &self.state else {
-            return Err(HostCallFailure {
-                name: "HostUnavailableError".into(),
-                message: "the gateway's provider is not reachable from this call".into(),
-            });
-        };
-        super::slot::complete_via_provider(state, &self.plugin, self.session_id, request).await
+        completion::complete(
+            &self.state,
+            &self.lifetime,
+            &self.caller,
+            self.state.active_provider(),
+            request,
+        )
+        .await
     }
 
     fn log(&self, message: &str) {
-        tracing::info!(plugin = %self.plugin, "{message}");
+        tracing::info!(plugin = %self.lifetime.plugin, "{message}");
+    }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.lifetime.execution_token())
     }
 }
 
@@ -438,6 +447,142 @@ mod tests {
             .as_str()
             .expect("another plugin's tool is refused");
         assert!(other.contains("another plugin's"), "{other}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_keeps_each_completion_it_catches_with_its_invocation() {
+        use swage_storage::AuditStore;
+        use tokio::{
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let (session_id, turn_id) = turn_in_a_session(&storage).await;
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::turn::tests::MockProvider::with_failing_completions(
+                Vec::new(),
+            )),
+            swage_config::ResolvedConfig::default(),
+            ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "probe"
+            version = "1"
+            description = "Probes the model grant."
+            script = "plugin.js"
+            grants = ["model"]
+            [[provides.tools]]
+            name = "compose"
+            description = "Compose."
+            parameters = { type = "object" }
+            "#,
+        )
+        .unwrap();
+        let runtime = swage_plugin::PluginRuntime::start(
+            manifest.clone(),
+            r#"swage.provide.tool("compose", async ({ hold }) => {
+                const messages = [{ role: "user", content: "Write a heading" }];
+                const attempt = async (request) =>
+                    swage.complete(request).catch((error) => error.name);
+                if (hold) return await attempt({ messages });
+                return [await attempt({ messages }), await attempt({ messages, max_tokens: "32" })];
+            });"#
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        let tool = PluginTool::new(
+            "probe".into(),
+            manifest.provides.tools[0].clone(),
+            false,
+            super::super::Execution::Isolate(runtime),
+        );
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let strategy = GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            state.secret_manager.clone(),
+            storage.clone(),
+            Some(state.clone()),
+        );
+        let mut ctx = MockToolContext::new("agent-a", session_id.to_string());
+        ctx.call_id = Some("call-compose".into());
+        ctx.turn_id = Some(turn_id);
+        let result = strategy
+            .execute(&tool, "compose", &serde_json::json!({}), &ctx)
+            .await
+            .expect("the handler catches both failures");
+        let events: Vec<_> = storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "plugin_completion")
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "both caught attempts have an account, handler returned {result}"
+        );
+        assert_eq!(result, serde_json::json!(["ProviderError", "TypeError"]));
+        assert_ne!(events[0].id, events[1].id);
+        assert!(events[0].metadata["invocation_id"].is_string());
+        assert_eq!(
+            events[0].metadata["invocation_id"],
+            events[1].metadata["invocation_id"]
+        );
+        for event in events {
+            assert_eq!(event.metadata["call_id"], event.id);
+            assert_eq!(event.metadata["function"], "compose");
+            assert_eq!(event.metadata["function_kind"], "tool");
+            assert_eq!(event.metadata["parent_call_id"], "call-compose");
+            assert_eq!(event.metadata["turn_id"], turn_id.to_string());
+            assert_eq!(event.metadata["outcome"], "failed");
+        }
+
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.replace_provider(Arc::new(
+            swage_provider::openai::OpenAiProvider::from_config(
+                swage_provider::ProviderConfig::keyless(
+                    "model",
+                    format!("http://{}/v1", endpoint.local_addr().unwrap()),
+                ),
+            ),
+        ));
+        ctx.call_id = Some("call-interrupted".into());
+        let input = serde_json::json!({"hold": true});
+        let (_connection, _) = {
+            let running = strategy.execute(&tool, "compose", &input, &ctx);
+            tokio::pin!(running);
+            timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    connection = endpoint.accept() => connection.unwrap(),
+                    result = &mut running => panic!("the handler ended before reaching the provider: {result:?}"),
+                }
+            }).await.unwrap()
+        };
+        let interrupted = timeout(Duration::from_secs(5), async {
+            loop {
+                let events = storage.list_audit_events_by_session(session_id).await.unwrap();
+                if let Some(event) = events.into_iter().find(|event| {
+                    event.event_kind == "plugin_completion"
+                        && event.metadata["outcome"] == "interrupted"
+                }) {
+                    return event;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("dropping the tool call stops its completion while the endpoint still holds the connection");
+        assert_eq!(interrupted.metadata["function"], "compose");
+        assert_eq!(interrupted.metadata["parent_call_id"], "call-interrupted");
     }
 
     /// Without the session dispatcher nothing can gate the plugin's calls,
