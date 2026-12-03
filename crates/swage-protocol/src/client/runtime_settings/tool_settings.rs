@@ -9,15 +9,14 @@ use std::collections::BTreeMap;
 /// The most identical failing calls `tools.max_identical_failures` may allow.
 pub const MAX_IDENTICAL_FAILURES: u32 = 100;
 
-/// The search backends the web search tool implements.
-pub const SUPPORTED_SEARCH_PROVIDERS: &[&str] = &["searxng"];
-
-/// Why a search backend is refused, wherever it is named.
-pub fn unsupported_search_provider_message(provider_type: &str) -> String {
-    format!(
-        "unsupported search provider '{provider_type}'; expected one of: {}",
-        SUPPORTED_SEARCH_PROVIDERS.join(", ")
-    )
+settings_choice! {
+    /// The backends supported by web search.
+    #[derive(Default)]
+    #[schemars(inline)]
+    pub enum SearchBackend {
+        #[default]
+        SearxNg => "searxng",
+    }
 }
 
 settings_choice! {
@@ -119,10 +118,10 @@ crate::settings_section! {
     /// The web search backend. Unset, web search is off.
     section "tools.search" as SearchProviderConfig / PartialSearchProviderConfig {
         /// Which search backend answers.
-        provider_type: String = "searxng".into() => {
+        #[ts(inline)]
+        provider_type: SearchBackend = SearchBackend::default() => {
             label: "Search provider",
             levels: [Global, Topic, Agent],
-            choices: SUPPORTED_SEARCH_PROVIDERS,
         },
         /// The backend's endpoint, such as http://localhost:8080.
         base_url: String = String::new(),

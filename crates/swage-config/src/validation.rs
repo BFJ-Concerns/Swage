@@ -1322,9 +1322,9 @@ model_id = "claude-sonnet-4-20250514"
         let problems = validate_toml_string(unsupported, &path("config.toml"));
         assert!(
             problems.iter().any(|problem| {
-                problem.field_path.as_deref() == Some("tools.search.provider_type")
+                problem.field_path.as_deref() == Some("tools")
                     && matches!(&problem.kind, ConfigProblemKind::SemanticError { message }
-                    if message.contains("brave") && message.contains("searxng"))
+                    if message.contains("search.provider_type") && message.contains("brave") && message.contains("searxng"))
             }),
             "unsupported provider must name the accepted set: {problems:?}"
         );

@@ -1155,21 +1155,11 @@ describe("SettingsPage", () => {
     expect(enable, "Settings must offer web search configuration").not.toBeNull();
     enable!.click();
     await flushUi();
-    const type = document.querySelector<HTMLInputElement>('[aria-label="Search provider type"]')!;
+    const provider = document.querySelector<HTMLSelectElement>('[aria-label="Search provider type"]')!;
+    expect([...provider.options].map((option) => option.value)).toEqual(["searxng"]);
+    expect(provider.value).toBe("searxng");
     const url = document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!;
-    expect(type.value).toBe("searxng");
-    type.value = "brave";
-    type.dispatchEvent(new Event("input", { bubbles: true }));
-    url.value = "http://127.0.0.1:35123";
-    url.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    expect(settingsApi.saveSettings, "a provider the gateway does not implement is not sent").not.toHaveBeenCalled();
-    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Search changes wait for a supported provider: searxng.");
-    expect(type.getAttribute("aria-invalid")).toBe("true");
-    expect(document.querySelector(".autosave-state")?.textContent?.trim()).toBe("Changes not saved");
-    type.value = "searxng";
-    type.dispatchEvent(new Event("input", { bubbles: true }));
+    type(url, "http://127.0.0.1:35123");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
       provider_type: "searxng", base_url: "http://127.0.0.1:35123",

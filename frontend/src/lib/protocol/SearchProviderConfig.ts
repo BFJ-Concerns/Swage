@@ -7,7 +7,7 @@ export type SearchProviderConfig = {
 /**
  * Which search backend answers.
  */
-provider_type: string,
+provider_type: "searxng",
 /**
  * The backend's endpoint, such as http://localhost:8080.
  */

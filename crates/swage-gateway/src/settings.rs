@@ -1876,19 +1876,19 @@ mod tests {
     fn search_provider_type_is_validated_at_save() {
         let mut tools = tools_update(swage_config::ToolConfig::default());
         tools["search"] = json!({"provider_type": "brave", "base_url": "http://search.invalid"});
-        let request = |tools: &serde_json::Value| -> SaveSettingsRequest {
+        let request = |tools: &serde_json::Value| {
             serde_json::from_value(json!({
                 "providers": {}, "default_provider": "", "models": {}, "default_model": "",
                 "tools": tools,
             }))
-            .unwrap()
         };
-        let error = validate_settings_request(&request(&tools)).expect_err("unsupported provider");
-        assert!(error.message().contains("tools.search.provider_type"));
-        assert!(error.message().contains("brave"));
-        assert!(error.message().contains("searxng"));
+        let error = request(&tools)
+            .expect_err("unsupported provider")
+            .to_string();
+        assert!(error.contains("brave"));
+        assert!(error.contains("searxng"));
         tools["search"]["provider_type"] = json!("searxng");
-        validate_settings_request(&request(&tools)).expect("SearxNG is supported");
+        validate_settings_request(&request(&tools).unwrap()).expect("SearxNG is supported");
     }
 
     #[test]
@@ -2710,7 +2710,7 @@ mod tests {
         let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
         let mut config = swage_config::ResolvedConfig::default();
         config.runtime.tools.search = Some(swage_config::SearchProviderConfig {
-            provider_type: "searxng".to_string(),
+            provider_type: swage_protocol::client::settings::SearchBackend::SearxNg,
             base_url: "http://127.0.0.1:8080".to_string(),
         });
         let state = AppState::new_with_config_root(
@@ -2728,7 +2728,7 @@ mod tests {
         tools.shell_timeout_secs = 2;
         tools.max_output_bytes = 12_345;
         tools.search = Some(swage_config::SearchProviderConfig {
-            provider_type: "searxng".to_string(),
+            provider_type: swage_protocol::client::settings::SearchBackend::SearxNg,
             base_url: search_url.clone(),
         });
         let request = SaveSettingsRequest {

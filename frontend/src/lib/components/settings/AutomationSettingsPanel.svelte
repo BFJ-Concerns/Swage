@@ -80,10 +80,11 @@
     changed();
   }}/> Enable web search</label>
   {#if settings.tools.search}
-    <label>{SETTINGS_LABELS["tools.search.provider_type"]}<input type="text" class="text" aria-label="Search provider type" aria-invalid={refusals["tools.search.provider_type"] ? "true" : undefined} bind:value={settings.tools.search.provider_type} oninput={changed} autocomplete="off" placeholder={searchProviders[0]} required/></label>
-    <small>Supported provider: searxng. Search changes wait until both required fields are filled; other settings save normally.</small>
+    <label>Search provider<select class="text" aria-label="Search provider type" bind:value={settings.tools.search.provider_type} onchange={changed}>
+      {#each searchProviders as provider}<option value={provider}>{provider}</option>{/each}
+    </select></label>
+    <small>Search changes wait until the base URL is filled. Other settings save normally.</small>
     <label>{SETTINGS_LABELS["tools.search.base_url"]}<input type="url" class="text" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
-    {#if refusals["tools.search.provider_type"]}<small role="alert">{refusals["tools.search.provider_type"]}</small>{/if}
   {/if}
 </div></div>
 <div class="field"><div class="key"><label for={`${id}-allow`}>{SETTINGS_LABELS["tools.allow"]}</label><small>One rule per line. Use * for broad availability.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>

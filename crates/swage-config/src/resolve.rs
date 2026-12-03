@@ -546,10 +546,8 @@ api_key = "x"
             .expect_err("a value the layer introduces is still refused");
         let problem = &error.problems[0];
         assert_eq!(problem.file_path, agent_dir.join("config.toml"));
-        assert_eq!(
-            problem.field_path.as_deref(),
-            Some("tools.search.provider_type")
-        );
+        assert_eq!(problem.field_path.as_deref(), Some("tools"));
+        assert!(error.to_string().contains("search.provider_type"));
         assert_eq!(error.problems.len(), 1, "{error}");
     }
 

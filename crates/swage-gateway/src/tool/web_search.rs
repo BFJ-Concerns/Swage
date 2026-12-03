@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_config::SearchProviderConfig;
 use swage_core::ToolError;
+use swage_protocol::client::settings::SearchBackend;
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
@@ -168,19 +169,11 @@ impl Tool for WebSearchTool {
         let max_results = params["max_results"].as_u64().unwrap_or(10) as usize;
 
         // Build a provider from config. Only SearxNG is supported for now.
-        let provider: Box<dyn SearchProvider> = match config.provider_type.as_str() {
-            "searxng" => Box::new(SearxNgProvider {
+        let provider: Box<dyn SearchProvider> = match config.provider_type {
+            SearchBackend::SearxNg => Box::new(SearxNgProvider {
                 base_url: config.base_url.clone(),
                 client: reqwest::Client::new(),
             }),
-            unsupported => {
-                return Err(ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: swage_protocol::client::settings::unsupported_search_provider_message(
-                        unsupported,
-                    ),
-                });
-            }
         };
 
         let results = provider.search(&query, max_results).await.map_err(|msg| {
@@ -223,7 +216,7 @@ mod tests {
     fn configured_tool() -> WebSearchTool {
         WebSearchTool {
             provider_config: Some(SearchProviderConfig {
-                provider_type: "searxng".to_string(),
+                provider_type: SearchBackend::SearxNg,
                 base_url: "http://localhost:8080".to_string(),
             }),
         }
@@ -253,20 +246,20 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let mut tool = WebSearchTool {
-            provider_config: Some(
-                serde_json::from_value(json!({
-                    "provider_type": "brave", "base_url": base_url
-                }))
-                .unwrap(),
-            ),
-        };
-        let result = tool.execute(json!({"query": "test"}), &ctx()).await;
-        let error = result.expect_err("unsupported provider must be refused before HTTP");
-        assert!(error.to_string().contains("brave"));
-        assert!(error.to_string().contains("searxng"));
+        let unsupported = serde_json::from_value::<SearchProviderConfig>(json!({
+            "provider_type": "brave", "base_url": base_url
+        }))
+        .unwrap_err();
+        assert!(unsupported.to_string().contains("brave"));
+        assert!(unsupported.to_string().contains("searxng"));
         assert_eq!(requests.load(Ordering::SeqCst), 0);
-        tool.provider_config.as_mut().unwrap().provider_type = "searxng".into();
+
+        let tool = WebSearchTool {
+            provider_config: Some(SearchProviderConfig {
+                provider_type: SearchBackend::SearxNg,
+                base_url,
+            }),
+        };
         let result = tool.execute(json!({"query": "test"}), &ctx()).await;
         server.abort();
         assert!(
@@ -331,7 +324,7 @@ mod tests {
     async fn gracefully_fails_when_provider_unreachable() {
         let tool = WebSearchTool {
             provider_config: Some(SearchProviderConfig {
-                provider_type: "searxng".to_string(),
+                provider_type: SearchBackend::SearxNg,
                 base_url: "http://127.0.0.1:19999".to_string(),
             }),
         };

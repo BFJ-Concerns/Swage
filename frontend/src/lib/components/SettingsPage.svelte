@@ -15,7 +15,7 @@
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { runtimeFieldRefusals, runtimeSettingsForSave, searchProviders } from "../runtime-settings";
+  import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -211,11 +211,8 @@
       .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, presetWithSavedMetadata(binding, current.generation_presets[binding], last), last) && !held(binding));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
-    // A refused search table is sent as it was last saved; only a refused
-    // provider is shown beside its field, as the hint covers the blank case.
     const search = current.tools.search;
-    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found["tools.search"] = "Search changes wait until both required fields are filled.";
-    else if (search != null && !searchProviders.includes(search.provider_type)) found["tools.search"] = found["tools.search.provider_type"] = `Search changes wait for a supported provider: ${searchProviders.join(", ")}.`;
+    if (search != null && !search.base_url.trim()) found["tools.search"] = "Search changes wait until the base URL is filled.";
     return found;
   }
 

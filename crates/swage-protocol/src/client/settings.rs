@@ -426,8 +426,8 @@ pub use super::runtime_settings::{
 };
 pub use super::runtime_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PythonExecuteToolConfig,
-    PythonRuntimePolicy, SUPPORTED_SEARCH_PROVIDERS, SearchProviderConfig, ToolPermissionConfig,
-    ToolPermissionUpdate, default_high_risk_tool_approvals, unsupported_search_provider_message,
+    PythonRuntimePolicy, SearchBackend, SearchProviderConfig, ToolPermissionConfig,
+    ToolPermissionUpdate, default_high_risk_tool_approvals,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
