@@ -91,7 +91,7 @@
       for (const plugin of await listPlugins()) {
         for (const provider of plugin.provides.providers ?? []) {
           const location = `providers.${provider}`;
-          const shared = plugin.variant_of === location;
+          const shared = plugin.variant_of.includes(location);
           const value = shared ? location : `${plugin.name}/${provider}`;
           choices.set(value, {
             value,

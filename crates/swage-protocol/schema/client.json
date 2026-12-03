@@ -4294,13 +4294,21 @@
       "type": "object"
     },
     "PluginSecret": {
-      "description": "A secret a plugin declares it holds.",
+      "description": "A declared secret as shown for the listed revision. Settings selects a\nheld secret by its ID from the governed secret inventory.",
       "properties": {
         "description": {
           "type": "string"
         },
         "name": {
           "type": "string"
+        },
+        "secret_id": {
+          "description": "The held secret granted to this declaration, if bound.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4514,11 +4522,11 @@
           "type": "array"
         },
         "variant_of": {
-          "description": "The function this plugin is a variant of, when it declares one — a\nslot's as `slot.<slot>`, a tool's as `tools.<name>`, a provider's as\n`providers.<name>`, or a reply control's as `reply_controls.<name>`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Experimentation locations for the functions this package shares.\nEach entry names one independently selected function.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "version": {
           "description": "The active revision's version.",
@@ -4533,6 +4541,7 @@
         "provides",
         "grants",
         "secrets",
+        "variant_of",
         "provenance",
         "revisions",
         "enabled_for_install",
@@ -8409,6 +8418,62 @@
       "x-settings-panel": "automation",
       "x-settings-save-route": "general"
     },
+    "SetPluginSecretBinding": {
+      "description": "Change one declaration on the revision shown in Settings. A grant can\nselect an active global secret or one scoped to this plugin. Each change\nand its audit record commit together. A new revision starts unbound.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "grant",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "secret_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "revision",
+            "name",
+            "secret_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "revision",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SettingsResponse": {
       "properties": {
         "attachments": {
@@ -8797,6 +8862,15 @@
           "type": "object"
         }
       ]
+    },
+    "StepPosition": {
+      "description": "Where a step runs when the kernel reaches its slot. Steps on the same side\nrun in declaration order. The body transforms the slot's input into its\noutput. Steps before it transform the input and steps after it transform\nthe output.",
+      "enum": [
+        "before",
+        "body",
+        "after"
+      ],
+      "type": "string"
     },
     "StepRefilled": {
       "description": "A step whose filler changed between two revisions.",
@@ -10232,8 +10306,12 @@
           "description": "The step's own name in the graph, unique across the live path and\nits branches.",
           "type": "string"
         },
+        "position": {
+          "$ref": "#/$defs/StepPosition"
+        },
         "slot": {
-          "$ref": "#/$defs/TurnSlot"
+          "$ref": "#/$defs/TurnSlot",
+          "description": "The kernel site at which this step is reached."
         }
       },
       "required": [
@@ -13831,6 +13909,9 @@
     "server_event": {
       "$ref": "#/$defs/ServerEvent"
     },
+    "set_plugin_secret_binding": {
+      "$ref": "#/$defs/SetPluginSecretBinding"
+    },
     "settings": {
       "$ref": "#/$defs/SettingsResponse"
     },
@@ -14049,6 +14130,7 @@
     "plugin_list",
     "install_plugin_request",
     "plugin_enablement_request",
+    "set_plugin_secret_binding",
     "plugin_settings_section_values",
     "reply_control_offers",
     "invoke_offered_reply_control",

@@ -9,7 +9,9 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
+    NewAuditEvent, NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord,
+    PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
+    SecretRecord,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::PluginStore;
@@ -111,6 +113,21 @@ fn scope_key(topic_id: Option<Uuid>) -> String {
     topic_id.map_or_else(|| INSTALL_SCOPE.to_owned(), |id| id.to_string())
 }
 
+/// Join a grant against its serving revision and an eligible inventory entry.
+const SERVING_SECRET: &str = "FROM plugin_secret_grants g
+     JOIN plugin_revisions r ON r.plugin_name = g.plugin_name AND r.revision = g.revision
+     JOIN secrets s ON s.id = g.secret_id
+     WHERE g.plugin_name = ?1 AND g.revision = ?2 AND g.declared_name = ?3 AND r.active = 1
+     AND s.status = 'active' AND
+         (s.scope_kind = 'global' OR (s.scope_kind = 'plugin' AND s.scope_id = g.plugin_name))
+     AND (?4 IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = ?4))
+     AND COALESCE(
+         (SELECT enabled FROM plugin_enablement WHERE plugin_name = g.plugin_name
+          AND scope = (SELECT topic_id FROM sessions WHERE id = ?4)),
+         (SELECT enabled FROM plugin_enablement WHERE plugin_name = g.plugin_name
+          AND scope = 'install'),
+         0) = 1";
+
 #[async_trait]
 impl PluginStore for SqliteStorage {
     async fn record_plugin_revision(
@@ -203,6 +220,160 @@ impl PluginStore for SqliteStorage {
             statement
                 .query_map([], row_to_enablement)?
                 .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+    }
+
+    async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError> {
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT g.plugin_name, g.revision, g.declared_name, g.secret_id
+                 FROM plugin_secret_grants g JOIN plugin_revisions r
+                   ON r.plugin_name = g.plugin_name AND r.revision = g.revision
+                 WHERE r.active = 1",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok(PluginSecretGrant {
+                        declaration: PluginSecretDeclaration {
+                            plugin_name: row.get(0)?,
+                            revision: row.get(1)?,
+                            name: row.get(2)?,
+                        },
+                        secret_id: parse_uuid(&row.get::<_, String>(3)?)?,
+                    })
+                })?
+                .collect()
+        })
+        .await
+    }
+
+    async fn set_plugin_secret_grant(
+        &self,
+        declared: &PluginSecretDeclaration,
+        secret_id: Option<Uuid>,
+    ) -> Result<PluginSecretGrantChange, StorageError> {
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let serving: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM plugin_revisions
+                 WHERE plugin_name = ?1 AND revision = ?2 AND active = 1)",
+                params![declared.plugin_name, declared.revision],
+                |row| row.get(0),
+            )?;
+            if !serving {
+                return Ok(PluginSecretGrantChange::StaleRevision);
+            }
+
+            let previous: Option<String> = transaction.query_row(
+                "SELECT secret_id FROM plugin_secret_grants
+                 WHERE plugin_name = ?1 AND revision = ?2 AND declared_name = ?3",
+                params![declared.plugin_name, declared.revision, declared.name],
+                |row| row.get(0),
+            ).optional()?;
+            let previous = previous.as_deref().map(parse_uuid).transpose()?;
+
+            if let Some(id) = secret_id {
+                let available: bool = transaction.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND status = 'active'
+                     AND (scope_kind = 'global' OR (scope_kind = 'plugin' AND scope_id = ?2)))",
+                    params![id.to_string(), declared.plugin_name],
+                    |row| row.get(0),
+                )?;
+                if !available {
+                    return Ok(PluginSecretGrantChange::UnavailableSecret);
+                }
+            }
+            if previous == secret_id {
+                return Ok(PluginSecretGrantChange::Applied);
+            }
+
+            let (kind, summary) = if let Some(id) = secret_id {
+                transaction.execute(
+                    "INSERT INTO plugin_secret_grants (plugin_name, revision, declared_name, secret_id)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (plugin_name, revision, declared_name)
+                     DO UPDATE SET secret_id = excluded.secret_id",
+                    params![declared.plugin_name, declared.revision, declared.name, id.to_string()],
+                )?;
+                ("secret_granted", "Granted a declared secret to a plugin")
+            } else {
+                transaction.execute(
+                    "DELETE FROM plugin_secret_grants
+                     WHERE plugin_name = ?1 AND revision = ?2 AND declared_name = ?3",
+                    params![declared.plugin_name, declared.revision, declared.name],
+                )?;
+                ("secret_revoked", "Revoked a declared secret from a plugin")
+            };
+            super::audit::insert_audit_event(&transaction, NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "plugin".into(),
+                entity_id: declared.plugin_name.clone(),
+                event_kind: kind.into(),
+                summary: summary.into(),
+                metadata: serde_json::json!({
+                    "revision": declared.revision,
+                    "declared_name": declared.name,
+                    "previous_secret_id": previous,
+                    "secret_id": secret_id,
+                    "source": "operator_http",
+                }),
+            })?;
+            transaction.commit()?;
+            Ok(PluginSecretGrantChange::Applied)
+        }).await
+    }
+
+    async fn plugin_secret_reference(
+        &self,
+        declared: &PluginSecretDeclaration,
+        session_id: Option<Uuid>,
+    ) -> Result<Option<String>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                &format!("SELECT s.reference {SERVING_SECRET}"),
+                params![
+                    declared.plugin_name,
+                    declared.revision,
+                    declared.name,
+                    session_id.map(|id| id.to_string()),
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn record_plugin_secret_delivery(
+        &self,
+        declared: &PluginSecretDeclaration,
+        secret: &SecretRecord,
+        event: NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let still_current: bool = transaction.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 {SERVING_SECRET}
+                          AND s.id = ?5 AND s.updated_at = ?6)"
+                ),
+                params![
+                    declared.plugin_name,
+                    declared.revision,
+                    declared.name,
+                    event.session_id.map(|id| id.to_string()),
+                    secret.id.to_string(),
+                    secret.updated_at.to_rfc3339(),
+                ],
+                |row| row.get(0),
+            )?;
+            if still_current {
+                super::audit::insert_audit_event(&transaction, event)?;
+            }
+            transaction.commit()?;
+            Ok(still_current)
         })
         .await
     }

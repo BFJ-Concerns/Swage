@@ -940,7 +940,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         fixture
             .state
             .plugin_invocations
-            .begin("reply-notes", Some(fixture.session_id))
+            .begin("reply-notes", 1, Some(fixture.session_id))
             .unwrap(),
         &reply,
         "Save to notes",
@@ -968,7 +968,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 },
                                 tool_name: Some("file_write".into()),
                                 tool_arguments: None,
-                                prompt: "Plugin reply-notes asks to run tool: file_write".into(),
+                                prompt: "Run tool: file_write".into(),
                                 timer: None,
                             },
                         )

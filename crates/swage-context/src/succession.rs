@@ -245,7 +245,7 @@ pub async fn summarise(
 
 /// Send a summary request to `provider`, append the completion to `calls`
 /// and answer with notes that are whole.
-async fn complete_summary(
+pub async fn complete_summary(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
     calls: &mut Vec<SuccessionCall>,

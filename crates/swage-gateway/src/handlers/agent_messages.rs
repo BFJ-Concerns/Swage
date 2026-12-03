@@ -259,23 +259,26 @@ async fn execute_external_delegate_message(
         )),
     };
 
-    let result = executor
-        .execute_delegation(
-            &delegate_msg,
-            sender_turn_id,
-            None,
-            topic_id,
-            target_agent_config,
-            target_context_transfer_config,
-            None,
-            session_metadata,
-            tokio_util::sync::CancellationToken::new(),
-            None,
-            None,
-            None,
-            effort,
-        )
-        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let execution = executor.execute_delegation(
+        &delegate_msg,
+        sender_turn_id,
+        None,
+        topic_id,
+        target_agent_config,
+        target_context_transfer_config,
+        None,
+        session_metadata,
+        cancel.clone(),
+        Some(started_tx),
+        None,
+        None,
+        effort,
+    );
+    let result =
+        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
+            .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,

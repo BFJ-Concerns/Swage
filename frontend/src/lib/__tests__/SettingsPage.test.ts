@@ -108,8 +108,25 @@ function clickDiscoveredModel(name: string): void {
 }
 
 // An installed plugin declaring the model provider adapters named.
-function pluginWithProviders(name: string, providers: string[]): PluginSummary {
-  return { name, provides: { tools: [], providers } } as unknown as PluginSummary;
+function pluginWithProviders(name: string, providers: string[], sharedLocations: string[] = []): PluginSummary {
+  return {
+    name,
+    description: "",
+    version: "1",
+    revision: 1,
+    provides: { tools: [], providers },
+    grants: [],
+    secrets: [],
+    variant_of: sharedLocations,
+    provenance: "installed",
+    revisions: [],
+    enabled_for_install: true,
+    enabled_topics: [],
+    disabled_topics: [],
+    service: { state: "serving" },
+    profile: "isolate",
+    sessions: [],
+  };
 }
 
 function choose(select: HTMLSelectElement, value: string): void {
@@ -322,8 +339,8 @@ describe("SettingsPage", () => {
   it("adds a provider served by the installed plugin adapter chosen for it", async () => {
     vi.mocked(pluginsApi.listPlugins).mockResolvedValue([
       pluginWithProviders("catalogue-provider", ["catalogue"]),
-      { ...pluginWithProviders("ledger-provider", ["ledger", "archive"]), variant_of: "providers.archive" },
-      { ...pluginWithProviders("archive-alternate", ["archive"]), variant_of: "providers.archive" },
+      pluginWithProviders("ledger-provider", ["ledger", "archive"], ["providers.archive"]),
+      pluginWithProviders("archive-alternate", ["archive"], ["providers.archive"]),
     ]);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();

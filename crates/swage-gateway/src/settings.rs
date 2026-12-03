@@ -495,8 +495,7 @@ pub async fn discover_models(
             .await
             .map_err(ApiError::validation)?;
             crate::plugin::provider::discover_models(
-                &state.plugins,
-                state.storage.clone(),
+                state,
                 &adapter,
                 &state.active_config().experimentation,
                 base_url,

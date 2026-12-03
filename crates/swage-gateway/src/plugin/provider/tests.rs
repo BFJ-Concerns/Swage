@@ -410,6 +410,60 @@ async fn an_adapter_stopped_at_its_time_limit_while_listing_models_is_recorded()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn provider_model_discovery_can_read_its_declared_secret() {
+    let base_url = spawn_catalogue_endpoint(Arc::new(Mutex::new(Seen::default()))).await;
+    let manifest = format!(
+        "{MANIFEST}\n[[secrets]]\nname = \"catalogue\"\ndescription = \"Discovery credential\"\n"
+    );
+    let script = SCRIPT.replacen(
+        "models(catalogue) {",
+        "async models(catalogue) { await swage.readSecret('catalogue');",
+        1,
+    );
+    let (state, storage, _) = gateway_with_package(&base_url, &manifest, &script).await;
+    let discover =
+        || crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None);
+    assert!(discover().await.is_err());
+
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Globally held discovery credential".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "env".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(KEY_VARIABLE.into()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "catalogue-provider",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "catalogue".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discover().await.unwrap().models.len(), 2);
+    let events = storage.list_audit_events().await.unwrap();
+    let delivery = events
+        .iter()
+        .find(|event| event.event_kind == "secret_delivered")
+        .unwrap();
+    assert_eq!(delivery.session_id, None);
+    assert_eq!(delivery.metadata["secret_id"], json!(secret.id));
+    assert!(!delivery.metadata.to_string().contains(KEY));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
@@ -603,7 +657,7 @@ async fn host_call_against(
 
     let lifetime = state
         .plugin_invocations
-        .begin("note-taker", Some(session_id))
+        .begin("note-taker", 1, Some(session_id))
         .unwrap();
     let reply = crate::plugin::completion::complete(
         &state,
@@ -613,6 +667,7 @@ async fn host_call_against(
             name: "succession".into(),
             turn_id: None,
             parent_call_id: None,
+            default_model: None,
         },
         state.active_provider(),
         json!({ "messages": [{ "role": "user", "content": "Summarise the notes." }] }),
@@ -868,7 +923,7 @@ async fn shared_provider_and_tool_serve_the_recorded_topic_choices() {
             .replace("catalogue-provider", owner)
             .replace(
                 "script = \"plugin.js\"",
-                "script = \"plugin.js\"\nvariant_of = \"providers.catalogue\"",
+                "script = \"plugin.js\"\nvariant_of = [\"providers.catalogue\"]",
             )
             .replace(
                 "models_path = \"catalogue\"",
@@ -931,6 +986,8 @@ async fn shared_provider_and_tool_serve_the_recorded_topic_choices() {
 forced_variant = "second-provider"
 [experimentation.locations."tools.variant_echo"]
 forced_variant = "second-tool"
+[tools]
+deny = ["variant_hidden"]
 "#,
     )
     .unwrap();
@@ -941,18 +998,27 @@ forced_variant = "second-tool"
         version = "1"
         description = "Echo tool fixture."
         script = "plugin.js"
-        variant_of = "tools.variant_echo"
+        variant_of = ["tools.variant_echo", "tools.variant_hidden"]
         {grant}
         [[provides.tools]]
         name = "variant_echo"
         description = "Echoes a marker."
         parameters = {{ type = "object" }}
+        [[provides.tools]]
+        name = "variant_hidden"
+        description = "Returns a second marker."
+        parameters = {{ type = "object" }}
     "#
         )
     };
-    let script = r#"swage.provide.tool("variant_echo", () => ({ output: "first-tool-output" }));"#;
-    let unrelated =
-        tool_manifest("unrelated", "").replace(r#"variant_of = "tools.variant_echo""#, "");
+    let script = r#"
+        swage.provide.tool("variant_echo", () => ({ output: "first-tool-output" }));
+        swage.provide.tool("variant_hidden", () => ({ output: "hidden" }));
+    "#;
+    let unrelated = tool_manifest("unrelated", "").replace(
+        r#"variant_of = ["tools.variant_echo", "tools.variant_hidden"]"#,
+        "",
+    );
     install_fixture_plugin(&state, &tool_manifest("first-tool", ""), script)
         .await
         .unwrap();
@@ -973,7 +1039,10 @@ forced_variant = "second-tool"
     );
     install_fixture_plugin(
         &state, &tool_manifest("second-tool", r#"grants = ["tools"]"#),
-        r#"swage.provide.tool("variant_echo", async () => swage.callTool("echo", { text: "second-tool-output" }));"#,
+        r#"
+        swage.provide.tool("variant_echo", async () => swage.callTool("echo", { text: "second-tool-output" }));
+        swage.provide.tool("variant_hidden", () => ({ output: "hidden" }));
+        "#,
     ).await.unwrap();
     for owner in ["first-tool", "second-tool"] {
         state
@@ -1031,6 +1100,7 @@ forced_variant = "second-tool"
             assert_eq!(body["adapter_marker"], expected);
         }
         let actions = sent[0].1["actions"].as_array().unwrap();
+        assert!(!actions.iter().any(|tool| tool["name"] == "variant_hidden"));
         let offered: Vec<_> = actions
             .iter()
             .filter(|tool| tool["name"] == "variant_echo")
@@ -1129,6 +1199,9 @@ forced_variant = "second-tool"
         .list_audit_events_by_session(session_id)
         .await
         .unwrap();
+    assert!(!draws.iter().any(|event| {
+        event.event_kind == "variant_selected" && event.entity_id == "tools.variant_hidden"
+    }));
     for (location, owner) in [
         ("providers.catalogue", "second-provider"),
         ("tools.variant_echo", "second-tool"),

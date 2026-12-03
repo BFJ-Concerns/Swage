@@ -122,6 +122,7 @@ pub struct ClientSurface {
     plugin_list: plugin::PluginListResponse,
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
+    set_plugin_secret_binding: plugin::SetPluginSecretBinding,
     plugin_settings_section_values: plugin::PluginSettingsSectionValues,
     reply_control_offers: plugin::ReplyControlOffers,
     invoke_offered_reply_control: plugin::InvokeOfferedReplyControlRequest,

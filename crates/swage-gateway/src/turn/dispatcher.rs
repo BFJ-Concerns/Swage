@@ -6,6 +6,7 @@ use super::{
     WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, build_gateway_advertisement_filter,
     build_permission_config, mpsc, worker_placement_metadata_present,
 };
+use swage_provider::attribution::CompletionAttribution;
 
 pub(super) type GatewayToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
 pub(crate) fn build_approval_registrar(
@@ -123,8 +124,8 @@ pub(super) async fn session_tool_surface(
     agent_id: &str,
     session_metadata: Option<&serde_json::Value>,
     topic_id: Option<Uuid>,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    attribution: Option<CompletionAttribution>,
+    remembered_answers: &crate::question::SessionAnswers,
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
     let base_registry = Arc::clone(state.active_tool_dispatcher().registry());
@@ -134,6 +135,8 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
+        let permissions = build_permission_config(config, &state.config, remembered_answers);
+        let protocol = config.default_provider_protocol();
         state
             .plugins
             .register_scoped_tools(
@@ -141,8 +144,8 @@ pub(super) async fn session_tool_surface(
                 state.storage.as_ref(),
                 &config.experimentation,
                 topic_id,
-                session_id,
-                turn_id,
+                attribution,
+                |name| tool_permission_offers(&permissions, &protocol, name),
             )
             .await;
     }
@@ -1512,8 +1515,11 @@ pub(crate) async fn build_gateway_dispatcher(
                 &agent_config.agent_id,
                 session_metadata,
                 topic_id,
-                session_id,
-                turn_id,
+                session_id.map(|session_id| CompletionAttribution {
+                    session_id,
+                    turn_id,
+                }),
+                &remembered_answers,
             )
             .await
         }
@@ -1626,6 +1632,7 @@ pub(crate) async fn build_gateway_dispatcher(
         environment,
         base_registry,
         experimentation: config.experimentation.clone(),
+        protocol: config.default_provider_protocol(),
     });
     Ok(GatewayDispatcherBuild {
         dispatcher,
@@ -1641,6 +1648,7 @@ pub(crate) struct DelegatedTools {
     environment: Arc<DispatcherEnvironment>,
     base_registry: Arc<swage_tool::registry::ToolRegistry>,
     experimentation: swage_config::model::ExperimentationConfig,
+    protocol: swage_config::Protocol,
 }
 
 impl DelegatedTools {
@@ -1648,6 +1656,7 @@ impl DelegatedTools {
         &self,
         session: &swage_storage::Session,
         turn_id: Uuid,
+        call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
         let mut registry = self.base_registry.for_agent(&session.agent_id);
         if self
@@ -1664,12 +1673,21 @@ impl DelegatedTools {
                     state.storage.as_ref(),
                     &self.experimentation,
                     Some(session.topic_id),
-                    Some(session.id),
-                    Some(turn_id),
+                    Some(CompletionAttribution {
+                        session_id: session.id,
+                        turn_id: Some(turn_id),
+                    }),
+                    |name| {
+                        tool_permission_offers(&self.environment.permissions, &self.protocol, name)
+                    },
                 )
                 .await;
         }
-        self.environment.dispatcher(Arc::new(registry))
+        let dispatcher = self.environment.dispatcher(Arc::new(registry))?;
+        Ok(match call_hook {
+            Some(hook) => dispatcher.with_call_hook(hook),
+            None => dispatcher,
+        })
     }
 }
 
@@ -1998,19 +2016,13 @@ pub(crate) fn turn_offered_tools(
     device: Option<&crate::device::RegisteredDevice>,
     remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
-    use swage_tool::permission::{PermissionCheckResult, check_permission};
-
     let permissions = build_permission_config(config, &state.config, remembered_answers);
-    let approval_offers = config.default_provider_protocol() != swage_config::Protocol::Codex;
+    let protocol = config.default_provider_protocol();
     let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry
         .list()
         .into_iter()
-        .filter(|name| match check_permission(&permissions, name) {
-            Ok(PermissionCheckResult::Allowed) => true,
-            Ok(PermissionCheckResult::RequiresApproval { .. }) => approval_offers,
-            Err(_) => false,
-        })
+        .filter(|name| tool_permission_offers(&permissions, &protocol, name))
         .filter(|name| {
             registry
                 .get(name)
@@ -2021,39 +2033,18 @@ pub(crate) fn turn_offered_tools(
     registry.offered(names)
 }
 
-/// Delegated dispatchers can be built before the child session exists.
-struct DelegatedCallHooks {
-    state: AppState,
-    graph: Arc<crate::turn_graph::ActiveGraph>,
-    experimentation: swage_config::model::ExperimentationConfig,
-    topic_id: Option<Uuid>,
-}
-
-#[async_trait::async_trait]
-impl swage_tool::dispatch::ToolCallHook for DelegatedCallHooks {
-    async fn before_dispatch(
-        &self,
-        tool_name: &str,
-        params: serde_json::Value,
-        ctx: &dyn swage_tool::context::ToolContext,
-    ) -> swage_tool::dispatch::CallHookDecision {
-        let session_id = ctx.session_id().parse().ok();
-        let context =
-            crate::plugin::slot::slot_context(session_id, ctx.agent_id(), ctx.working_directory());
-        let hooks = crate::plugin::slot::hooks_for_turn(
-            &self.state,
-            &self.graph,
-            swage_protocol::client::turn_graph::HookPoint::ToolCall,
-            &context,
-            self.topic_id,
-            &self.experimentation,
-            ctx.turn_id(),
-        )
-        .await;
-        match call_hook_for(&self.state, hooks.attached, session_id) {
-            Some(hook) => hook.before_dispatch(tool_name, params, ctx).await,
-            None => swage_tool::dispatch::CallHookDecision::Continue(params),
+fn tool_permission_offers(
+    permissions: &swage_tool::permission::PermissionConfig,
+    protocol: &swage_config::Protocol,
+    name: &str,
+) -> bool {
+    use swage_tool::permission::{PermissionCheckResult, check_permission};
+    match check_permission(permissions, name) {
+        Ok(PermissionCheckResult::Allowed) => true,
+        Ok(PermissionCheckResult::RequiresApproval { .. }) => {
+            *protocol != swage_config::Protocol::Codex
         }
+        Err(_) => false,
     }
 }
 
@@ -2072,48 +2063,36 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     let turn_id = request.turn_id;
     let topic_id = request.topic_id;
     let agent_id = request.agent_config.agent_id.clone();
-    // A build made on a turn's behalf takes the revision serving now: it
-    // has no turn snapshot of its own to read.
-    let request = match request.call_hook {
-        Some(_) => request,
-        None => {
-            let graph = state.turn_graph.active();
-            if session_id.is_none()
-                && graph.graph.hooks.iter().any(|hook| {
-                    hook.point == swage_protocol::client::turn_graph::HookPoint::ToolCall
-                        && hook.function.is_some()
-                })
-            {
-                GatewayDispatcherRequest {
-                    call_hook: Some(Arc::new(DelegatedCallHooks {
-                        state: state.clone(),
-                        graph,
-                        experimentation: request.config.experimentation.clone(),
-                        topic_id,
-                    })),
-                    ..request
-                }
-            } else {
-                let hooks = crate::plugin::slot::hooks_for_turn(
-                    state,
-                    &graph,
-                    swage_protocol::client::turn_graph::HookPoint::ToolCall,
-                    &crate::plugin::slot::slot_context(
-                        session_id,
-                        &request.agent_config.agent_id,
-                        &request.agent_config.working_directory,
-                    ),
-                    request.topic_id,
-                    &request.config.experimentation,
-                    turn_id,
-                )
-                .await;
-                GatewayDispatcherRequest {
-                    call_hook: call_hook_for(state, hooks.attached, session_id),
-                    ..request
-                }
-            }
+    // A delegated child resolves its hooks when its own session and turn
+    // exist, using the same graph revision as its context program.
+    let request = if request.call_hook.is_none() && session_id.is_some() {
+        let graph = state.turn_graph.active();
+        let provider =
+            crate::startup::conversation_completion_provider(state, request.config).await;
+        let hooks = crate::plugin::slot::hooks_for_turn(
+            state,
+            &graph,
+            swage_protocol::client::turn_graph::HookPoint::ToolCall,
+            &crate::plugin::slot::slot_context(
+                session_id,
+                &request.agent_config.agent_id,
+                &request.agent_config.working_directory,
+            ),
+            &crate::plugin::slot::HookTurn {
+                topic_id,
+                config: request.config,
+                turn_id,
+                provider: &provider,
+                stop: None,
+            },
+        )
+        .await;
+        GatewayDispatcherRequest {
+            call_hook: call_hook_for(state, hooks.attached, session_id),
+            ..request
         }
+    } else {
+        request
     };
     let build = match build_gateway_dispatcher(state, request).await {
         Ok(build) => build,

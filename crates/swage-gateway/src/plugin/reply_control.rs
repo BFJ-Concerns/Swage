@@ -302,7 +302,7 @@ async fn invoke_control(
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
-            .begin(&plugin, Some(session.id))
+            .begin(&plugin, target.revision, Some(session.id))
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,
@@ -323,6 +323,7 @@ async fn invoke_control(
             name: target.declaration.name.clone(),
             turn_id: None,
             parent_call_id: None,
+            default_model: None,
         },
         state: state.clone(),
         session: session.clone(),
@@ -688,6 +689,10 @@ impl PluginHost for ReplyControlHost {
         .await
     }
 
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.action.lifetime, name).await
+    }
+
     fn log(&self, message: &str) {
         tracing::info!(plugin = %self.action.lifetime.plugin, "{message}");
     }
@@ -697,6 +702,8 @@ impl PluginHost for ReplyControlHost {
     }
 }
 
+#[cfg(test)]
+mod secret_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
@@ -999,7 +1006,7 @@ mod tests {
                 version = "1"
                 description = "Reply control fixture."
                 script = "plugin.js"
-                variant_of = "reply_controls.clip"
+                variant_of = ["reply_controls.clip"]
                 [[provides.reply_controls]]
                 name = "clip"
                 label = "{label}"

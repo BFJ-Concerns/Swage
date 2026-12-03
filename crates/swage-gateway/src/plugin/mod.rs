@@ -22,6 +22,7 @@ pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
 pub mod reply_control;
+mod secrets;
 pub mod slot;
 pub mod tool;
 
@@ -238,6 +239,7 @@ impl InstalledPlugin {
                 .map(|secret| PluginSecret {
                     name: secret.name.clone(),
                     description: secret.description.clone(),
+                    secret_id: None,
                 })
                 .collect(),
             variant_of: self.manifest.variant_of.clone(),
@@ -298,7 +300,7 @@ impl PluginService {
             .filter(|plugin| {
                 plugin.execution.is_ok()
                     && plugin.enabled_for(topic_id)
-                    && plugin.manifest.variant_of.as_deref() == Some(function)
+                    && plugin.manifest.shares_location(function)
             })
             .map(|plugin| plugin.manifest.name.clone())
             .collect()
@@ -609,21 +611,8 @@ impl PluginService {
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let name = package.manifest.name.clone();
-        // A slot or hook point the gateway does not have is refused here,
-        // as a kind the kernel cannot load is refused at parse.
-        for slot in &package.manifest.provides.slots {
-            if !crate::turn_graph::known_slot(&slot.name) {
-                return Err(PluginServiceError::Refused(format!(
-                    "slot '{}' is not a step of the turn; the slots are {}",
-                    slot.name,
-                    swage_protocol::client::turn_graph::TurnSlot::ALL
-                        .iter()
-                        .map(|slot| slot.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-        }
+        // Added steps name their handler independently of the kernel slot
+        // that reaches them. The graph checks that pairing at activation.
         for hook in &package.manifest.provides.hooks {
             if !crate::turn_graph::known_hook_point(&hook.point) {
                 return Err(PluginServiceError::Refused(format!(
@@ -796,7 +785,7 @@ impl PluginService {
             serde_json::json!({ "topic_id": topic_id, "enabled": enabled }),
         )
         .await?;
-        Ok(summary)
+        self.with_secret_grants(summary).await
     }
 
     /// The values of `name`'s settings section `section` as its serving
@@ -938,7 +927,7 @@ impl PluginService {
             .get(name)
             .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
         let shared_location = function::FunctionKind::ReplyControl.location(control);
-        if plugin.manifest.variant_of.as_deref() == Some(shared_location.as_str()) {
+        if plugin.manifest.shares_location(&shared_location) {
             return Err(PluginServiceError::Refused(format!(
                 "Use the offered control '{control}' in this conversation"
             )));
@@ -988,13 +977,23 @@ impl PluginService {
         })
     }
 
-    /// Every installed plugin, by name.
-    pub fn list(&self) -> PluginListResponse {
-        PluginListResponse {
-            plugins: self.read().values().map(InstalledPlugin::summary).collect(),
-        }
+    /// Every installed plugin, by name, with the serving revision's grants.
+    pub async fn list(&self) -> Result<PluginListResponse, PluginServiceError> {
+        let _installing = self.install_lock.lock().await;
+        let grants = self.storage.list_plugin_secret_grants().await?;
+        let plugins = self
+            .read()
+            .values()
+            .map(|plugin| {
+                let mut summary = plugin.summary();
+                secrets::populate_grants(&mut summary, &grants);
+                summary
+            })
+            .collect();
+        Ok(PluginListResponse { plugins })
     }
 
+    #[cfg(test)]
     pub fn summary(&self, name: &str) -> Option<PluginSummary> {
         self.read().get(name).map(InstalledPlugin::summary)
     }
@@ -1020,6 +1019,7 @@ impl PluginService {
                     .map(move |declaration| {
                         Arc::new(tool::PluginTool::new(
                             plugin.manifest.name.clone(),
+                            plugin.active.revision,
                             declaration.clone(),
                             plugin.manifest.grants(HostGrant::Tools),
                             execution.clone(),
@@ -1046,11 +1046,13 @@ impl PluginService {
     /// scope), when it is installed, serving, and enabled for that scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
-    pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<Execution> {
-        self.read()
-            .get(plugin)?
-            .eligible_execution(topic_id)
-            .cloned()
+    pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<(u32, Execution)> {
+        let installed = self.read();
+        let plugin = installed.get(plugin)?;
+        Some((
+            plugin.active.revision,
+            plugin.eligible_execution(topic_id)?.clone(),
+        ))
     }
 
     /// Whether `tool_name` is provided by an installed plugin.
@@ -1621,7 +1623,7 @@ mod tests {
         assert!(error.to_string().contains("broken at load"), "{error}");
         assert!(!dir.path().join("plugins/echo/1").exists());
         assert!(storage.list_plugin_revisions().await.unwrap().is_empty());
-        assert!(service.list().plugins.is_empty());
+        assert!(service.list().await.unwrap().plugins.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1729,7 +1731,7 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         second.load().await.expect("loads");
-        let listed = second.list().plugins;
+        let listed = second.list().await.unwrap().plugins;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].service, PluginServiceState::Serving);
         assert!(listed[0].enabled_for_install);
@@ -1741,7 +1743,7 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         third.load().await.expect("loads");
-        let listed = third.list().plugins;
+        let listed = third.list().await.unwrap().plugins;
         assert!(
             matches!(&listed[0].service, PluginServiceState::Failed { reason } if reason.contains("not a directory")),
             "{:?}",
