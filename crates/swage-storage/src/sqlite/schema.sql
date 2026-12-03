@@ -293,6 +293,7 @@ CREATE INDEX idx_audit_events_created_at
 
 CREATE TABLE messages (
     id           TEXT    NOT NULL PRIMARY KEY,
+    client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     role         TEXT    NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
     -- Who authored the row: a person, the model, a tool, or the platform
