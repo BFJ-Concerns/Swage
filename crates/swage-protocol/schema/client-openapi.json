@@ -3309,6 +3309,14 @@
             },
             "type": "array"
           },
+          "client_id": {
+            "description": "Identifies the submitted request on the originating client.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "content": {
             "type": "string"
           },
@@ -6906,6 +6914,89 @@
             "type": "object"
           },
           {
+            "description": "The saved request and its turn state. The view adopts it when the\nturn ends or when inbound hooks rewrite a queued request. Match by\nthe originating client ID if present, or by the saved message ID.",
+            "properties": {
+              "client_id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "$ref": "#/components/schemas/MessageView"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "request_recorded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+            "properties": {
+              "message_ids": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "messages_removed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "message_ids"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The gateway assigned a turn to this submitted request.",
+            "properties": {
+              "client_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "turn_started",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "thread_id",
+              "client_id"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A batch of queued messages became a turn. A view joining while\nthat turn is active receives this event before its live output.",
             "properties": {
               "queued_ids": {
@@ -7306,7 +7397,7 @@
             "type": "object"
           },
           {
-            "description": "An error occurred during or before turn processing.",
+            "description": "A request or connection error. Carries no turn settlement.",
             "properties": {
               "code": {
                 "type": "string"
@@ -7327,15 +7418,72 @@
             "type": "object"
           },
           {
-            "description": "A pending turn was successfully cancelled.",
+            "description": "The identified turn ended on this error. Its recorded requests name\nthe same turn, including requests announced after a view reconnects.",
             "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "turn_failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The identified turn was interrupted.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "turn_interrupted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The identified turn was cancelled.",
+            "properties": {
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "type": {
                 "const": "cancelled",
                 "type": "string"
               }
             },
             "required": [
-              "type"
+              "type",
+              "turn_id"
             ],
             "type": "object"
           },

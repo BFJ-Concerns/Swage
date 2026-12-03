@@ -149,12 +149,12 @@ export type ToolCallView = Omit<
 
 export type MessageView = Omit<
   WireMessageView,
-  "id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
+  "id" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
 > & {
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
   id?: string;
-  /** Identifies an optimistic send until the gateway records it. */
+  /** Identifies a submission on its originating client. */
   client_id?: string;
   thread_id?: string;
   turn_id?: string | null;
@@ -252,6 +252,11 @@ const serverEventKinds = {
   message_queued: true,
   queue_drained: true,
   queued_message_sent: true,
+  request_recorded: true,
+  turn_failed: true,
+  turn_started: true,
+  turn_interrupted: true,
+  messages_removed: true,
   message_appended: true,
 } satisfies Record<KnownServerEventType, true>;
 

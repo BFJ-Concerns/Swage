@@ -1246,7 +1246,7 @@ async fn run_body(
                 None,
                 Some(run.id),
                 Vec::new(),
-                crate::turn::TurnAttendance::Unattended,
+                crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
             )
             .await?;

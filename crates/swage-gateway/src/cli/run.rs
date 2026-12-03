@@ -157,11 +157,15 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
                     .map_err(|source| ClientError::MetadataIo { source })?;
                 return Ok(());
             }
-            Some(ServerEvent::Error { message, .. }) => {
+            Some(
+                ServerEvent::Error { message, .. }
+                | ServerEvent::TurnFailed { message, .. }
+                | ServerEvent::TurnInterrupted { message, .. },
+            ) => {
                 return Err(ClientError::RunFailed { reason: message });
             }
-            Some(ServerEvent::Cancelled {}) => {
-                return Err(ClientError::GatewayNotRunning {
+            Some(ServerEvent::Cancelled { .. }) => {
+                return Err(ClientError::RunFailed {
                     reason: "turn was cancelled before completion".to_string(),
                 });
             }

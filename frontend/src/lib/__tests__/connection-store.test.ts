@@ -293,7 +293,7 @@ describe("server event routing", () => {
     store.onServerEvent((e) => b.push(e));
     store.connectTo("conv-abc");
 
-    mock.triggerEvent({ type: "cancelled" });
+    mock.triggerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     expect(a).toHaveLength(1);
     expect(b).toHaveLength(1);

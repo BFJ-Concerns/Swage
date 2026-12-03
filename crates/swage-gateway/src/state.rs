@@ -60,14 +60,12 @@ impl ApprovalWaiter {
 #[derive(Default)]
 pub(crate) struct SessionListeners {
     senders: Vec<mpsc::UnboundedSender<ServerEvent>>,
-    queue_started: Option<ServerEvent>,
+    turn_started: Option<ServerEvent>,
 }
 
 /// Shared application state available to all route handlers via axum's `State` extractor.
 ///
 /// All fields are wrapped in `Arc` so that cloning the state is cheap.
-/// The `active_turns` and `active_connections` fields use `Mutex` to allow
-/// concurrent modification from multiple handler tasks.
 #[derive(Clone)]
 pub struct AppState {
     #[cfg(feature = "test-fixtures")]
@@ -90,9 +88,8 @@ pub struct AppState {
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
-    /// Maps session_id → CancellationToken for turns currently being processed.
-    /// Used by `cancel_turn` and by graceful shutdown to interrupt active work.
-    pub active_turns: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    /// The session claim held from the pending turn's creation through terminal delivery.
+    pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
     /// In-memory liveness evidence for workflow workers which have not yet
@@ -359,7 +356,7 @@ impl AppState {
             )))),
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
-            active_turns: Arc::new(AsyncMutex::new(HashMap::new())),
+            turn_ownership: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
@@ -460,40 +457,46 @@ impl AppState {
     ) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        if let Some(event) = &session.queue_started {
+        if let Some(event) = &session.turn_started {
             let _ = sender.send(event.clone());
         }
         session.senders.push(sender);
     }
 
     /// Deliver an event to every connection open on the session. Keep the
-    /// queue start and listener registration under one lock so a late view
-    /// knows the thread before it receives live tokens.
+    /// turn start and listener registration under one lock so a reconnecting
+    /// view can identify its request before it receives live output.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
         match event {
-            ServerEvent::QueueDrained { .. } => session.queue_started = Some(event.clone()),
+            ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
+                session.turn_started = Some(event.clone());
+            }
             ServerEvent::TurnComplete { .. }
             | ServerEvent::OutputSchemaFailed { .. }
             | ServerEvent::Error { .. }
-            | ServerEvent::Cancelled {} => session.queue_started = None,
+            | ServerEvent::TurnFailed { .. }
+            | ServerEvent::TurnInterrupted { .. }
+            | ServerEvent::Cancelled { .. } => session.turn_started = None,
             _ => {}
         }
         session
             .senders
             .retain(|sender| sender.send(event.clone()).is_ok());
-        if session.senders.is_empty() && session.queue_started.is_none() {
+        if session.senders.is_empty() && session.turn_started.is_none() {
             listeners.remove(&session_id);
         }
     }
 
-    pub(crate) async fn finish_queued_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
+    pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
         if let Some(session) = listeners.get_mut(&session_id)
-            && matches!(session.queue_started, Some(ServerEvent::QueueDrained { turn_id: active, .. }) if active == turn_id)
+            && matches!(session.turn_started,
+                Some(ServerEvent::QueueDrained { turn_id: active, .. }
+                    | ServerEvent::TurnStarted { turn_id: active, .. }) if active == turn_id)
         {
-            session.queue_started = None;
+            session.turn_started = None;
             session.senders.retain(|sender| !sender.is_closed());
             if session.senders.is_empty() {
                 listeners.remove(&session_id);

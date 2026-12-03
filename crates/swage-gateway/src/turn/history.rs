@@ -66,7 +66,8 @@ async fn rebuild_thread_history(
     secret_values: Option<&[String]>,
     frame: &swage_core::DeliveredMaterialFrame,
 ) -> Result<Vec<ChatMessage>, GatewayError> {
-    let stored_history = storage.list_messages_by_thread(thread_id).await?;
+    let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
+    stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
