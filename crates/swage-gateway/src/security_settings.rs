@@ -210,9 +210,11 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
         SettingsScope::Install => {
             serde_json::to_value((&reading.response.effective, &reading.bundles))
         }
-        SettingsScope::Topic { .. } | SettingsScope::Agent { .. } => {
-            serde_json::to_value((&reading.response.overrides, &reading.bundles))
-        }
+        SettingsScope::Topic { .. } | SettingsScope::Agent { .. } => serde_json::to_value((
+            &reading.response.overrides,
+            reading.skip_override(),
+            &reading.bundles,
+        )),
     };
     if changed_by_hand(&prior).map_err(snapshot_error)?
         == changed_by_hand(&current).map_err(snapshot_error)?
@@ -249,8 +251,14 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
 struct Reading {
     response: SecuritySettingsResponse,
     gated_tools: Vec<String>,
-    layers: Vec<(SettingsScope, SecurityOverrides)>,
+    layers: Vec<SecurityLayer>,
     bundles: Bundles,
+}
+
+struct SecurityLayer {
+    scope: SettingsScope,
+    overrides: SecurityOverrides,
+    skip_questions: Option<bool>,
 }
 
 type Bundles = std::collections::BTreeMap<String, Vec<String>>;
@@ -262,13 +270,19 @@ struct RecordedReading {
     #[serde(flatten)]
     response: SecuritySettingsResponse,
     approval_bundles: Bundles,
+    skip_questions: Option<bool>,
 }
 
 impl Reading {
+    fn skip_override(&self) -> Option<bool> {
+        self.layers.last().and_then(|layer| layer.skip_questions)
+    }
+
     fn record(&self) -> Result<serde_json::Value, ApiError> {
         serde_json::to_value(RecordedReading {
             response: self.response.clone(),
             approval_bundles: self.bundles.clone(),
+            skip_questions: self.skip_override(),
         })
         .map_err(snapshot_error)
     }
@@ -291,16 +305,16 @@ fn gated_tools_for(
 /// (`swage_tool::dispatch::enforced_approvals`): those an approval entry
 /// names, bundles expanded, and those of `tools` the session policy reviews
 /// of its own — without the sandbox, every call that can change something.
-/// Only tools the grants reach are counted, and none where the call policy
-/// reviews no call — questions skipped, or a session preset that asks
-/// nothing.
+/// Only tools the grants reach are counted. The default preset concerns new
+/// sessions, while these approval checks also apply to existing Workspace
+/// sessions. The preset change has its own audit entry.
 fn gated_tools(
     config: &swage_config::ResolvedConfig,
     checks: &EffectiveSecurityChecks,
     tools: &[Arc<dyn swage_tool::tool::Tool>],
 ) -> Vec<String> {
     let session = swage_tool::session_policy::SessionPolicy {
-        preset: checks.permission_preset,
+        preset: PermissionPreset::Workspace,
         sandbox_enabled: checks.sandbox_enabled,
         skip_questions: checks.questions_skipped,
         allow_unanswered_unattended: checks.questions_skipped,
@@ -466,10 +480,15 @@ impl ResolvedScope {
                 || state.config.dangerously_skip_permissions,
         };
         let gated_tools = gated_tools(&config, &effective, &registered_tools(state));
-        let relaxed = relaxations(&effective, &gated_tools, &layers);
+        let relaxed = relaxations(
+            &effective,
+            &gated_tools,
+            &layers,
+            state.config.dangerously_skip_permissions,
+        );
         let overrides = layers
             .last()
-            .map(|(_, overrides)| overrides.clone())
+            .map(|layer| layer.overrides.clone())
             .unwrap_or_default();
         Ok(Reading {
             response: SecuritySettingsResponse {
@@ -495,14 +514,7 @@ impl ResolvedScope {
     async fn configuration(
         &self,
         state: &AppState,
-    ) -> Result<
-        (
-            swage_config::ResolvedConfig,
-            Vec<(SettingsScope, SecurityOverrides)>,
-            Bundles,
-        ),
-        ApiError,
-    > {
+    ) -> Result<(swage_config::ResolvedConfig, Vec<SecurityLayer>, Bundles), ApiError> {
         let active = state.active_config();
         let mut layers = Vec::with_capacity(self.files.len());
         let mut overlays = Vec::new();
@@ -511,7 +523,11 @@ impl ResolvedScope {
             if matches!(scope, SettingsScope::Agent { .. }) {
                 partial.permission_preset = None;
             }
-            layers.push((scope.clone(), overrides_from_partial(&partial)));
+            layers.push(SecurityLayer {
+                scope: scope.clone(),
+                overrides: overrides_from_partial(&partial),
+                skip_questions: partial.dangerously_skip_permissions,
+            });
             if index > 0 {
                 overlays.push(partial);
             }
@@ -559,14 +575,20 @@ impl ResolvedScope {
         current: &Reading,
         recorded: Option<RecordedReading>,
     ) -> Result<Reading, ApiError> {
-        // The approval list is expanded with the bundles the scope defined
-        // when it was recorded; with no record, as they are now.
-        let (recorded, bundles) = match recorded {
+        // Expand the prior approval list with the bundles that were in
+        // force then. A new scoped override starts above its enclosing bundles.
+        let (recorded, bundles, skip_questions) = match recorded {
             Some(RecordedReading {
                 response,
                 approval_bundles,
-            }) => (Some(response), approval_bundles),
-            None => (None, current.bundles.clone()),
+                skip_questions,
+            }) => (Some(response), approval_bundles, skip_questions),
+            None if self.files.len() == 1 => (
+                None,
+                swage_config::ToolPermissionConfig::default().bundles,
+                None,
+            ),
+            None => (None, Bundles::new(), None),
         };
         if self.files.len() == 1 {
             let mut config = state.active_config();
@@ -584,7 +606,11 @@ impl ResolvedScope {
                     &response.effective,
                     &registered_tools(state),
                 ),
-                layers: vec![(SettingsScope::Install, response.overrides.clone())],
+                layers: vec![SecurityLayer {
+                    scope: SettingsScope::Install,
+                    overrides: response.overrides.clone(),
+                    skip_questions,
+                }],
                 response,
                 bundles,
             });
@@ -618,12 +644,22 @@ impl ResolvedScope {
             permission_preset: overrides
                 .permission_preset
                 .unwrap_or(base.permission_preset),
-            questions_skipped: base.questions_skipped,
+            questions_skipped: state.config.dangerously_skip_permissions
+                || skip_questions.unwrap_or(base.questions_skipped),
         };
         let gated_tools = gated_tools_for(&config, &effective, &registered_tools(state));
         let mut layers = enclosing.layers;
-        layers.push((self.scope.clone(), overrides.clone()));
-        let relaxed = relaxations(&effective, &gated_tools, &layers);
+        layers.push(SecurityLayer {
+            scope: self.scope.clone(),
+            overrides: overrides.clone(),
+            skip_questions,
+        });
+        let relaxed = relaxations(
+            &effective,
+            &gated_tools,
+            &layers,
+            state.config.dangerously_skip_permissions,
+        );
         Ok(Reading {
             response: SecuritySettingsResponse {
                 available_tools: current.response.available_tools.clone(),
@@ -672,15 +708,16 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
 fn relaxations(
     effective: &EffectiveSecurityChecks,
     gated_tools: &[String],
-    layers: &[(SettingsScope, SecurityOverrides)],
+    layers: &[SecurityLayer],
+    install_skips_questions: bool,
 ) -> Vec<RelaxedCheck> {
     let defaults = shipped_defaults();
     let relaxed_by = |sets: fn(&SecurityOverrides) -> bool| -> SettingsScope {
         layers
             .iter()
             .rev()
-            .find(|(_, overrides)| sets(overrides))
-            .map(|(scope, _)| scope.clone())
+            .find(|layer| sets(&layer.overrides))
+            .map(|layer| layer.scope.clone())
             // No file sets it, yet it differs from the default: the install's
             // running configuration, from its command line, put it there.
             .unwrap_or(SettingsScope::Install)
@@ -700,23 +737,32 @@ fn relaxations(
         .map(RequireApprovalEntry::tool_name)
         .filter(|tool| !gated_tools.iter().any(|gated| gated == tool))
         .collect();
-    if !missing.is_empty() {
+    if effective.questions_skipped {
+        let scope = if install_skips_questions {
+            SettingsScope::Install
+        } else {
+            layers
+                .iter()
+                .rev()
+                .find(|layer| layer.skip_questions == Some(true))
+                .map(|layer| layer.scope.clone())
+                .unwrap_or(SettingsScope::Install)
+        };
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::ApprovalPrompts,
+            relaxed_by: scope,
+            detail:
+                "This scope skips approval, location and site questions. Tool grants still apply."
+                    .into(),
+        });
+    } else if !missing.is_empty() {
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: relaxed_by(|overrides| overrides.require_approval.is_some()),
             detail: format!(
-                "Attended sessions are not asked before these high-risk tools run: {}.",
+                "The approval policy does not ask before these tools: {}.",
                 missing.join(", ")
             ),
-        });
-    } else if effective.questions_skipped {
-        relaxed.push(RelaxedCheck {
-            check: SecurityCheck::ApprovalPrompts,
-            // Set in a configuration file or the gateway's own, never here.
-            relaxed_by: SettingsScope::Install,
-            detail: "Questions are skipped (dangerously_skip_permissions): locations, sites and \
-                     approvals are allowed without asking. The grants still decide every call."
-                .into(),
         });
     }
     if effective.permission_preset == PermissionPreset::Unrestricted {
@@ -786,6 +832,18 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
                 )
             })?,
             SecurityCheck::ApprovalPrompts => {
+                let skip = current.effective.questions_skipped;
+                if prior.effective.questions_skipped != skip {
+                    let movement = relaxation_movement(before, after, || {
+                        use std::cmp::Ordering;
+                        Some(if skip {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        })
+                    })?;
+                    return Some(format!("{} {movement}", check_name(check)));
+                }
                 let asked = |tools: &[String]| -> std::collections::BTreeSet<String> {
                     tools.iter().cloned().collect()
                 };
@@ -1746,7 +1804,7 @@ mod tests {
             summaries.last().map(String::as_str),
             Some(
                 "security settings found in the configuration file for the install: \
-                 approval prompts relaxed"
+                 approval prompts relaxed further"
             ),
             "{summaries:?}"
         );
@@ -1772,6 +1830,54 @@ mod tests {
             Some(
                 "security settings found in the configuration file for the install: \
                  approval prompts relaxed"
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_question_bypass_is_attributed_and_recorded_once() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Juniper".into(),
+                slug: "juniper".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let directory = topic.location().data_dir(root.path());
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        std::fs::write(&path, "dangerously_skip_permissions = true").unwrap();
+        for _ in 0..2 {
+            record_relaxations_set_in_files(&state, Some(topic.id), AGENT)
+                .await
+                .unwrap();
+        }
+        let reading = read_security_settings(&state, scope.clone()).await.unwrap();
+        assert!(reading.effective.questions_skipped);
+        assert!(reading.relaxed.iter().any(|check| {
+            check.check == SecurityCheck::ApprovalPrompts && check.relaxed_by == scope
+        }));
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings found in the configuration file for topic Juniper: approval prompts relaxed"
+            ]
+        );
+        std::fs::write(&path, "").unwrap();
+        record_relaxations_set_in_files(&state, Some(topic.id), AGENT)
+            .await
+            .unwrap();
+        assert_eq!(
+            security_summaries(&storage)
+                .await
+                .last()
+                .map(String::as_str),
+            Some(
+                "security settings found in the configuration file for topic Juniper: approval prompts restored"
             )
         );
     }
@@ -1845,7 +1951,7 @@ mod tests {
             summaries.last().map(String::as_str),
             Some(
                 "security settings found in the configuration file for the install: \
-                 approval prompts tightened"
+                 approval prompts partly restored"
             )
         );
         record_relaxations_set_in_files(&state, None, AGENT)
