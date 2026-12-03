@@ -2038,7 +2038,7 @@ mod tests {
         running.sandbox.enabled = false;
         running.runtime.tools.permissions.allow = vec!["*".into()];
         running.runtime.tools.permissions.require_approval.clear();
-        running.runtime.tools.permissions.deny = vec!["file_write".into()];
+        running.runtime.tools.permissions.deny = vec!["file_w*".into()];
         running.runtime.tools.search = Some(SearchProviderConfig {
             provider_type: SearchBackend::SearxNg,
             base_url: format!("{endpoint}/install"),
@@ -2104,6 +2104,22 @@ mod tests {
             )
             .await;
         let python_withheld = matches!(execution, Err(swage_core::ToolError::NotFound { .. }));
+        let denied_write = build
+            .dispatcher
+            .dispatch(
+                "file_write",
+                json!({"path": "probe", "content": "denied"}),
+                &ctx,
+                "gateway",
+            )
+            .await;
+        assert!(matches!(
+            denied_write,
+            Err(swage_core::ToolError::PermissionDenied {
+                reason: swage_core::PermissionDeniedReason::ExplicitlyDenied,
+                ..
+            })
+        ));
         assert!(
             reached_topic
                 && !offered.contains("python_execute")
