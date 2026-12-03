@@ -1580,6 +1580,8 @@ pub enum QueuedMessageRefusal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: Uuid,
+    /// The submitting client's correlation ID, preserved on branch copies.
+    pub client_id: Option<Uuid>,
     /// The thread this message belongs to.
     pub thread_id: Uuid,
     /// The turn that produced this message, when known.
@@ -2438,8 +2440,8 @@ pub struct NewMessage {
 /// arrival order to be the next turn's input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnInput {
-    /// Identifies the originating client's optimistic send, when supplied.
     pub delivery_targets: Vec<serde_json::Value>,
+    /// Identifies the originating client's optimistic send, when supplied.
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
@@ -2510,6 +2512,8 @@ pub struct DrainedTurnQueue {
 /// The storage layer assigns the next monotonic position atomically.
 #[derive(Debug, Clone)]
 pub struct AppendMessage {
+    /// The client ID supplied with this input, if any.
+    pub client_id: Option<Uuid>,
     pub thread_id: Uuid,
     /// The turn that produced this message, when known.
     pub turn_id: Option<Uuid>,
@@ -3252,6 +3256,7 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
@@ -3287,6 +3292,7 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,

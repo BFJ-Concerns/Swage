@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buttonContaining } from "./fixtures/buttons";
 import { mount, unmount } from "svelte";
 
 import ScheduleAutomationPanel from "../components/ScheduleAutomationPanel.svelte";
@@ -28,14 +29,6 @@ async function flushUi(): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
-}
-
-function clickButton(label: string): void {
-  const button = [...document.querySelectorAll<HTMLButtonElement>("button")].find((candidate) =>
-    candidate.textContent?.includes(label),
-  );
-  if (!button) throw new Error(`missing button ${label}`);
-  button.click();
 }
 
 function setFieldValue(field: HTMLInputElement | HTMLTextAreaElement, value: string): void {
@@ -249,7 +242,7 @@ describe("ScheduleAutomationPanel", () => {
     });
     await flushUi();
 
-    clickButton("Run now");
+    buttonContaining("Run now").click();
     await flushUi();
 
     expect(operatorApi.triggerSchedule).toHaveBeenCalledWith("schedule-1");
@@ -268,7 +261,7 @@ describe("ScheduleAutomationPanel", () => {
       document.querySelector<HTMLTextAreaElement>('textarea[placeholder="Run the review checklist."]')!,
       "Check the queue.",
     );
-    clickButton("Create schedule");
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
@@ -300,7 +293,7 @@ describe("ScheduleAutomationPanel", () => {
       document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="inbox/todo.txt"]')!,
       "inbox/todo.txt\n\n  notes.md  \n",
     );
-    clickButton("Create schedule");
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
@@ -363,7 +356,7 @@ describe("ScheduleAutomationPanel", () => {
     if (!gateToggle) throw new Error("missing gate toggle");
     gateToggle.click();
     await flushUi();
-    clickButton("Create schedule");
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();

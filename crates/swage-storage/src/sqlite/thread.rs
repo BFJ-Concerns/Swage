@@ -4,10 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use swage_core::{
-    CompactToolReplay, StorageError, compact_tool_result_for_model_with_reference,
-    tool_result_reference,
-};
+use swage_core::{CompactToolReplay, StorageError, tool_result_reference};
 
 use crate::model::{NewThread, Thread, ThreadBranch, ThreadState, TurnState};
 use crate::sqlite::SqliteStorage;
@@ -80,7 +77,7 @@ fn copy_tool_calls_for_branch(
     let mut stmt = conn.prepare(
         "SELECT agent_id, call_id, tool, arguments, result, status,
                 duration_ms, truncated, total_bytes, provider_round, position, created_at,
-                parent_call_id, display_summary, model_result
+                parent_call_id, display_summary, model_result, execution
          FROM tool_calls
          WHERE turn_id = ?1
          ORDER BY provider_round ASC, position ASC",
@@ -102,6 +99,7 @@ fn copy_tool_calls_for_branch(
             row.get::<_, Option<String>>(12)?,
             row.get::<_, Option<String>>(13)?,
             row.get::<_, Option<String>>(14)?,
+            row.get::<_, Option<String>>(15)?,
         ))
     })?;
     let calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -123,42 +121,33 @@ fn copy_tool_calls_for_branch(
         parent_call_id,
         display_summary,
         source_model_result,
+        execution,
     ) in calls
     {
-        // The source's stored replay carries what the raw result does not —
-        // an approval account before the envelope, the flag that a delivered
-        // result is framed for the model — so the branch keeps it whole and
-        // points its envelope at the branch's own copy. A replay with no
-        // compact envelope is rebuilt from the result.
-        let kept_replay = source_model_result.as_deref().and_then(|stored| {
+        // Keep the source's model-safe replay and point its envelope at the
+        // branch's copy. Calls with only a raw result stay out of model history.
+        let model_result = source_model_result.map(|stored| {
             let (account, envelope) = match stored.rsplit_once('\n') {
                 Some((account, envelope)) => (Some(account), envelope),
-                None => (None, stored),
+                None => (None, stored.as_str()),
             };
-            let mut replay = serde_json::from_str::<CompactToolReplay>(envelope).ok()?;
+            let Ok(mut replay) = serde_json::from_str::<CompactToolReplay>(envelope) else {
+                return stored;
+            };
             replay.full_result_ref = Some(tool_result_reference(child_turn_id, &call_id));
             let envelope = replay.to_stable_json();
-            Some(match account {
+            match account {
                 Some(account) => format!("{account}\n{envelope}"),
                 None => envelope,
-            })
-        });
-        let model_result = kept_replay.or_else(|| {
-            result.as_deref().map(|result| {
-                compact_tool_result_for_model_with_reference(
-                    result,
-                    status.as_deref() != Some("success"),
-                    tool_result_reference(child_turn_id, &call_id),
-                )
-            })
+            }
         });
 
         conn.execute(
             "INSERT INTO tool_calls
 	             (id, turn_id, agent_id, call_id, tool, arguments, result,
 	              model_result, status, duration_ms, truncated, total_bytes, provider_round,
-	              position, created_at, parent_call_id, display_summary)
-	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+	              position, created_at, parent_call_id, display_summary, execution)
+	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 Uuid::new_v4().to_string(),
                 child_turn_id,
@@ -177,6 +166,7 @@ fn copy_tool_calls_for_branch(
                 created_at,
                 parent_call_id,
                 display_summary,
+                execution,
             ],
         )?;
     }
@@ -408,30 +398,27 @@ impl ThreadStore for SqliteStorage {
                 id: parent_thread_id.to_string(),
             })?;
 
-        let source_position = self
-            .with_conn(move |conn| {
-                conn.query_row(
-                    "SELECT position FROM messages WHERE id = ?1 AND thread_id = ?2",
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let anchor = tx
+                .query_row(
+                    "SELECT position, created_at FROM messages WHERE id = ?1 AND thread_id = ?2",
                     params![
                         branched_from_message_id.to_string(),
                         parent_thread_id.to_string()
                     ],
-                    |row| row.get::<_, i32>(0),
+                    |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)),
                 )
-                .optional()
-            })
-            .await?
-            .ok_or_else(|| StorageError::NotFound {
-                entity: "Message".into(),
-                id: branched_from_message_id.to_string(),
-            })?;
-
-        self.with_conn(move |conn| {
+                .optional()?;
+            let Some((source_position, source_created_at)) = anchor else {
+                return Ok(None);
+            };
+            let source_created_at = parse_dt(&source_created_at)?;
             let child_thread_id = Uuid::new_v4();
             let now = Utc::now();
             let now_str = now.to_rfc3339();
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO threads (id, session_id, agent_id, state, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                 params![
@@ -443,11 +430,14 @@ impl ThreadStore for SqliteStorage {
                 ],
             )?;
 
-            let mut stmt = conn.prepare(
-                "SELECT turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only
-                 FROM messages
-                 WHERE thread_id = ?1 AND position <= ?2
-                 ORDER BY position ASC",
+            let mut stmt = tx.prepare(
+                "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
+                        m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
+                        m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
+                 FROM messages m
+                 LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
+                 WHERE m.thread_id = ?1 AND m.position <= ?2
+                 ORDER BY m.position ASC",
             )?;
             let rows = stmt.query_map(
                 params![parent_thread_id.to_string(), source_position],
@@ -465,6 +455,8 @@ impl ThreadStore for SqliteStorage {
                         row.get::<_, String>(9)?,
                         row.get::<_, bool>(10)?,
                         row.get::<_, bool>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, Option<String>>(13)?,
                     ))
                 },
             )?;
@@ -488,13 +480,15 @@ impl ThreadStore for SqliteStorage {
                 }
 
                 let child_turn_id = Uuid::new_v4().to_string();
-                let turn = conn
+                let turn = tx
                     .query_row(
                         "SELECT agent_id, user_input, inbound_audit, assistant_response,
                                 input_tokens, output_tokens, state, created_at, completed_at,
-                                cost_microcents, structured_output, parent_turn_id, failure_message
+                                cost_microcents, structured_output, parent_turn_id, failure_message,
+                                NOT EXISTS(SELECT 1 FROM messages
+                                           WHERE turn_id = turns.id AND position >= ?2)
                          FROM turns WHERE id = ?1",
-                        params![original_turn_id],
+                        params![original_turn_id, source_position],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
@@ -510,6 +504,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<String>>(10)?,
                                 row.get::<_, Option<String>>(11)?,
                                 row.get::<_, Option<String>>(12)?,
+                                row.get::<_, bool>(13)?,
                             ))
                         },
                     )
@@ -529,6 +524,7 @@ impl ThreadStore for SqliteStorage {
                     structured_output,
                     parent_turn_id,
                     failure_message,
+                    messages_before_branch_point,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -543,7 +539,10 @@ impl ThreadStore for SqliteStorage {
                     if !recorded_state.is_terminal() {
                         continue;
                     }
-                    conn.execute(
+                    let ended_before_branch_point = messages_before_branch_point
+                        && completed_at.as_deref().map(parse_dt).transpose()?
+                            .is_some_and(|ended_at| ended_at <= source_created_at);
+                    tx.execute(
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
@@ -568,8 +567,12 @@ impl ThreadStore for SqliteStorage {
                         ],
                     )?;
 
-                    if turn_ids_with_assistant_messages.contains(original_turn_id.as_str()) {
-                        copy_tool_calls_for_branch(conn, original_turn_id, &child_turn_id)?;
+                    // A reply anchors its tool rounds. A reply-less turn can
+                    // also contribute rounds if its ending predates the cut.
+                    if turn_ids_with_assistant_messages.contains(original_turn_id.as_str())
+                        || ended_before_branch_point
+                    {
+                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id)?;
                     }
                     turn_id_map.insert(original_turn_id.clone(), child_turn_id);
                 }
@@ -589,14 +592,16 @@ impl ThreadStore for SqliteStorage {
                     origin,
                     delivered,
                     transcript_only,
+                    client_id,
+                    branch_input_source_id,
                 ) = row;
                 let child_turn_id = turn_id
                     .as_ref()
                     .and_then(|turn_id| turn_id_map.get(turn_id))
                     .cloned();
-                conn.execute(
-                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                tx.execute(
+                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     params![
                         Uuid::new_v4().to_string(),
                         child_thread_id.to_string(),
@@ -612,11 +617,13 @@ impl ThreadStore for SqliteStorage {
                         origin,
                         delivered,
                         transcript_only,
+                        client_id,
+                        branch_input_source_id,
                     ],
                 )?;
             }
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO thread_branches (child_thread_id, parent_thread_id, branched_from_message_id, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -627,14 +634,19 @@ impl ThreadStore for SqliteStorage {
                 ],
             )?;
 
-            Ok(ThreadBranch {
+            tx.commit()?;
+            Ok(Some(ThreadBranch {
                 child_thread_id,
                 parent_thread_id,
                 branched_from_message_id,
                 created_at: now,
-            })
+            }))
         })
-        .await
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "Message".into(),
+            id: branched_from_message_id.to_string(),
+        })
     }
 
     async fn list_branches_by_session(

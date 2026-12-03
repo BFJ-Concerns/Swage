@@ -6,6 +6,9 @@ use super::{
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 
 #[cfg(test)]
+mod branch_tests;
+
+#[cfg(test)]
 pub(super) async fn rebuild_thread_history_messages(
     storage: &dyn swage_storage::store::Storage,
     thread_id: Uuid,

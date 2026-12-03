@@ -93,12 +93,12 @@ describe("queued input display", () => {
     streaming.startTurn("/review the plan");
     const clientId = connection.sendMessage.mock.calls[0][5];
     const recorded: MessageView = {
-      id: "recorded", thread_id: "root-1", turn_id: "refused-turn", role: "user", origin: "user",
+      id: "recorded", client_id: clientId, thread_id: "root-1", turn_id: "refused-turn", role: "user", origin: "user",
       content: "the plan", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed",
       tool_calls: [], failure_message: "config error: unreadable agent config",
     };
     flushSync(() => {
-      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: clientId, message: recorded }, "conv-1");
+      streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: recorded }, "conv-1");
       streaming.handleServerEvent({ type: "error", code: "invalid_config", message: "config error: unreadable agent config" }, "conv-1");
     });
     const rows = Array.from(document.querySelectorAll('[aria-label="Your message"]'));
@@ -125,7 +125,7 @@ describe("queued input display", () => {
 
     // The client that sent it is another tab; this one only knows the row.
     const failedCall = { call_id: "call-1", tool: "shell", arguments: {}, result: "exit 1", status: "error", truncated: false } as MessageView["tool_calls"][number];
-    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: "the-sending-tab", message: {
+    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: "the-sending-tab",
       ...loaded, turn_state: "failed", tool_calls: [failedCall], failure_message: "provider error: upstream returned 500",
     } }, "conv-1"));
     const [row] = conversation.activeConversation!.messages;
@@ -139,7 +139,7 @@ describe("queued input display", () => {
     streaming.startTurn("my secret plan");
     const clientId = connection.sendMessage.mock.calls[0][5];
     const before = conversation.activeConversation!.messages[0]!.turn_state;
-    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: clientId, message: {
+    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: clientId,
       id: "recorded", thread_id: "root-1", turn_id: "live-turn", role: "user", origin: "user", content: "my [redacted] plan",
       attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "processing", tool_calls: [],
     } }, "conv-1"));
@@ -151,7 +151,7 @@ describe("queued input display", () => {
   it("shows another client's recorded request beside a pending send, leaving the send alone", async () => {
     const { conversation, streaming } = await openConversation();
     streaming.startTurn("mine");
-    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: "someone-else", message: {
+    flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: "someone-else",
       id: "theirs", thread_id: "root-1", turn_id: "their-turn", role: "user", origin: "user", content: "theirs",
       attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", tool_calls: [],
     } }, "conv-1"));
@@ -188,7 +188,7 @@ describe("queued input display", () => {
     });
     vi.useRealTimers();
     const sent = conversation.activeConversation!.messages.find((message) => message.content === "second")!;
-    const recorded = () => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", client_id: sent.client_id, message: {
+    const recorded = () => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: sent.client_id,
       id: "second-row", thread_id: "root-1", turn_id: "turn-2", role: "user", origin: "user", content: "second",
       attachments: [], timestamp: "2026-10-04T20:27:00Z", turn_state: "failed", failure_message: "refused", tool_calls: [],
     } }, "conv-1");
@@ -280,7 +280,7 @@ describe("queued input display", () => {
       turn_state: "pending", tool_calls: [],
     };
     flushSync(() => streaming.handleServerEvent({
-      type: "queued_message_sent", session_id: "conv-1", queued_id: queued.id, client_id: clientId, message,
+      type: "queued_message_sent", session_id: "conv-1", queued_id: queued.id, message: { ...message, client_id: clientId },
     }));
     expect(document.querySelectorAll('[aria-label="Your message"]')).toHaveLength(1);
     flushSync(() => {
@@ -362,7 +362,7 @@ describe("recorded turn endings", () => {
       streaming.handleServerEvent({ type: "turn_complete", turn_id: request.turn_id }, "conv-1");
     });
     const recover = () => streaming.handleServerEvent({
-      type: "request_recorded", session_id: "conv-1", client_id: clientId, message: recorded,
+      type: "request_recorded", session_id: "conv-1", message: recorded,
     }, "conv-1");
     flushSync(recover);
     flushSync(recover);
@@ -378,11 +378,11 @@ describe("recorded turn endings", () => {
     const clientId = connection.sendMessage.mock.calls[0][5];
     const recorded = { ...request, client_id: clientId, turn_state: "failed" } satisfies MessageView;
     const notice = {
-      ...recorded, id: "failure-notice", origin: "platform",
+      ...recorded, client_id: undefined, id: "failure-notice", origin: "platform",
       content: "The provider could not complete this response.",
     } satisfies MessageView;
     const reconcile = () => streaming.handleServerEvent({
-      type: "request_recorded", session_id: "conv-1", client_id: clientId, message: recorded,
+      type: "request_recorded", session_id: "conv-1", message: recorded,
     }, "conv-1");
     flushSync(() => {
       if (alreadyRecorded) reconcile();
@@ -440,8 +440,7 @@ describe("recorded turn endings", () => {
       streaming.startTurn("New request");
       streaming.handleServerEvent({ type: "cancelled", turn_id: "old-turn" }, "conv-1");
       streaming.handleServerEvent({
-        type: "request_recorded", session_id: "conv-1", client_id: "previous-client",
-        message: { ...request, turn_state: "cancelled" },
+        type: "request_recorded", session_id: "conv-1", message: { ...request, client_id: "previous-client", turn_state: "cancelled" },
       }, "conv-1");
     });
     expect(streaming.isStreaming).toBe(true);
@@ -452,7 +451,7 @@ describe("recorded turn endings", () => {
       streaming.handleServerEvent({ type: "token", content: "New answer" }, "conv-1");
       streaming.handleServerEvent({ type: "turn_complete", turn_id: "new-turn" }, "conv-1");
       streaming.handleServerEvent({
-        type: "request_recorded", session_id: "conv-1", client_id: clientId, message: {
+        type: "request_recorded", session_id: "conv-1", message: { client_id: clientId,
           ...request, id: "new-request", turn_id: "new-turn", content: "New request", turn_state: "completed",
         },
       }, "conv-1");

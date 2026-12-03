@@ -355,6 +355,7 @@ impl DelegationExecutor {
             if let Err(error) = self
                 .storage
                 .append_message(swage_storage::model::AppendMessage {
+                    client_id: None,
                     thread_id: thread.id,
                     attachments: Vec::new(),
                     turn_id: Some(turn_id),

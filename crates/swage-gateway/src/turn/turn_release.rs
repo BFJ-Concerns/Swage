@@ -213,7 +213,7 @@ pub(super) async fn refuse_queued_message(
     match disposition {
         swage_storage::QueuedMessageRefusal::Kept => {
             if let Some(message) = state.storage.get_message(message_id).await? {
-                announce_recorded_message(state, session_id, None, message).await?;
+                announce_recorded_message(state, session_id, message).await?;
             }
         }
         swage_storage::QueuedMessageRefusal::Discarded => {
@@ -312,6 +312,7 @@ async fn settle_failed_turn_records(
                 .storage
                 .append_message_with_history(
                     swage_storage::model::AppendMessage {
+                        client_id: input.client_id,
                         thread_id: turn.thread_id,
                         attachments: Vec::new(),
                         turn_id: Some(turn_id),
@@ -350,10 +351,12 @@ pub(super) async fn publish_recorded_ending(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    client_id: Option<Uuid>,
+    announce_request_with_reply: bool,
 ) {
     flush_turn_events(state, turn_id).await;
-    if let Err(error) = announce_ending_rows(state, session_id, turn_id, client_id).await {
+    if let Err(error) =
+        announce_ending_rows(state, session_id, turn_id, announce_request_with_reply).await
+    {
         tracing::warn!(%error, %turn_id, "the turn's ending rows could not be announced");
     }
 }
@@ -362,7 +365,7 @@ async fn announce_ending_rows(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    client_id: Option<Uuid>,
+    announce_request_with_reply: bool,
 ) -> Result<(), GatewayError> {
     let Some(turn) = state.storage.get_turn(turn_id).await? else {
         return Ok(());
@@ -379,7 +382,7 @@ async fn announce_ending_rows(
         .iter()
         .any(|message| message.role == swage_core::Role::Assistant);
     let stopped = matches!(turn.state, TurnState::Cancelled | TurnState::Interrupted);
-    if replied && !stopped && client_id.is_none() {
+    if replied && !stopped && !announce_request_with_reply {
         return Ok(());
     }
     for message in
@@ -389,7 +392,6 @@ async fn announce_ending_rows(
             "user" if message.origin == swage_storage::MessageOrigin::User => {
                 ServerEvent::RequestRecorded {
                     session_id,
-                    client_id,
                     message,
                 }
             }
@@ -409,7 +411,6 @@ async fn announce_ending_rows(
 pub(crate) async fn announce_recorded_message(
     state: &AppState,
     session_id: Uuid,
-    client_id: Option<Uuid>,
     message: swage_storage::Message,
 ) -> Result<(), GatewayError> {
     let message = crate::service::recorded_message_view(state.storage.as_ref(), message).await?;
@@ -418,7 +419,6 @@ pub(crate) async fn announce_recorded_message(
             session_id,
             &swage_protocol::client::websocket::ServerEvent::RequestRecorded {
                 session_id,
-                client_id,
                 message,
             },
         )
