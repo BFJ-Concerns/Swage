@@ -1,0 +1,347 @@
+//! Server side of the private placement handoff.
+
+use std::future::Future;
+use std::io;
+use std::net::TcpListener;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use swage_protocol::client::settings::SandboxNetwork;
+use swage_protocol::sandbox::placement::{PlacementReply, PlacementRequest};
+use tokio::io::AsyncReadExt;
+use tokio::net::{UnixListener, UnixStream};
+
+use super::ToolPlacement;
+use super::descriptor;
+use super::placement::{read_frame, write_frame};
+
+mod network;
+mod view;
+mod worker;
+
+use network::OpenNetworkLease;
+pub use network::{OpenToolNetwork, ToolSubnets};
+pub use view::{RegisteredExport, RegisteredView, WorkerIdMap};
+pub use worker::{ToolUnit, start_tool_unit};
+
+/// Installation-owned inputs for a worker whose grants are independent
+/// registered exports.
+pub struct RegisteredToolWorker {
+    pub exports: Vec<RegisteredExport>,
+    pub runtime: PathBuf,
+    pub ids: WorkerIdMap,
+    pub open_network: Option<Arc<OpenToolNetwork>>,
+}
+
+impl RegisteredToolWorker {
+    /// Authenticate the generation before preparing any of its resources.
+    pub async fn serve(
+        self: Arc<Self>,
+        stream: UnixStream,
+        gateway: &GatewayGeneration,
+    ) -> io::Result<()> {
+        if self.ids.tool_uid == gateway.uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the tool account must be separate from the gateway",
+            ));
+        }
+        serve_placement(stream, gateway, |request| self.prepare(request)).await
+    }
+
+    /// Build and start the installed tool unit. Views that this backend
+    /// cannot materialise are refused before a worker starts.
+    async fn prepare(
+        self: Arc<Self>,
+        request: PlacementRequest,
+    ) -> io::Result<PreparedPlacement<ToolUnit<RegisteredView<Option<OpenNetworkLease>>>>> {
+        let placement = ToolPlacement::new(uuid::Uuid::new_v4());
+        let tool_uid = self.ids.tool_uid;
+        let tool_gid = self.ids.tool_gid;
+        let (placement, view) = tokio::task::spawn_blocking(move || {
+            let namespace = network::private_loopback()?;
+            let network = match request.network {
+                SandboxNetwork::None => None,
+                SandboxNetwork::Open => Some(
+                    self.open_network
+                        .as_ref()
+                        .ok_or_else(|| {
+                            io::Error::other("the installation has no private tool uplink")
+                        })?
+                        .place(&namespace)?,
+                ),
+                SandboxNetwork::Proxy => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the tool proxy bridge has no supervised placement",
+                    ));
+                }
+            };
+            let view = RegisteredView::prepare(
+                &placement,
+                &request,
+                &self.exports,
+                &self.runtime,
+                &self.ids,
+                &namespace,
+                network,
+            )?;
+            Ok::<_, io::Error>((placement, view))
+        })
+        .await??;
+        start_tool_unit(placement, tool_uid, tool_gid, view).await
+    }
+}
+
+/// Identity of the gateway process that the supervisor launched. The pidfd
+/// stays tied to that generation even after the kernel recycles its PID.
+pub struct GatewayGeneration {
+    pid: u32,
+    uid: u32,
+    process: OwnedFd,
+}
+
+impl GatewayGeneration {
+    pub fn new(pid: u32, uid: u32) -> io::Result<Self> {
+        // SAFETY: pidfd_open takes a PID and a zero flags argument. A
+        // successful call gives this process a new descriptor.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_uint::from(pid), 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful pidfd_open returned ownership of this fd.
+        let process = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        Ok(Self { pid, uid, process })
+    }
+
+    fn verify(&self, socket: &UnixStream) -> io::Result<()> {
+        let peer = socket.peer_cred()?;
+        let mut process = libc::pollfd {
+            fd: self.process.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll reads one initialised pollfd and returns immediately.
+        let ready = unsafe { libc::poll(&raw mut process, 1, 0) };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ready != 0
+            || peer.uid() != self.uid
+            || peer.pid().and_then(|pid| u32::try_from(pid).ok()) != Some(self.pid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "placement request must come from the serving gateway",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pass a duplicate of the reserved origin to the serving generation.
+    pub async fn offer_origin(&self, socket: &UnixStream, origin: &TcpListener) -> io::Result<()> {
+        self.verify(socket)?;
+        descriptor::send(socket, origin).await
+    }
+}
+
+/// A placement whose resource owner cleans up on drop, including when the
+/// reply fails or the gateway closes before taking the listener.
+pub struct PreparedPlacement<Resources> {
+    pub placement: ToolPlacement,
+    pub tool_uid: u32,
+    pub listener: UnixListener,
+    pub resources: Resources,
+}
+
+/// Serve one authenticated request. `prepare` owns partial resources while
+/// it runs, so dropping that future on EOF releases an interrupted acquire.
+pub async fn serve_placement<Resources, Prepare>(
+    mut stream: UnixStream,
+    gateway: &GatewayGeneration,
+    prepare: impl FnOnce(PlacementRequest) -> Prepare,
+) -> io::Result<()>
+where
+    Prepare: Future<Output = io::Result<PreparedPlacement<Resources>>>,
+{
+    gateway.verify(&stream)?;
+    let request = read_frame(&mut stream).await?;
+    let mut unexpected = [0; 1];
+    let prepared = tokio::select! {
+        biased;
+        status = stream.read(&mut unexpected) => return expect_close(status),
+        ready = prepare(request) => ready,
+    };
+
+    let PreparedPlacement {
+        placement,
+        tool_uid,
+        listener,
+        resources,
+    } = match prepared {
+        Ok(placement) => placement,
+        Err(error) => {
+            return write_frame(
+                &mut stream,
+                &PlacementReply::Refused {
+                    reason: error.to_string(),
+                },
+            )
+            .await;
+        }
+    };
+    write_frame(
+        &mut stream,
+        &PlacementReply::Placed {
+            placement_id: placement.id(),
+            tool_uid,
+        },
+    )
+    .await?;
+    descriptor::send(&stream, &listener).await?;
+    drop(listener);
+    let status = expect_close(stream.read(&mut unexpected).await);
+    drop(resources);
+    status
+}
+
+fn expect_close(status: io::Result<usize>) -> io::Result<()> {
+    match status? {
+        0 => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a placement lease carries no further messages",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use swage_protocol::client::settings::SandboxNetwork;
+    use swage_protocol::sandbox::placement::PlacementWorker;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    struct Lease(Arc<AtomicBool>);
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn self_generation() -> GatewayGeneration {
+        // SAFETY: geteuid takes no arguments.
+        GatewayGeneration::new(std::process::id(), unsafe { libc::geteuid() }).unwrap()
+    }
+
+    fn request() -> PlacementRequest {
+        PlacementRequest {
+            worker: PlacementWorker::Tool,
+            working_directory: "/srv/project".into(),
+            grants: vec![],
+            network: SandboxNetwork::None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_registered_gateway_can_prepare_a_placement() {
+        let wrong_uid = if self_generation().uid == 0 { 1 } else { 0 };
+        let generation = GatewayGeneration::new(std::process::id(), wrong_uid).unwrap();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let prepared = AtomicBool::new(false);
+        let result = serve_placement(server, &generation, |_| async {
+            prepared.store(true, Ordering::SeqCst);
+            Err::<PreparedPlacement<Lease>, _>(io::Error::other("unexpected placement"))
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!prepared.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_failed_preparation_returns_a_refusal_without_a_listener() {
+        let generation = self_generation();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            serve_placement(server, &generation, |_| async {
+                Err::<PreparedPlacement<Lease>, _>(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unregistered grant",
+                ))
+            })
+            .await
+        });
+        write_frame(&mut client, &request()).await.unwrap();
+        let reply: PlacementReply = read_frame(&mut client).await.unwrap();
+        assert!(
+            matches!(reply, PlacementReply::Refused { reason } if reason == "unregistered grant")
+        );
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_prepare_drops_its_partial_resources() {
+        let generation = self_generation();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let guard = Lease(Arc::clone(&released));
+        let (started, started_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            serve_placement(server, &generation, |_| async move {
+                let _guard = guard;
+                started.send(()).unwrap();
+                std::future::pending::<io::Result<PreparedPlacement<Lease>>>().await
+            })
+            .await
+        });
+        write_frame(&mut client, &request()).await.unwrap();
+        started_rx.await.unwrap();
+        drop(client);
+        task.await.unwrap().unwrap();
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_placed_reply_holds_resources_until_the_client_closes() {
+        let generation = self_generation();
+        let directory = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(directory.path().join("worker.sock")).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let resources = Lease(Arc::clone(&released));
+        let placement = ToolPlacement::new(uuid::Uuid::new_v4());
+        let placement_id = placement.id();
+        let task = tokio::spawn(async move {
+            serve_placement(server, &generation, |_| async move {
+                Ok(PreparedPlacement {
+                    placement,
+                    tool_uid: 62001,
+                    listener,
+                    resources,
+                })
+            })
+            .await
+        });
+        write_frame(&mut client, &request()).await.unwrap();
+        let reply: PlacementReply = read_frame(&mut client).await.unwrap();
+        assert!(matches!(reply, PlacementReply::Placed {
+            placement_id: id,
+            tool_uid: 62001
+        } if id == placement_id));
+        let descriptor = descriptor::receive(&client).await.unwrap();
+        assert!(!released.load(Ordering::SeqCst));
+        drop(descriptor);
+        drop(client);
+        task.await.unwrap().unwrap();
+        assert!(released.load(Ordering::SeqCst));
+    }
+}

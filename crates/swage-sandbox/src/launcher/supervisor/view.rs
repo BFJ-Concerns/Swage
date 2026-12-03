@@ -1,0 +1,650 @@
+//! Filesystem projection for installation-registered exports.
+
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{
+    DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink,
+};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use swage_protocol::client::question::LocationAccess;
+use swage_protocol::sandbox::placement::{PlacementRequest, PlacementWorker};
+
+use crate::launcher::ToolPlacement;
+
+/// A root selected by the installation. The backing directory is a pinned
+/// export containing only grantable data, with private mount propagation.
+pub struct RegisteredExport {
+    visible: PathBuf,
+    backing: File,
+    access: LocationAccess,
+}
+
+impl RegisteredExport {
+    /// Register an installation-owned, private export containing only
+    /// grantable data. The caller supplies a pinned backing mount, not a
+    /// descriptor obtained from a gateway request.
+    pub fn new(visible: PathBuf, backing: File, access: LocationAccess) -> io::Result<Self> {
+        let path = worker_relative(&visible)?;
+        if path.as_os_str().is_empty() || !backing.metadata()?.is_dir() {
+            return Err(refused(
+                "a registered export must be a directory below the host root",
+            ));
+        }
+        verify_identity(&visible, &backing)?;
+        Ok(Self {
+            visible,
+            backing,
+            access,
+        })
+    }
+}
+
+/// The numeric ownership map for this installation's project files.
+pub struct WorkerIdMap {
+    pub operator_uid: u32,
+    pub operator_gid: u32,
+    pub tool_uid: u32,
+    pub tool_gid: u32,
+}
+
+/// A view and its namespace lease. Only release it after the tool unit stops.
+pub struct RegisteredView<Network> {
+    directory: PathBuf,
+    has_root_mount: bool,
+    _network: Network,
+}
+
+impl<Network> RegisteredView<Network> {
+    /// Assemble the fixed runtime, exact registered grants and /work alias.
+    /// The network argument carries the independently provisioned namespace
+    /// and its lifetime guard.
+    pub fn prepare(
+        placement: &ToolPlacement,
+        request: &PlacementRequest,
+        exports: &[RegisteredExport],
+        runtime: &Path,
+        ids: &WorkerIdMap,
+        namespace: &File,
+        network: Network,
+    ) -> io::Result<Self> {
+        Self::prepare_in(
+            placement.directory(),
+            request,
+            exports,
+            runtime,
+            ids,
+            namespace,
+            network,
+        )
+    }
+
+    fn prepare_in(
+        directory: PathBuf,
+        request: &PlacementRequest,
+        exports: &[RegisteredExport],
+        runtime: &Path,
+        ids: &WorkerIdMap,
+        namespace: &File,
+        network: Network,
+    ) -> io::Result<Self> {
+        validate_ids(ids)?;
+        validate_namespace(namespace)?;
+        let plan = plan(request, exports)?;
+        let runtime_paths = runtime_entries(runtime)?;
+        for (_, path, _) in &plan {
+            if runtime_paths.iter().any(|entry| {
+                path.components()
+                    .next()
+                    .is_some_and(|top| top.as_os_str() == entry.file_name())
+            }) {
+                return Err(refused(
+                    "a workspace grant overlaps the installed worker runtime",
+                ));
+            }
+        }
+
+        let parent = directory.parent().expect("placement parent");
+        let parent_metadata = fs::symlink_metadata(parent)?;
+        if !parent_metadata.is_dir()
+            || parent_metadata.uid() != 0
+            || parent_metadata.mode() & 0o022 != 0
+        {
+            return Err(refused("the placement parent must be controlled by root"));
+        }
+        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let mut view = Self {
+            directory,
+            has_root_mount: false,
+            _network: network,
+        };
+        let root = view.directory.join("root");
+        fs::create_dir(&root)?;
+        mount(&root, &root, &["--bind"])?;
+        view.has_root_mount = true;
+        command(
+            "/usr/bin/mount",
+            &[OsStr::new("--make-private"), root.as_os_str()],
+        )?;
+
+        for directory in [
+            "home",
+            "home/tool",
+            "work",
+            "tmp",
+            "dev",
+            "proc",
+            "sys",
+            "run",
+            "run/swage",
+        ] {
+            fs::create_dir(root.join(directory))?;
+        }
+        chown(
+            root.join("home/tool"),
+            Some(ids.tool_uid),
+            Some(ids.tool_gid),
+        )?;
+        fs::set_permissions(root.join("home/tool"), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(root.join("tmp"), fs::Permissions::from_mode(0o1777))?;
+
+        for entry in runtime_paths {
+            let from = entry.path();
+            let to = root.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                symlink(fs::read_link(&from)?, &to)?;
+            } else {
+                if kind.is_dir() {
+                    fs::create_dir(&to)?;
+                } else if kind.is_file() {
+                    File::create_new(&to)?;
+                } else {
+                    return Err(refused("the worker runtime contains a special file"));
+                }
+                mount(&from, &to, &["--bind", "-o", "ro,nosuid,nodev"])?;
+            }
+        }
+
+        let user_map = format!("{}:{}:1", ids.operator_uid, ids.tool_uid);
+        let group_map = format!("{}:{}:1", ids.operator_gid, ids.tool_gid);
+        for (export, path, access) in &plan {
+            let target = root.join(path);
+            fs::create_dir_all(&target)?;
+            let options = match access {
+                LocationAccess::Read => "ro,nosuid,nodev",
+                LocationAccess::Write => "rw,nosuid,nodev",
+            };
+            mount(
+                &fd_path(&export.backing),
+                &target,
+                &[
+                    "--internal-only",
+                    "--no-canonicalize",
+                    "--no-mtab",
+                    "--bind",
+                    "--map-users",
+                    "0:0:1",
+                    "--map-users",
+                    &user_map,
+                    "--map-groups",
+                    "0:0:1",
+                    "--map-groups",
+                    &group_map,
+                    "-o",
+                    options,
+                ],
+            )?;
+        }
+
+        let relative = worker_relative(&request.working_directory)?;
+        let work = pin_directory(&root, relative)?;
+        let readonly = plan
+            .iter()
+            .any(|(_, path, access)| relative.starts_with(path) && *access == LocationAccess::Read);
+        let options = if readonly {
+            "ro,nosuid,nodev"
+        } else {
+            "rw,nosuid,nodev"
+        };
+        mount(
+            &fd_path(&work),
+            &root.join("work"),
+            &["--no-canonicalize", "--bind", "-o", options],
+        )?;
+        let net = view.directory.join("net");
+        File::create_new(&net)?;
+        mount(&fd_path(namespace), &net, &["--no-canonicalize", "--bind"])?;
+        Ok(view)
+    }
+}
+
+impl<Network> Drop for RegisteredView<Network> {
+    fn drop(&mut self) {
+        if self.has_root_mount
+            && let Err(error) = detach(&self.directory.join("root"))
+        {
+            tracing::error!(%error, "retaining placement after tool root unmount failed");
+            return;
+        }
+        if let Err(error) = detach(&self.directory.join("net"))
+            && !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT))
+        {
+            tracing::error!(%error, "retaining placement after tool network unmount failed");
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.directory) {
+            tracing::warn!(%error, "could not remove the placement directory");
+        }
+    }
+}
+
+fn mount(source: &Path, target: &Path, options: &[&str]) -> io::Result<()> {
+    let mut args: Vec<_> = options.iter().map(OsStr::new).collect();
+    args.extend([source.as_os_str(), target.as_os_str()]);
+    command("/usr/bin/mount", &args)
+}
+
+fn detach(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: path is NUL terminated. Detach releases the whole mount tree.
+    let result = unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn plan<'a>(
+    request: &PlacementRequest,
+    exports: &'a [RegisteredExport],
+) -> io::Result<Vec<(&'a RegisteredExport, PathBuf, LocationAccess)>> {
+    if !matches!(request.worker, PlacementWorker::Tool) {
+        return Err(refused("this view serves only tool IPC workers"));
+    }
+    let mut grants = BTreeMap::new();
+    for grant in &request.grants {
+        let path = worker_relative(&grant.path)?;
+        if path.as_os_str().is_empty()
+            || ["work", "tmp", "dev", "proc", "sys", "run", "home/tool"]
+                .iter()
+                .any(|reserved| path.starts_with(reserved) || Path::new(reserved).starts_with(path))
+        {
+            return Err(refused(
+                "a requested grant overlaps a reserved worker location",
+            ));
+        }
+        let export = exports
+            .iter()
+            .find(|export| export.visible == grant.path)
+            .ok_or_else(|| refused("the requested location has no registered export"))?;
+        if !export.access.includes(grant.access) {
+            return Err(refused(
+                "the registered export does not allow the requested access",
+            ));
+        }
+        let identity = verify_identity(&export.visible, &export.backing)?;
+        if grants.values().any(|(_, other_access, other_device)| {
+            *other_device == identity.dev() && *other_access != grant.access
+        }) {
+            return Err(refused(
+                "different access levels on the same export volume require a mixed filesystem view",
+            ));
+        }
+        if grants
+            .insert(path.to_path_buf(), (export, grant.access, identity.dev()))
+            .is_some()
+        {
+            return Err(refused("the placement repeats a location grant"));
+        }
+    }
+    let directory = worker_relative(&request.working_directory)?;
+    if !grants.keys().any(|root| directory.starts_with(root)) {
+        return Err(refused(
+            "the working directory is outside the registered grants",
+        ));
+    }
+    // The registered-export backend can represent independent mounts only.
+    // A mixed parent and child need a single mediator to enforce both levels
+    // and protect names in the underlying writable directory.
+    for (index, path) in grants.keys().enumerate() {
+        if grants
+            .keys()
+            .skip(index + 1)
+            .any(|child| child.starts_with(path))
+        {
+            return Err(refused(
+                "overlapping location grants require a mixed filesystem view",
+            ));
+        }
+    }
+    Ok(grants
+        .into_iter()
+        .map(|(path, (export, access, _))| (export, path, access))
+        .collect())
+}
+
+fn worker_relative(path: &Path) -> io::Result<&Path> {
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return Err(refused("the placement requires resolved absolute paths"));
+    }
+    path.strip_prefix("/")
+        .map_err(|_| refused("the placement requires absolute paths"))
+}
+
+fn verify_identity(visible: &Path, backing: &File) -> io::Result<fs::Metadata> {
+    let resolved = fs::symlink_metadata(visible)?;
+    let pinned = backing.metadata()?;
+    if !resolved.is_dir() || resolved.dev() != pinned.dev() || resolved.ino() != pinned.ino() {
+        return Err(refused(
+            "the visible grant no longer names the registered export",
+        ));
+    }
+    Ok(pinned)
+}
+
+fn runtime_entries(runtime: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    let metadata = fs::symlink_metadata(runtime)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(refused(
+            "the installed worker runtime must be controlled by root",
+        ));
+    }
+    let mut entries = fs::read_dir(runtime)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    Ok(entries)
+}
+
+fn pin_directory(root: &Path, relative: &Path) -> io::Result<File> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let path = CString::new(relative.as_os_str().as_bytes())?;
+    // SAFETY: all integer fields of open_how accept zero.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: root is open and path and how are valid for the call.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &raw const how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat2 returned ownership of this fd.
+    Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+fn validate_namespace(namespace: &File) -> io::Result<()> {
+    // NS_GET_NSTYPE takes no pointer argument and returns a CLONE_NEW* flag.
+    const NS_GET_NSTYPE: libc::c_ulong = 0xb703;
+    // SAFETY: namespace is held throughout the ioctl.
+    if unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_NSTYPE) } != libc::CLONE_NEWNET {
+        return Err(refused(
+            "the tool network requires a network namespace descriptor",
+        ));
+    }
+    let current = fs::metadata("/proc/self/ns/net")?;
+    let selected = namespace.metadata()?;
+    if current.dev() == selected.dev() && current.ino() == selected.ino() {
+        return Err(refused(
+            "the tool network namespace must be separate from the supervisor",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ids(ids: &WorkerIdMap) -> io::Result<()> {
+    if ids.operator_uid == 0
+        || ids.operator_gid == 0
+        || ids.tool_uid == 0
+        || ids.tool_gid == 0
+        || ids.operator_uid == ids.tool_uid
+        || ids.operator_gid == ids.tool_gid
+    {
+        return Err(refused(
+            "the tool identity must be separate from the operator and root",
+        ));
+    }
+    Ok(())
+}
+
+fn fd_path(file: &File) -> PathBuf {
+    PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        file.as_raw_fd()
+    ))
+}
+
+fn command(program: &str, args: &[&OsStr]) -> io::Result<()> {
+    let output = Command::new(program)
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "{program} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn refused(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_protocol::client::settings::SandboxNetwork;
+    use swage_protocol::sandbox::placement::PlacementGrant;
+
+    fn grant(path: &Path, access: LocationAccess) -> PlacementGrant {
+        PlacementGrant {
+            path: path.to_path_buf(),
+            access,
+        }
+    }
+
+    fn export(path: &Path, access: LocationAccess) -> RegisteredExport {
+        RegisteredExport::new(path.to_path_buf(), File::open(path).unwrap(), access).unwrap()
+    }
+
+    fn request(directory: &Path, grants: Vec<PlacementGrant>) -> PlacementRequest {
+        PlacementRequest {
+            worker: PlacementWorker::Tool,
+            working_directory: directory.to_path_buf(),
+            grants,
+            network: SandboxNetwork::None,
+        }
+    }
+
+    #[test]
+    fn registered_views_refuse_unregistered_or_excess_grants() {
+        let work = tempfile::tempdir().unwrap();
+        let work = work.path();
+        use LocationAccess::{Read, Write};
+        let exports = [export(work, Read)];
+        assert!(plan(&request(work, vec![grant(work, Read)]), &exports).is_ok());
+        assert!(plan(&request(work, vec![grant(work, Read)]), &[]).is_err());
+        assert!(plan(&request(work, vec![grant(work, Write)]), &exports).is_err());
+    }
+
+    #[test]
+    fn registered_views_refuse_overlapping_grants() {
+        let work = tempfile::tempdir().unwrap();
+        let work = work.path();
+        let child = work.join("reference");
+        fs::create_dir(&child).unwrap();
+        use LocationAccess::Read;
+        let exports = [export(work, Read), export(&child, Read)];
+        let request = request(work, vec![grant(work, Read), grant(&child, Read)]);
+        let Err(error) = plan(&request, &exports) else {
+            panic!("overlapping grants must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn registered_views_refuse_mixed_access_on_one_backing_volume() {
+        let work = tempfile::tempdir().unwrap();
+        let writable = work.path().join("project");
+        let readable = work.path().join("reference");
+        fs::create_dir(&writable).unwrap();
+        fs::create_dir(&readable).unwrap();
+        use LocationAccess::{Read, Write};
+        let exports = [export(&writable, Write), export(&readable, Read)];
+        let request = request(
+            &writable,
+            vec![grant(&writable, Write), grant(&readable, Read)],
+        );
+        assert!(plan(&request, &exports).is_err());
+    }
+
+    #[test]
+    fn working_directory_pin_does_not_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        symlink(&directory, root.path().join("alias")).unwrap();
+        let pin = pin_directory(root.path(), Path::new("directory")).unwrap();
+        assert_eq!(
+            pin.metadata().unwrap().ino(),
+            directory.metadata().unwrap().ino()
+        );
+        assert!(pin_directory(root.path(), Path::new("alias")).is_err());
+        assert!(pin_directory(root.path(), Path::new("..")).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires root, idmapped mounts and network namespace support"]
+    fn registered_export_mounts_keep_access_and_release_the_view() {
+        use super::super::network::private_loopback;
+
+        // SAFETY: the test changes only its own thread's mount namespace.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNS) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        command(
+            "/usr/bin/mount",
+            &[OsStr::new("--make-rprivate"), OsStr::new("/")],
+        )
+        .unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let runtime = fixture.path().join("runtime");
+        let protected = project.join("operator");
+        fs::create_dir(&runtime).unwrap();
+        fs::create_dir(&project).unwrap();
+        mount(Path::new("tmpfs"), &project, &["-t", "tmpfs"]).unwrap();
+        chown(&project, Some(0), Some(1000)).unwrap();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o3770)).unwrap();
+        fs::create_dir(&protected).unwrap();
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+        let file = project.join("draft");
+        fs::write(&file, "workspace").unwrap();
+        chown(&file, Some(1000), Some(1000)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let backing = fixture.path().join("export");
+        fs::create_dir(&backing).unwrap();
+        mount(&project, &backing, &["--bind"]).unwrap();
+        mount(Path::new("tmpfs"), &protected, &["-t", "tmpfs"]).unwrap();
+        fs::write(protected.join("fixture"), "separate volume").unwrap();
+
+        let ids = WorkerIdMap {
+            operator_uid: 1000,
+            operator_gid: 1000,
+            tool_uid: 62001,
+            tool_gid: 62001,
+        };
+        let exports = [RegisteredExport::new(
+            project.clone(),
+            File::open(&backing).unwrap(),
+            LocationAccess::Write,
+        )
+        .unwrap()];
+        let namespace = private_loopback().unwrap();
+        for access in [LocationAccess::Read, LocationAccess::Write] {
+            let directory = fixture.path().join("placement");
+            let view = RegisteredView::prepare_in(
+                directory.clone(),
+                &request(&project, vec![grant(&project, access)]),
+                &exports,
+                &runtime,
+                &ids,
+                &namespace,
+                (),
+            )
+            .unwrap();
+            let work = directory.join("root/work");
+            assert!(!work.join("operator/fixture").exists());
+            assert_eq!(work.join("draft").metadata().unwrap().uid(), ids.tool_uid);
+            let result = write_as_tool(&File::open(&work).unwrap(), ids.tool_uid, ids.tool_gid);
+            match access {
+                LocationAccess::Read => {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EROFS));
+                    assert_eq!(fs::read_to_string(&file).unwrap(), "workspace");
+                }
+                LocationAccess::Write => {
+                    result.unwrap();
+                    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+                    assert_eq!(file.metadata().unwrap().uid(), ids.operator_uid);
+                }
+            }
+            drop(view);
+            assert!(!directory.exists());
+            assert!(protected.join("fixture").is_file());
+        }
+        drop(exports);
+        detach(&backing).unwrap();
+        detach(&project).unwrap();
+    }
+
+    fn write_as_tool(directory: &File, uid: u32, gid: u32) -> io::Result<()> {
+        use std::io::Write;
+
+        // SAFETY: setfsuid and setfsgid change only the calling thread.
+        // openat uses a live directory descriptor and a NUL-terminated name.
+        let fd = unsafe {
+            let previous_gid = libc::syscall(libc::SYS_setfsgid, libc::c_uint::from(gid));
+            let previous_uid = libc::syscall(libc::SYS_setfsuid, libc::c_uint::from(uid));
+            let fd = libc::openat(
+                directory.as_raw_fd(),
+                c"draft".as_ptr(),
+                libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC,
+            );
+            let result = if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(fd)
+            };
+            libc::syscall(libc::SYS_setfsuid, previous_uid);
+            libc::syscall(libc::SYS_setfsgid, previous_gid);
+            result?
+        };
+        // SAFETY: successful openat returned ownership of this fd.
+        unsafe { File::from_raw_fd(fd) }.write_all(b"edited")
+    }
+}

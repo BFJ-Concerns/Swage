@@ -72,6 +72,10 @@ use crate::ipc::{host::HostConnection, transport::IpcTransport};
 use crate::{SandboxConfig, ToolCallResult};
 
 mod descriptor;
+mod placement;
+pub mod supervisor;
+
+pub use placement::PlacementClient;
 
 /// The serving gateway's copy of the installation's reserved listener.
 pub struct PairedOrigin(TcpListener);
@@ -154,6 +158,10 @@ impl ToolPlacement {
     /// Address the view provisioned for this launcher-issued identifier.
     pub fn new(id: Uuid) -> Self {
         Self(id)
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.0
     }
 
     /// The supervisor mounts root and net and binds worker.sock here before

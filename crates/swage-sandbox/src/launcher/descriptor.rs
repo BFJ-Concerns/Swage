@@ -88,6 +88,52 @@ fn receive_once(socket: RawFd) -> io::Result<OwnedFd> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing supervisor listener"))
 }
 
+pub(super) async fn send(socket: &UnixStream, listener: &impl AsRawFd) -> io::Result<()> {
+    socket
+        .async_io(Interest::WRITABLE, || {
+            send_once(socket.as_raw_fd(), LISTENER, &[listener.as_raw_fd()])
+        })
+        .await
+}
+
+fn send_once(socket: RawFd, marker: u8, descriptors: &[RawFd]) -> io::Result<()> {
+    let mut marker = marker;
+    let mut payload = libc::iovec {
+        iov_base: (&raw mut marker).cast(),
+        iov_len: 1,
+    };
+    let mut control = [0_usize; CONTROL_WORDS];
+    let descriptor_bytes = u32::try_from(size_of_val(descriptors)).map_err(io::Error::other)?;
+    // SAFETY: zero is valid for msghdr. The ancillary buffer is suitably
+    // aligned and large enough for one listening descriptor.
+    let mut message: libc::msghdr = unsafe { zeroed() };
+    message.msg_iov = &raw mut payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    unsafe {
+        message.msg_controllen = libc::CMSG_SPACE(descriptor_bytes) as usize;
+        if message.msg_controllen > size_of_val(&control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many descriptors",
+            ));
+        }
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(descriptor_bytes) as usize;
+        ptr::copy_nonoverlapping(
+            descriptors.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(header),
+            descriptor_bytes as usize,
+        );
+        if libc::sendmsg(socket, &raw const message, libc::MSG_NOSIGNAL) != 1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -95,45 +141,12 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
-    fn send(socket: &UnixStream, marker: u8, descriptors: &[RawFd]) -> io::Result<()> {
-        let mut marker = marker;
-        let mut payload = libc::iovec {
-            iov_base: (&raw mut marker).cast(),
-            iov_len: 1,
-        };
-        let mut control = [0_usize; CONTROL_WORDS];
-        let descriptor_bytes = u32::try_from(size_of_val(descriptors)).unwrap();
-        // SAFETY: zero is valid for msghdr. The ancillary buffer is suitably
-        // aligned and large enough for these fixtures.
-        let mut message: libc::msghdr = unsafe { zeroed() };
-        message.msg_iov = &raw mut payload;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        unsafe {
-            message.msg_controllen = libc::CMSG_SPACE(descriptor_bytes) as usize;
-            assert!(message.msg_controllen <= size_of_val(&control));
-            let header = libc::CMSG_FIRSTHDR(&raw const message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(descriptor_bytes) as usize;
-            ptr::copy_nonoverlapping(
-                descriptors.as_ptr().cast::<u8>(),
-                libc::CMSG_DATA(header),
-                descriptor_bytes as usize,
-            );
-            if libc::sendmsg(socket.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL) != 1 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
     #[tokio::test]
     async fn receives_a_cloexec_duplicate_and_keeps_the_origin_reserved() {
         let (supervisor, gateway) = UnixStream::pair().unwrap();
         let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reserved.local_addr().unwrap();
-        send(&supervisor, LISTENER, &[reserved.as_raw_fd()]).unwrap();
+        send_once(supervisor.as_raw_fd(), LISTENER, &[reserved.as_raw_fd()]).unwrap();
         let received = receive(&gateway).await.unwrap();
         // SAFETY: the descriptor is valid through the borrow.
         let flags = unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) };
@@ -146,7 +159,7 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
 
-        send(&supervisor, LISTENER, &[reserved.as_raw_fd()]).unwrap();
+        send_once(supervisor.as_raw_fd(), LISTENER, &[reserved.as_raw_fd()]).unwrap();
         let replacement = TcpListener::from(receive(&gateway).await.unwrap());
         assert_eq!(replacement.local_addr().unwrap(), address);
     }
@@ -157,7 +170,7 @@ mod tests {
         let fd = listener.as_raw_fd();
         for (marker, descriptors) in [(LISTENER, vec![fd, fd]), (b'?', vec![fd])] {
             let (supervisor, gateway) = UnixStream::pair().unwrap();
-            send(&supervisor, marker, &descriptors).unwrap();
+            send_once(supervisor.as_raw_fd(), marker, &descriptors).unwrap();
             assert_eq!(
                 receive(&gateway).await.unwrap_err().kind(),
                 io::ErrorKind::InvalidData
