@@ -16,9 +16,8 @@ use super::{
     GatewayDispatcherBuild, GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
     build_gateway_dispatcher, mpsc, record_build_audit, record_degraded_execution,
-    record_failed_turn_and_release_on_error, record_terminal_state_and_release,
-    record_turn_isolation, release_active_turn, request_sandbox_degradation_approval,
-    shutdown_sandbox_guard,
+    record_failed_turn_on_error, record_terminal_state, record_turn_isolation,
+    request_sandbox_degradation_approval, shutdown_sandbox_guard,
 };
 use std::sync::Arc;
 
@@ -39,12 +38,10 @@ pub(super) struct DispatcherSettlement<'a> {
 }
 
 /// How the dispatcher settled: built at an isolation the turn may run at,
-/// or the person's decision was interrupted — the turn is then already
-/// marked interrupted, its cancellation sent, and its active-turn guard
-/// released.
+/// or the turn ended while waiting for a decision.
 pub(super) enum SettledDispatcher {
     Ready(Box<GatewayDispatcherBuild>),
-    Interrupted,
+    Ended,
 }
 
 /// Build the turn's tool dispatcher at an isolation the turn may run at.
@@ -103,16 +100,11 @@ pub(super) async fn settle_turn_dispatcher(
             )
             .await
             {
-                record_terminal_state_and_release(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    TurnState::Failed,
-                )
-                .await?;
+                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                    .await?;
                 return Err(audit_error);
             }
-            let approval = record_failed_turn_and_release_on_error(
+            let approval = record_failed_turn_on_error(
                 state,
                 session_id,
                 prepared_turn_id,
@@ -142,7 +134,7 @@ pub(super) async fn settle_turn_dispatcher(
                     // The approval wait temporarily marks the placeholder as
                     // Processing. Agent::process_turn_streaming takes over
                     // existing placeholders only while they are Pending.
-                    record_failed_turn_and_release_on_error(
+                    record_failed_turn_on_error(
                         state,
                         session_id,
                         prepared_turn_id,
@@ -155,48 +147,58 @@ pub(super) async fn settle_turn_dispatcher(
                     .await?;
                 }
                 SandboxDegradationApproval::Rejected => {
-                    record_terminal_state_and_release(
-                        state,
-                        session_id,
-                        prepared_turn_id,
-                        TurnState::Failed,
-                    )
-                    .await?;
+                    record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                        .await?;
                     return Err(GatewayError::WebSocketError(format!(
                         "sandbox setup failed and unsandboxed execution was not approved: {error}"
                     )));
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
                 | SandboxDegradationApproval::Cancelled) => {
-                    record_failed_turn_and_release_on_error(
+                    record_terminal_state(
                         state,
                         session_id,
                         prepared_turn_id,
-                        state
-                            .storage
-                            .update_turn_state(
-                                prepared_turn_id,
-                                if matches!(outcome, SandboxDegradationApproval::Cancelled) {
-                                    TurnState::Cancelled
-                                } else {
-                                    TurnState::Interrupted
-                                },
-                            )
-                            .await
-                            .map_err(GatewayError::from),
+                        if matches!(outcome, SandboxDegradationApproval::Cancelled) {
+                            TurnState::Cancelled
+                        } else {
+                            TurnState::Interrupted
+                        },
                     )
                     .await?;
-                    let _ = ws_tx.send(ServerEvent::Cancelled {});
-                    // Preserve the client-visible interrupt ordering: the old turn
-                    // remains active until its cancellation event has been sent.
-                    release_active_turn(state, session_id, prepared_turn_id).await?;
-                    return Ok(SettledDispatcher::Interrupted);
+                    let recorded = state.storage.get_turn(prepared_turn_id).await?;
+                    if let Some(turn) = recorded {
+                        let event = match turn.state {
+                            TurnState::Interrupted => {
+                                let message = turn.failure_message.unwrap_or_else(|| {
+                                    "Turn interrupted because approval to run without the sandbox timed out.".into()
+                                });
+                                state
+                                    .storage
+                                    .record_turn_failure_message(prepared_turn_id, &message)
+                                    .await?;
+                                Some(ServerEvent::TurnInterrupted {
+                                    turn_id: prepared_turn_id,
+                                    code: "approval_timeout".into(),
+                                    message,
+                                })
+                            }
+                            TurnState::Cancelled => Some(ServerEvent::Cancelled {
+                                turn_id: prepared_turn_id,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            let _ = ws_tx.send(event);
+                        }
+                    }
+                    return Ok(SettledDispatcher::Ended);
                 }
             }
 
             let mut unsandboxed_config = config.clone();
             unsandboxed_config.sandbox.allow_degraded_execution = true;
-            record_failed_turn_and_release_on_error(
+            record_failed_turn_on_error(
                 state,
                 session_id,
                 prepared_turn_id,
@@ -238,13 +240,7 @@ pub(super) async fn settle_turn_dispatcher(
                 code: "sandbox_unavailable".into(),
                 message,
             });
-            record_terminal_state_and_release(
-                state,
-                session_id,
-                prepared_turn_id,
-                TurnState::Failed,
-            )
-            .await?;
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
             record_degraded_execution(
                 state,
                 &isolation,
@@ -276,8 +272,7 @@ pub(super) async fn settle_turn_dispatcher(
             "failed to shut down sandbox after degradation audit failure",
         )
         .await;
-        record_terminal_state_and_release(state, session_id, prepared_turn_id, TurnState::Failed)
-            .await?;
+        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
         return Err(error);
     }
     // The turn's own statement of where it runs, written before anything
@@ -290,8 +285,7 @@ pub(super) async fn settle_turn_dispatcher(
             "failed to shut down sandbox after isolation record failure",
         )
         .await;
-        record_terminal_state_and_release(state, session_id, prepared_turn_id, TurnState::Failed)
-            .await?;
+        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
         return Err(error);
     }
     Ok(SettledDispatcher::Ready(Box::new(dispatcher_build)))

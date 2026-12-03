@@ -10,25 +10,25 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, Message, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition,
-    NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob,
-    NewChannelInboundMessage, NewChannelLink, NewCurationAssertion, NewDeliveryRecord,
-    NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule,
-    NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    LibrarySeeding, Material, Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement,
+    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
+    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
+    NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry,
+    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
+    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
+    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
+    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, RemovedSurfaceModule,
-    Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
-    SessionListing, SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer,
-    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
+    SecretRecord, Session, SessionActivity, SessionListing, SessionVariable, SourceCapture,
+    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
+    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
+    TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -334,7 +334,8 @@ pub trait TurnQueueStore: Send + Sync {
     ) -> Result<Vec<QueuedTurnInput>, StorageError>;
     /// Run the first consecutive thread group as one turn, atomically: the turn row created
     /// (its input the queued texts joined by a blank line), one message row per
-    /// input in that group in enqueue order with its origin, and those queue rows
+    /// input in that group in enqueue order with its origin — transcript-only
+    /// until the turn admits it (`settle_queued_input`) — and those queue rows
     /// removed — all or nothing. `None` when nothing was queued, or when the
     /// thread already holds a live turn and the one-live-turn index refused the
     /// claim; the queue is then untouched.
@@ -343,6 +344,31 @@ pub trait TurnQueueStore: Send + Sync {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError>;
+    /// Sources and admission decisions in queue order, including vetoed rows.
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError>;
+    /// Admission sources for delivery and delegation recovery. A turn that
+    /// did not drain the queue has its own attribution (None). A drained
+    /// batch with no admitted input has an empty set of destinations.
+    async fn admitted_queued_sources(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
+        use crate::turn_input_account::InputOutcome;
+        let accounts = self.turn_input_accounts(batch_turn_id).await?;
+        if accounts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            accounts
+                .into_iter()
+                .filter(|account| account.outcome == InputOutcome::Admitted)
+                .map(|account| account.source)
+                .collect(),
+        ))
+    }
     /// Every session with something queued.
     async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError>;
 }
@@ -704,7 +730,40 @@ pub trait MessageStore: Send + Sync {
     ///
     /// The storage layer allocates the next monotonic `position` atomically so
     /// concurrent writers cannot race on client-side `len()` calculations.
-    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError>;
+    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError> {
+        self.append_message_with_history(message, MessageHistory::Replay)
+            .await
+    }
+
+    /// Append the message and its replay policy together at the next position.
+    async fn append_message_with_history(
+        &self,
+        message: AppendMessage,
+        history: MessageHistory,
+    ) -> Result<Message, StorageError>;
+
+    /// Settle the user rows a drained queue recorded for `turn_id` that are
+    /// still transcript-only, as the turn's admission decided. Rows already
+    /// in the model's history are left alone, so settling twice is harmless.
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: QueuedInputAdmission,
+    ) -> Result<(), StorageError>;
+
+    /// Give one queued message that admission refused the failed turn of its
+    /// own a refused direct message has, so the turn that drained it goes on
+    /// with the rest: a failed turn on the same thread, attended as the
+    /// draining turn was and created just before it, so that the draining
+    /// turn stays the session's latest, which the row moves to (`Kept`) or which keeps no
+    /// row (`Discarded`). The draining turn's recorded input drops the
+    /// message's text. `None` when `message_id` is not a queued row still
+    /// awaiting its live turn's admission, and nothing changes.
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -1291,6 +1350,15 @@ pub trait ChannelQueueStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// Attribute presented inbox rows to `turn_id`: the failed turn a
+    /// queued channel message refused at admission took, which presented
+    /// it in place of the turn that drained it. Rows not presented are left
+    /// alone.
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError>;
 
     /// Return the presented rows of turns a restart cut off to the inbox,
     /// so they are drained again. A turn cut off while delegating is left
@@ -2168,6 +2236,13 @@ mod tests {
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
             unimplemented!()
         }
+        async fn present_channel_messages_on(
+            &self,
+            _: Uuid,
+            _: &[Uuid],
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
 
         async fn requeue_presented_for_inflight_turns(&self) -> Result<u64, StorageError> {
             unimplemented!()
@@ -2283,6 +2358,12 @@ mod tests {
             _: Uuid,
             _: &str,
         ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+            unimplemented!()
+        }
+        async fn turn_input_accounts(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
             unimplemented!()
         }
         async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
@@ -2942,7 +3023,25 @@ mod tests {
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
             unimplemented!()
         }
-        async fn append_message(&self, _: AppendMessage) -> Result<Message, StorageError> {
+        async fn settle_queued_input(
+            &self,
+            _: Uuid,
+            _: QueuedInputAdmission,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn refuse_queued_message(
+            &self,
+            _: Uuid,
+            _: QueuedMessageRefusal,
+        ) -> Result<Option<Uuid>, StorageError> {
+            unimplemented!()
+        }
+        async fn append_message_with_history(
+            &self,
+            _: AppendMessage,
+            _: MessageHistory,
+        ) -> Result<Message, StorageError> {
             unimplemented!()
         }
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {

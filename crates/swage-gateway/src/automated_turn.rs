@@ -36,7 +36,7 @@ pub async fn create_placeholder_turn(
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let existing_turns = state.storage.list_turns_by_thread(thread.id).await?;
     if existing_turns.iter().any(|turn| !turn.state.is_terminal())
-        || state.active_turns.lock().await.contains_key(&session_id)
+        || state.turn_ownership.session(session_id).is_held().await
     {
         return Err(GatewayError::TurnInProgress { session_id });
     }
@@ -83,8 +83,7 @@ pub async fn run_placeholder_turn(
         None,
         None,
         None,
-        None,
-        Some(turn_id),
+        crate::turn::TurnAuthority::Recorded(turn_id),
         crate::turn::TurnAttendance::Unattended,
     ))
     .await?;
