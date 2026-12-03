@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +7,8 @@ use swage_isolate::{HostCalls, IsolateError, IsolateLimits, Program, Termination
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::WorkflowHost;
 use crate::host_calls::WorkflowHostCalls;
+use crate::{ModelRole, WorkflowHost};
 
 pub(crate) fn named_host_error(error: &str, fallback: &str) -> (String, String) {
     const NAMES: [(&str, &str); 20] = [
@@ -86,8 +87,7 @@ pub struct ScriptCapabilities {
     pub captured_sources: bool,
 }
 
-/// Metadata carried by portable workflow scripts. It is deliberately save-time
-/// information: the caged runtime never exposes it to the script.
+/// Portable declarations the host reads from a workflow before execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptMeta {
     pub name: Option<String>,
@@ -98,6 +98,8 @@ pub struct ScriptMeta {
     /// Optional JSON Schema governing the value passed as this workflow's
     /// arguments. Header metadata stays outside the caged runtime.
     pub argument_schema: Option<Value>,
+    /// Model choices keyed by the role name used in `workerModel(role)`.
+    pub model_roles: BTreeMap<String, ModelRole>,
 }
 
 /// Read an optional leading portable `export const meta = { … };` header.
@@ -110,6 +112,7 @@ pub fn script_meta(source: &str) -> Result<ScriptMeta, String> {
         description: meta_string_field(object, "description"),
         task: meta_string_field(object, "task"),
         argument_schema: meta_json_field(object, "argumentSchema")?,
+        model_roles: meta_json_field(object, "modelRoles")?.unwrap_or_default(),
     })
 }
 
@@ -199,14 +202,15 @@ fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Read one metadata value as JSON. Schema values deliberately use JSON even
-/// though metadata accepts JavaScript-style unquoted keys around them: JSON
-/// Schema itself is a JSON document and must be portable across script hosts.
-fn meta_json_field(object: &str, field: &str) -> Result<Option<Value>, String> {
+/// Structured metadata is JSON even when the enclosing header uses bare keys.
+fn meta_json_field<T: serde::de::DeserializeOwned>(
+    object: &str,
+    field: &str,
+) -> Result<Option<T>, String> {
     meta_value_range(object, field)
         .map(|(start, end)| serde_json::from_str(&object[start..end]))
         .transpose()
-        .map_err(|error| format!("workflow meta {field} must be valid JSON Schema: {error}"))
+        .map_err(|error| format!("invalid workflow meta {field}: {error}"))
 }
 
 /// Return the decoded JSON string at `start` and the first byte after it.
@@ -479,6 +483,26 @@ impl WorkflowEngine {
         host: Option<Arc<dyn WorkflowHost>>,
         capabilities: ScriptCapabilities,
     ) -> Result<String, WorkflowEngineError> {
+        self.execute_with_models(
+            source,
+            args_json,
+            cancellation,
+            host,
+            capabilities,
+            &BTreeMap::new(),
+        )
+        .await
+    }
+
+    pub async fn execute_with_models(
+        &self,
+        source: &str,
+        args_json: &str,
+        cancellation: CancellationToken,
+        host: Option<Arc<dyn WorkflowHost>>,
+        capabilities: ScriptCapabilities,
+        models: &BTreeMap<String, String>,
+    ) -> Result<String, WorkflowEngineError> {
         let (defaults_json, source) =
             extract_defaults(source).map_err(WorkflowEngineError::Script)?;
         let host_calls = host.map(|host| {
@@ -495,6 +519,27 @@ impl WorkflowEngine {
             Some(cancellation.clone()),
         )?;
         program.set_global_json("args", args_json)?;
+        program.set_global_json(
+            "__workerModels",
+            &serde_json::to_string(models)
+                .map_err(|error| WorkflowEngineError::Runtime(error.to_string()))?,
+        )?;
+        program.execute(
+            "swage:worker-model",
+            r#"(() => {
+                const models = globalThis.__workerModels;
+                const hasOwn = Object.hasOwn;
+                delete globalThis.__workerModels;
+                globalThis.workerModel = (name) => {
+                    if (typeof name !== "string" || !hasOwn(models, name)) {
+                        const error = new Error(`no configured worker model for '${name}' at run start`);
+                        error.name = "InvalidAgentOptionError";
+                        throw error;
+                    }
+                    return models[name];
+                };
+            })();"#.to_owned(),
+        )?;
         // The defaults header is a JavaScript object literal, evaluated as one.
         program.execute(
             "swage:workflow-defaults",
@@ -2080,12 +2125,21 @@ mod tests {
                 .unwrap()
                 .push_back(json!({"payload": decision}));
         }
-        let output = WorkflowEngine::new(EngineLimits::default()).execute_hosted(
+        let output = WorkflowEngine::new(EngineLimits::default()).execute_with_models(
             source,
             r#"{"briefPath":"brief.md","worktree":".","commissionPath":"commission.md",
                 "spinePath":"spine.md","verificationPath":"verification.md","unitDir":"unit",
                 "mergePolicy":"direct-merge","annexeConfigPath":"config.toml","proofMode":"mutation"}"#,
             CancellationToken::new(), Some(Arc::clone(&host) as Arc<dyn WorkflowHost>), ScriptCapabilities::default(),
+                &BTreeMap::from([
+                    ("workflow.build-verify.builder.gpt".into(), "builder".into()),
+                    ("workflow.build-verify.verifier.claude".into(), "verifier".into()),
+                    ("workflow.docs-update.writer.claude".into(), "writer".into()),
+                    ("workflow.docs-update.verifier.gpt".into(), "verifier".into()),
+                    ("workflow.docs-update.landing.gpt".into(), "land".into()),
+                    ("workflow.estate-unit.builder.gpt".into(), "builder".into()),
+                    ("workflow.estate-unit.verifier.claude".into(), "verifier".into()),
+                ]),
         ).await.expect("pipeline decision run");
         (serde_json::from_str(&output).unwrap(), host)
     }
@@ -2189,6 +2243,7 @@ mod tests {
                 description: Some("runs unchanged".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Default::default(),
             }
         );
     }
@@ -2210,6 +2265,7 @@ mod tests {
                 description: Some("quoted keys".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Default::default(),
             }
         );
         assert_eq!(
@@ -2219,6 +2275,7 @@ mod tests {
                 description: Some("bare keys".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Default::default(),
             }
         );
 
@@ -2302,10 +2359,15 @@ mod tests {
             .expect("complete JavaScript example")
             .0;
 
+        let meta = script_meta(example).expect("example role declarations");
         for (args, checker_model) in [
             (r#"{"cwd":"/work","area":"request validation"}"#, None),
             (
-                r#"{"cwd":"/work","area":"request validation","checkerModel":"second"}"#,
+                r#"{"cwd":"/work","area":"request validation","check":{}}"#,
+                Some("local:gpt-oss-120b"),
+            ),
+            (
+                r#"{"cwd":"/work","area":"request validation","check":{"model":"second"}}"#,
                 Some("second"),
             ),
         ] {
@@ -2316,27 +2378,38 @@ mod tests {
                 .lock()
                 .unwrap()
                 .extend([Ok(finding.clone()), Ok(verdict.clone())]);
+            let mut bindings = BTreeMap::from([(
+                "finder".into(),
+                meta.model_roles["finder"].default_model.clone(),
+            )]);
+            if let Some(model) = checker_model {
+                bindings.insert("checker".into(), model.into());
+            }
             let output = WorkflowEngine::new(EngineLimits::default())
-                .execute_hosted(
+                .execute_with_models(
                     example,
                     args,
                     CancellationToken::new(),
                     Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                     ScriptCapabilities::default(),
+                    &bindings,
                 )
                 .await
                 .expect("the documented script runs as written");
 
-            assert_eq!(
-                serde_json::from_str::<Value>(&output).expect("workflow output"),
-                json!({"finding": finding, "verdict": verdict, "confirmed": true})
-            );
             let requests = host.agent_requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].model, None);
-            assert_eq!(requests[1].model.as_deref(), checker_model);
-            assert_eq!(requests[1].cwd.as_deref(), Some("/work"));
-            assert!(requests[1].prompt.contains("length unchecked"));
+            assert_eq!(requests[0].model.as_deref(), Some("local:qwen3-coder"));
+            let expected = if let Some(model) = checker_model {
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[1].model.as_deref(), Some(model));
+                assert_eq!(requests[1].cwd.as_deref(), Some("/work"));
+                assert!(requests[1].prompt.contains("length unchecked"));
+                json!({"finding": finding, "verdict": verdict, "confirmed": true})
+            } else {
+                assert_eq!(requests.len(), 1);
+                json!({"finding": finding, "verdict": null})
+            };
+            assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), expected);
         }
     }
 
@@ -3141,7 +3214,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn shipped_triage_workflow_runs_its_unchanged_agentless_calls() {
+    async fn shipped_triage_workflow_dispatches_its_configured_workers() {
         let host = Arc::new(SurfaceHost::new());
         host.agent_outputs.lock().unwrap().extend([
             Ok(json!({
@@ -3153,7 +3226,7 @@ mod tests {
             Ok(json!("proposal written")),
         ]);
         let output = WorkflowEngine::new(EngineLimits::default())
-            .execute_hosted(
+            .execute_with_models(
                 include_str!("../../../shipped/skills/assembly/workflows/triage-wave.js"),
                 r#"{
                     "repo":".","commissionPath":"commission.md","spinePath":"spine.md",
@@ -3164,9 +3237,19 @@ mod tests {
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
+                &BTreeMap::from([
+                    (
+                        "workflow.triage-wave.proposer.gpt".into(),
+                        "proposal-worker".into(),
+                    ),
+                    (
+                        "workflow.triage-wave.reducer.gpt".into(),
+                        "reducer-worker".into(),
+                    ),
+                ]),
             )
             .await
-            .expect("unchanged shipped workflow");
+            .expect("shipped workflow");
         assert_eq!(
             serde_json::from_str::<Value>(&output).expect("workflow output"),
             json!({"proposals": 1, "summary": "proposal written", "document": "proposal.md"})
@@ -3175,16 +3258,51 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].agent, None);
         assert_eq!(requests[0].label.as_deref(), Some("propose:0"));
+        assert_eq!(requests[0].model.as_deref(), Some("proposal-worker"));
         assert_eq!(
             requests[0].effort,
             Some(swage_protocol::client::settings::Effort::Low)
         );
         assert_eq!(requests[1].agent, None);
         assert_eq!(requests[1].label.as_deref(), Some("reduce"));
+        assert_eq!(requests[1].model.as_deref(), Some("reducer-worker"));
         assert_eq!(
             requests[1].effort,
             Some(swage_protocol::client::settings::Effort::Medium)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_uses_opposite_family_and_per_run_override() {
+        let host = Arc::new(SurfaceHost::new());
+        WorkflowEngine::new(EngineLimits::default())
+            .execute_with_models(
+                include_str!("../../../shipped/skills/shakedown/workflows/judgement-wave.js"),
+                r#"{
+                    "driverFamily":"gpt",
+                    "findingsRef":"severity vocabulary",
+                    "deep":{"model":"deep-alias","effort":"high"},
+                    "sessions":[{"id":"session","evidenceDir":"/evidence","charter":"fixture","riskTier":"high","sampleSize":1}]
+                }"#,
+                CancellationToken::new(),
+                Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+                &BTreeMap::from([
+                    ("workflow.judge.claude.sweep".into(), "opposite-family".into()),
+                    ("workflow.judge.claude.deep".into(), "deep-override".into()),
+                ]),
+            )
+            .await
+            .expect("shipped judgement wave");
+        let requests = host.agent_requests.lock().unwrap();
+        let model_for = |label| {
+            requests
+                .iter()
+                .find(|request| request.label.as_deref() == Some(label))
+                .and_then(|request| request.model.as_deref())
+        };
+        assert_eq!(model_for("sweep:session"), Some("opposite-family"));
+        assert_eq!(model_for("deep:session"), Some("deep-override"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3216,7 +3334,7 @@ mod tests {
             &source[hold_end..verify_start]
         );
         WorkflowEngine::new(EngineLimits::default())
-            .execute_hosted(
+            .execute_with_models(
                 &source,
                 r#"{
                     "briefPath":"brief.md","worktree":".",
@@ -3227,6 +3345,10 @@ mod tests {
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
+                &BTreeMap::from([(
+                    "workflow.estate-unit.builder.gpt".into(),
+                    "estate-builder".into(),
+                )]),
             )
             .await
             .expect("shipped workflow through build stage");

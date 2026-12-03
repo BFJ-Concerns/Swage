@@ -413,6 +413,7 @@ pub async fn discover_models(
     query: Option<String>,
     draft_provider: Option<SaveProviderSettings>,
 ) -> Result<ModelDiscoveryResponse, ApiError> {
+    let config = state.active_config();
     let (provider, draft_api_key) = match draft_provider {
         Some(provider) => {
             let key = provider
@@ -423,19 +424,17 @@ pub async fn discover_models(
             // provider's running one, as a save would keep it.
             let speaks_of_policy = provider.plaintext_credentials.is_some();
             let mut endpoint = save_provider_into_endpoint_config(provider)?;
-            if !speaks_of_policy
-                && let Some(running) = state.active_config().providers.entries.get(&provider_id)
-            {
+            if !speaks_of_policy && let Some(running) = config.providers.entries.get(&provider_id) {
                 endpoint.plaintext_credentials = running.plaintext_credentials;
             }
             (endpoint, key)
         }
-        None => (provider_for_discovery(state, &provider_id).await?, None),
+        None => (
+            provider_for_discovery(&state.config_root, &config.providers, &provider_id).await?,
+            None,
+        ),
     };
 
-    // OpenRouter and OpenAI-compatible endpoints with a base URL are queried
-    // live; the other protocols fall back to a built-in list, current as of
-    // 2026-08-21.
     let mut models = match provider.protocol {
         swage_config::Protocol::OpenRouter => discover_openrouter_models().await?,
         swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
@@ -457,7 +456,7 @@ pub async fn discover_models(
                 .map_err(ApiError::validation)?;
                 discover_openai_compatible_models(base_url, api_key.as_deref()).await?
             } else {
-                known_models(&["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"])
+                configured_models(&config.models, &provider_id)
             }
         }
         swage_config::Protocol::Plugin => {
@@ -505,18 +504,9 @@ pub async fn discover_models(
             .await
             .map_err(|error| ApiError::validation(error.to_string()))?
         }
-        swage_config::Protocol::Anthropic => known_models(&[
-            "claude-fable-5",
-            "claude-opus-5",
-            "claude-sonnet-5",
-            "claude-haiku-4-5",
-        ]),
-        swage_config::Protocol::Google => known_models(&[
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-pro-preview",
-        ]),
+        swage_config::Protocol::Anthropic | swage_config::Protocol::Google => {
+            configured_models(&config.models, &provider_id)
+        }
         swage_config::Protocol::Codex => {
             let response = state
                 .codex_supervisor
@@ -635,16 +625,16 @@ fn settings_response_from_saved_config(
 }
 
 async fn provider_for_discovery(
-    state: &AppState,
+    config_root: &std::path::Path,
+    providers: &swage_config::ProviderCatalogConfig,
     provider_id: &str,
 ) -> Result<swage_config::ProviderEndpointConfig, ApiError> {
-    let config = state.active_config();
-    if let Some(provider) = config.providers.entries.get(provider_id) {
+    if let Some(provider) = providers.entries.get(provider_id) {
         return Ok(provider.clone());
     }
 
     {
-        let partial = read_partial_config(&global_config_path(&state.config_root)).await?;
+        let partial = read_partial_config(&global_config_path(config_root)).await?;
         if let Some(providers) = partial.providers
             && let Some(entries) = providers.entries
             && let Some(provider) = entries.get(provider_id)
@@ -875,14 +865,31 @@ async fn read_partial_config(
         .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))
 }
 
-fn known_models(ids: &[&str]) -> Vec<DiscoveredModel> {
-    ids.iter()
-        .map(|id| DiscoveredModel {
-            id: (*id).to_string(),
-            name: (*id).to_string(),
-            context_window: None,
+fn configured_models(
+    catalogue: &swage_config::ModelCatalogConfig,
+    provider_id: &str,
+) -> Vec<DiscoveredModel> {
+    let mut models: Vec<_> = catalogue
+        .entries
+        .values()
+        .filter(|model| model.provider_id == provider_id)
+        .map(|model| DiscoveredModel {
+            id: model.model_id.clone(),
+            name: model.model_id.clone(),
+            context_window: model.context_window,
         })
-        .collect()
+        .collect();
+    // Several catalogue entries can point to the same upstream model.
+    // Keep one result, preferring the smallest configured context window.
+    models.sort_unstable_by(|a, b| {
+        (&a.id, a.context_window.is_none(), a.context_window).cmp(&(
+            &b.id,
+            b.context_window.is_none(),
+            b.context_window,
+        ))
+    });
+    models.dedup_by(|a, b| a.id == b.id);
+    models
 }
 
 /// Resolve the credential a discovery request should present, mirroring the
@@ -1037,6 +1044,132 @@ mod tests {
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
     use swage_storage::store::SecretStore;
+
+    #[tokio::test]
+    async fn model_discovery_uses_configured_entries_for_providers_without_live_discovery() {
+        use std::sync::Arc;
+        use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig};
+
+        let mut config = swage_config::ResolvedConfig::default();
+        for (id, protocol) in [
+            ("anthropic", Protocol::Anthropic),
+            ("google", Protocol::Google),
+            ("openai", Protocol::OpenAi),
+            ("responses", Protocol::OpenAiResponses),
+            ("empty", Protocol::Anthropic),
+        ] {
+            config.providers.entries.insert(
+                id.into(),
+                ProviderEndpointConfig {
+                    protocol,
+                    ..Default::default()
+                },
+            );
+            if id == "empty" {
+                continue;
+            }
+            for (key, upstream, window) in [
+                ("fast", "upstream-fast", Some(4096)),
+                ("duplicate", "upstream-fast", None),
+                ("slow", "upstream-slow", None),
+            ] {
+                config.models.entries.insert(
+                    format!("{id}-{key}"),
+                    ModelEndpointConfig {
+                        provider_id: id.into(),
+                        model_id: format!("{id}-{upstream}"),
+                        context_window: window,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        for id in ["anthropic", "google", "openai", "responses"] {
+            let all = discover_models(&state, id.into(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(all.models.len(), 2);
+            assert_eq!(all.models[0].id, format!("{id}-upstream-fast"));
+            assert_eq!(all.models[0].name, all.models[0].id);
+            assert_eq!(all.models[0].context_window, Some(4096));
+            assert_eq!(all.models[1].id, format!("{id}-upstream-slow"));
+
+            let filtered = discover_models(&state, id.into(), Some("SLOW".into()), None)
+                .await
+                .unwrap();
+            assert_eq!(filtered.models.len(), 1);
+            assert_eq!(filtered.models[0].id, all.models[1].id);
+        }
+        assert!(
+            discover_models(&state, "empty".into(), None, None)
+                .await
+                .unwrap()
+                .models
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn model_discovery_queries_the_draft_openai_endpoint() {
+        use std::sync::Arc;
+        use swage_protocol::client::settings::ProviderProtocol;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [{"id": "live-model", "name": "Live Model", "context_length": 8192}]
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let draft = SaveProviderSettings {
+            protocol: ProviderProtocol::OpenAiResponses,
+            base_url: Some(base_url),
+            display_name: None,
+            worker_staleness_threshold_ms: None,
+            api_key_secret_ref: None,
+            api_key_env: None,
+            api_key: None,
+            command: None,
+            adapter: None,
+            state_dir: None,
+            plaintext_credentials: None,
+        };
+
+        let response = discover_models(&state, "draft".into(), Some("LIVE".into()), Some(draft))
+            .await
+            .unwrap();
+        assert_eq!(response.models.len(), 1);
+        assert_eq!(response.models[0].id, "live-model");
+        assert_eq!(response.models[0].name, "Live Model");
+        assert_eq!(response.models[0].context_window, Some(8192));
+        server.abort();
+    }
 
     /// Model discovery sends the provider's credential to its base URL, so
     /// it answers to the same plaintext policy as the provider itself: under

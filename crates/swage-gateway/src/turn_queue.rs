@@ -407,6 +407,7 @@ async fn drain_claimed(
             requested_model,
             None,
             None,
+            None,
             true,
         ))
         .await

@@ -1838,6 +1838,15 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         ],
         can_disable: false,
     });
+    config.models.entries.get_mut("pinned").unwrap().aliases =
+        vec!["from-workflow".into(), "shared".into()];
+    config
+        .models
+        .entries
+        .get_mut("fallback")
+        .unwrap()
+        .aliases
+        .push("shared".into());
     let provider = Arc::new(ScriptedRecordingProvider {
         outputs: std::sync::Mutex::new(vec![scripted_text_output("served")].into()),
         requests: std::sync::Mutex::new(Vec::new()),
@@ -1859,8 +1868,13 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
                 refusals.push(`${error.name}: ${error.message}`);
             }
         }
+        try {
+            await agent("answer", { agent: "default", model: "shared", effort: "high", minEffort: "medium" });
+        } catch (error) {
+            refusals.push(`${error.name}: ${error.message}`);
+        }
         const answer = await agent("answer", {
-            agent: "default", model: "pinned", effort: "high", minEffort: "medium",
+            agent: "default", model: "from-workflow", effort: "high", minEffort: "medium",
         });
         return { refusals, answer };
     "#;
@@ -1887,6 +1901,7 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
             "refusals": [
                 "EffortFloorError: the call accepts no effort below xhigh (minEffort), but model 'pinned' would serve max as high",
                 "EffortFloorError: the call accepts no effort below low (minEffort), but no effort is set for the call and model 'pinned' has no default effort",
+                "AgentCallError: validation error: ambiguous model alias 'shared'; choose a catalogue key",
             ],
             "answer": "served",
         }))
@@ -1900,6 +1915,13 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         .list_workflow_journal(started.id)
         .await
         .expect("journal");
+    let served = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call" && entry.status == "completed")
+        .expect("served call");
+    assert_eq!(served.request["model"], "from-workflow");
+    assert_eq!(served.request["catalogue_model"], "pinned");
+    assert_eq!(served.result.as_ref().unwrap()["served_model"], "pinned");
     let refused = journal
         .iter()
         .filter(|entry| entry.kind == "agent_call")

@@ -2776,9 +2776,15 @@ protocol = "openai"
     }))
     .expect("route budget");
     assert_eq!(
-        resolve_agent_budget_route(&state, topic.id, &route_test_request("topic default", None))
-            .await
-            .expect("resolve scoped route"),
+        resolve_agent_budget_route(
+            &state,
+            topic.id,
+            &route_test_request("topic default", None),
+            None
+        )
+        .await
+        .expect("resolve scoped route")
+        .0,
         Some("topic-route".into())
     );
     let Json(started) = start_inline_run(
@@ -3949,17 +3955,19 @@ async fn an_unknown_model_fails_as_its_own_error_on_a_spent_fallback_ledger() {
         provider.requests.lock().expect("requests").is_empty(),
         "model resolution must fail before a provider request"
     );
-    assert_eq!(
-        storage
-            .list_workflow_journal(run_id)
-            .await
-            .expect("journal")
-            .iter()
-            .filter(|entry| entry.kind == "agent_call")
-            .count(),
-        1,
-        "the unknown-model call must not create a journal entry"
-    );
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let [completed, refused] = journal.as_slice() else {
+        panic!("expected the completed call and the model refusal");
+    };
+    assert_eq!(completed.status, "completed");
+    assert_eq!(refused.seq, 1);
+    assert!(crate::workflow::journal::is_agent_call_admission_refusal(
+        refused
+    ));
+    assert_eq!(refused.error_message.as_deref(), Some(error.as_str()));
 }
 
 /// Holds its first call open until released, so a test can settle a call

@@ -101,9 +101,21 @@ pub(super) async fn complete_workflow_call_entry(
                 .as_ref()
                 .map(|parent| parent.budget.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
+            let models = super::staffing::capture_models(
+                state,
+                topic_id,
+                &script.source,
+                &request.args,
+                parent
+                    .as_ref()
+                    .and_then(|parent| parent.models.inherited.clone()),
+            )
+            .await
+            .map_err(|error| format!("WorkflowArgumentsError: {}", error.message()))?;
             let record = state
                 .storage
                 .create_workflow_run(NewWorkflowRun {
+                    models,
                     topic_id,
                     parent_run_id: Some(parent_run_id),
                     parent_seq: Some(parent_seq),
@@ -121,7 +133,7 @@ pub(super) async fn complete_workflow_call_entry(
                         .is_none()
                         .then(|| script.source.clone()),
                     source_hash: source_hash(&script.source),
-                    args: request.args.clone(),
+                    args: request.args,
                     // The child inherits the parent's limits rather than
                     // running unbounded. Coarse — each child gets the full
                     // allowance again rather than drawing down a shared

@@ -78,7 +78,25 @@ async fn workflow_composition_resolves_a_shipped_carried_child() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution() {
-    let (state, storage) = workflow_test_state();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.entries.insert(
+        "audit-worker".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: config.providers.default.clone(),
+            model_id: "audit-worker".into(),
+            aliases: vec!["openai:gpt-6-luna".into(), "openai:gpt-6.1-sol".into()],
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
     let (parent, _) = storage
@@ -86,7 +104,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
             topic_id: topic.id,
             name: "parent".into(),
             description: String::new(),
-            source: "return await workflow('teardown-audit', {});".into(),
+            source: r#"return await workflow('teardown-audit', {auditFamily: "gpt"});"#.into(),
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
@@ -119,6 +137,10 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
     assert_eq!(child.carrying_skill.as_deref(), Some("maestro"));
     assert_eq!(child.source.as_deref(), Some(embedded));
     assert_eq!(child.source_hash, source_hash(embedded));
+    assert_eq!(
+        child.models.roles["workflow.teardown-audit.sweep.gpt"],
+        "audit-worker"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -67,6 +67,7 @@ pub fn session(topic_id: Uuid) -> Session {
 /// source hash, null args, an empty budget, and nothing bound or inherited.
 pub fn new_workflow_run(topic_id: Uuid) -> NewWorkflowRun {
     NewWorkflowRun {
+        models: Default::default(),
         topic_id,
         parent_run_id: None,
         parent_seq: None,

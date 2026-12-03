@@ -183,6 +183,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     agent_call_scope: Option<Uuid>,
     compaction_focus: Option<String>,
     requested_model: Option<String>,
+    admitted_workflow_model: Option<swage_config::ModelEndpointConfig>,
     provider_failure_observer: Option<ProviderFailureObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
@@ -218,6 +219,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         agent_call_scope,
         compaction_focus,
         requested_model,
+        admitted_workflow_model,
         provider_failure_observer,
         workflow_run_id,
         reuse_persisted_input,
@@ -273,6 +275,7 @@ async fn coordinate_turn(
     agent_call_scope: Option<Uuid>,
     compaction_focus: Option<String>,
     requested_model: Option<String>,
+    admitted_workflow_model: Option<swage_config::ModelEndpointConfig>,
     provider_failure_observer: Option<ProviderFailureObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
@@ -351,6 +354,19 @@ async fn coordinate_turn(
 
     let (config, task_defines_output_retries) =
         resolve_turn_admission_config(state, &scope, &session).await?;
+
+    if let (Some(key), Some(admitted)) = (&requested_model, &admitted_workflow_model)
+        && config.models.entries.get(key).is_none_or(|current| {
+            current.provider_id != admitted.provider_id
+                || current.model_id != admitted.model_id
+                || current.default_effort != admitted.default_effort
+                || current.capabilities.effort != admitted.capabilities.effort
+        })
+    {
+        return Err(GatewayError::ValidationError(format!(
+            "workflow model '{key}' changed after admission"
+        )));
+    }
 
     let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
         state,

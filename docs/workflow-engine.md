@@ -92,6 +92,19 @@ options (agent name, model, schema) merged into every `agent()` and
 `agentStart()` call. Call-site values override; unset fields fall through to
 the default.
 
+### Choosing worker models
+
+Declare the roles a workflow uses in `meta.modelRoles`. Each role has a
+`defaultModel` from the Settings catalogue. An optional `when` JSON Schema
+selects the runs that need the role, and `overrideFrom` is an optional JSON
+Pointer into the caller's arguments. An explicit override must resolve.
+Catalogue keys take precedence over unique aliases.
+
+The gateway captures every applicable role before starting the script. Use
+`workerModel(role)` to read its catalogue key, including in a defaults header.
+The run records those keys separately from the original arguments and reuses
+them on resume. Each child run captures its own applicable roles.
+
 ### Agent calls
 
 Await `agent(prompt, options)` to get the agent's output. `agentStart(prompt, options)` dispatches a call

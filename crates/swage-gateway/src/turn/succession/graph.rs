@@ -128,6 +128,7 @@ pub(in crate::turn) async fn apply_succession(
         },
         threshold: &crate::turn::compaction_threshold(turn.config),
         model: Some(turn.config.default_model_id()).filter(|model| !model.is_empty()),
+        model_key: Some(turn.config.models.default.as_str()).filter(|key| !key.is_empty()),
         focus: turn.focus,
         variables: turn.variables,
         tokeniser: turn.tokeniser,
@@ -183,12 +184,14 @@ impl SummaryVisit<'_> {
         &self,
         body: &Summariser,
         request: CompletionRequest,
+        model_key: Option<&str>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
         let mut executor = SummaryExecutor {
             visit: self,
             body,
             model: request.model.clone(),
+            model_key,
             calls,
         };
         match self.turn.graph.execute_slot(&mut executor, request).await? {
@@ -255,6 +258,8 @@ struct SummaryExecutor<'a> {
     visit: &'a SummaryVisit<'a>,
     body: &'a Summariser,
     model: Option<String>,
+    /// The session's catalogue entry, which a workflow filler's agents inherit.
+    model_key: Option<&'a str>,
     calls: &'a mut Vec<SuccessionCall>,
 }
 
@@ -299,7 +304,14 @@ impl SummaryExecutor<'_> {
             }
             StepFiller::Workflow { name } => {
                 implementation = Some(format!("workflow {name}"));
-                run_summary_workflow(turn.state, name, input, Some(turn.session_id)).await
+                run_summary_workflow(
+                    turn.state,
+                    name,
+                    input,
+                    Some(turn.session_id),
+                    self.model_key,
+                )
+                .await
             }
             StepFiller::Builtin => Err(SuccessionError::Summariser(
                 "there is no built-in succession transform".into(),
@@ -380,7 +392,12 @@ impl SlotExecutor for SummaryExecutor<'_> {
     ) -> Result<Self::Output, Self::Error> {
         let result = self
             .body
-            .complete(input, self.visit.provider.as_ref(), self.calls)
+            .complete(
+                input,
+                self.model_key,
+                self.visit.provider.as_ref(),
+                self.calls,
+            )
             .await;
         self.visit
             .record_step(

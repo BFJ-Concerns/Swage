@@ -162,7 +162,29 @@ impl ModelCatalogConfig {
     pub fn default_model(&self) -> Option<&ModelEndpointConfig> {
         self.entries.get(&self.default)
     }
+
+    /// Resolve an exact key or a unique alias. An error means the alias is shared.
+    pub fn lookup(
+        &self,
+        name: &str,
+    ) -> Result<Option<(&str, &ModelEndpointConfig)>, AmbiguousModelAlias> {
+        if let Some((key, model)) = self.entries.get_key_value(name) {
+            return Ok(Some((key, model)));
+        }
+        let mut aliases = self
+            .entries
+            .iter()
+            .filter(|(_, model)| model.aliases.iter().any(|alias| alias == name));
+        let first = aliases.next().map(|(key, model)| (key.as_str(), model));
+        if aliases.next().is_some() {
+            return Err(AmbiguousModelAlias);
+        }
+        Ok(first)
+    }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmbiguousModelAlias;
 
 /// The provider route a model draws on: the configured allowance and endpoint
 /// its calls actually touch, named by its provider id.
@@ -173,7 +195,7 @@ impl ModelCatalogConfig {
 /// allowance a model belongs to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProviderRoute<'a> {
-    /// The catalogue key selected before alias resolution.
+    /// The catalogue key selected by exact key or unique alias.
     pub model_key: &'a str,
     pub provider_id: &'a str,
     pub endpoint: &'a ProviderEndpointConfig,
@@ -193,13 +215,11 @@ pub fn resolve_provider_route<'a>(
     model: Option<&str>,
 ) -> Option<ProviderRoute<'a>> {
     let (model_key, model) = match model {
-        Some(name) => models.entries.get_key_value(name).or_else(|| {
-            models
-                .entries
-                .iter()
-                .find(|(_, entry)| entry.aliases.iter().any(|alias| alias == name))
-        })?,
-        None => models.entries.get_key_value(&models.default)?,
+        Some(name) => models.lookup(name).ok()??,
+        None => {
+            let (key, model) = models.entries.get_key_value(&models.default)?;
+            (key.as_str(), model)
+        }
     };
     let (provider_id, endpoint) = providers.entries.get_key_value(&model.provider_id)?;
     Some(ProviderRoute {

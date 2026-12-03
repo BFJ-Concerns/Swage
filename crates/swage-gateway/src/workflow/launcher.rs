@@ -189,6 +189,7 @@ impl GatewayWorkflowLauncher {
             dispatch_bound_task_definition_ids,
             workflow_call_tools,
             inherited_worker_placement,
+            None,
         )
         .await
         .map_err(|error| error.message().to_owned())?;

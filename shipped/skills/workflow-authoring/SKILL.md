@@ -78,9 +78,9 @@ const reply = await agent(
 return { reply };
 ```
 
-- **`export const meta`** — optional `name`, `description`, `task` and
-  `argumentSchema`. When present it is the file's first statement; comments
-  may come before it. `argumentSchema` is a JSON Schema checked against the
+- **`export const meta`** — optional `name`, `description`, `task`,
+  `argumentSchema` and `modelRoles`. The header is the file's first statement
+  and may follow comments. `argumentSchema` is a JSON Schema checked against the
   arguments of a run started by name, before the run or any journal entry
   exists; an inline run's `args` are not checked. Its value is written as
   JSON, with double-quoted keys, though the object around it may use bare
@@ -429,8 +429,19 @@ id a worker runs on when neither its call nor the script's `defaults` gives a
 one the person gave; a session that does not hold `model_list` has only the
 second. Installations differ in which providers and models they have, and an
 id the catalogue lacks fails the call before a worker exists unless
-`fallbackModel` names one it has. A script meant to be reused takes its model
-ids from `args`.
+`fallbackModel` names one it has.
+
+Declare a reusable workflow's role defaults in `meta.modelRoles`, as in
+*An independent check* below. Write its value as JSON. Give each role a
+`defaultModel` from the catalogue. For a per-run override, set `overrideFrom`
+to a JSON Pointer into `args`.
+A missing value uses the default. A supplied value must be a catalogue key
+or alias. An exact key wins, and an alias must identify a single entry.
+
+A role applies to every run unless its `when` JSON Schema limits it to
+matching arguments. All applicable roles must resolve before the first
+worker starts. In the script, `workerModel(role)` reads the captured key
+for that role. The script receives the caller's original `args`.
 
 Where the catalogue has more than one tier, a smaller model or a lower
 `effort` suits a leg whose path the brief already decides: reading,
@@ -471,10 +482,33 @@ what the evidence shows, and leave it somewhere to say what the question
 missed, which the script then reads. A checker told the expected answer
 tends to return it.
 
-This script runs as written, started with `workflow_run` and `args` such as
-`{ "cwd": "<a workspace path>", "area": "<what to examine>" }`:
+Choose defaults from the installation's `model_list`. This workflow assumes
+a provider named `local` with catalogue entries `local:qwen3-coder` and
+`local:gpt-oss-120b`. The finder runs for every request. Supplying `check`
+requests an independent check if the finder returns a finding.
 
 ```js
+export const meta = {
+  argumentSchema: {
+    "type": "object", "required": ["cwd", "area"], "additionalProperties": false,
+    "properties": {
+      "cwd": {"type": "string"}, "area": {"type": "string"},
+      "finderModel": {"type": "string", "minLength": 1},
+      "check": {
+        "type": "object", "additionalProperties": false,
+        "properties": {"model": {"type": "string", "minLength": 1}}
+      }
+    }
+  },
+  modelRoles: {
+    "finder": {"defaultModel": "local:qwen3-coder", "overrideFrom": "/finderModel"},
+    "checker": {
+      "when": {"type": "object", "required": ["check"]},
+      "defaultModel": "local:gpt-oss-120b", "overrideFrom": "/check/model"
+    }
+  }
+};
+
 const findingSchema = {
   type: "object",
   required: ["file", "line", "claim"],
@@ -500,9 +534,9 @@ phase("find");
 const finding = await agent(
   `Find one defect in ${args.area} of this repository that you can point to in the code. ` +
     "End your reply with one JSON object: {file, line, claim}.",
-  { schema: findingSchema, cwd: args.cwd, label: "finder" },
+  { model: workerModel("finder"), schema: findingSchema, cwd: args.cwd, label: "finder" },
 );
-if (finding === null) return { finding: null, verdict: null };
+if (finding === null || args.check === undefined) return { finding, verdict: null };
 
 phase("check");
 const verdict = await agent(
@@ -512,14 +546,20 @@ const verdict = await agent(
     "End your reply with one JSON object: holds (boolean), evidence (what you read that " +
     "decides it) and otherConcerns (anything else you saw that the reader should know, or an " +
     "empty string).",
-  { model: args.checkerModel, schema: verdictSchema, cwd: args.cwd, label: "checker" },
+  { model: workerModel("checker"), schema: verdictSchema, cwd: args.cwd, label: "checker" },
 );
 return { finding, verdict, confirmed: verdict?.holds === true };
 ```
 
-`args.checkerModel` is optional: an id from `model_list`, of a different
-family from the default's where the catalogue has one. Without it both
-workers run on the default model.
+For example, these arguments keep the finder on `local:qwen3-coder` and
+select `remote:gpt-oss-120b` for the checker before the finder starts.
+
+```json
+{"cwd": "/work", "area": "request validation", "check": {"model": "remote:gpt-oss-120b"}}
+```
+
+Pass `"check": {}` to use the checker's default. Omit `check` to run just
+the finder, even on an installation without the checker's model.
 
 Where a result can be wrong in more than one way, several checkers that each
 ask a different question (is it correct, is it safe, does it reproduce) find
